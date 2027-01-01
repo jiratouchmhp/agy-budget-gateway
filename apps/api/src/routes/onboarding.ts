@@ -43,6 +43,8 @@ import {
   hashPassword,
 } from '../services/sessionAuth.js';
 import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
+import { compareSemver } from './broker.js';
+import { resolveServedClientVersion } from './setup.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
   getAuthenticatedUser,
@@ -1202,6 +1204,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         inputUsdPer1m: m.inputUsdPer1m,
         outputUsdPer1m: m.outputUsdPer1m,
         cachedInputUsdPer1m: m.cachedInputUsdPer1m,
+        cacheWriteUsdPer1m: m.cacheWriteUsdPer1m ?? null,
+        cacheWriteEffectiveAt: m.cacheWriteEffectiveAt ?? null,
         thinkingOutputUsdPer1m: m.thinkingOutputUsdPer1m,
         longContextThreshold: m.longContextThreshold,
         longContextMultiplier: m.longContextMultiplier,
@@ -1726,6 +1730,20 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         }
       }
 
+      if (cfg.opsSettings && typeof cfg.opsSettings.minClientVersion === 'string' && cfg.opsSettings.minClientVersion.length > 0) {
+        const currentOps = await services.repo.getOpsSettings();
+        const servedVersion = await resolveServedClientVersion(services, currentOps);
+        if (
+          /^\d+\.\d+\.\d+$/.test(servedVersion) &&
+          compareSemver(cfg.opsSettings.minClientVersion, servedVersion) > 0
+        ) {
+          return reply.code(400).send({
+            code: 'MIN_VERSION_TOO_HIGH',
+            error: `Your server hands out version ${servedVersion}. A higher minimum would stop everyone.`,
+          });
+        }
+      }
+
       if (!dryRun) {
       const policiesToSync: BudgetPolicy[] = [];
       let revokedDevicesOnImport: Array<{ deviceId: string; userId: string }> = [];
@@ -1858,6 +1876,12 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
               inputUsdPer1m: safeModelImport.inputUsdPer1m,
               outputUsdPer1m: safeModelImport.outputUsdPer1m,
               cachedInputUsdPer1m: safeModelImport.cachedInputUsdPer1m,
+              ...(safeModelImport.cacheWriteUsdPer1m !== undefined
+                ? { cacheWriteUsdPer1m: safeModelImport.cacheWriteUsdPer1m }
+                : {}),
+              ...(safeModelImport.cacheWriteEffectiveAt !== undefined
+                ? { cacheWriteEffectiveAt: safeModelImport.cacheWriteEffectiveAt }
+                : {}),
               thinkingOutputUsdPer1m: safeModelImport.thinkingOutputUsdPer1m,
               longContextThreshold: safeModelImport.longContextThreshold,
               longContextMultiplier: safeModelImport.longContextMultiplier,

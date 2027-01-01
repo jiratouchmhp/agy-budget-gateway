@@ -10,6 +10,7 @@ import {
   type ModelCatalogEntry,
   type UserRole,
 } from '@agy/shared';
+import { DEFAULT_GEMINI_CACHE_WRITE_PRICING } from '@agy/shared/pricing';
 import { isLocalAuthMode, type AppConfig } from '../config.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import type { ControlPlaneRepository } from './repository.js';
@@ -240,6 +241,8 @@ export async function bootstrapProductionData(
             inputUsdPer1m: model.inputUsdPer1m,
             outputUsdPer1m: model.outputUsdPer1m,
             cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+            cacheWriteUsdPer1m: model.cacheWriteUsdPer1m ?? null,
+            cacheWriteEffectiveAt: model.cacheWriteEffectiveAt ?? null,
             thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
             longContextThreshold: model.longContextThreshold,
             longContextMultiplier: model.longContextMultiplier,
@@ -253,9 +256,16 @@ export async function bootstrapProductionData(
             (existing.lifecycleStatus ?? 'active') === 'active' &&
             !existing.litellmModelId &&
             !existing.lastLiveTestAt;
-          if (needsCanonicalCatalogRefresh(existing, model) || isUnverifiedDisabled3pTemplate) {
+          const needsRefresh = needsCanonicalCatalogRefresh(existing, model);
+          const defaultCacheWrite = DEFAULT_GEMINI_CACHE_WRITE_PRICING[model.modelId];
+          const needsCacheWriteBackfill = Boolean(
+            defaultCacheWrite &&
+              existing.cacheWriteUsdPer1m == null &&
+              existing.cacheWriteEffectiveAt == null,
+          );
+          if (needsRefresh || isUnverifiedDisabled3pTemplate || needsCacheWriteBackfill) {
             await repo.updateModel(model.modelId, {
-              ...(needsCanonicalCatalogRefresh(existing, model)
+              ...(needsRefresh
                 ? {
                     displayName: model.displayName,
                     provider: model.provider,
@@ -267,6 +277,12 @@ export async function bootstrapProductionData(
                     longContextThreshold: model.longContextThreshold,
                     longContextMultiplier: model.longContextMultiplier,
                     downgradeTargetModelId: model.downgradeTargetModelId,
+                  }
+                : {}),
+              ...(needsCacheWriteBackfill && defaultCacheWrite
+                ? {
+                    cacheWriteUsdPer1m: defaultCacheWrite.cacheWriteUsdPer1m,
+                    cacheWriteEffectiveAt: defaultCacheWrite.cacheWriteEffectiveAt,
                   }
                 : {}),
               ...(isUnverifiedDisabled3pTemplate ? { lifecycleStatus: 'draft' as const } : {}),

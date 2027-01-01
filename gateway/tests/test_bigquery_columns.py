@@ -219,6 +219,11 @@ class BigQueryColumnsTest(unittest.TestCase):
     def test_effort_column_is_added_to_an_existing_table(self) -> None:
         self.assertIn("effort", _columns_added_on_deploy("inference_usage_events"))
 
+    def test_cache_creation_and_web_search_columns_exist_and_migrate(self) -> None:
+        expected = {"cache_creation_tokens", "web_search_queries"}
+        self.assertEqual(sorted(expected - _terraform_columns("inference_usage_events")), [])
+        self.assertEqual(sorted(expected - _columns_added_on_deploy("inference_usage_events")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

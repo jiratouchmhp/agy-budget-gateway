@@ -267,7 +267,7 @@ export function ModelLimitsSection({
         </div>
 
         <p className="text-caption text-muted">
-          Copilot uses these to plan long chats. Leave them empty unless a model needs a correction.
+          Copilot uses these to plan long chats. Leaving context size empty defaults to 250,000 tokens for Copilot (or less to stay within the per-request input token limit). Set a number here to override it for this model, such as allowing a longer context.
         </p>
       </div>
     </DrawerSection>

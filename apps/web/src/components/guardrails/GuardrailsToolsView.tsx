@@ -879,8 +879,8 @@ export function GuardrailsToolsView({
                         id: 'fit_p95',
                         label: 'Fit to live 95th pct (+25%)',
                         detail: hasLiveP95
-                          ? 'Auto-sizes schema, prompt, and cost caps from 30d telemetry'
-                          : 'Needs 30-day traffic telemetry to size automatically',
+                          ? 'Sizes schema, prompt, and cost caps from 30-day traffic. A request is refused only when the prompt alone exceeds the cost limit; otherwise the longest possible answer is shortened to fit.'
+                          : 'Needs 30-day traffic history to size automatically.',
                         disabled: !hasLiveP95,
                       },
                     ] as const
@@ -1368,6 +1368,9 @@ export function GuardrailsToolsView({
                     formatVal={(n) => formatDisplayCurrency(n, { decimals: n < 1 ? 3 : 2 })}
                   />
                 </div>
+                <p data-testid="org-max-cost-enforcement-hint" className="text-caption text-muted sm:col-span-3">
+                  For max cost per request, the gateway refuses only when the prompt alone exceeds the limit; otherwise it shortens the longest possible answer to fit, so fitting to the live 95th percentile does not stop Antigravity.
+                </p>
               </div>
 
               {/* Live 30-Day Historical Cap Backtest Strip */}
@@ -1398,7 +1401,7 @@ export function GuardrailsToolsView({
                   </div>
                   {draftMaxInput === null && draftMaxUsd === null ? (
                     <p className="mt-1 text-caption text-muted">
-                      Set a prompt token or per-request cost cap above to preview how many requests from the last 30 days would be blocked.
+                      Set a prompt token or per-request cost cap above to preview how many requests from the last 30 days would be affected.
                     </p>
                   ) : backtestResult ? (
                     <div className="mt-1.5 space-y-2">
@@ -1438,6 +1441,11 @@ export function GuardrailsToolsView({
                           className="block h-full rounded-full transition-[width] duration-300"
                         />
                       </div>
+                      {draftMaxUsd !== null ? (
+                        <p className="text-caption text-muted">
+                          For the cost limit, only requests where the prompt alone exceeds the cap are refused; all others have their longest possible answer shortened to fit.
+                        </p>
+                      ) : null}
                     </div>
                   ) : !backtestLoading ? (
                     <p className="mt-1 text-caption text-muted">

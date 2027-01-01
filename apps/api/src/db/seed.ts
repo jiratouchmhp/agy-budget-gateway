@@ -361,6 +361,8 @@ export async function seedIfEmpty(
             inputUsdPer1m: model.inputUsdPer1m,
             outputUsdPer1m: model.outputUsdPer1m,
             cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+            cacheWriteUsdPer1m: model.cacheWriteUsdPer1m ?? null,
+            cacheWriteEffectiveAt: model.cacheWriteEffectiveAt ?? null,
             thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
             longContextThreshold: model.longContextThreshold,
             longContextMultiplier: model.longContextMultiplier,

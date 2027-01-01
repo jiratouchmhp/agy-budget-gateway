@@ -487,7 +487,7 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
                         "object": "model",
                         "owned_by": "anthropic",
                         "display_name": "Claude Opus 5.6",
-                        "context_window": 1_000_000,
+                        "context_window": 250_000,
                         "max_output_tokens": 65_536,
                         "supports_images": True,
                         "supports_tools": True,
@@ -498,9 +498,9 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_limits_come_from_the_model_that_the_route_calls(self) -> None:
         models = await self._models()
-        self.assertEqual(models["gemini-4-hydrogen"]["context_window"], 1_048_576)
+        self.assertEqual(models["gemini-4-hydrogen"]["context_window"], 250_000)
         self.assertEqual(models["gemini-4-hydrogen"]["max_output_tokens"], 32_768)
-        self.assertEqual(models["team-coder"]["context_window"], 1_000_000)
+        self.assertEqual(models["team-coder"]["context_window"], 250_000)
         self.assertTrue(models["team-coder"]["supports_images"])
 
     async def test_a_model_that_cannot_use_tools_says_so_and_keeps_room_for_the_prompt(self) -> None:
@@ -522,7 +522,7 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((claude["context_window"], claude["max_output_tokens"]), (128_000, 8_192))
 
     async def test_an_admin_value_wins_and_shows_up_without_a_restart(self) -> None:
-        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 1_000_000)
+        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 250_000)
         claude = await self._change(
             "claude-opus-5-6",
             context_window_tokens="200000",
@@ -538,7 +538,7 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
         claude = await self._change(
             "claude-opus-5-6", context_window_tokens="", max_output_tokens="", supports_images=""
         )
-        self.assertEqual((claude["context_window"], claude["max_output_tokens"]), (1_000_000, 65_536))
+        self.assertEqual((claude["context_window"], claude["max_output_tokens"]), (250_000, 65_536))
         self.assertIs(claude["supports_images"], True)
 
         house = await self._change("house-model", supports_images="true")
@@ -561,12 +561,12 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
         await self._models()
         self.assertEqual(self.cost_map.lookups, asked)
 
-        self.cost_map = {"claude-opus-5-6": {**self.CLAUDE, "max_input_tokens": 2_000_000}}
-        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 2_000_000)
+        self.cost_map = {"claude-opus-5-6": {**self.CLAUDE, "max_input_tokens": 150_000}}
+        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 150_000)
 
-        self.cost_map["claude-opus-5-6"] = {**self.CLAUDE, "max_input_tokens": 3_000_000}
+        self.cost_map["claude-opus-5-6"] = {**self.CLAUDE, "max_input_tokens": 180_000}
         await otel_ingest.invalidate_local_caches()
-        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 3_000_000)
+        self.assertEqual((await self._models())["claude-opus-5-6"]["context_window"], 180_000)
 
     async def test_the_console_gets_the_complete_list_with_automatic_limits(self) -> None:
         await self._change("claude-opus-5-6", context_window_tokens="200000", supports_images="false")

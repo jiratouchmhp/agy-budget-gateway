@@ -136,7 +136,7 @@ export function PolicyMoreLimits({
             id="policy-allowed-mcp-servers"
             label="Allowed MCP servers (optional)"
             placeholder="e.g. github, jira, bigquery"
-            hint="Leave blank to allow all servers permitted by parent levels."
+            hint="Leave blank to allow all servers permitted by parent levels. Matches both Antigravity (mcp_server_tool) and Copilot (server-tool) names."
             items={allowedMcpServers}
             draft={allowedMcpDraft}
             onDraftChange={setAllowedMcpDraft}
@@ -147,7 +147,7 @@ export function PolicyMoreLimits({
             id="policy-blocked-mcp-servers"
             label="Blocked MCP servers"
             placeholder="e.g. shell-exec"
-            hint="Blocked servers always override allowlists."
+            hint="Blocked servers always override allowlists. Matches both Antigravity (mcp_server_tool) and Copilot (server-tool) names."
             items={blockedMcpServers}
             draft={blockedMcpDraft}
             onDraftChange={setBlockedMcpDraft}
@@ -158,8 +158,8 @@ export function PolicyMoreLimits({
           <ChipListInput
             id="policy-blocked-tools"
             label="Blocked tool names"
-            placeholder="e.g. run_command, delete_database"
-            hint="Requests calling these tools are rejected."
+            placeholder="e.g. run_command, bash, jira-*"
+            hint="Requests calling these tools are rejected. List both run_command and bash to block shell commands, or use patterns such as jira-*."
             items={blockedTools}
             draft={blockedToolsDraft}
             onDraftChange={setBlockedToolsDraft}

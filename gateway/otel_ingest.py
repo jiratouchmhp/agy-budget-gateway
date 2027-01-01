@@ -531,6 +531,42 @@ _PLANNING_TOOLS = frozenset({
     "notify_user",
 })
 
+# GitHub Copilot built-in tools (Chat and CLI). Exclude MCP-backed servers such as
+# `github-mcp-server-*` so allowlist/blocklist MCP rules still match them.
+COPILOT_BUILTIN_TOOLS: frozenset[str] = frozenset({
+    "view",
+    "create",
+    "edit",
+    "grep",
+    "glob",
+    "rg",
+    "bash",
+    "read_bash",
+    "write_bash",
+    "stop_bash",
+    "list_bash",
+    "task",
+    "read_agent",
+    "write_agent",
+    "list_agents",
+    "sql",
+    "session_store_sql",
+    "ask_user",
+    "web_fetch",
+    "fetch_copilot_cli_documentation",
+    "store_memory",
+    "report_intent",
+    "skill",
+    "update_todo",
+    "show_file",
+    "search_code_subagent",
+    "run_in_terminal",
+    "lexical_code_search",
+    "semantic_code_search",
+    "run_dynamic_workflow",
+    "dynamic_workflows_manage",
+})
+
 _MCP_DOUBLE_UNDERSCORE_RE = re.compile(r"^mcp__([^_][^/]*?)__(.+)$", re.IGNORECASE)
 _MCP_COLON_RE = re.compile(r"^mcp:([^:]+):(.+)$", re.IGNORECASE)
 _MCP_SINGLE_UNDERSCORE_RE = re.compile(r"^mcp_([a-z0-9][a-z0-9-]*)_(.+)$", re.IGNORECASE)
@@ -743,6 +779,77 @@ def classify_tool_name(
         return "mcp", m_generic.group(1).lower()[:64]
 
     return "other", None
+
+
+def match_mcp_server_policy(
+    tool_name: str,
+    detected_mcp: Optional[str],
+    *,
+    blocked_servers: Iterable[str],
+    allowed_servers: Optional[Iterable[str]],
+    client_surface: str = "",
+) -> Optional[Tuple[str, str]]:
+    """Evaluate a tool declaration against MCP server blocklist and allowlist rules.
+
+    Returns `(server_name_lower, reason)` where `reason` is `"blocked"` or `"not_allowed"`,
+    or `None` when permitted. Distinguishes `allowed_servers=None` (no allowlist) from an
+    empty iterable (deny all MCP tools).
+    """
+    blocked_set = {
+        str(s).strip().lower()
+        for s in (blocked_servers or ())
+        if s is not None and str(s).strip()
+    }
+    allowed_set: Optional[Set[str]] = None
+    if allowed_servers is not None:
+        allowed_set = {
+            str(s).strip().lower()
+            for s in allowed_servers
+            if s is not None and str(s).strip()
+        }
+    if not blocked_set and allowed_set is None:
+        return None
+
+    mcp_norm = str(detected_mcp or "").strip().lower()
+    if not mcp_norm and tool_name:
+        _, inferred_mcp = classify_tool_name(tool_name)
+        mcp_norm = str(inferred_mcp or "").strip().lower()
+
+    if mcp_norm:
+        if mcp_norm in blocked_set:
+            return (mcp_norm, "blocked")
+        if allowed_set is not None and mcp_norm not in allowed_set:
+            return (mcp_norm, "not_allowed")
+        return None
+
+    lower = sanitize_tool_name(tool_name).lower()
+    if not lower:
+        return None
+    base = lower.split(":", 1)[-1] if lower.startswith("default_api:") else lower
+    if base.startswith("functions."):
+        base = base[len("functions.") :]
+    if not base or "-" not in base:
+        return None
+
+    # Copilot names MCP tools `<server>-<tool>`; check longest blocked server prefix first
+    # on all surfaces since standard built-in tools do not use `<server>-` prefixes.
+    for srv in sorted(blocked_set, key=len, reverse=True):
+        if base.startswith(f"{srv}-"):
+            return (srv, "blocked")
+
+    if (
+        allowed_set is not None
+        and "copilot" in str(client_surface or "").lower()
+        and base not in COPILOT_BUILTIN_TOOLS
+    ):
+        for srv in sorted(allowed_set, key=len, reverse=True):
+            if base.startswith(f"{srv}-"):
+                return None
+        inferred_server = base.split("-", 1)[0]
+        if inferred_server:
+            return (inferred_server, "not_allowed")
+
+    return None
 
 
 def _normalize_step_status(raw_status: Any, *, is_error: bool = False) -> str:
@@ -4269,12 +4376,12 @@ _BLOCKED_UNMETERED_PREFIXES: Tuple[str, ...] = (
     "/v1beta1/cachedcontents:",
 )
 _ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
-    "/health",
     "/healthz",
+    "/health/liveliness",
+    "/health/liveness",
+    "/health/readiness",
     "/v1/chat/completions",
     "/chat/completions",
-    "/v1/completions",
-    "/completions",
     "/v1/messages",
     "/messages",
     "/v1/models",
@@ -4287,7 +4394,6 @@ _ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
     "/v1beta1/models",
 })
 _ALLOWED_INFERENCE_PREFIXES: Tuple[str, ...] = (
-    "/health/",
     "/v1beta/models/",
     "/v1beta1/models/",
     "/agy-broker/",
@@ -4296,6 +4402,7 @@ _ALLOWED_INFERENCE_PREFIXES: Tuple[str, ...] = (
     "/agy-otlp/",
 )
 _ALLOWED_MASTER_ONLY_PATHS = frozenset({
+    "/health",
     "/key/generate",
     "/key/update",
     "/key/delete",
@@ -7172,6 +7279,34 @@ async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
     return models
 
 
+def _hierarchy_policy_keys(hierarchy: Mapping[str, Any]) -> List[str]:
+    return [
+        f"agy:policy:{scope}:{hierarchy[field]}"
+        for scope, field in (
+            ("org", "org_id"),
+            ("bu", "bu_id"),
+            ("team", "team_id"),
+            ("user", "user_id"),
+        )
+        if hierarchy.get(field)
+    ]
+
+
+async def _read_scope_policy_field(r: Any, pkey: str, field: str) -> Any:
+    hget_fn = getattr(r, "hget", None)
+    if callable(hget_fn):
+        return await hget_fn(pkey, field)
+    hgetall_fn = getattr(r, "hgetall", None)
+    if callable(hgetall_fn):
+        pol = await hgetall_fn(pkey)
+        if isinstance(pol, Mapping):
+            val = pol.get(field)
+            if val is None:
+                val = pol.get(field.encode("utf-8"))
+            return val
+    return None
+
+
 async def _compute_effective_allowed_for_models(
     r: Any,
     hierarchy: Dict[str, str],
@@ -7179,27 +7314,30 @@ async def _compute_effective_allowed_for_models(
     """Compute strict `org ∩ bu ∩ team ∩ user` `allowed_models_json` intersection from Redis."""
     import callbacks as cb_mod  # type: ignore[import-not-found]
 
-    policy_keys = [
-        f"agy:policy:org:{hierarchy['org_id']}",
-        f"agy:policy:bu:{hierarchy['bu_id']}",
-        f"agy:policy:team:{hierarchy['team_id']}",
-        f"agy:policy:user:{hierarchy['user_id']}",
-    ]
-    hget_fn = getattr(r, "hget", None)
-    hgetall_fn = getattr(r, "hgetall", None)
     effective: Optional[Set[str]] = None
-    for pkey in policy_keys:
-        raw: Any = None
-        if callable(hget_fn):
-            raw = await hget_fn(pkey, "allowed_models_json")
-        elif callable(hgetall_fn):
-            pol = await hgetall_fn(pkey)
-            raw = pol.get("allowed_models_json") if isinstance(pol, dict) else None
+    for pkey in _hierarchy_policy_keys(hierarchy):
+        raw = await _read_scope_policy_field(r, pkey, "allowed_models_json")
         scope_allowed = cb_mod.HierarchicalBudgetCallback._parse_allowed_models_raw(raw)
         if scope_allowed is None:
             continue
         effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
     return effective
+
+
+async def _compute_effective_max_input_tokens_for_models(
+    r: Any,
+    hierarchy: Mapping[str, Any],
+) -> Optional[int]:
+    """Return the strictest positive `max_input_tokens_per_request` across org/bu/team/user."""
+    cap: Optional[int] = None
+    for pkey in _hierarchy_policy_keys(hierarchy):
+        raw = await _read_scope_policy_field(r, pkey, "max_input_tokens_per_request")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="ignore")
+        parsed = _safe_pos_int(raw)
+        if parsed is not None:
+            cap = parsed if cap is None else min(cap, parsed)
+    return cap
 
 
 EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -7498,6 +7636,7 @@ def _parse_optional_flag(raw: Any) -> Optional[bool]:
 
 
 _DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
+_DEFAULT_LAPTOP_CONTEXT_WINDOW_TOKENS = 250_000
 _DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 # Tools keep this much of the context free for the answer, so a model's full 128K would shorten the chat.
 _MAX_AUTOMATIC_OUTPUT_TOKENS = 65_536
@@ -7567,24 +7706,41 @@ def _describe_catalog_model(
     routed_model: Optional[str],
     *,
     keep_prompt_room: bool = True,
+    max_input_tokens_per_request: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Name, limits and abilities of one model for the OpenAI-style list.
 
     An admin's own value wins, then LiteLLM's data for the model the route calls, then a safe default.
-    The prompt needs more room than the answer, so `keep_prompt_room` holds the answer below half of the context.
+    When `keep_prompt_room` is True (developer `/v1/models`), automatic context windows cap at
+    `_DEFAULT_LAPTOP_CONTEXT_WINDOW_TOKENS` unless an admin sets `context_window_tokens`, respect an
+    85% headroom cap under `max_input_tokens_per_request`, and hold `max_output_tokens` below half
+    of the context window.
     """
     known = _lookup_litellm_model_limits((routed_model or "", cfg.get("litellm_model") or "", model_id))
-    context_window = (
-        _safe_pos_int(cfg.get("context_window_tokens"))
-        or known.get("max_input_tokens")
-        or _DEFAULT_CONTEXT_WINDOW_TOKENS
-    )
+    explicit_context = _safe_pos_int(cfg.get("context_window_tokens"))
+    if keep_prompt_room:
+        if explicit_context is not None:
+            context_window = explicit_context
+        else:
+            context_window = min(
+                known.get("max_input_tokens") or _DEFAULT_CONTEXT_WINDOW_TOKENS,
+                _DEFAULT_LAPTOP_CONTEXT_WINDOW_TOKENS,
+            )
+        req_cap = _safe_pos_int(max_input_tokens_per_request)
+        if req_cap is not None:
+            context_window = min(context_window, max(4_096, int(req_cap * 0.85)))
+    else:
+        context_window = (
+            explicit_context
+            or known.get("max_input_tokens")
+            or _DEFAULT_CONTEXT_WINDOW_TOKENS
+        )
     max_output_tokens = _safe_pos_int(cfg.get("max_output_tokens")) or min(
         known.get("max_output_tokens") or _DEFAULT_MAX_OUTPUT_TOKENS,
         _MAX_AUTOMATIC_OUTPUT_TOKENS,
     )
     if keep_prompt_room:
-        max_output_tokens = min(max_output_tokens, (context_window - 1) // 2)
+        max_output_tokens = min(max_output_tokens, max(1, (context_window - 1) // 2))
     supports_images = _parse_optional_flag(cfg.get("supports_images"))
     if supports_images is None:
         supports_images = known.get("supports_vision") is True
@@ -7787,6 +7943,13 @@ async def _build_filtered_models_response(
             ]
         }
 
+    max_input_cap: Optional[int] = None
+    if not is_master and hierarchy is not None:
+        try:
+            max_input_cap = await _compute_effective_max_input_tokens_for_models(r, hierarchy)
+        except Exception as exc:
+            logger.debug("Optional max_input_tokens_per_request lookup failed for %s: %s", models_path, exc)
+
     created_ts = int(time.time())
     return 200, {
         "object": "list",
@@ -7796,7 +7959,13 @@ async def _build_filtered_models_response(
                 "object": "model",
                 "created": created_ts,
                 "owned_by": str(cfg.get("provider") or "litellm"),
-                **_describe_catalog_model(model_id, cfg, (router_models or {}).get(model_id.lower())),
+                **_describe_catalog_model(
+                    model_id,
+                    cfg,
+                    (router_models or {}).get(model_id.lower()),
+                    keep_prompt_room=not is_master,
+                    max_input_tokens_per_request=max_input_cap,
+                ),
             }
             for model_id, cfg in visible
         ],

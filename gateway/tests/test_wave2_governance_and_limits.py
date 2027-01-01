@@ -740,10 +740,29 @@ class McpToolGovernanceAndRequestCapsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_tok.eval_calls, [])
         self.assertEqual(bq_tok.inserts[0]["rows"][0]["error_code"], "REQUEST_TOKEN_LIMIT_EXCEEDED")
 
-        # 3. max_cost_usd_per_request ($0.015 < claude-opus-5-5 reservation $0.020736)
-        cost_hashes = {
+        # 3a. max_cost_usd_per_request ($0.015 > prompt + 256-token floor on claude-opus-5-5):
+        #     allows the call and caps maxOutputTokens to fit the $0.015 team cap (M5).
+        cost_cap_hashes = {
             "agy:policy:org:org-acme": {"max_cost_usd_per_request": "0.50"},
             "agy:policy:team:team-platform": {"max_cost_usd_per_request": "0.015"},
+        }
+        r_cap = _Wave2FakeRedis(hashes=cost_cap_hashes)
+        cb_cap = _make_budget_callback(r_cap)
+        capped_out = await cb_cap.async_pre_call_hook(
+            _make_user_key(),
+            None,
+            {"model": "claude-opus-5-5", "contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
+            "generate_content",
+        )
+        capped_tokens = capped_out["generationConfig"]["maxOutputTokens"]
+        self.assertGreaterEqual(capped_tokens, callbacks.MIN_DYNAMIC_OUTPUT_CAP_TOKENS)
+        self.assertLessEqual(capped_tokens, 750)
+        self.assertEqual(len(r_cap.eval_calls), 1)
+
+        # 3b. max_cost_usd_per_request below prompt + MIN_DYNAMIC_OUTPUT_CAP_TOKENS floor still rejects
+        cost_hashes = {
+            "agy:policy:org:org-acme": {"max_cost_usd_per_request": "0.50"},
+            "agy:policy:team:team-platform": {"max_cost_usd_per_request": "0.004"},
         }
         r_cost = _Wave2FakeRedis(hashes=cost_hashes)
         bq_cost = _FakeBQClient()

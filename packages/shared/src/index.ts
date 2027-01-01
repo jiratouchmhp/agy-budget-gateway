@@ -63,6 +63,7 @@ export {
   computeActivityHeatmapAndStreaks,
   computeOhlcCandles,
   parseWifOrCloudIdentityPrincipal,
+  DEFAULT_GEMINI_CACHE_WRITE_PRICING,
 } from './pricing.js';
 export * from './schemas.js';
 export * from './modelEffort.js';

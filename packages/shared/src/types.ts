@@ -950,6 +950,10 @@ export interface ModelCatalogEntry {
   inputUsdPer1m: number;
   outputUsdPer1m: number;
   cachedInputUsdPer1m: number;
+  /** Optional cache-write price in USD per 1M tokens (`null`/omitted = unset). */
+  cacheWriteUsdPer1m?: number | null;
+  /** Optional UTC ISO-8601 timestamp when `cacheWriteUsdPer1m` takes effect (`null`/omitted = immediate/unset). */
+  cacheWriteEffectiveAt?: string | null;
   thinkingOutputUsdPer1m: number;
   longContextThreshold: number;
   longContextMultiplier: number;
@@ -1012,6 +1016,10 @@ export interface CreateModelCatalogInput {
   inputUsdPer1m: number;
   outputUsdPer1m: number;
   cachedInputUsdPer1m?: number;
+  /** Optional cache-write price in USD per 1M tokens (`null`/omitted = unset). */
+  cacheWriteUsdPer1m?: number | null;
+  /** Optional UTC ISO-8601 timestamp when `cacheWriteUsdPer1m` takes effect (`null`/omitted = unset). */
+  cacheWriteEffectiveAt?: string | null;
   thinkingOutputUsdPer1m?: number;
   longContextThreshold?: number;
   longContextMultiplier?: number;
@@ -1081,6 +1089,10 @@ export interface UpdateModelCatalogInput {
   inputUsdPer1m?: number;
   outputUsdPer1m?: number;
   cachedInputUsdPer1m?: number;
+  /** Optional cache-write price in USD per 1M tokens (`null` = clear, omitted = no change). */
+  cacheWriteUsdPer1m?: number | null;
+  /** Optional UTC ISO-8601 timestamp when `cacheWriteUsdPer1m` takes effect (`null` = clear, omitted = no change). */
+  cacheWriteEffectiveAt?: string | null;
   thinkingOutputUsdPer1m?: number;
   longContextThreshold?: number;
   longContextMultiplier?: number;
@@ -1376,6 +1388,10 @@ export interface ModelGardenPreset {
   inputUsdPer1m: number;
   outputUsdPer1m: number;
   cachedInputUsdPer1m: number;
+  /** Optional cache-write price in USD per 1M tokens (`null`/omitted = unset). */
+  cacheWriteUsdPer1m?: number | null;
+  /** Optional UTC ISO-8601 timestamp when `cacheWriteUsdPer1m` takes effect (`null`/omitted = immediate/unset). */
+  cacheWriteEffectiveAt?: string | null;
   thinkingOutputUsdPer1m: number;
   longContextThreshold: number;
   longContextMultiplier: number;

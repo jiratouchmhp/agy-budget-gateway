@@ -273,6 +273,8 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     context_window_tokens      INTEGER,
     max_output_tokens          INTEGER,
     supports_images            BOOLEAN,
+    cache_write_usd_per_1m     NUMERIC(12, 6),
+    cache_write_effective_at   TIMESTAMPTZ,
     deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
     wire_protocol              TEXT NOT NULL DEFAULT 'genai',
     upstream_model_id          TEXT,
@@ -831,6 +833,8 @@ END $$;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_usd_per_1m NUMERIC(12, 6);
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_effective_at TIMESTAMPTZ;
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
 ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
 

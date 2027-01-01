@@ -574,7 +574,8 @@ class SocAuditMarkerTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             compat_out = await compat.async_pre_call_hook(_make_key(), None, raw_req, "completion")
-            self.assertEqual(compat_out["extra_headers"], {"X-Custom-Safe": "keep"})
+            # Caller-supplied extra_headers (including audit markers and custom headers) are stripped (S1).
+            self.assertEqual(compat_out.get("extra_headers") or {}, {})
             req_clean = await cb.async_pre_call_hook(_make_key(), None, compat_out, "completion")
             await cb.async_log_success_event(
                 kwargs={"litellm_params": {"metadata": req_clean["metadata"]}},

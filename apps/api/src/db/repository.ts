@@ -3043,6 +3043,11 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     inputUsdPer1m: toNum(r.input_usd_per_1m),
     outputUsdPer1m: toNum(r.output_usd_per_1m),
     cachedInputUsdPer1m: toNum(r.cached_input_usd_per_1m),
+    cacheWriteUsdPer1m:
+      r.cache_write_usd_per_1m === null || r.cache_write_usd_per_1m === undefined
+        ? null
+        : toNum(r.cache_write_usd_per_1m),
+    cacheWriteEffectiveAt: toNullStr(r.cache_write_effective_at),
     thinkingOutputUsdPer1m: toNum(r.thinking_output_usd_per_1m),
     longContextThreshold: toNum(r.long_context_threshold, 200_000),
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
@@ -4932,6 +4937,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         context_window_tokens      INTEGER,
         max_output_tokens          INTEGER,
         supports_images            INTEGER,
+        cache_write_usd_per_1m     REAL,
+        cache_write_effective_at   TEXT,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -6294,6 +6301,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ],
       ['max_output_tokens', 'ALTER TABLE model_catalog ADD COLUMN max_output_tokens INTEGER;'],
       ['supports_images', 'ALTER TABLE model_catalog ADD COLUMN supports_images INTEGER;'],
+      [
+        'cache_write_usd_per_1m',
+        'ALTER TABLE model_catalog ADD COLUMN cache_write_usd_per_1m REAL;',
+      ],
+      [
+        'cache_write_effective_at',
+        'ALTER TABLE model_catalog ADD COLUMN cache_write_effective_at TEXT;',
+      ],
     ];
     for (const [colName, alterSql] of modelMigrations) {
       if (!modelColNames.has(colName)) {
@@ -9287,6 +9302,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            last_live_test_at, last_live_test_status, last_live_test_latency_ms,
            last_live_test_error, last_live_test_remediation,
            context_window_tokens, max_output_tokens, supports_images,
+           cache_write_usd_per_1m, cache_write_effective_at,
            updated_at
          ) VALUES (
            ?, ?, ?, ?, ?, ?,
@@ -9304,6 +9320,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?,
            ?, ?, ?,
+           ?, ?,
            ?
          )`,
       )
@@ -9354,6 +9371,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         limits.contextWindowTokens,
         limits.maxOutputTokens,
         limits.supportsImages === null ? null : limits.supportsImages ? 1 : 0,
+        input.cacheWriteUsdPer1m ?? null,
+        toTrimmedNull(input.cacheWriteEffectiveAt),
         now,
       );
     return (await this.getModel(input.modelId))!;
@@ -9402,6 +9421,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_latency_ms = ?,
              last_live_test_error = ?, last_live_test_remediation = ?,
              context_window_tokens = ?, max_output_tokens = ?, supports_images = ?,
+             cache_write_usd_per_1m = ?, cache_write_effective_at = ?,
              updated_at = ?
          WHERE model_id = ?`,
       )
@@ -9499,6 +9519,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         nextLimits.contextWindowTokens,
         nextLimits.maxOutputTokens,
         nextLimits.supportsImages === null ? null : nextLimits.supportsImages ? 1 : 0,
+        input.cacheWriteUsdPer1m !== undefined
+          ? input.cacheWriteUsdPer1m
+          : (existing.cacheWriteUsdPer1m ?? null),
+        input.cacheWriteEffectiveAt !== undefined
+          ? toTrimmedNull(input.cacheWriteEffectiveAt)
+          : (existing.cacheWriteEffectiveAt ?? null),
         now,
         modelId,
       );

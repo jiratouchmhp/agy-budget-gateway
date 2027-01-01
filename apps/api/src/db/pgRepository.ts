@@ -798,6 +798,11 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     inputUsdPer1m: toNum(r.input_usd_per_1m),
     outputUsdPer1m: toNum(r.output_usd_per_1m),
     cachedInputUsdPer1m: toNum(r.cached_input_usd_per_1m),
+    cacheWriteUsdPer1m:
+      r.cache_write_usd_per_1m === null || r.cache_write_usd_per_1m === undefined
+        ? null
+        : toNum(r.cache_write_usd_per_1m),
+    cacheWriteEffectiveAt: toNullIso(r.cache_write_effective_at),
     thinkingOutputUsdPer1m: toNum(r.thinking_output_usd_per_1m),
     longContextThreshold: toNum(r.long_context_threshold, 200_000),
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
@@ -2802,6 +2807,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         context_window_tokens      INTEGER,
         max_output_tokens          INTEGER,
         supports_images            BOOLEAN,
+        cache_write_usd_per_1m     NUMERIC(12, 6),
+        cache_write_effective_at   TIMESTAMPTZ,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -2866,6 +2873,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_usd_per_1m NUMERIC(12, 6);
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_effective_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS ops_settings (
         id                                  TEXT PRIMARY KEY,
@@ -6544,6 +6553,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          last_live_test_at, last_live_test_status, last_live_test_latency_ms,
          last_live_test_error, last_live_test_remediation,
          context_window_tokens, max_output_tokens, supports_images,
+         cache_write_usd_per_1m, cache_write_effective_at,
          updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6,
@@ -6561,6 +6571,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $39::timestamptz, $40, $41,
          $42, $43,
          $44, $45, $46,
+         $47, $48::timestamptz,
          NOW()
        )`,
       [
@@ -6612,6 +6623,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         limits.contextWindowTokens,
         limits.maxOutputTokens,
         limits.supportsImages,
+        input.cacheWriteUsdPer1m ?? null,
+        toTrimmedNull(input.cacheWriteEffectiveAt),
       ],
     );
     return (await this.getModel(input.modelId))!;
@@ -6663,8 +6676,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            last_live_test_at = $38::timestamptz, last_live_test_status = $39,
            last_live_test_latency_ms = $40, last_live_test_error = $41,
            last_live_test_remediation = $42, context_window_tokens = $43,
-           max_output_tokens = $44, supports_images = $45, updated_at = NOW()
-       WHERE model_id = $46`,
+           max_output_tokens = $44, supports_images = $45,
+           cache_write_usd_per_1m = $46, cache_write_effective_at = $47::timestamptz,
+           updated_at = NOW()
+       WHERE model_id = $48`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
@@ -6755,6 +6770,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         nextLimits.contextWindowTokens,
         nextLimits.maxOutputTokens,
         nextLimits.supportsImages,
+        input.cacheWriteUsdPer1m !== undefined
+          ? input.cacheWriteUsdPer1m
+          : (existing.cacheWriteUsdPer1m ?? null),
+        input.cacheWriteEffectiveAt !== undefined
+          ? toTrimmedNull(input.cacheWriteEffectiveAt)
+          : (existing.cacheWriteEffectiveAt ?? null),
         modelId,
       ],
     );

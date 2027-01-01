@@ -286,6 +286,61 @@ export const MaxOutputTokensOverrideSchema = modelLimitSchema(
   MODEL_LIMIT_BOUNDS.maxOutputTokens,
 );
 
+export const CacheWriteUsdPer1mSchema = z
+  .number()
+  .min(0, 'Cache-write price must be at least 0.')
+  .max(10_000, 'Cache-write price must be 10,000 or less.')
+  .nullable()
+  .optional();
+
+const CACHE_WRITE_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const CACHE_WRITE_ISO_DATETIME_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+function normalizeCacheWriteEffectiveAt(raw: string): string | null {
+  const ymd = CACHE_WRITE_DATE_ONLY_REGEX.exec(raw);
+  if (ymd) {
+    if (!isValidCalendarYmd(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]))) {
+      return null;
+    }
+    return `${raw}T00:00:00Z`;
+  }
+  const iso = CACHE_WRITE_ISO_DATETIME_REGEX.exec(raw);
+  if (!iso || !isValidCalendarYmd(Number(iso[1]), Number(iso[2]), Number(iso[3]))) {
+    return null;
+  }
+  const parsedMs = Date.parse(raw);
+  if (Number.isNaN(parsedMs)) {
+    return null;
+  }
+  return new Date(parsedMs).toISOString();
+}
+
+export const CacheWriteEffectiveAtSchema = z
+  .union([z.null(), z.string().trim()])
+  .transform((val, ctx): string | null => {
+    if (val === null || val === '') return null;
+    const normalized = normalizeCacheWriteEffectiveAt(val);
+    if (normalized === null) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Enter a valid date (YYYY-MM-DD) or ISO-8601 date and time with a timezone.',
+      });
+      return z.NEVER;
+    }
+    return normalized;
+  })
+  .optional();
+
 function refuseModelLimitsConflict(
   model: Parameters<typeof modelLimitsConflict>[0],
   ctx: z.RefinementCtx,
@@ -2623,6 +2678,8 @@ export const ModelCatalogEntrySchema = z.object({
   inputUsdPer1m: z.number().min(0).max(10_000),
   outputUsdPer1m: z.number().min(0).max(10_000),
   cachedInputUsdPer1m: z.number().min(0).max(10_000),
+  cacheWriteUsdPer1m: CacheWriteUsdPer1mSchema,
+  cacheWriteEffectiveAt: z.string().nullable().optional(),
   thinkingOutputUsdPer1m: z.number().min(0).max(10_000),
   longContextThreshold: z.number().int().min(0).max(10_000_000),
   longContextMultiplier: z.number().min(1).max(20),
@@ -2677,6 +2734,8 @@ const CreateModelCatalogFieldsSchema = z.object({
   inputUsdPer1m: z.number().min(0).max(10_000),
   outputUsdPer1m: z.number().min(0).max(10_000),
   cachedInputUsdPer1m: z.number().min(0).max(10_000).default(0),
+  cacheWriteUsdPer1m: CacheWriteUsdPer1mSchema,
+  cacheWriteEffectiveAt: CacheWriteEffectiveAtSchema,
   thinkingOutputUsdPer1m: z.number().min(0).max(10_000).default(0),
   longContextThreshold: z.number().int().min(0).max(10_000_000).default(200_000),
   longContextMultiplier: z.number().min(1).max(20).default(1.0),
@@ -2733,6 +2792,8 @@ const UpdateModelCatalogFieldsSchema = z.object({
   inputUsdPer1m: z.number().min(0).max(10_000).optional(),
   outputUsdPer1m: z.number().min(0).max(10_000).optional(),
   cachedInputUsdPer1m: z.number().min(0).max(10_000).optional(),
+  cacheWriteUsdPer1m: CacheWriteUsdPer1mSchema,
+  cacheWriteEffectiveAt: CacheWriteEffectiveAtSchema,
   thinkingOutputUsdPer1m: z.number().min(0).max(10_000).optional(),
   longContextThreshold: z.number().int().min(0).max(10_000_000).optional(),
   longContextMultiplier: z.number().min(1).max(20).optional(),
@@ -3395,8 +3456,17 @@ export const UpdateOpsSettingsInputSchema = z.object({
   topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional(),
   allowOrgAdminSelfApproval: z.boolean().optional(),
   minClientVersion: z
-    .union([z.literal(''), z.null(), z.string().trim().max(64)])
-    .transform((val) => (val === '' ? null : val))
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .refine(
+      (val) => val === null || /^\d+\.\d+\.\d+$/.test(val),
+      'Enter a version as major.minor.patch (for example, 1.5.1).',
+    )
     .optional(),
   billingCycleStartDay: z.number().int().min(1).max(28).optional(),
   pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional(),

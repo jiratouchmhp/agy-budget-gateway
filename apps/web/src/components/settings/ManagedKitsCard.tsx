@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { EXTENSION_DISPLAY_NAME, type MdmBundleResponse, type WorkstationOs } from '@agy/shared';
 import {
+  AlertTriangle,
   Download,
   Laptop,
   LaptopMinimalCheck,
@@ -113,7 +114,7 @@ export function ManagedKitsCard() {
         tone={on ? 'blue' : 'plain'}
         testId="turnkey-mdm-kits-card"
         title="IT Fleet Rollout (Extension-Only MDM)"
-        finding={`Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops — no extra background daemon required.`}
+        finding={`Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops, with no extra background daemon required.`}
         info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
         action={
           <div className="flex flex-wrap items-center gap-2">
@@ -165,6 +166,20 @@ export function ManagedKitsCard() {
               {card.error}
             </p>
           ) : null}
+
+          <div
+            role="note"
+            data-testid="mdm-kit-settings-remark"
+            className="flex items-start gap-2.5 rounded-xl border border-status-alert-border bg-warn-soft/45 px-3.5 py-2.5 text-small text-ink"
+          >
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" strokeWidth={1.75} aria-hidden="true" />
+            <div className="space-y-0.5">
+              <p className="font-semibold text-ink">Replace older Mac and Windows rollout kits</p>
+              <p className="text-caption text-mid">
+                Do not hand out any Mac or Windows rollout kit downloaded before 1 January 2027. Older copies can clear a developer's Antigravity or VS Code settings. Fresh kits downloaded here leave that file alone.
+              </p>
+            </div>
+          </div>
 
           {on ? (
             <div className="space-y-4" data-testid="mdm-kit-downloads">

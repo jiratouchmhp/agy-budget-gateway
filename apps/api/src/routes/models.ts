@@ -131,6 +131,7 @@ import {
   verifyModelVerificationToken,
   type CandidateSpecCredentialSnapshot,
 } from '../services/modelOnboardingService.js';
+import { compareSemver } from './broker.js';
 import {
   getAuthenticatedUser,
   getIapIdentity,
@@ -143,6 +144,7 @@ import {
 } from './context.js';
 import { resolveOidcClientConfig, resolveOidcClientConfigForSource } from './oidcSso.js';
 import { resolveScimBaseUrl } from './scim.js';
+import { resolveServedClientVersion } from './setup.js';
 
 export const BQ_DROPPED_ROWS_KEY_PREFIX = 'agy:metrics:bq_dropped_rows:';
 const USAGE_ROW_GAP_WINDOW_DAYS = 7;
@@ -3847,6 +3849,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         lifecycleStatus: prevLifecycle,
         inputUsdPer1m: before.inputUsdPer1m,
         outputUsdPer1m: before.outputUsdPer1m,
+        cacheWriteUsdPer1m: before.cacheWriteUsdPer1m ?? null,
+        cacheWriteEffectiveAt: before.cacheWriteEffectiveAt ?? null,
         downgradeTargetModelId: before.downgradeTargetModelId,
         fallbackModelIds: before.fallbackModelIds ?? null,
         effortLevels: before.effortLevels ?? null,
@@ -3859,6 +3863,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         lifecycleStatus: updated.lifecycleStatus ?? nextLifecycle,
         inputUsdPer1m: updated.inputUsdPer1m,
         outputUsdPer1m: updated.outputUsdPer1m,
+        cacheWriteUsdPer1m: updated.cacheWriteUsdPer1m ?? null,
+        cacheWriteEffectiveAt: updated.cacheWriteEffectiveAt ?? null,
         downgradeTargetModelId: updated.downgradeTargetModelId,
         fallbackModelIds: updated.fallbackModelIds ?? null,
         effortLevels: updated.effortLevels ?? null,
@@ -6350,6 +6356,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         code: 'INVALID_EVAL_BUDGET_BOUNDS',
         error: `evalDefaultMaxBudgetUsd ($${nextEvalDefaultMaxBudgetUsd.toFixed(2)}) cannot exceed evalHardMaxBudgetUsd ($${nextEvalHardMaxBudgetUsd.toFixed(2)}).`,
       });
+    }
+    if (typeof input.minClientVersion === 'string' && input.minClientVersion.length > 0) {
+      const servedVersion = await resolveServedClientVersion(services, before);
+      if (
+        /^\d+\.\d+\.\d+$/.test(servedVersion) &&
+        compareSemver(input.minClientVersion, servedVersion) > 0
+      ) {
+        return reply.code(400).send({
+          code: 'MIN_VERSION_TOO_HIGH',
+          error: `Your server hands out version ${servedVersion}. A higher minimum would stop everyone.`,
+        });
+      }
     }
     const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;
     // Schedule billing-cycle start day changes for the end of the active period so counters

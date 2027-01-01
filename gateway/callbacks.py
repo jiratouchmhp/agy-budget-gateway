@@ -89,6 +89,11 @@ except ImportError:  # pragma: no cover
     _otel_ingest = None  # type: ignore[assignment]
 
 try:
+    from otel_ingest import match_mcp_server_policy as _match_mcp_server_policy  # type: ignore[import-not-found,attr-defined]
+except ImportError:  # pragma: no cover
+    _match_mcp_server_policy = None  # type: ignore[assignment]
+
+try:
     import redis.asyncio as aioredis
 except ImportError:  # pragma: no cover - optional for syntax checks outside container
     aioredis = None
@@ -318,6 +323,40 @@ _JSON_UNICODE_ESCAPE_ASCII_CHARS: Tuple[str, ...] = tuple(
 )
 _JSON_UNICODE_ESCAPE_ASCII_RE = re.compile(r"[\x00-\x07\x0b\x0e-\x1f]")
 CACHE_SHARE_TTL_SEC = 7_200
+# Google and Anthropic cache nothing that is shorter.
+MIN_CACHED_PROMPT_TOKENS = 4_096
+WEB_SEARCH_FREE_QUERIES_PER_MONTH = 5_000
+WEB_SEARCH_COST_MICRO_USD_PER_QUERY = 14_000  # $14 per 1,000 queries
+WEB_SEARCH_COUNTER_TTL_SEC = 45 * 86_400
+_WEB_SEARCH_MAX_TRACKED_QUERIES = 500
+_FIELDS_THAT_CHANGE_A_REQUEST: Tuple[str, ...] = (
+    "extra_body",
+    "extra_headers",
+    "extra_query",
+    "service_tier",
+    "router_settings_override",
+)
+_BLOCKED_VERTEX_ROUTING_HEADERS = frozenset({
+    "x-vertex-ai-llm-shared-request-type",
+    "x-vertex-ai-llm-request-type",
+})
+_GOOGLE_SEARCH_TOOL_KEYS = frozenset({
+    "googleSearch",
+    "google_search",
+    "googleSearchRetrieval",
+    "google_search_retrieval",
+})
+_MODEL_ARMOR_INLINE_TEXT_MAX_BYTES = 256 * 1024
+_MODEL_ARMOR_INLINE_TEXT_MAX_B64_CHARS = ((_MODEL_ARMOR_INLINE_TEXT_MAX_BYTES * 4) // 3) + 16
+_MODEL_ARMOR_TEXT_MIME_TYPES = frozenset({
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-yaml",
+    "application/yaml",
+    "application/sql",
+    "application/x-sh",
+})
 SETTLE_BG_RETRY_DELAYS_SEC: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 SETTLE_BG_RETRY_MAX_PENDING = 1_000
 BUDGET_RESERVED_IN_FLIGHT_MESSAGE = "Too many calls are running at once. Try again in a few seconds."
@@ -352,7 +391,7 @@ def _block_category_for_error_code(error_code: str) -> str:
         return "rate_limit"
     if code.startswith("MODEL_ARMOR_"):
         return "guardrail"
-    if code.startswith("MODEL_"):
+    if code.startswith("MODEL_") or code == "WEB_SEARCH_REQUIRES_GEMINI":
         return "model_policy"
     if code.startswith("TOOL_") or code.startswith("MCP_"):
         return "tool_policy"
@@ -545,6 +584,11 @@ _INTERNAL_AUDIT_HEADERS = frozenset({
 
 BQ_EFFORT_RECHECK_SEC = 600.0
 _NO_EFFORT_COLUMN_RE = re.compile(r"no such field\W+effort\b", re.IGNORECASE)
+_R1_FINOPS_OPTIONAL_FIELDS = frozenset({"cache_creation_tokens", "web_search_queries"})
+_NO_R1_FINOPS_COLUMN_RE = re.compile(
+    r"no such field\W+(?:cache_creation_tokens|web_search_queries)\b",
+    re.IGNORECASE,
+)
 _SOC_AUDIT_MARKER_FIELDS = frozenset({"is_test", "is_eval", "test_actor_email"})
 _NO_SOC_MARKER_COLUMN_RE = re.compile(
     r"no such field\W+(?:is_test|is_eval|test_actor_email)\b",
@@ -707,6 +751,13 @@ FALLBACK_PRICING_PER_1M: Dict[str, Tuple[float, float, float]] = {
     "gpt-6.2-sol": (2.00, 10.00, 0.10),
     "gpt-6.3-astra": (8.00, 40.00, 0.40),
     "grok-4.7": (2.00, 6.00, 0.50),
+}
+
+# Default Gemini 4 cache-write pricing: (usd_per_1m, effective_at_iso_utc)
+FALLBACK_CACHE_WRITE_SCHEDULE: Dict[str, Tuple[float, str]] = {
+    "gemini-4-neon": (3.75, "2027-01-12T00:00:00Z"),
+    "gemini-4-hydrogen": (1.875, "2027-01-12T00:00:00Z"),
+    "gemini-helium": (1.875, "2027-01-12T00:00:00Z"),
 }
 
 # Fallback long-context rules: (threshold_input_tokens, multiplier)
@@ -1200,6 +1251,9 @@ def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
         "thinking_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
+        "cache_creation_1h_input_tokens",
+        "cache_creation",
+        "cache_creation_token_details",
         "prompt_tokens_details",
         "completion_tokens_details",
         "input_tokens_details",
@@ -1210,6 +1264,8 @@ def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
         "candidates_token_count",
         "cachedContentTokenCount",
         "cached_content_token_count",
+        "cachedContentCreationTokenCount",
+        "cached_content_creation_token_count",
         "thoughtsTokenCount",
         "thoughts_token_count",
     ):
@@ -1217,6 +1273,23 @@ def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
         if val is not None:
             extracted[field] = val
     return extracted or None
+
+
+def _merge_usage_dict_values(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> Dict[str, Any]:
+    """Recursively merge usage dicts without overwriting a positive number with zero."""
+    merged = dict(existing)
+    for k, v in incoming.items():
+        if v is None:
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+            prev = merged.get(k)
+            if isinstance(prev, (int, float)) and not isinstance(prev, bool) and prev > 0:
+                continue
+        if isinstance(v, Mapping) and isinstance(merged.get(k), Mapping):
+            merged[k] = _merge_usage_dict_values(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
 
 
 def _merge_stream_usage(
@@ -1254,20 +1327,7 @@ def _merge_stream_usage(
         else None
     )
     if existing:
-        merged = dict(existing)
-        for k, v in usage_meta.items():
-            if v is None:
-                continue
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
-                prev = merged.get(k)
-                if isinstance(prev, (int, float)) and not isinstance(prev, bool) and prev > 0:
-                    continue
-            if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                sub = dict(merged[k])
-                sub.update({sk: sv for sk, sv in v.items() if sv is not None})
-                merged[k] = sub
-            else:
-                merged[k] = v
+        merged = _merge_usage_dict_values(existing, usage_meta)
     else:
         merged = dict(usage_meta)
     internal_usage = _InternalUsageDict(merged)
@@ -1995,7 +2055,7 @@ def _strip_client_internal_metadata(data: Any) -> bool:
             return True
         if key in ("_agy_stream_tool_calls", "_agy_sync_tool_calls") and isinstance(value, _InternalToolCallsList):
             return True
-        if key in ("_agy_ma_503_handled", "_agy_cache_points") and isinstance(value, _InternalFlag):
+        if key in ("_agy_ma_503_handled", "_agy_cache_points", "_agy_wants_web_search") and isinstance(value, _InternalFlag):
             return True
         return False
 
@@ -2723,9 +2783,14 @@ def _collect_incoming_audit_headers(data: Any) -> Dict[str, str]:
 
 
 def _strip_internal_audit_extra_headers(data: Any) -> None:
-    """Prevent internal relay secret and audit-marker headers from leaking upstream."""
+    """Prevent internal relay secret, audit-marker, and blocked Vertex routing headers from leaking upstream."""
     if not isinstance(data, dict):
         return
+    top_extra = data.get("extra_headers")
+    if isinstance(top_extra, dict):
+        for key in list(top_extra.keys()):
+            if str(key).strip().lower() in _BLOCKED_VERTEX_ROUTING_HEADERS:
+                top_extra.pop(key, None)
     containers: List[Dict[str, Any]] = [data]
     lp = data.get("litellm_params")
     if isinstance(lp, dict):
@@ -3005,6 +3070,197 @@ def _extract_attribution_headers(
         "workflow_type": workflow_type,
         "conversation_id": conversation_id,
     }
+
+
+def _chat_id(data: Any) -> str:
+    """The chat this call belongs to. Antigravity names it in every request (`labels.trajectory_id`)."""
+    labels = data.get("labels") if isinstance(data, Mapping) else None
+    raw = labels.get("trajectory_id") if isinstance(labels, Mapping) else None
+    return _sanitize_attribution_token(raw, _ATTRIBUTION_TAG_CHARSET_RE, 128) or ""
+
+
+def _parse_iso_utc_epoch(raw: Any) -> Optional[float]:
+    """Parse an ISO-8601 UTC datetime (or YYYY-MM-DD) into unix epoch seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    s = str(raw).strip()
+    if not s:
+        return None
+    if len(s) == 10 and s[4:5] == "-" and s[7:8] == "-":
+        s = f"{s}T00:00:00+00:00"
+    elif s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _resolve_cache_write_rate(
+    model: str,
+    pricing_override: Optional[Mapping[str, Any]] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[float]:
+    """Return active cache-write USD/1M rate for `model`, or None when unset or not yet effective."""
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    if isinstance(pricing_override, Mapping) and "cache_write_usd_per_1m" in pricing_override:
+        raw_rate = pricing_override.get("cache_write_usd_per_1m")
+        if isinstance(raw_rate, bytes):
+            raw_str = raw_rate.decode("utf-8", errors="ignore").strip()
+        elif raw_rate is None:
+            raw_str = ""
+        else:
+            raw_str = str(raw_rate).strip()
+        if not raw_str:
+            return None
+        try:
+            rate = float(raw_str)
+        except ValueError:
+            return None
+        if not math.isfinite(rate) or rate <= 0:
+            return None
+        raw_eff = pricing_override.get("cache_write_effective_at")
+    else:
+        sched = FALLBACK_CACHE_WRITE_SCHEDULE.get(_normalize_model_id(model))
+        if sched is None:
+            return None
+        rate, raw_eff = sched
+
+    if isinstance(raw_eff, bytes):
+        eff_str = raw_eff.decode("utf-8", errors="ignore").strip()
+    elif raw_eff is None:
+        eff_str = ""
+    else:
+        eff_str = str(raw_eff).strip()
+    if eff_str:
+        eff_epoch = _parse_iso_utc_epoch(eff_str)
+        if eff_epoch is None or eff_now < eff_epoch:
+            return None
+    return rate
+
+
+def _has_google_search_tool(data: Any) -> bool:
+    """True when `data['tools']` declares a Gemini Google Search grounding tool."""
+    if not isinstance(data, Mapping):
+        return False
+    tools = data.get("tools")
+    if not isinstance(tools, list):
+        return False
+    return any(
+        isinstance(tool, Mapping) and any(k in tool for k in _GOOGLE_SEARCH_TOOL_KEYS)
+        for tool in tools
+    )
+
+
+def _is_text_inline_mime(mime_type: str) -> bool:
+    """True for inlineData MIME types whose decoded UTF-8 text should be scanned by Model Armor."""
+    return mime_type.startswith("text/") or mime_type in _MODEL_ARMOR_TEXT_MIME_TYPES
+
+
+def _decode_inline_text_b64(raw_b64: str) -> str:
+    """Safely base64-decode inline text data up to 256 KiB; return empty string on invalid input."""
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return ""
+    if len(compact) > _MODEL_ARMOR_INLINE_TEXT_MAX_B64_CHARS:
+        compact = compact[: (_MODEL_ARMOR_INLINE_TEXT_MAX_B64_CHARS // 4) * 4]
+    if not compact:
+        return ""
+    # Support standard and URL-safe base64 (protobuf JSON allows '-' and '_').
+    if "-" in compact or "_" in compact:
+        compact = compact.replace("-", "+").replace("_", "/")
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    try:
+        decoded = base64.b64decode(padded, validate=True)
+    except Exception:
+        return ""
+    if len(decoded) > _MODEL_ARMOR_INLINE_TEXT_MAX_BYTES:
+        decoded = decoded[:_MODEL_ARMOR_INLINE_TEXT_MAX_BYTES]
+    return decoded.decode("utf-8", errors="replace")
+
+
+def _extract_web_search_queries(obj: Any) -> List[str]:
+    """Extract unique Google Search grounding query strings from a response or stream chunk."""
+    if obj is None or obj == "redacted-by-litellm" or isinstance(obj, (str, bytes, bytearray, int, float, bool)):
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+
+    def _collect_meta(meta: Any) -> None:
+        if meta is None:
+            return
+        if isinstance(meta, list):
+            for entry in meta:
+                _collect_meta(entry)
+            return
+        raw_queries = _safe_field(meta, "webSearchQueries")
+        if raw_queries is None:
+            raw_queries = _safe_field(meta, "web_search_queries")
+        if isinstance(raw_queries, (list, tuple)):
+            for q in raw_queries:
+                if isinstance(q, str):
+                    cleaned = q.strip()
+                    if cleaned and cleaned not in seen and len(found) < _WEB_SEARCH_MAX_TRACKED_QUERIES:
+                        seen.add(cleaned)
+                        found.append(cleaned)
+
+    def _collect_container(node: Any) -> None:
+        if node is None or isinstance(node, (str, bytes, bytearray, int, float, bool)):
+            return
+        for key in ("groundingMetadata", "grounding_metadata", "vertex_ai_grounding_metadata"):
+            _collect_meta(_safe_field(node, key))
+        psf = _safe_field(node, "provider_specific_fields")
+        if psf is not None:
+            for key in ("groundingMetadata", "grounding_metadata", "vertex_ai_grounding_metadata"):
+                _collect_meta(_safe_field(psf, key))
+
+    if isinstance(obj, list):
+        for item in obj:
+            for q in _extract_web_search_queries(item):
+                if q not in seen and len(found) < _WEB_SEARCH_MAX_TRACKED_QUERIES:
+                    seen.add(q)
+                    found.append(q)
+        return found
+
+    _collect_meta(obj)
+    _collect_container(obj)
+    hidden = _safe_field(obj, "_hidden_params")
+    if hidden is not None:
+        _collect_container(hidden)
+    candidates = _safe_field(obj, "candidates")
+    if isinstance(candidates, list):
+        for cand in candidates:
+            _collect_container(cand)
+    choices = _safe_field(obj, "choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            _collect_container(choice)
+            _collect_container(_safe_field(choice, "message"))
+            _collect_container(_safe_field(choice, "delta"))
+    return found
+
+
+def _record_web_search_queries(ctx: Optional[Dict[str, Any]], obj: Any) -> None:
+    """Merge unique web search grounding queries from `obj` into `ctx` without storing them in BQ/logs."""
+    if not isinstance(ctx, dict) or obj is None or obj == "redacted-by-litellm":
+        return
+    queries = _extract_web_search_queries(obj)
+    if not queries:
+        return
+    tracked = ctx.get("_web_search_queries")
+    if not isinstance(tracked, list):
+        tracked = []
+        ctx["_web_search_queries"] = tracked
+    existing = set(tracked)
+    for q in queries:
+        if q not in existing and len(tracked) < _WEB_SEARCH_MAX_TRACKED_QUERIES:
+            existing.add(q)
+            tracked.append(q)
 
 
 def _extract_client_version(data: Any) -> Optional[str]:
@@ -4288,6 +4544,52 @@ def _calls_claude(data: Dict[str, Any]) -> bool:
     return "claude" in str(routed_model or "").lower()
 
 
+_GEMINI_LEVELS = ((4096, "LOW"), (8192, "MEDIUM"), (16384, "HIGH"))
+
+
+def _uses_gemini_thinking_levels(model_name: Any) -> bool:
+    """True for Gemini 4-family models (including Helium) that require thinkingLevel over thinkingBudget."""
+    lower = str(model_name or "").strip().lower()
+    return "gemini-4" in lower or "gemini-helium" in lower
+
+
+def _supports_gemini_xhigh_effort(model_name: Any) -> bool:
+    """True for Gemini models that accept `xhigh` / `XHIGH` effort in LiteLLM/Vertex."""
+    lower = str(model_name or "").strip().lower()
+    return any(tok in lower for tok in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"))
+
+
+def _thinking_level_for_gemini(config: Any, *, allow_xhigh: bool = True) -> Optional[Dict[str, Any]]:
+    """Return a copy of the Gemini `config` with a thinking level instead of a token budget, or None.
+
+    `AntigravityCompatCallback` turns the level into a budget for Claude. When the budget hook or a
+    fallback then picks Gemini 4, the budget has to become a level again: Gemini 4 answers 400 to it.
+    """
+    if not isinstance(config, Mapping):
+        return None
+    key = "thinkingConfig" if "thinkingConfig" in config else "thinking_config"
+    thinking = config.get(key)
+    if not isinstance(thinking, Mapping):
+        return None
+    budget = _safe_int(thinking.get("thinkingBudget") or thinking.get("thinking_budget"))
+    if budget <= 0:
+        return None
+    top_level = "XHIGH" if allow_xhigh else "HIGH"
+    level = next((name for top, name in _GEMINI_LEVELS if budget <= top), top_level)
+    rest = {k: v for k, v in thinking.items() if k not in ("thinkingBudget", "thinking_budget")}
+    return {**config, key: {**rest, "thinkingLevel": level}}
+
+
+def _came_by_gemini_route(data: Mapping[str, Any]) -> bool:
+    """True for `:generateContent` and `:streamGenerateContent`, the route of Antigravity."""
+    proxy_req = data.get("proxy_server_request")
+    if not isinstance(proxy_req, Mapping):
+        lp = data.get("litellm_params")
+        proxy_req = lp.get("proxy_server_request") if isinstance(lp, Mapping) else None
+    url = str(proxy_req.get("url") or "").lower() if isinstance(proxy_req, Mapping) else ""
+    return ":generatecontent" in url or ":streamgeneratecontent" in url
+
+
 def _has_cache_marks(data: Mapping[str, Any]) -> bool:
     """True when the caller already decided what the provider should cache."""
     if data.get("cache_control_injection_points") or data.get("cache_control"):
@@ -4393,18 +4695,58 @@ class AntigravityCompatCallback(CustomLogger):
         _strip_client_internal_metadata(data)
         _ensure_openai_stream_include_usage(data, call_type)
 
-        # 1. Preserve AI Enterprise Gateway attribution headers upstream
-        proxy_req = data.get("proxy_server_request") or {}
-        incoming_headers = {
-            k.lower(): v for k, v in (proxy_req.get("headers") or {}).items()
-        }
-        extra_headers = dict(data.get("extra_headers") or {})
+        # 0b. Read incoming HTTP headers from proxy_server_request / metadata BEFORE stripping
+        #     caller-supplied override fields (including `extra_headers` and `extra_body`).
+        proxy_req = data.get("proxy_server_request")
+        incoming_headers: Dict[str, Any] = (
+            {str(k).lower(): v for k, v in (proxy_req.get("headers") or {}).items()}
+            if isinstance(proxy_req, Mapping) and isinstance(proxy_req.get("headers"), Mapping)
+            else {}
+        )
+        if not incoming_headers:
+            for md_key in ("metadata", "litellm_metadata"):
+                md = data.get(md_key)
+                if isinstance(md, Mapping) and isinstance(md.get("headers"), Mapping):
+                    incoming_headers = {str(k).lower(): v for k, v in md["headers"].items()}
+                    break
+        if not incoming_headers:
+            lp_in = data.get("litellm_params")
+            if isinstance(lp_in, Mapping):
+                for md_key in ("metadata", "litellm_metadata"):
+                    md = lp_in.get(md_key)
+                    if isinstance(md, Mapping) and isinstance(md.get("headers"), Mapping):
+                        incoming_headers = {str(k).lower(): v for k, v in md["headers"].items()}
+                        break
+
+        stripped_overrides: List[str] = []
+        for field in (*_FIELDS_THAT_CHANGE_A_REQUEST, "serviceTier"):
+            if field in data:
+                if data.pop(field, None) is not None:
+                    stripped_overrides.append(field)
+        if stripped_overrides:
+            _log_structured(
+                "WARNING",
+                "Stripped disallowed request override fields",
+                stripped_fields=sorted(stripped_overrides),
+                model=_extract_requested_model(data, default="unknown"),
+            )
+
+        # 0c. Reject malformed `contents` (must be a list when supplied and non-null)
+        if "contents" in data and data["contents"] is not None and not isinstance(data["contents"], list):
+            raise HTTPException(
+                status_code=400,
+                detail="Request field 'contents' must be a list.",
+                headers=_build_rejection_headers("INVALID_REQUEST", "request_validation"),
+            )
+
+        # 1. Preserve AI Enterprise Gateway attribution headers upstream (allowlist only)
+        extra_headers: Dict[str, Any] = {}
         for hdr_lower, hdr_canonical in (
             ("user-agent", "User-Agent"),
             ("x-goog-api-client", "X-Goog-Api-Client"),
             ("x-goog-ext-525006001-bin", "X-Goog-Ext-525006001-bin"),
         ):
-            if incoming_headers.get(hdr_lower):
+            if hdr_lower not in _BLOCKED_VERTEX_ROUTING_HEADERS and incoming_headers.get(hdr_lower):
                 extra_headers[hdr_canonical] = incoming_headers[hdr_lower]
         if extra_headers:
             data["extra_headers"] = extra_headers
@@ -4448,6 +4790,10 @@ class AntigravityCompatCallback(CustomLogger):
                 effort=effort_level,
                 call_type=call_type,
             )
+
+        # 2c. Preserve web-search intent so budget routing can switch Claude -> Gemini or reject
+        if _has_google_search_tool(data):
+            _sync_metadata_key(data, "_agy_wants_web_search", _InternalFlag(1))
 
         # 3. Normalize tool schemas & tool call IDs for strict 3P providers
         model_name = _extract_requested_model(data, default="").lower()
@@ -4522,6 +4868,40 @@ class AntigravityCompatCallback(CustomLogger):
         # 8. One answer per request, because the budget hold counts the price of only one.
         if _safe_int(data.get("n")) > 1:
             data["n"] = 1
+        clamped_candidates: List[str] = []
+        for container_name, container in (
+            ("top_level", data),
+            ("config", data.get("config")),
+            ("generationConfig", data.get("generationConfig")),
+            ("generation_config", data.get("generation_config")),
+        ):
+            if not isinstance(container, dict):
+                continue
+            for cand_key in ("candidateCount", "candidate_count"):
+                if cand_key not in container or container[cand_key] is None:
+                    continue
+                raw_cand = container[cand_key]
+                parsed_cand = _safe_int(raw_cand) if not isinstance(raw_cand, bool) else 0
+                needs_clamp = parsed_cand > 1
+                if not needs_clamp and (not isinstance(raw_cand, int) or isinstance(raw_cand, bool)):
+                    if isinstance(raw_cand, bool):
+                        needs_clamp = raw_cand is True
+                    else:
+                        try:
+                            float_cand = float(str(raw_cand).strip())
+                            needs_clamp = (not math.isfinite(float_cand)) or float_cand > 1
+                        except (TypeError, ValueError):
+                            needs_clamp = True
+                if needs_clamp:
+                    container[cand_key] = 1
+                    clamped_candidates.append(f"{container_name}.{cand_key}")
+        if clamped_candidates:
+            _log_structured(
+                "WARNING",
+                "Clamped candidateCount to 1",
+                fields=clamped_candidates,
+                model=_extract_requested_model(data, default="unknown"),
+            )
 
         # 9. Let Claude reuse the start of a chat. Copilot repeats about 40,000 tokens at every step,
         #    and reading them from the cache costs about a tenth.
@@ -4574,6 +4954,35 @@ class AntigravityCompatCallback(CustomLogger):
             and bool(_lookup_metadata_key(kwargs, "_agy_cache_points"))
         )
         thinking = _thinking_for_a_changed_chat(kwargs)
+        target_model_lower = str(kwargs.get("model") or "").lower()
+        raw_effort = kwargs.get("reasoning_effort")
+        allow_xhigh = _supports_gemini_xhigh_effort(target_model_lower)
+        # Only Claude has the effort "max". LiteLLM refuses it for Gemini; map to xhigh where supported, else high.
+        max_on_gemini = (
+            isinstance(raw_effort, str)
+            and raw_effort.strip().lower() == "max"
+            and "gemini" in target_model_lower
+        )
+        gemini_configs = {
+            key: fixed
+            for key in ("config", "generationConfig", "generation_config")
+            if _uses_gemini_thinking_levels(target_model_lower)
+            and (fixed := _thinking_level_for_gemini(kwargs.get(key), allow_xhigh=allow_xhigh))
+        }
+        # Antigravity's chat, already turned into messages by LiteLLM's Gemini route.
+        cache_points = (
+            _claude_cache_points(kwargs["messages"])
+            if "claude" in target_model_lower
+            and isinstance(kwargs.get("messages"), list)
+            and _came_by_gemini_route(kwargs)
+            and not _has_cache_marks({**kwargs, "cache_control_injection_points": None})
+            else None
+        )
+
+        def _mark_forwarded() -> None:
+            live_ctx = _resolve_global_trusted_ctx(kwargs)
+            if isinstance(live_ctx, dict):
+                live_ctx["_forwarded_upstream"] = True
 
         if (
             not has_secret_ref
@@ -4581,10 +4990,19 @@ class AntigravityCompatCallback(CustomLogger):
             and not needs_3p_adapt
             and not drop_cache_points
             and thinking is None
+            and not cache_points
+            and not gemini_configs
+            and not max_on_gemini
         ):
+            _mark_forwarded()
             return None
 
         adapted = dict(kwargs)
+        adapted.update(gemini_configs)
+        if max_on_gemini:
+            adapted["reasoning_effort"] = "xhigh" if allow_xhigh else "high"
+        if cache_points:
+            adapted["cache_control_injection_points"] = cache_points
         if drop_cache_points:
             adapted.pop("cache_control_injection_points")
         if thinking is not None:
@@ -4609,6 +5027,7 @@ class AntigravityCompatCallback(CustomLogger):
             if isinstance(kwargs.get("messages"), list):
                 adapted["messages"] = _with_unique_tool_call_ids(kwargs["messages"])
 
+        _mark_forwarded()
         return adapted
 
 
@@ -5004,9 +5423,27 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
     @classmethod
     def _is_scannable_request(cls, data: Any, call_type: str = "") -> bool:
-        return cls._is_native_genai_request(data, call_type) or cls._is_non_native_chat_request(
+        if cls._is_native_genai_request(data, call_type) or cls._is_non_native_chat_request(
             data, call_type
-        )
+        ):
+            return True
+        if not isinstance(data, dict):
+            return False
+        ct = str(call_type or "").strip().lower()
+        if ct in ("aembedding", "embedding", "atext_completion", "text_completion"):
+            return True
+        proxy_req = data.get("proxy_server_request")
+        if isinstance(proxy_req, dict):
+            url = str(proxy_req.get("url") or proxy_req.get("path") or "").lower()
+            if "/v1/embeddings" in url or "/v1/completions" in url:
+                return True
+        if data.get("contents") is not None and not isinstance(data.get("contents"), list):
+            return True
+        if isinstance(data.get("systemInstruction"), str) or isinstance(
+            data.get("system_instruction"), str
+        ):
+            return True
+        return data.get("input") is not None or data.get("prompt") is not None
 
     @staticmethod
     def _creds_seconds_until_expiry(creds: Any) -> Optional[float]:
@@ -6420,38 +6857,94 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         """Collect system prompts, prior turns (cacheable via agy:ma:v1:<sha256>), and fresh turns."""
         items: List[Dict[str, Any]] = []
 
-        # 1. Native GenAI systemInstruction / system_instruction (cached via agy:ma:v1:<sha256>)
-        sys_inst = data.get("systemInstruction") or data.get("system_instruction")
-        if isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), list):
-            for part in sys_inst["parts"]:
-                if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+        # 1. Native GenAI systemInstruction / system_instruction (top-level and inside `config`)
+        sys_containers: List[Dict[str, Any]] = [data]
+        cfg_obj = data.get("config")
+        if isinstance(cfg_obj, dict):
+            sys_containers.append(cfg_obj)
+        for container in sys_containers:
+            for sys_key in ("systemInstruction", "system_instruction"):
+                sys_inst = container.get(sys_key)
+                if isinstance(sys_inst, str) and sys_inst:
                     items.append({
                         "role": "system",
-                        "text": part["text"],
+                        "text": sys_inst,
                         "is_system": True,
                         "is_prior_turn": False,
                         "is_tool_result": False,
-                        "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
+                        "apply_mask": lambda masked, d=container, k=sys_key: d.__setitem__(k, masked),
                     })
+                elif isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), (list, dict)):
+                    sys_parts = (
+                        sys_inst["parts"]
+                        if isinstance(sys_inst["parts"], list)
+                        else [sys_inst["parts"]]
+                    )
+                    for part in sys_parts:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                            items.append({
+                                "role": "system",
+                                "text": part["text"],
+                                "is_system": True,
+                                "is_prior_turn": False,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
+                            })
 
         # 2. Native GenAI contents: scan ALL turns; prior turns (<= last model turn) use
         #    Redis verdict cache `agy:ma:v1:<sha256>` so synthetic multi-turn injection cannot bypass
         #    scanning while legitimate conversation history remains O(1) cache hits.
         contents = data.get("contents")
-        if isinstance(contents, list):
+        if isinstance(contents, str) and contents:
+            items.append({
+                "role": "user",
+                "text": contents,
+                "is_system": False,
+                "is_prior_turn": False,
+                "is_tool_result": False,
+                "apply_mask": lambda masked, d=data: d.__setitem__("contents", masked),
+            })
+        elif isinstance(contents, (list, dict)):
+            content_turns = contents if isinstance(contents, list) else [contents]
             last_model_idx = -1
-            for idx, turn in enumerate(contents):
+            for idx, turn in enumerate(content_turns):
                 if (
                     isinstance(turn, dict)
                     and str(turn.get("role") or "").strip().lower() in ("model", "assistant")
                 ):
                     last_model_idx = idx
-            for idx, turn in enumerate(contents):
+            for idx, turn in enumerate(content_turns):
+                if isinstance(turn, str) and turn and isinstance(contents, list):
+                    items.append({
+                        "role": "user",
+                        "text": turn,
+                        "is_system": False,
+                        "is_prior_turn": idx <= last_model_idx,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, c=contents, i=idx: c.__setitem__(i, masked),
+                    })
+                    continue
                 if not isinstance(turn, dict):
                     continue
                 is_prior = idx <= last_model_idx
                 role = str(turn.get("role") or "user")
-                for part in turn.get("parts") or []:
+                raw_parts = turn.get("parts")
+                parts_iter = (
+                    raw_parts
+                    if isinstance(raw_parts, list)
+                    else ([raw_parts] if isinstance(raw_parts, dict) else [])
+                )
+                for p_idx, part in enumerate(parts_iter):
+                    if isinstance(part, str) and part and isinstance(raw_parts, list):
+                        items.append({
+                            "role": role,
+                            "text": part,
+                            "is_system": False,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": role.strip().lower() == "tool",
+                            "apply_mask": lambda masked, rp=raw_parts, i=p_idx: rp.__setitem__(i, masked),
+                        })
+                        continue
                     if not isinstance(part, dict):
                         continue
                     if isinstance(part.get("text"), str) and part["text"]:
@@ -6463,7 +6956,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "is_tool_result": role.strip().lower() == "tool",
                             "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                         })
-                        continue
                     fr = part.get("functionResponse") or part.get("function_response")
                     if isinstance(fr, dict) and "response" in fr:
                         resp_val = fr.get("response")
@@ -6494,7 +6986,43 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "is_tool_result": True,
                                 "apply_mask": _apply_fr_dict,
                             })
-            return items
+                    exec_code = part.get("executableCode") or part.get("executable_code")
+                    if isinstance(exec_code, dict) and isinstance(exec_code.get("code"), str) and exec_code["code"]:
+                        items.append({
+                            "role": role,
+                            "text": exec_code["code"],
+                            "is_system": False,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": role.strip().lower() == "tool",
+                            "apply_mask": lambda masked, ec=exec_code: ec.__setitem__("code", masked),
+                        })
+                    inline_data = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline_data, dict):
+                        raw_mime = (
+                            str(inline_data.get("mimeType") or inline_data.get("mime_type") or "")
+                            .split(";", 1)[0]
+                            .strip()
+                            .lower()
+                        )
+                        raw_b64 = inline_data.get("data")
+                        if isinstance(raw_b64, str) and raw_b64 and _is_text_inline_mime(raw_mime):
+                            decoded_text = _decode_inline_text_b64(raw_b64)
+                            if decoded_text:
+                                def _apply_inline_mask(
+                                    masked: str, ind: Dict[str, Any] = inline_data
+                                ) -> None:
+                                    ind["data"] = base64.b64encode(
+                                        masked.encode("utf-8", errors="replace")
+                                    ).decode("ascii")
+
+                                items.append({
+                                    "role": role,
+                                    "text": decoded_text,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": role.strip().lower() == "tool",
+                                    "apply_mask": _apply_inline_mask,
+                                })
 
         # 3. Non-native Anthropic top-level `system` (string or text blocks)
         raw_sys = data.get("system")
@@ -6600,6 +7128,61 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if role == "assistant" and not is_prior:
                     continue
                 _append_msg_content(msg, role or "user", is_sys=False, is_prior=is_prior)
+
+        # 5. Legacy `/v1/completions` `prompt` (defense-in-depth)
+        raw_prompt = data.get("prompt")
+        if isinstance(raw_prompt, str) and raw_prompt:
+            items.append({
+                "role": "user",
+                "text": raw_prompt,
+                "is_system": False,
+                "is_prior_turn": False,
+                "is_tool_result": False,
+                "apply_mask": lambda masked, d=data: d.__setitem__("prompt", masked),
+            })
+        elif isinstance(raw_prompt, list):
+            for idx, entry in enumerate(raw_prompt):
+                if isinstance(entry, str) and entry:
+                    items.append({
+                        "role": "user",
+                        "text": entry,
+                        "is_system": False,
+                        "is_prior_turn": False,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, arr=raw_prompt, i=idx: arr.__setitem__(i, masked),
+                    })
+
+        # 6. `/v1/embeddings` `input` (str or list of str/dict with `text`)
+        raw_input = data.get("input")
+        if isinstance(raw_input, str) and raw_input:
+            items.append({
+                "role": "user",
+                "text": raw_input,
+                "is_system": False,
+                "is_prior_turn": False,
+                "is_tool_result": False,
+                "apply_mask": lambda masked, d=data: d.__setitem__("input", masked),
+            })
+        elif isinstance(raw_input, list):
+            for idx, entry in enumerate(raw_input):
+                if isinstance(entry, str) and entry:
+                    items.append({
+                        "role": "user",
+                        "text": entry,
+                        "is_system": False,
+                        "is_prior_turn": False,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, arr=raw_input, i=idx: arr.__setitem__(i, masked),
+                    })
+                elif isinstance(entry, dict) and isinstance(entry.get("text"), str) and entry["text"]:
+                    items.append({
+                        "role": "user",
+                        "text": entry["text"],
+                        "is_system": False,
+                        "is_prior_turn": False,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, e=entry: e.__setitem__("text", masked),
+                    })
 
         return items
 
@@ -8326,6 +8909,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._bq_finops_table = os.getenv("BQ_FINOPS_TABLE", "")
         self._bq_effort_missing_until = 0.0
         self._bq_effort_missing_logged = False
+        self._bq_r1_cols_missing_until = 0.0
+        self._bq_r1_cols_missing_logged = False
         self._bq_soc_table = os.getenv("BQ_SOC_AUDIT_TABLE", "")
         self._bq_soc_markers_missing_until = 0.0
         self._bq_soc_markers_missing_logged = False
@@ -8488,6 +9073,9 @@ class HierarchicalBudgetCallback(CustomLogger):
         raw_model = served_model or str(ctx.get("served_model") or ctx.get("requested_model") or "")
         norm_model = _normalize_model_id(raw_model) or raw_model.strip()
         suffix = conv_id or norm_model
+        if ctx.get("chat_id"):
+            # A cache belongs to one model, so another model in the same chat starts at 0 again.
+            suffix = f"{ctx['chat_id']}:{norm_model}"
         if not suffix:
             return None
         return f"agy:cache_share:{user_id}:{suffix}"
@@ -8636,8 +9224,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 cache_t = usage_info["cached_tokens"]
                 think_t = usage_info["thinking_tokens"]
                 cache_create_t = usage_info["cache_creation_tokens"]
+                cache_create_1h_t = int(usage_info.get("cache_creation_1h_tokens") or 0)
                 usage_fmt = usage_info["usage_format"]
                 had_real_usage = bool(in_t or out_t or cache_t or think_t or cache_create_t)
+                wd_cache_create_t = 0
+                wd_web_search_queries = self._get_ctx_web_search_query_count(ctx)
                 wd_http_status = 200
                 wd_error_code: Optional[str] = None
                 total_out_chars = max(
@@ -8677,6 +9268,15 @@ class HierarchicalBudgetCallback(CustomLogger):
                         pricing_override=pricing_ovr,
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
+                        cache_creation_1h_tokens=cache_create_1h_t,
+                    )
+                    wd_cache_create_t = self._effective_cache_creation_tokens(
+                        served_model,
+                        in_t,
+                        cache_t,
+                        cache_create_t,
+                        usage_format=usage_fmt,
+                        pricing_override=pricing_ovr,
                     )
                     wd_tokens = (
                         in_t,
@@ -8706,6 +9306,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     total_tokens_for_tpm = est_in + est_out + est_think
 
                 if not was_settled:
+                    if stream_err is None and wd_web_search_queries > 0:
+                        cost_micro += await self._bill_web_search_queries_micro_usd(
+                            ctx, wd_web_search_queries
+                        )
                     ctx["_actual_tokens_for_tpm"] = total_tokens_for_tpm
                     settled = await self._settle_once(ctx, cost_micro)
                     if settled:
@@ -8775,6 +9379,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                             workflow_type=ctx.get("workflow_type"),
                             conversation_id=ctx.get("conversation_id"),
                             effort=ctx.get("effort"),
+                            cache_creation_tokens=wd_cache_create_t,
+                            web_search_queries=wd_web_search_queries if stream_err is None else 0,
                             label="BigQuery FinOps insert on stream watchdog",
                             has_cost=cost_micro > 0,
                         )
@@ -9328,8 +9934,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     or data.get("max_tokens")
                 )
         parsed = _safe_int(raw_val)
-        if parsed > 0:
-            return min(parsed, MAX_RESERVATION_OUTPUT_TOKENS)
+        # Antigravity asks for the longest answer (64,000 or 65,536 tokens) in every call, so that says
+        # as little about the real length as no limit at all.
+        if 0 < parsed < MAX_RESERVATION_OUTPUT_TOKENS:
+            return parsed
         return DEFAULT_OMITTED_MAX_OUTPUT_TOKENS
 
     @staticmethod
@@ -9424,24 +10032,40 @@ class HierarchicalBudgetCallback(CustomLogger):
         input_tokens: int,
         output_tokens: int = 0,
         thinking_tokens: int = 0,
+        cached_share: float = 0.0,
+        *,
+        now_ts: Optional[float] = None,
     ) -> int:
         """Price of a request that has not run yet.
 
-        With cache points, Claude may write the whole prompt to its cache, which costs more than reading it.
+        `cached_share` is the part of the last prompt of the same chat that came from the cache.
+        With cache points, Claude may write the rest to its cache, which costs more than reading it.
+        For non-Claude models with an active cache-write rate and prompts at or above
+        `MIN_CACHED_PROMPT_TOKENS`, `_compute_cost_micro_usd` prices uncached input at that rate.
         """
-        if data.get("cache_control_injection_points") and _calls_claude({"model": model}):
+        cached = int(input_tokens * min(1.0, max(0.0, cached_share)))
+        # `contents` is Antigravity's format. Its cache marks are set later, in the deployment hook.
+        will_be_marked = data.get("cache_control_injection_points") or isinstance(data.get("contents"), list)
+        if will_be_marked and _calls_claude({"model": model}):
             return cls._compute_cost_micro_usd(
                 model,
                 0,
                 output_tokens,
-                0,
+                cached,
                 thinking_tokens,
                 pricing_override=model_cfg,
                 usage_format="anthropic",
-                cache_creation_tokens=input_tokens,
+                cache_creation_tokens=input_tokens - cached,
+                now_ts=now_ts,
             )
         return cls._compute_cost_micro_usd(
-            model, input_tokens, output_tokens, 0, thinking_tokens, pricing_override=model_cfg
+            model,
+            input_tokens,
+            output_tokens,
+            cached,
+            thinking_tokens,
+            pricing_override=model_cfg,
+            now_ts=now_ts,
         )
 
     def _estimate_raw_cost_micro_usd(
@@ -9497,6 +10121,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         model_cfg: Optional[Dict[str, str]] = None,
         *,
         payload_bytes: Optional[int] = None,
+        cached_share: float = 0.0,
     ) -> Tuple[int, int]:
         """Estimate pre-call budget reservation honoring bounded output/thinking and deterministic input floor.
 
@@ -9513,10 +10138,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         est_output_tokens = self._extract_requested_base_output_tokens(data)
         est_thinking_tokens = self._extract_requested_thinking_tokens(data)
         deterministic_input_cost = self._estimate_price_micro_usd(
-            data, requested_model, model_cfg, est_input_tokens
+            data, requested_model, model_cfg, est_input_tokens, cached_share=cached_share
         )
         raw_est = self._estimate_price_micro_usd(
-            data, requested_model, model_cfg, est_input_tokens, est_output_tokens, est_thinking_tokens
+            data,
+            requested_model,
+            model_cfg,
+            est_input_tokens,
+            est_output_tokens,
+            est_thinking_tokens,
+            cached_share=cached_share,
         )
         reservation = max(RESERVATION_FLOOR_MICRO_USD, deterministic_input_cost, raw_est)
         return reservation, raw_prompt_est_tokens
@@ -9531,6 +10162,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         effective_reserved_micro: int,
         prompt_est_input_tokens: int,
         call_type: str = "",
+        cached_share: float = 0.0,
     ) -> Optional[int]:
         """Proportionally cap outgoing `max_tokens`/`maxOutputTokens` when remaining user budget is tight.
 
@@ -9567,12 +10199,14 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         tightest_remaining_micro = min(remaining_candidates)
         est_in = max(64, int(prompt_est_input_tokens or 0))
-        det_input_micro = self._estimate_price_micro_usd(data, served_model, served_model_cfg, est_in)
+        det_input_micro = self._estimate_price_micro_usd(
+            data, served_model, served_model_cfg, est_in, cached_share=cached_share
+        )
         remaining_for_output_micro = max(0, tightest_remaining_micro - det_input_micro)
 
         # Compute effective per-1M output cost (including long-context output multiplier)
         one_m_out_cost = self._estimate_price_micro_usd(
-            data, served_model, served_model_cfg, est_in, 1_000_000
+            data, served_model, served_model_cfg, est_in, 1_000_000, cached_share=cached_share
         ) - det_input_micro
         out_micro_per_token = max(float(one_m_out_cost) / 1_000_000.0, 0.01)
 
@@ -10992,6 +11626,189 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return raw_proto
         return None
 
+    @staticmethod
+    def _get_ctx_web_search_query_count(ctx: Optional[Mapping[str, Any]]) -> int:
+        if not isinstance(ctx, Mapping):
+            return 0
+        tracked = ctx.get("_web_search_queries")
+        return len(tracked) if isinstance(tracked, list) else 0
+
+    async def _bill_web_search_queries_micro_usd(
+        self,
+        ctx: Dict[str, Any],
+        query_count: int,
+    ) -> int:
+        """Atomically charge web search grounding queries above the 5,000/month org free tier."""
+        safe_count = max(0, int(query_count or 0))
+        if safe_count <= 0 or ctx.get("fail_open"):
+            return 0
+        if ctx.get("_web_search_billed"):
+            return int(ctx.get("_web_search_cost_micro") or 0)
+        if ctx.get("_settled"):
+            return 0
+        if self._is_redis_circuit_open():
+            return 0
+        r = self._redis
+        if r is None:
+            if not (os.getenv("REDIS_HOST") or "").strip():
+                return 0
+            try:
+                r = await self._get_redis()
+            except Exception:
+                return 0
+        incrby_fn = getattr(r, "incrby", None)
+        if not callable(incrby_fn):
+            return 0
+
+        org_id = str(
+            ctx.get("org_id") or (ctx.get("hierarchy") or {}).get("org_id") or "default"
+        ).strip() or "default"
+        now_iso = ctx.get("now_iso")
+        try:
+            now_utc = (
+                dt.datetime.fromisoformat(now_iso)
+                if isinstance(now_iso, str) and now_iso
+                else dt.datetime.now(dt.timezone.utc)
+            )
+        except ValueError:
+            now_utc = dt.datetime.now(dt.timezone.utc)
+        org_tz = _resolve_org_tz(ctx.get("org_tz"))
+        billing_cycle_start_day = _parse_billing_cycle_start_day(
+            ctx.get("billing_cycle_start_day")
+        )
+        _, billing_month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
+        key = f"agy:web_search:{org_id}:{billing_month}"
+        # Claim before awaiting Redis so a concurrent stream watchdog cannot double-increment.
+        ctx["_web_search_billed"] = True
+        try:
+            raw_total = incrby_fn(key, safe_count)
+            if asyncio.iscoroutine(raw_total):
+                raw_total = await raw_total
+            new_total = _safe_int(raw_total)
+            ttl_fn = getattr(r, "ttl", None)
+            expire_fn = getattr(r, "expire", None)
+            should_expire = True
+            if callable(ttl_fn):
+                cur_ttl = ttl_fn(key)
+                if asyncio.iscoroutine(cur_ttl):
+                    cur_ttl = await cur_ttl
+                if isinstance(cur_ttl, (int, float)) and not isinstance(cur_ttl, bool) and cur_ttl >= 0:
+                    should_expire = False
+            if should_expire and callable(expire_fn):
+                exp_res = expire_fn(key, WEB_SEARCH_COUNTER_TTL_SEC)
+                if asyncio.iscoroutine(exp_res):
+                    await exp_res
+        except Exception as exc:
+            ctx["_web_search_billed"] = False
+            logger.warning("Non-fatal Redis web search counter increment failed: %s", exc)
+            return 0
+
+        billable = max(0, min(safe_count, new_total - WEB_SEARCH_FREE_QUERIES_PER_MONTH))
+        cost_micro = billable * WEB_SEARCH_COST_MICRO_USD_PER_QUERY
+        ctx["_web_search_billed"] = True
+        ctx["_web_search_cost_micro"] = cost_micro
+        return cost_micro
+
+    async def _list_redis_model_ids(self) -> List[str]:
+        """Return sorted model IDs currently synced under `agy:model:*` in Redis (best-effort)."""
+        found: Set[str] = set()
+        for cached_id, entry in self._model_cache.items():
+            if entry[1] is not None and cached_id:
+                found.add(cached_id)
+        if not self._is_redis_circuit_open():
+            try:
+                r = self._redis
+                if r is None and (os.getenv("REDIS_HOST") or "").strip():
+                    r = await self._get_redis()
+                if r is not None:
+                    scan_iter = getattr(r, "scan_iter", None)
+                    keys_fn = getattr(r, "keys", None)
+                    hashes_attr = getattr(r, "hashes", None)
+                    raw_keys: List[Any] = []
+                    if callable(scan_iter):
+                        it = scan_iter(match="agy:model:*", count=100)
+                        if hasattr(it, "__aiter__"):
+                            async for k in it:
+                                raw_keys.append(k)
+                        else:
+                            raw_keys.extend(it)
+                    elif callable(keys_fn):
+                        res = keys_fn("agy:model:*")
+                        if asyncio.iscoroutine(res):
+                            res = await res
+                        if res:
+                            raw_keys.extend(res)
+                    elif isinstance(hashes_attr, Mapping):
+                        raw_keys.extend(
+                            k for k, v in hashes_attr.items()
+                            if isinstance(k, str) and k.startswith("agy:model:") and bool(v)
+                        )
+                    for raw_k in raw_keys:
+                        ks = _decode_redis_text(raw_k)
+                        if ks.startswith("agy:model:"):
+                            mid = ks[len("agy:model:"):].strip()
+                            if mid:
+                                found.add(mid)
+            except Exception:
+                pass
+        return sorted(found)
+
+    async def _select_allowed_gemini_model(
+        self,
+        *,
+        model_cfg: Optional[Mapping[str, Any]],
+        effective_allowed: Optional[Set[str]],
+        authorized_team_ids: AbstractSet[str],
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Pick an enabled, allowed non-embedding Gemini model for web-search rerouting."""
+        catalog_loaded = await self._has_redis_model_catalog(model_cfg)
+        ordered: List[str] = []
+        raw_dg = (
+            str(model_cfg.get("downgrade_target_model_id") or "").strip()
+            if isinstance(model_cfg, Mapping)
+            else ""
+        )
+        if raw_dg and raw_dg.lower() != NO_DOWNGRADE_SENTINEL:
+            ordered.append(raw_dg)
+        ordered.extend(("gemini-4-hydrogen", "gemini-4-neon"))
+        if effective_allowed is not None:
+            ordered.extend(sorted(effective_allowed))
+        else:
+            ordered.extend(await self._list_redis_model_ids())
+            if not catalog_loaded:
+                ordered.extend(sorted(FALLBACK_PRICING_PER_1M.keys()))
+
+        seen: Set[str] = set()
+        for raw_cand in ordered:
+            norm = _normalize_model_id(raw_cand) or str(raw_cand or "").strip().lower()
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            if "gemini" not in norm.lower() or "embedding" in norm.lower():
+                continue
+            if _calls_claude({"model": norm}):
+                continue
+            if effective_allowed is not None and norm not in effective_allowed and raw_cand not in effective_allowed:
+                continue
+            cfg = await self._get_model_config(norm)
+            if cfg is None:
+                if catalog_loaded:
+                    continue
+                return norm, None
+            if str(cfg.get("enabled", "true")).strip().lower() != "true":
+                continue
+            if str(cfg.get("lifecycle_status") or "").strip().lower() == "draft":
+                continue
+            if str(cfg.get("mode") or "").strip().lower() == "embedding":
+                continue
+            if str(cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+                continue
+            pilot_teams = self._parse_pilot_team_ids(cfg)
+            if pilot_teams is not None and not (set(authorized_team_ids) & set(pilot_teams)):
+                continue
+            return norm, cfg
+        return None, None
+
     async def _has_redis_model_catalog(
         self,
         model_cfg: Optional[Mapping[str, Any]] = None,
@@ -11805,6 +12622,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
         effort: Optional[str] = None,
+        cache_creation_tokens: int = 0,
+        web_search_queries: int = 0,
     ) -> None:
         """Emit structured log + non-blocking BigQuery FinOps row on 403/429/499/503 rejections."""
         eff_served = served_model or requested_model
@@ -11865,6 +12684,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             workflow_type=workflow_type,
             conversation_id=conversation_id,
             effort=effort,
+            cache_creation_tokens=cache_creation_tokens,
+            web_search_queries=web_search_queries,
             label=f"BigQuery FinOps insert on {error_code} path",
             has_cost=cost_usd > 0,
         )
@@ -12813,6 +13634,65 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                 )
 
+            # 3a. Web search on Claude requires rerouting to an allowed Gemini model or rejecting 403
+            routing_model = requested_model
+            web_search_rerouted = False
+            wants_web_search = bool(_lookup_metadata_key(data, "_agy_wants_web_search")) or _has_google_search_tool(data)
+            if wants_web_search and _calls_claude({"model": requested_model}):
+                gemini_target, gemini_cfg = await self._select_allowed_gemini_model(
+                    model_cfg=model_cfg,
+                    effective_allowed=effective_allowed,
+                    authorized_team_ids=authorized_team_ids,
+                )
+                if gemini_target is None:
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "WEB_SEARCH_REQUIRES_GEMINI")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="model_allowlist",
+                        http_status=403,
+                        error_code="WEB_SEARCH_REQUIRES_GEMINI",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=(
+                            f"Web search on '{requested_model}' rejected: no enabled Gemini model is allowed"
+                        ),
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "Web search needs a Gemini model, and none is allowed for your team. "
+                            "Ask your admin to allow one."
+                        ),
+                        headers=_build_rejection_headers(
+                            "WEB_SEARCH_REQUIRES_GEMINI",
+                            "model_allowlist",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+                routing_model = gemini_target
+                model_cfg = gemini_cfg
+                data["model"] = gemini_target
+                web_search_rerouted = True
+
             # 3b. Active MCP Server & Tool Governance + Per-Request Token/Cost Caps
             req_tool_meta = _extract_request_tool_metadata(data)
             governance = await self._get_effective_governance_policy(hierarchy)
@@ -12826,61 +13706,79 @@ class HierarchicalBudgetCallback(CustomLogger):
             declared_tools: List[Dict[str, Any]] = list(req_tool_meta.get("declared_tools") or [])
             tool_schema_est_tokens = int(req_tool_meta.get("tool_schema_est_tokens") or 0)
 
+            mcp_matcher = (
+                getattr(_otel_ingest, "match_mcp_server_policy", None)
+                if _otel_ingest is not None
+                else None
+            ) or _match_mcp_server_policy
             for decl in declared_tools:
                 decl_name = str(decl.get("tool_name") or "").strip()
                 decl_mcp = decl.get("mcp_server")
-                if decl_mcp:
-                    mcp_norm = str(decl_mcp).strip().lower()
-                    if mcp_norm in blocked_mcp_servers or (
-                        allowed_mcp_servers is not None and mcp_norm not in allowed_mcp_servers
-                    ):
-                        check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
-                        reason_detail = (
-                            "blocked by enterprise MCP blocklist"
-                            if mcp_norm in blocked_mcp_servers
-                            else "not permitted by effective MCP server allowlist"
-                        )
-                        if span is not None:
-                            try:
-                                span.set_attribute("agy.error_code", "MCP_SERVER_BLOCKED")
-                                span.set_attribute("agy.budget.action", "BLOCK")
-                                span.set_attribute("agy.mcp_server", mcp_norm)
-                            except Exception:
-                                pass
-                        await self._emit_policy_rejection_telemetry(
+                mcp_match: Optional[Tuple[str, str]] = None
+                if callable(mcp_matcher):
+                    mcp_match = mcp_matcher(
+                        decl_name,
+                        decl_mcp,
+                        blocked_servers=blocked_mcp_servers,
+                        allowed_servers=allowed_mcp_servers,
+                        client_surface=client_surface,
+                    )
+                elif decl_mcp:
+                    mcp_norm_fb = str(decl_mcp).strip().lower()
+                    if mcp_norm_fb in blocked_mcp_servers:
+                        mcp_match = (mcp_norm_fb, "blocked")
+                    elif allowed_mcp_servers is not None and mcp_norm_fb not in allowed_mcp_servers:
+                        mcp_match = (mcp_norm_fb, "not_allowed")
+                if mcp_match is not None:
+                    mcp_norm = str(mcp_match[0]).strip().lower()
+                    mcp_reason = str(mcp_match[1]).strip().lower()
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    reason_detail = (
+                        "blocked by enterprise MCP blocklist"
+                        if mcp_reason == "blocked"
+                        else "not permitted by effective MCP server allowlist"
+                    )
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "MCP_SERVER_BLOCKED")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                            span.set_attribute("agy.mcp_server", mcp_norm)
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="mcp_governance",
+                        http_status=403,
+                        error_code="MCP_SERVER_BLOCKED",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
+                            f"(declared tool '{decl_name}') is {reason_detail}."
+                        ),
+                        headers=_build_rejection_headers(
+                            "MCP_SERVER_BLOCKED",
+                            "mcp_governance",
                             request_id=request_id,
                             trace_id=trace_id,
-                            span_id=span_id,
-                            hierarchy=hierarchy,
-                            requested_model=requested_model,
-                            triggered_scope="mcp_governance",
-                            http_status=403,
-                            error_code="MCP_SERVER_BLOCKED",
-                            client_surface=client_surface,
-                            auth_method=auth_method,
-                            latency_ms=check_ms + (ma_prompt_ms or 0),
-                            budget_check_ms=check_ms,
-                            model_armor_ms=ma_prompt_ms,
-                            message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
-                            repo_slug=repo_slug,
-                            project_tag=project_tag,
-                            workflow_type=workflow_type,
-                            conversation_id=conversation_id,
-                            effort=effort,
-                        )
-                        raise HTTPException(
-                            status_code=403,
-                            detail=(
-                                f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
-                                f"(declared tool '{decl_name}') is {reason_detail}."
-                            ),
-                            headers=_build_rejection_headers(
-                                "MCP_SERVER_BLOCKED",
-                                "mcp_governance",
-                                request_id=request_id,
-                                trace_id=trace_id,
-                            ),
-                        )
+                        ),
+                    )
 
                 matched_tool_rule = self._matches_blocked_tool_pattern(decl_name, blocked_tools)
                 if matched_tool_rule is not None:
@@ -13001,11 +13899,27 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
 
             prompt_payload_bytes = self._measure_prompt_payload_bytes(data)
+            chat_id = _chat_id(data)
+            cached_share = 0.0
+            if not web_search_rerouted and prompt_payload_bytes >= 4 * MIN_CACHED_PROMPT_TOKENS:
+                cached_share = await self._lookup_cached_share_best_effort(
+                    {
+                        "user_id": hierarchy["user_id"],
+                        "chat_id": chat_id,
+                        "conversation_id": conversation_id,
+                        "skip_user_scopes": is_eval_key,
+                    },
+                    routing_model,
+                )
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
-                data, requested_model, model_cfg, payload_bytes=prompt_payload_bytes
+                data,
+                routing_model,
+                model_cfg,
+                payload_bytes=prompt_payload_bytes,
+                cached_share=cached_share,
             )
             raw_est_cost_micro = self._estimate_raw_cost_micro_usd(
-                data, requested_model, model_cfg, payload_bytes=prompt_payload_bytes
+                data, routing_model, model_cfg, payload_bytes=prompt_payload_bytes
             )
             effective_est_cost_micro = max(est_reservation_micro, raw_est_cost_micro)
 
@@ -13061,7 +13975,32 @@ class HierarchicalBudgetCallback(CustomLogger):
 
             if max_cost_usd_per_request is not None:
                 max_cost_micro = int(round(max_cost_usd_per_request * MICRO_USD))
-                if effective_est_cost_micro > max_cost_micro:
+                # The price of the prompt is known. The answer cannot cost more than the rest, because
+                # its longest length is lowered to what the rest pays for.
+                effective_est_cost_micro = self._estimate_price_micro_usd(
+                    data,
+                    routing_model,
+                    model_cfg,
+                    max(64, prompt_est_input_tokens),
+                    MIN_DYNAMIC_OUTPUT_CAP_TOKENS,
+                    cached_share=cached_share,
+                )
+                if effective_est_cost_micro <= max_cost_micro:
+                    self._cap_outgoing_output_tokens_for_remaining_budget(
+                        data,
+                        served_model=routing_model,
+                        served_model_cfg=model_cfg,
+                        user_snapshot={
+                            "user_daily_limit_usd": max_cost_usd_per_request,
+                            "user_daily_spend_usd": 0.0,
+                            "user_monthly_uncapped": True,
+                        },
+                        effective_reserved_micro=0,
+                        prompt_est_input_tokens=prompt_est_input_tokens,
+                        call_type=call_type,
+                        cached_share=cached_share,
+                    )
+                else:
                     check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                     if span is not None:
                         try:
@@ -13225,6 +14164,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     attribution=attribution,
                     effort=effort,
                 )
+                if web_search_rerouted:
+                    fail_open_ctx["served_model"] = routing_model
                 self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
                 return data
@@ -13544,7 +14485,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     headers=block_headers,
                 )
             else:
-                served_model = requested_model
+                served_model = routing_model
                 effective_action = action
                 downgraded = False
                 if action == "ALLOW" and lua_shadow_action in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
@@ -13563,7 +14504,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if scope_enforcement_mode == "shadow":
                         shadow_decision = "SHADOW_DOWNGRADE"
                         effective_action = "SHADOW_DOWNGRADE"
-                        served_model = requested_model
+                        served_model = routing_model
                         downgraded = False
                         logger.info(
                             "Shadow mode active on scope '%s'; suppressing DOWNGRADE -> SHADOW_DOWNGRADE for %s on %s (%d%%)",
@@ -13591,7 +14532,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             shadow_decision = lua_shadow_action
                         req_proto = self._infer_request_wire_protocol(data, call_type, model_cfg)
                         downgrade_target = await self._resolve_live_downgrade_target(
-                            requested_model=requested_model,
+                            requested_model=routing_model,
                             triggered_scope=triggered_scope,
                             hierarchy=hierarchy,
                             model_cfg=model_cfg,
@@ -13600,7 +14541,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                             req_wire_protocol=req_proto,
                             authorized_team_ids=authorized_team_ids,
                         )
-                        if downgrade_target and downgrade_target != requested_model:
+                        if wants_web_search and downgrade_target and _calls_claude({"model": downgrade_target}):
+                            downgrade_target = None
+                        if downgrade_target and downgrade_target != routing_model:
                             if is_eval_key:
                                 # CHECK_AND_RESERVE already booked an in-flight hold and concurrency
                                 # slot because Lua returned DOWNGRADE instead of BLOCK; release both
@@ -13756,9 +14699,10 @@ class HierarchicalBudgetCallback(CustomLogger):
 
             served_model_cfg = (
                 model_cfg
-                if served_model == requested_model
+                if served_model == routing_model
                 else await self._get_model_config(served_model)
             )
+            effective_cached_share = cached_share if served_model == requested_model else 0.0
             # When remaining user budget is tight, proportionally cap outgoing max_tokens / maxOutputTokens
             # so a single request cannot generate unbounded output past the remaining cap.
             self._cap_outgoing_output_tokens_for_remaining_budget(
@@ -13769,26 +14713,32 @@ class HierarchicalBudgetCallback(CustomLogger):
                 effective_reserved_micro=effective_reserved_micro,
                 prompt_est_input_tokens=prompt_est_input_tokens,
                 call_type=call_type,
+                cached_share=effective_cached_share,
             )
             egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
             fallback_req_proto = self._infer_request_wire_protocol(
                 data, call_type, served_model_cfg
             )
+            resolved_fallbacks = await self._resolve_fallback_models(
+                data=data,
+                served_model=served_model,
+                served_model_cfg=served_model_cfg,
+                hierarchy=hierarchy,
+                effective_allowed=effective_allowed,
+                max_cost_usd=max_cost_usd_per_request,
+                ops_cfg=ops_cfg,
+                req_wire_protocol=fallback_req_proto,
+                authorized_team_ids=authorized_team_ids,
+                payload_bytes=prompt_payload_bytes,
+            )
+            if wants_web_search:
+                resolved_fallbacks = [
+                    m for m in resolved_fallbacks if "gemini" in str(m or "").lower() and "embedding" not in str(m or "").lower()
+                ]
             fallback_models = self._set_request_fallbacks(
                 data,
                 call_type,
-                await self._resolve_fallback_models(
-                    data=data,
-                    served_model=served_model,
-                    served_model_cfg=served_model_cfg,
-                    hierarchy=hierarchy,
-                    effective_allowed=effective_allowed,
-                    max_cost_usd=max_cost_usd_per_request,
-                    ops_cfg=ops_cfg,
-                    req_wire_protocol=fallback_req_proto,
-                    authorized_team_ids=authorized_team_ids,
-                    payload_bytes=prompt_payload_bytes,
-                ),
+                resolved_fallbacks,
             )
 
             dep_cfg: Optional[Dict[str, str]] = None
@@ -13881,6 +14831,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             "project_tag": project_tag,
             "workflow_type": workflow_type,
             "conversation_id": conversation_id,
+            "chat_id": chat_id,
+            "cached_share": effective_cached_share,
+            "_prompt_is_contents": isinstance(data.get("contents"), list),
+            "_has_cache_points": bool(data.get("cache_control_injection_points")),
+            "_web_search_queries": [],
             "budget_check_ms": budget_check_ms,
             "ttft_ms": None,
             "declared_tool_count": req_tool_meta["declared_tool_count"],
@@ -13932,6 +14887,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     raw_ctx["_sync_usage"] = internal_sync_usage
                 _sync_metadata_key(data, "_agy_sync_usage", internal_sync_usage)
             if raw_ctx is not None:
+                _record_web_search_queries(raw_ctx, response)
                 out_c, think_c = self._count_frame_chars_breakdown(response)
                 if out_c > 0:
                     raw_ctx["response_output_chars"] = max(
@@ -14160,6 +15116,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             _record_stream_error_frame(parsed)
             _record_frame_chars(parsed)
             _merge_stream_usage(req_data, parsed, ctx=ctx)
+            _record_web_search_queries(ctx, parsed)
             _scan_sse_payload_for_tools(parsed, genai_stream_tools, openai_stream_tools, req_data)
 
         async def _emit_stream_terminal_row(
@@ -14170,6 +15127,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             message: str,
             tokens: Tuple[int, int, int, int],
             cost_micro: int,
+            cache_creation_tokens: int = 0,
+            web_search_queries: int = 0,
         ) -> None:
             if not _claim_finops_emit(target_ctx):
                 return
@@ -14217,6 +15176,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                         workflow_type=target_ctx.get("workflow_type"),
                         conversation_id=target_ctx.get("conversation_id"),
                         effort=target_ctx.get("effort"),
+                        cache_creation_tokens=cache_creation_tokens,
+                        web_search_queries=web_search_queries,
                     )
                 )
             except BaseException:
@@ -14276,6 +15237,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     _record_stream_error_frame(chunk)
                     _record_frame_chars(chunk)
                     _merge_stream_usage(req_data, chunk, ctx=ctx)
+                    _record_web_search_queries(ctx, chunk)
                     _scan_sse_payload_for_tools(chunk, genai_stream_tools, openai_stream_tools, req_data)
                 yield chunk
             if saw_bytes:
@@ -14371,6 +15333,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     partial_cost_micro = 0
                     partial_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
                     partial_total_tokens_for_tpm = 0
+                    partial_cache_create_t = 0
 
                     served_model = str(
                         ctx_now.get("served_model")
@@ -14386,6 +15349,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     cache_t = usage_info["cached_tokens"]
                     think_t = usage_info["thinking_tokens"]
                     cache_create_t = usage_info["cache_creation_tokens"]
+                    cache_create_1h_t = int(usage_info.get("cache_creation_1h_tokens") or 0)
                     usage_fmt = usage_info["usage_format"]
                     has_usage = bool(in_t or out_t or cache_t or think_t or cache_create_t)
                     has_streamed_work = (
@@ -14453,6 +15417,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 pricing_override=pricing_ovr,
                                 usage_format=usage_fmt,
                                 cache_creation_tokens=cache_create_t,
+                                cache_creation_1h_tokens=cache_create_1h_t if has_usage else 0,
+                            )
+                            partial_cache_create_t = (
+                                self._effective_cache_creation_tokens(
+                                    served_model,
+                                    in_t,
+                                    cache_t,
+                                    cache_create_t,
+                                    usage_format=usage_fmt,
+                                    pricing_override=pricing_ovr,
+                                )
+                                if has_usage
+                                else 0
                             )
                             partial_tokens = (
                                 in_t,
@@ -14494,6 +15471,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             message="Client disconnected mid-stream",
                             tokens=partial_tokens,
                             cost_micro=partial_cost_micro,
+                            cache_creation_tokens=partial_cache_create_t,
                         )
                     elif not is_client_disconnect and not ctx_now.get("_finops_emitted"):
                         # Keep ctx open so async_post_call_failure_hook emits the failure row,
@@ -14600,6 +15578,38 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return in_1m, out_1m, cache_1m
         return None
 
+    @staticmethod
+    def _effective_cache_creation_tokens(
+        model_id: str,
+        input_tokens: int,
+        cached_tokens: int,
+        cache_creation_tokens: int,
+        *,
+        usage_format: str = "genai",
+        pricing_override: Optional[Mapping[str, Any]] = None,
+        now_ts: Optional[float] = None,
+    ) -> int:
+        """Return cache-creation tokens billed for `model_id` (including Gemini 4 active write schedule)."""
+        safe_in = max(0, int(input_tokens or 0))
+        safe_cached = max(0, int(cached_tokens or 0))
+        safe_cc = max(0, int(cache_creation_tokens or 0))
+        fmt = str(usage_format or "genai").strip().lower()
+        if _calls_claude({"model": model_id}):
+            return safe_cc
+        write_rate = _resolve_cache_write_rate(model_id, pricing_override, now_ts=now_ts)
+        if write_rate is None:
+            return safe_cc if fmt in ("anthropic", "openai") else 0
+        if safe_cc > 0:
+            return safe_cc
+        if fmt == "anthropic":
+            context_total = safe_in + safe_cached
+            billable_in = safe_in
+        else:
+            bounded_cached = min(safe_in, safe_cached)
+            context_total = safe_in
+            billable_in = max(safe_in - bounded_cached, 0)
+        return billable_in if context_total >= MIN_CACHED_PROMPT_TOKENS else 0
+
     @classmethod
     def _compute_cost_micro_usd(
         cls,
@@ -14612,6 +15622,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         *,
         usage_format: str = "genai",
         cache_creation_tokens: int = 0,
+        cache_creation_1h_tokens: int = 0,
+        now_ts: Optional[float] = None,
     ) -> int:
         norm_model = _normalize_model_id(model_id)
         has_override = isinstance(pricing_override, dict) and bool(pricing_override)
@@ -14680,6 +15692,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         safe_out = max(0, int(output_tokens or 0))
         safe_think = max(0, int(thinking_tokens or 0))
         safe_cache_create = max(0, int(cache_creation_tokens or 0))
+        safe_cache_create_1h = max(0, int(cache_creation_1h_tokens or 0))
         fmt = str(usage_format or "genai").strip().lower()
 
         if fmt == "anthropic":
@@ -14687,29 +15700,44 @@ class HierarchicalBudgetCallback(CustomLogger):
             billable_input = safe_in
             safe_cached = max(0, int(cached_tokens or 0))
             non_thinking_out = safe_out
+            safe_cache_create = max(safe_cache_create, safe_cache_create_1h)
             context_input_total = safe_in + safe_cached + safe_cache_create
         elif fmt == "openai":
             # OpenAI `prompt_tokens` includes `cached_tokens` (and LiteLLM-translated Anthropic
             # responses may also carry `cache_creation_input_tokens`); `completion_tokens` includes `reasoning_tokens`.
             safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
+            safe_cache_create = max(safe_cache_create, safe_cache_create_1h)
             billable_input = max(safe_in - safe_cached - safe_cache_create, 0)
             non_thinking_out = max(safe_out - safe_think, 0)
             context_input_total = max(safe_in, billable_input + safe_cached + safe_cache_create)
         else:
             # Google GenAI `promptTokenCount` includes `cachedContentTokenCount`; `candidatesTokenCount` excludes `thoughtsTokenCount`
             safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
-            billable_input = max(safe_in - safe_cached, 0)
+            billable_input = max(safe_in - safe_cached - safe_cache_create, 0)
             non_thinking_out = safe_out
-            context_input_total = safe_in
-            safe_cache_create = 0
+            context_input_total = max(safe_in, billable_input + safe_cached + safe_cache_create)
+            safe_cache_create_1h = 0
 
+        if not _calls_claude({"model": model_id}):
+            write_rate = _resolve_cache_write_rate(model_id, pricing_override, now_ts=now_ts)
+            if write_rate is not None:
+                if context_input_total >= MIN_CACHED_PROMPT_TOKENS and safe_cache_create == 0:
+                    safe_cache_create, billable_input = billable_input, 0
+                cache_create_rate = write_rate
+            elif fmt not in ("anthropic", "openai"):
+                billable_input = max(safe_in - safe_cached, 0)
+                safe_cache_create = 0
+
+        safe_1h = min(safe_cache_create, safe_cache_create_1h) if fmt in ("anthropic", "openai") else 0
+        safe_5m = max(0, safe_cache_create - safe_1h)
         in_long_context = lc_thresh > 0 and context_input_total > lc_thresh
         input_multiplier = lc_mult if (in_long_context and lc_mult > 1.0) else 1.0
         output_multiplier = lc_out_mult if (in_long_context and lc_out_mult > 1.0) else 1.0
         cost_micro = (
             (billable_input * in_rate * input_multiplier)
             + (safe_cached * cache_rate * input_multiplier)
-            + (safe_cache_create * cache_create_rate * input_multiplier)
+            + (safe_5m * cache_create_rate * input_multiplier)
+            + (safe_1h * (in_rate * 2.0) * input_multiplier)
             + (non_thinking_out * out_rate * output_multiplier)
             + (safe_think * think_rate * output_multiplier)
         )
@@ -14927,6 +15955,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
         effort: Optional[str] = None,
+        cache_creation_tokens: int = 0,
+        web_search_queries: int = 0,
     ) -> Optional[Tuple[bool, Dict[str, Any]]]:
         has_bq = bool(self._bq_client and self._bq_finops_table)
         use_local_relay = (not self._bq_finops_table) and bool(
@@ -14957,8 +15987,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "triggered_scope": triggered_scope,
             "input_tokens": in_tok,
             "cached_input_tokens": cache_tok,
+            "cache_creation_tokens": max(0, int(cache_creation_tokens or 0)),
             "output_tokens": out_tok,
             "thinking_tokens": think_tok,
+            "web_search_queries": max(0, int(web_search_queries or 0)),
             "estimated_usd": round(cost_usd, 6),
             "latency_ms": latency_ms,
             "ttft_ms": ttft_ms,
@@ -15090,10 +16122,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         BigQuery refuses the whole row for one unknown field, which would lose the usage.
         Returns True when accepted by BigQuery, False when refused with row errors.
         """
-        without_effort = {k: v for k, v in row.items() if k != "effort"}
-        target_row = (
-            without_effort if time.monotonic() < self._bq_effort_missing_until else row
-        )
+        now_mono = time.monotonic()
+        target_row = dict(row)
+        if now_mono < self._bq_effort_missing_until:
+            target_row.pop("effort", None)
+        if now_mono < getattr(self, "_bq_r1_cols_missing_until", 0.0):
+            for col in _R1_FINOPS_OPTIONAL_FIELDS:
+                target_row.pop(col, None)
         try:
             errors = _bq_insert_rows_json(
                 self._bq_client,
@@ -15101,19 +16136,38 @@ class HierarchicalBudgetCallback(CustomLogger):
                 [target_row],
                 timeout_sec=self._bq_write_timeout_sec,
             )
-            if errors and "effort" in target_row and _NO_EFFORT_COLUMN_RE.search(str(errors)):
-                self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
-                if not self._bq_effort_missing_logged:
-                    self._bq_effort_missing_logged = True
-                    logger.warning(
-                        "The usage table has no `effort` column; writing usage without it. "
-                        "Run the deploy script to add the column."
-                    )
-                target_row = without_effort
+            for _ in range(2):
+                if not errors:
+                    break
+                err_text = str(errors)
+                changed = False
+                if "effort" in target_row and _NO_EFFORT_COLUMN_RE.search(err_text):
+                    self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                    if not self._bq_effort_missing_logged:
+                        self._bq_effort_missing_logged = True
+                        logger.warning(
+                            "The usage table has no `effort` column; writing usage without it. "
+                            "Run the deploy script to add the column."
+                        )
+                    target_row.pop("effort", None)
+                    changed = True
+                if any(c in target_row for c in _R1_FINOPS_OPTIONAL_FIELDS) and _NO_R1_FINOPS_COLUMN_RE.search(err_text):
+                    self._bq_r1_cols_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                    if not getattr(self, "_bq_r1_cols_missing_logged", False):
+                        self._bq_r1_cols_missing_logged = True
+                        logger.warning(
+                            "The usage table lacks `cache_creation_tokens`/`web_search_queries` "
+                            "columns; writing usage without them. Run the deploy script to add them."
+                        )
+                    for col in _R1_FINOPS_OPTIONAL_FIELDS:
+                        target_row.pop(col, None)
+                    changed = True
+                if not changed:
+                    break
                 errors = _bq_insert_rows_json(
                     self._bq_client,
                     self._bq_finops_table,
-                    [without_effort],
+                    [target_row],
                     timeout_sec=self._bq_write_timeout_sec,
                 )
         except Exception as exc:
@@ -15362,6 +16416,32 @@ class HierarchicalBudgetCallback(CustomLogger):
         stream_usage: Any = None,
     ) -> Dict[str, Any]:
         """Extract token counts plus detected wire usage shape (`openai` | `anthropic` | `genai`)."""
+        def _extract_cache_tiers(usage_obj: Any, details_obj: Any = None) -> Tuple[int, int]:
+            candidates = (
+                _safe_field(usage_obj, "cache_creation"),
+                _safe_field(usage_obj, "cache_creation_token_details"),
+                _safe_field(details_obj, "cache_creation") if details_obj is not None else None,
+                _safe_field(details_obj, "cache_creation_token_details") if details_obj is not None else None,
+            )
+            e5m = 0
+            e1h = 0
+            for cc_obj in candidates:
+                if cc_obj is None:
+                    continue
+                if e5m == 0:
+                    e5m = _safe_int(_safe_field(cc_obj, "ephemeral_5m_input_tokens"))
+                if e1h == 0:
+                    e1h = _safe_int(_safe_field(cc_obj, "ephemeral_1h_input_tokens"))
+            if e1h == 0:
+                e1h = _safe_int(_safe_field(usage_obj, "cache_creation_1h_input_tokens"))
+            if e5m == 0 and details_obj is not None:
+                e5m = _safe_int(_safe_field(details_obj, "ephemeral_5m_input_tokens"))
+            if e1h == 0 and details_obj is not None:
+                e1h = _safe_int(_safe_field(details_obj, "ephemeral_1h_input_tokens"))
+                if e1h == 0:
+                    e1h = _safe_int(_safe_field(details_obj, "cache_creation_1h_input_tokens"))
+            return max(0, e5m), max(0, e1h)
+
         # 1. OpenAI or Anthropic-shaped usage object (on response_obj or captured stream_usage)
         for usage in (_safe_field(response_obj, "usage"), stream_usage):
             if usage is None:
@@ -15379,6 +16459,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 or _safe_field(usage, "output_tokens") is not None
                 or _safe_field(usage, "cache_creation_input_tokens") is not None
                 or _safe_field(usage, "cache_read_input_tokens") is not None
+                or _safe_field(usage, "cache_creation") is not None
             )
             if not has_openai and not has_anthropic:
                 continue
@@ -15411,11 +16492,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if _safe_field(comp_details, "reasoning_tokens") is not None
                     else _safe_field(usage, "thinking_tokens")
                 )
-                cache_create_tok = _safe_int(
+                raw_cc = _safe_int(
                     _safe_field(usage, "cache_creation_input_tokens")
                     if _safe_field(usage, "cache_creation_input_tokens") is not None
                     else _safe_field(prompt_details, "cache_creation_tokens")
                 )
+                eph_5m, eph_1h = _extract_cache_tiers(usage, prompt_details)
+                cache_create_tok = max(raw_cc, eph_5m + eph_1h)
                 if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
                     return {
                         "input_tokens": in_tok,
@@ -15423,13 +16506,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                         "cached_tokens": cache_tok,
                         "thinking_tokens": think_tok,
                         "cache_creation_tokens": cache_create_tok,
+                        "cache_creation_1h_tokens": eph_1h,
                         "usage_format": "openai",
                     }
             else:
                 in_tok = _safe_int(_safe_field(usage, "input_tokens"))
                 out_tok = _safe_int(_safe_field(usage, "output_tokens"))
                 cache_tok = _safe_int(_safe_field(usage, "cache_read_input_tokens"))
-                cache_create_tok = _safe_int(_safe_field(usage, "cache_creation_input_tokens"))
+                raw_cc = _safe_int(_safe_field(usage, "cache_creation_input_tokens"))
+                eph_5m, eph_1h = _extract_cache_tiers(usage)
+                cache_create_tok = max(raw_cc, eph_5m + eph_1h)
                 think_tok = _safe_int(_safe_field(usage, "thinking_tokens"))
                 if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
                     return {
@@ -15438,6 +16524,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         "cached_tokens": cache_tok,
                         "thinking_tokens": think_tok,
                         "cache_creation_tokens": cache_create_tok,
+                        "cache_creation_1h_tokens": eph_1h,
                         "usage_format": "anthropic",
                     }
 
@@ -15470,13 +16557,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                 if _safe_field(um, "thoughtsTokenCount") is not None
                 else _safe_field(um, "thoughts_token_count")
             )
-            if in_tok or out_tok or cache_tok or think_tok:
+            cache_create_tok = _safe_int(
+                _safe_field(um, "cachedContentCreationTokenCount")
+                if _safe_field(um, "cachedContentCreationTokenCount") is not None
+                else _safe_field(um, "cached_content_creation_token_count")
+            )
+            if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
                 return {
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "cached_tokens": cache_tok,
                     "thinking_tokens": think_tok,
-                    "cache_creation_tokens": 0,
+                    "cache_creation_tokens": cache_create_tok,
+                    "cache_creation_1h_tokens": 0,
                     "usage_format": "genai",
                 }
 
@@ -15486,6 +16579,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "cached_tokens": 0,
             "thinking_tokens": 0,
             "cache_creation_tokens": 0,
+            "cache_creation_1h_tokens": 0,
             "usage_format": "genai",
         }
 
@@ -15573,15 +16667,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                     "cached_tokens": _safe_int(sync_usage.get("cached_tokens")),
                     "thinking_tokens": _safe_int(sync_usage.get("thinking_tokens")),
                     "cache_creation_tokens": _safe_int(sync_usage.get("cache_creation_tokens")),
+                    "cache_creation_1h_tokens": _safe_int(sync_usage.get("cache_creation_1h_tokens")),
                     "usage_format": str(sync_usage.get("usage_format") or "genai"),
                 }
             else:
                 usage_details = self._extract_usage_details(None, stream_usage=sync_usage)
+        _record_web_search_queries(ctx, response_obj)
+        web_search_queries = self._get_ctx_web_search_query_count(ctx)
         in_tok = usage_details["input_tokens"]
         out_tok = usage_details["output_tokens"]
         cache_tok = usage_details["cached_tokens"]
         think_tok = usage_details["thinking_tokens"]
         cache_create_tok = usage_details["cache_creation_tokens"]
+        cache_create_1h_tok = int(usage_details.get("cache_creation_1h_tokens") or 0)
         usage_format = usage_details["usage_format"]
         proposed_tools = _extract_response_tool_calls(
             response_obj, stream_tool_calls=stream_tool_calls
@@ -15615,6 +16713,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             pricing_override=model_cfg,
             usage_format=usage_format,
             cache_creation_tokens=cache_create_tok,
+            cache_creation_1h_tokens=cache_create_1h_tok,
         )
 
         # Conservative non-zero cost floor when HTTP 200 yields 0 upstream tokens
@@ -15678,11 +16777,25 @@ class HierarchicalBudgetCallback(CustomLogger):
                 in_tok, out_tok, think_tok = est_in, est_out, est_think
                 usage_format = "genai"
 
+        effective_cache_create_tok = 0
         if stream_err is None:
             reported_out_tok = _exclusive_output_tokens(out_tok, think_tok, usage_format)
             actual_total_tokens_for_tpm = _total_tokens_for_tpm(
                 in_tok, out_tok, cache_tok, think_tok, cache_create_tok, usage_format
             )
+            if had_real_usage:
+                effective_cache_create_tok = self._effective_cache_creation_tokens(
+                    served_model,
+                    in_tok,
+                    cache_tok,
+                    cache_create_tok,
+                    usage_format=usage_format,
+                    pricing_override=model_cfg,
+                )
+            if web_search_queries > 0:
+                cost_micro += await self._bill_web_search_queries_micro_usd(
+                    ctx, web_search_queries
+                )
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         ctx["_actual_tokens_for_tpm"] = actual_total_tokens_for_tpm
@@ -15761,6 +16874,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             workflow_type=workflow_type,
             conversation_id=conversation_id,
             effort=ctx.get("effort"),
+            cache_creation_tokens=effective_cache_create_tok,
+            web_search_queries=web_search_queries if stream_err is None else 0,
         )
 
         # Sink 2b: Plane A — Layer 1 (`gateway_wire`) metadata-only tool usage rows
@@ -15909,17 +17024,79 @@ class HierarchicalBudgetCallback(CustomLogger):
         if isinstance(ctx, _RequestState):
             self._pop_trusted_ctx(ctx)
         self._cancel_stream_settle_watchdog(ctx)
-        await self._settle_once(ctx, actual_micro_usd=0)
+
+        http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
+        if isinstance(exc, asyncio.CancelledError) and http_status == 500 and error_code == "UPSTREAM_ERROR":
+            http_status, error_code = 499, "CLIENT_DISCONNECTED"
+        stream_err = ctx.get("_stream_error")
+        if stream_err is not None and (exc is None or (http_status == 500 and error_code == "UPSTREAM_ERROR")):
+            http_status, error_code = int(stream_err[0]), str(stream_err[1])
+        ttft_ms = ctx.get("ttft_ms")
+        partial_cost_micro = int(ctx.get("_partial_settled_cost_micro") or 0)
+        partial_tokens = ctx.get("_partial_settled_tokens") or (0, 0, 0, 0)
+        prompt_est = int(ctx.get("prompt_est_input_tokens") or 0)
+        is_local_rejection = bool(ctx.get("_local_rejection")) or http_status in (
+            400,
+            401,
+            402,
+            403,
+            426,
+            429,
+        )
+        is_client_cancel = (
+            isinstance(exc, asyncio.CancelledError)
+            or http_status == 499
+            or error_code in ("CLIENT_DISCONNECTED", "CLIENT_CANCELLED")
+            or bool(ctx.get("_client_cancelled"))
+        )
+        settle_micro = 0
+        if (
+            is_client_cancel
+            and bool(ctx.get("_forwarded_upstream"))
+            and not bool(ctx.get("fail_open"))
+            and not is_local_rejection
+            and stream_err is None
+            and not ctx.get("_settled")
+            and ttft_ms is None
+            and partial_cost_micro == 0
+            and prompt_est > 0
+        ):
+            served_model = str(ctx.get("served_model") or ctx.get("requested_model") or "")
+            served_model_cfg = self._lookup_cached_model_pricing(served_model) if served_model else None
+            shape_data: Dict[str, Any] = {}
+            if ctx.get("_prompt_is_contents"):
+                shape_data["contents"] = []
+            if ctx.get("_has_cache_points"):
+                shape_data["cache_control_injection_points"] = True
+            req_cached_share = float(ctx.get("cached_share") or 0.0)
+            prompt_cost_micro = self._estimate_price_micro_usd(
+                shape_data,
+                served_model,
+                served_model_cfg,
+                prompt_est,
+                0,
+                0,
+                cached_share=req_cached_share,
+            )
+            raw_reserved = None
+            for rkey in ("reserved_micro_usd", "reservation_micro_usd", "reserved_micro"):
+                if ctx.get(rkey) is not None:
+                    raw_reserved = ctx.get(rkey)
+                    break
+            reserved_micro = int(raw_reserved) if raw_reserved is not None else prompt_cost_micro
+            settle_micro = max(0, min(prompt_cost_micro, reserved_micro))
+            if settle_micro > 0:
+                partial_cost_micro = settle_micro
+                ctx["_partial_settled_cost_micro"] = settle_micro
+                cached_est = int(prompt_est * min(1.0, max(0.0, req_cached_share)))
+                partial_tokens = (prompt_est, cached_est, 0, 0)
+                ctx["_partial_settled_tokens"] = partial_tokens
+
+        await self._settle_once(ctx, actual_micro_usd=settle_micro)
 
         if not _claim_finops_emit(ctx):
             return
 
-        partial_cost_micro = int(ctx.get("_partial_settled_cost_micro") or 0)
-        partial_tokens = ctx.get("_partial_settled_tokens") or (0, 0, 0, 0)
-        http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
-        stream_err = ctx.get("_stream_error")
-        if stream_err is not None and (exc is None or (http_status == 500 and error_code == "UPSTREAM_ERROR")):
-            http_status, error_code = int(stream_err[0]), str(stream_err[1])
         latency_ms = max(int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0)
         trace_id = (
             _normalize_trace_id(ctx.get("trace_id"))
@@ -15929,7 +17106,6 @@ class HierarchicalBudgetCallback(CustomLogger):
         span_id = str(ctx.get("span_id") or "")
         auth_method = str(ctx.get("auth_method") or "virtual_key")
         budget_check_ms = ctx.get("budget_check_ms")
-        ttft_ms = ctx.get("ttft_ms")
         model_armor_ms = self._extract_model_armor_ms(kwargs, ctx=ctx)
         fallback_models = ctx.get("fallback_models") or None
         message = "Gateway upstream request failed"
@@ -15963,6 +17139,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             model_armor_ms=model_armor_ms,
             http_status=http_status,
             error_code=error_code,
+            estimated_usd=round(partial_cost_micro / MICRO_USD, 6) if partial_cost_micro else None,
         )
 
         if not self._has_finops_sink():

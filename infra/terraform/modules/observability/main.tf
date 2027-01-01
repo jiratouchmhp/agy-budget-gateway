@@ -103,6 +103,8 @@ resource "google_bigquery_table" "inference_usage_events" {
     { name = "workflow_type", type = "STRING", mode = "NULLABLE", description = "interactive_ide, ci_agent, background_subagent or api" },
     { name = "conversation_id", type = "STRING", mode = "NULLABLE", description = "Agent conversation the call belongs to" },
     { name = "effort", type = "STRING", mode = "NULLABLE", description = "Thinking effort sent to the model: minimal, low, medium, high, xhigh or max. Empty when the request named none" },
+    { name = "cache_creation_tokens", type = "INTEGER", mode = "NULLABLE", description = "Prompt tokens written to the prompt cache (Anthropic cache writes or priced Gemini 4 cache writes)" },
+    { name = "web_search_queries", type = "INTEGER", mode = "NULLABLE", description = "Number of Google Search grounding queries billed on this request" },
   ])
 }
 

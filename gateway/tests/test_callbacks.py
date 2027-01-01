@@ -362,10 +362,10 @@ class TestAntigravityCompatCallback(unittest.IsolatedAsyncioTestCase):
         }
 
         out = await self.cb.async_pre_call_hook({}, None, data, "completion")
+        # Caller-supplied extra_headers are stripped (S1); only allowlisted attribution headers pass.
         self.assertEqual(
             out["extra_headers"],
             {
-                "X-Custom-Tenant": "acme",
                 "User-Agent": "AntigravityIDE/2.4.0 (darwin; arm64)",
                 "X-Goog-Api-Client": "gl-go/1.23 agy-cli/2.4.0",
             },
@@ -3686,7 +3686,7 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(called_next, [])
 
         allowed_paths = [
-            "/health",
+            "/healthz",
             "/health/liveliness",
             "/agy-otel/v1/logs",
             "/agy-broker/jwks.json",

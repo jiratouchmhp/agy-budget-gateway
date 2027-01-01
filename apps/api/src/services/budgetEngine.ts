@@ -45,15 +45,43 @@ export class BudgetServiceUnavailableError extends Error {
   }
 }
 
+// Making a formatter takes about 0.1 ms. Lists ask for the same one several times per person, so keep them.
+const CHECKED_ZONES = new Map<string, string>();
+const FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function formatterFor(kind: 'day' | 'second', timeZone: string): Intl.DateTimeFormat {
+  const key = `${kind}:${timeZone}`;
+  let f = FORMATTERS.get(key);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      ...(kind === 'second'
+        ? { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
+        : {}),
+    });
+    if (FORMATTERS.size < 1000) FORMATTERS.set(key, f);
+  }
+  return f;
+}
+
 export function normalizeTimeZone(tz?: string | null): string {
   const candidate = (tz ?? '').trim();
   if (!candidate || candidate.toUpperCase() === 'UTC') return 'UTC';
+  const known = CHECKED_ZONES.get(candidate);
+  if (known) return known;
+  let zone = 'UTC';
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0));
-    return candidate;
+    zone = candidate;
   } catch {
+    // An unknown zone counts as UTC; do not cache invalid names so they cannot fill the map.
     return 'UTC';
   }
+  if (CHECKED_ZONES.size < 500) CHECKED_ZONES.set(candidate, zone);
+  return zone;
 }
 
 export function getUtcBillingMonth(now: Date = new Date()): string {
@@ -67,12 +95,7 @@ export function getUtcDateKey(now: Date = new Date()): string {
 export function getDateKeyInTz(now: Date = new Date(), tz?: string | null): string {
   const safeTz = normalizeTimeZone(tz);
   if (safeTz === 'UTC') return getUtcDateKey(now);
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: safeTz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(now);
+  const parts = formatterFor('day', safeTz).formatToParts(now);
   const y = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
   const m = parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
   const d = parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
@@ -132,16 +155,7 @@ export function getLocalMidnightIsoInTz(dateKey: string, tz?: string | null): st
   const approxUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
   if (safeTz === 'UTC') return new Date(approxUtcMs).toISOString();
   const offsetAt = (ms: number): number => {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: safeTz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).formatToParts(new Date(ms));
+    const parts = formatterFor('second', safeTz).formatToParts(new Date(ms));
     const py = Number(parts.find((p) => p.type === 'year')?.value ?? y);
     const pm = Number(parts.find((p) => p.type === 'month')?.value ?? m);
     const pd = Number(parts.find((p) => p.type === 'day')?.value ?? d);
@@ -1706,6 +1720,9 @@ export class BudgetEngine {
       output_usd_per_1m: String(model.outputUsdPer1m),
       cached_input_usd_per_1m: String(model.cachedInputUsdPer1m),
       cache_creation_input_usd_per_1m: String(cacheCreationInputUsdPer1m),
+      cache_write_usd_per_1m:
+        model.cacheWriteUsdPer1m != null ? String(model.cacheWriteUsdPer1m) : '',
+      cache_write_effective_at: model.cacheWriteEffectiveAt ?? '',
       thinking_output_usd_per_1m: String(model.thinkingOutputUsdPer1m),
       long_context_threshold: String(model.longContextThreshold),
       long_context_multiplier: String(model.longContextMultiplier),

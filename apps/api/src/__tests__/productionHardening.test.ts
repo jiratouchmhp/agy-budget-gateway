@@ -1133,6 +1133,9 @@ describe('Production Hardening', () => {
     });
 
     it('reads live FinOps, SOC, Hierarchy & Cloud Billing reconciliation from BigQuery Telemetry Service without hardcoded drift', async () => {
+      // Pin Date to mid-month so yesterdayStr and todayStr stay in the same billing month on the 1st of a month.
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-15T12:00:00Z') });
+      try {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bq-telemetry-'));
       tempDirs.push(dir);
       const todayStr = new Date().toISOString().slice(0, 10);
@@ -1567,6 +1570,9 @@ describe('Production Hardening', () => {
         expect(executedSqls.length).toBeGreaterThanOrEqual(5);
       } finally {
         await app.close();
+      }
+      } finally {
+        vi.useRealTimers();
       }
     });
 

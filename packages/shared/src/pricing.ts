@@ -159,6 +159,27 @@ export const MODEL_ALIAS_MAP: Record<string, string> = {
 };
 
 /**
+ * Default Gemini 4 cache-write pricing effective 12 January 2027 (UTC).
+ * Models omitted here (`gemini-4-carbon`, `gemini-4-argon`) have no published cache-write rate.
+ */
+export const DEFAULT_GEMINI_CACHE_WRITE_PRICING: Readonly<
+  Record<string, { cacheWriteUsdPer1m: number; cacheWriteEffectiveAt: string }>
+> = {
+  'gemini-4-neon': {
+    cacheWriteUsdPer1m: 3.75,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
+  },
+  'gemini-4-hydrogen': {
+    cacheWriteUsdPer1m: 1.875,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
+  },
+  'gemini-helium': {
+    cacheWriteUsdPer1m: 1.875,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
+  },
+};
+
+/**
  * Canonical 12-model Model Garden catalog & pricing table (verified December 2026 global USD per 1M tokens).
  * Ops teams can edit rates, add models, or toggle availability live via Control Plane CRUD.
  */
@@ -172,6 +193,8 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     inputUsdPer1m: 1.50,
     outputUsdPer1m: 7.50,
     cachedInputUsdPer1m: 0.075,
+    cacheWriteUsdPer1m: 1.875,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
     thinkingOutputUsdPer1m: 7.50,
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
@@ -186,6 +209,8 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     inputUsdPer1m: 1.50,
     outputUsdPer1m: 7.50,
     cachedInputUsdPer1m: 0.075,
+    cacheWriteUsdPer1m: 1.875,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
     thinkingOutputUsdPer1m: 7.50,
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
@@ -200,6 +225,8 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     inputUsdPer1m: 3.00,
     outputUsdPer1m: 15.00,
     cachedInputUsdPer1m: 0.15,
+    cacheWriteUsdPer1m: 3.75,
+    cacheWriteEffectiveAt: '2027-01-12T00:00:00Z',
     thinkingOutputUsdPer1m: 15.00,
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
@@ -214,6 +241,8 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     inputUsdPer1m: 4.00,
     outputUsdPer1m: 20.00,
     cachedInputUsdPer1m: 0.20,
+    cacheWriteUsdPer1m: null,
+    cacheWriteEffectiveAt: null,
     thinkingOutputUsdPer1m: 20.00,
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
@@ -228,6 +257,8 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     inputUsdPer1m: 4.00,
     outputUsdPer1m: 20.00,
     cachedInputUsdPer1m: 0.20,
+    cacheWriteUsdPer1m: null,
+    cacheWriteEffectiveAt: null,
     thinkingOutputUsdPer1m: 20.00,
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,

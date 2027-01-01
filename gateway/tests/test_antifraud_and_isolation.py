@@ -834,11 +834,9 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(downstream_paths, [])
 
         allowed_routes = [
-            ("GET", "/health"),
             ("GET", "/healthz"),
             ("GET", "/health/readiness"),
             ("POST", "/v1/chat/completions"),
-            ("POST", "/v1/completions"),
             ("POST", "/v1/messages"),
             ("POST", "/v1/embeddings"),
             ("POST", "/v1beta/models/gemini-4-neon:streamGenerateContent"),
@@ -847,6 +845,9 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
             ("POST", "/agy-otel/v1/logs"),
             ("POST", "/agy-otlp/v1/traces"),
         ]
+        for method, path in (("GET", "/health"), ("POST", "/v1/completions")):
+            st, _, _ = await _run_asgi_http(app, method=method, path=path)
+            self.assertEqual(st, 403, f"Expected 403 ENDPOINT_NOT_ALLOWED for {method} {path}")
         for method, path in allowed_routes:
             st, _, _ = await _run_asgi_http(app, method=method, path=path)
             self.assertEqual(st, 200, f"Expected 200 allowed for {method} {path}")

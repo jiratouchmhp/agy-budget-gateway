@@ -747,6 +747,250 @@ function parseCsvMatrix(csvText: string): string[][] {
   return rows;
 }
 
+interface BudgetPolicyAuditSnapshot {
+  monthlyUsdLimit: number;
+  monthlyUncapped: boolean;
+  dailyUsdLimit: number | null;
+  defaultMemberDailyUsdLimit: number | null;
+  defaultMemberMonthlyUsdLimit: number | null;
+  defaultMemberMonthlyUncapped: boolean | null;
+  allowanceSource: AllowanceSource | null;
+  enforcementMode: 'enforce' | 'shadow';
+  alertPct1: number;
+  alertPct2: number;
+  downgradePct: number;
+  hardStopPct: number;
+  downgradeMap: Record<string, string>;
+  resetTimezone: string;
+  tpmLimit: number | null;
+  rpmLimit: number | null;
+  maxParallelRequests: number | null;
+  allowedModelIds: string[] | null;
+  allowedMcpServers: string[] | null;
+  blockedMcpServers: string[] | null;
+  blockedTools: string[] | null;
+  maxToolSchemaEstTokens: number | null;
+  maxInputTokensPerRequest: number | null;
+  maxCostUsdPerRequest: number | null;
+}
+
+function snapshotBudgetPolicyForAudit(p: BudgetPolicy): BudgetPolicyAuditSnapshot {
+  return {
+    monthlyUsdLimit: p.monthlyUsdLimit,
+    monthlyUncapped: Boolean(p.monthlyUncapped),
+    dailyUsdLimit: p.dailyUsdLimit ?? null,
+    defaultMemberDailyUsdLimit: p.defaultMemberDailyUsdLimit ?? null,
+    defaultMemberMonthlyUsdLimit: p.defaultMemberMonthlyUsdLimit ?? null,
+    defaultMemberMonthlyUncapped: p.defaultMemberMonthlyUncapped ?? null,
+    allowanceSource: p.allowanceSource ?? null,
+    enforcementMode: p.enforcementMode === 'shadow' ? 'shadow' : 'enforce',
+    alertPct1: p.alertPct1,
+    alertPct2: p.alertPct2,
+    downgradePct: p.downgradePct,
+    hardStopPct: p.hardStopPct,
+    downgradeMap: p.downgradeMap ? { ...p.downgradeMap } : {},
+    resetTimezone: p.resetTimezone ?? 'UTC',
+    tpmLimit: p.tpmLimit ?? null,
+    rpmLimit: p.rpmLimit ?? null,
+    maxParallelRequests: p.maxParallelRequests ?? null,
+    allowedModelIds: p.allowedModelIds ? [...p.allowedModelIds] : null,
+    allowedMcpServers: p.allowedMcpServers ? [...p.allowedMcpServers] : null,
+    blockedMcpServers: p.blockedMcpServers ? [...p.blockedMcpServers] : null,
+    blockedTools: p.blockedTools ? [...p.blockedTools] : null,
+    maxToolSchemaEstTokens: p.maxToolSchemaEstTokens ?? null,
+    maxInputTokensPerRequest: p.maxInputTokensPerRequest ?? null,
+    maxCostUsdPerRequest: p.maxCostUsdPerRequest ?? null,
+  };
+}
+
+function formatAuditUsdAmount(value: number): string {
+  if (Number.isInteger(value)) {
+    return `$${value.toLocaleString('en-US')}`;
+  }
+  return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+}
+
+function formatAuditOptUsd(value: number | null, emptyLabel: string): string {
+  return value === null ? emptyLabel : formatAuditUsdAmount(value);
+}
+
+function formatAuditMonthly(limit: number, uncapped: boolean): string {
+  return uncapped ? 'uncapped' : formatAuditUsdAmount(limit);
+}
+
+function formatAuditMemberMonthly(limit: number | null, uncapped: boolean | null): string {
+  if (uncapped === true) return 'uncapped';
+  if (limit === null) return 'not set';
+  return formatAuditUsdAmount(limit);
+}
+
+function formatAuditEnforcementMode(mode: 'enforce' | 'shadow'): string {
+  return mode === 'shadow' ? 'Monitor only' : 'Enforce';
+}
+
+function formatAuditList(values: string[] | null, emptyLabel: string): string {
+  if (!values || values.length === 0) return emptyLabel;
+  if (values.length <= 3) return values.join(', ');
+  return `${values.slice(0, 3).join(', ')} and ${values.length - 3} more`;
+}
+
+function equalStringLists(a: string[] | null, b: string[] | null): boolean {
+  const la = a && a.length > 0 ? a : [];
+  const lb = b && b.length > 0 ? b : [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i] !== lb[i]) return false;
+  }
+  return true;
+}
+
+function equalStringRecords(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    if (keysA[i] !== keysB[i] || a[keysA[i]] !== b[keysB[i]]) return false;
+  }
+  return true;
+}
+
+function formatBudgetPolicyAuditSummary(
+  entityLabel: string,
+  before: BudgetPolicyAuditSnapshot | null,
+  after: BudgetPolicyAuditSnapshot,
+): string {
+  if (!before) {
+    const parts: string[] = [
+      `monthly limit ${formatAuditMonthly(after.monthlyUsdLimit, after.monthlyUncapped)}`,
+    ];
+    if (after.dailyUsdLimit !== null) {
+      parts.push(`daily limit ${formatAuditUsdAmount(after.dailyUsdLimit)}`);
+    }
+    if (after.defaultMemberDailyUsdLimit !== null) {
+      parts.push(
+        `daily allowance for members ${formatAuditUsdAmount(after.defaultMemberDailyUsdLimit)}`,
+      );
+    }
+    if (after.enforcementMode === 'shadow') {
+      parts.push('enforcement mode Monitor only');
+    }
+    return `${entityLabel}: policy set (${parts.join(', ')})`;
+  }
+
+  const changes: string[] = [];
+  if (
+    before.monthlyUncapped !== after.monthlyUncapped ||
+    (!after.monthlyUncapped && before.monthlyUsdLimit !== after.monthlyUsdLimit)
+  ) {
+    changes.push(
+      `monthly limit ${formatAuditMonthly(before.monthlyUsdLimit, before.monthlyUncapped)} to ${formatAuditMonthly(after.monthlyUsdLimit, after.monthlyUncapped)}`,
+    );
+  }
+  if (before.dailyUsdLimit !== after.dailyUsdLimit) {
+    changes.push(
+      `daily limit ${formatAuditOptUsd(before.dailyUsdLimit, 'none')} to ${formatAuditOptUsd(after.dailyUsdLimit, 'none')}`,
+    );
+  }
+  if (before.defaultMemberDailyUsdLimit !== after.defaultMemberDailyUsdLimit) {
+    changes.push(
+      `daily allowance for members ${formatAuditOptUsd(before.defaultMemberDailyUsdLimit, 'not set')} to ${formatAuditOptUsd(after.defaultMemberDailyUsdLimit, 'not set')}`,
+    );
+  }
+  const beforeMemberMonthly = formatAuditMemberMonthly(
+    before.defaultMemberMonthlyUsdLimit,
+    before.defaultMemberMonthlyUncapped,
+  );
+  const afterMemberMonthly = formatAuditMemberMonthly(
+    after.defaultMemberMonthlyUsdLimit,
+    after.defaultMemberMonthlyUncapped,
+  );
+  if (beforeMemberMonthly !== afterMemberMonthly) {
+    changes.push(`monthly allowance for members ${beforeMemberMonthly} to ${afterMemberMonthly}`);
+  }
+  if (before.enforcementMode !== after.enforcementMode) {
+    changes.push(
+      `enforcement mode ${formatAuditEnforcementMode(before.enforcementMode)} to ${formatAuditEnforcementMode(after.enforcementMode)}`,
+    );
+  }
+  if (before.alertPct1 !== after.alertPct1 || before.alertPct2 !== after.alertPct2) {
+    changes.push(
+      `alert thresholds ${before.alertPct1}%/${before.alertPct2}% to ${after.alertPct1}%/${after.alertPct2}%`,
+    );
+  }
+  if (before.downgradePct !== after.downgradePct) {
+    changes.push(`downgrade threshold ${before.downgradePct}% to ${after.downgradePct}%`);
+  }
+  if (before.hardStopPct !== after.hardStopPct) {
+    changes.push(`hard stop threshold ${before.hardStopPct}% to ${after.hardStopPct}%`);
+  }
+  if (before.resetTimezone !== after.resetTimezone) {
+    changes.push(`reset timezone ${before.resetTimezone} to ${after.resetTimezone}`);
+  }
+  if (before.tpmLimit !== after.tpmLimit) {
+    changes.push(
+      `tokens per minute limit ${before.tpmLimit?.toLocaleString('en-US') ?? 'none'} to ${after.tpmLimit?.toLocaleString('en-US') ?? 'none'}`,
+    );
+  }
+  if (before.rpmLimit !== after.rpmLimit) {
+    changes.push(
+      `requests per minute limit ${before.rpmLimit?.toLocaleString('en-US') ?? 'none'} to ${after.rpmLimit?.toLocaleString('en-US') ?? 'none'}`,
+    );
+  }
+  if (before.maxParallelRequests !== after.maxParallelRequests) {
+    changes.push(
+      `max parallel requests ${before.maxParallelRequests ?? 'none'} to ${after.maxParallelRequests ?? 'none'}`,
+    );
+  }
+  if (before.maxToolSchemaEstTokens !== after.maxToolSchemaEstTokens) {
+    changes.push(
+      `max tool schema tokens ${before.maxToolSchemaEstTokens?.toLocaleString('en-US') ?? 'none'} to ${after.maxToolSchemaEstTokens?.toLocaleString('en-US') ?? 'none'}`,
+    );
+  }
+  if (before.maxInputTokensPerRequest !== after.maxInputTokensPerRequest) {
+    changes.push(
+      `max input tokens per request ${before.maxInputTokensPerRequest?.toLocaleString('en-US') ?? 'none'} to ${after.maxInputTokensPerRequest?.toLocaleString('en-US') ?? 'none'}`,
+    );
+  }
+  if (before.maxCostUsdPerRequest !== after.maxCostUsdPerRequest) {
+    changes.push(
+      `max cost per request ${formatAuditOptUsd(before.maxCostUsdPerRequest, 'none')} to ${formatAuditOptUsd(after.maxCostUsdPerRequest, 'none')}`,
+    );
+  }
+  if (!equalStringLists(before.allowedModelIds, after.allowedModelIds)) {
+    changes.push(
+      `allowed models ${formatAuditList(before.allowedModelIds, 'all')} to ${formatAuditList(after.allowedModelIds, 'all')}`,
+    );
+  }
+  if (!equalStringLists(before.allowedMcpServers, after.allowedMcpServers)) {
+    changes.push(
+      `allowed tool servers ${formatAuditList(before.allowedMcpServers, 'all')} to ${formatAuditList(after.allowedMcpServers, 'all')}`,
+    );
+  }
+  if (!equalStringLists(before.blockedMcpServers, after.blockedMcpServers)) {
+    changes.push(
+      `blocked tool servers ${formatAuditList(before.blockedMcpServers, 'none')} to ${formatAuditList(after.blockedMcpServers, 'none')}`,
+    );
+  }
+  if (!equalStringLists(before.blockedTools, after.blockedTools)) {
+    changes.push(
+      `blocked tools ${formatAuditList(before.blockedTools, 'none')} to ${formatAuditList(after.blockedTools, 'none')}`,
+    );
+  }
+  if (!equalStringRecords(before.downgradeMap, after.downgradeMap)) {
+    changes.push('downgrade map updated');
+  }
+  if (changes.length === 0 && before.allowanceSource !== after.allowanceSource) {
+    changes.push(
+      `allowance source ${before.allowanceSource ?? 'default'} to ${after.allowanceSource ?? 'default'}`,
+    );
+  }
+
+  if (changes.length === 0) {
+    return `${entityLabel}: policy saved with no changes`;
+  }
+  return `${entityLabel}: ${changes.join(', ')}`;
+}
+
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
   // Live Org -> BU -> Team (-> optional User) hierarchy.
   // Pass ?includeUsers=false for O(1)-size structure loads on 1,000+ user deployments.
@@ -4008,11 +4252,20 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         }
       }
 
-      if (scopeParsed === 'org' && !(await services.repo.getOrganization(scopeId))) {
-        return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+      let entityLabel = scopeId;
+      if (scopeParsed === 'org') {
+        const targetOrg = await services.repo.getOrganization(scopeId);
+        if (!targetOrg) {
+          return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+        }
+        entityLabel = targetOrg.name || scopeId;
       }
-      if (scopeParsed === 'bu' && !(await services.repo.getBusinessUnit(scopeId))) {
-        return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+      if (scopeParsed === 'bu') {
+        const targetBu = await services.repo.getBusinessUnit(scopeId);
+        if (!targetBu) {
+          return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+        }
+        entityLabel = targetBu.name || scopeId;
       }
       if (scopeParsed === 'team') {
         const targetTeam = await services.repo.getTeam(scopeId);
@@ -4025,6 +4278,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
+        entityLabel = targetTeam.name || scopeId;
       }
       let targetUserObj = null;
       if (scopeParsed === 'user') {
@@ -4032,6 +4286,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         if (!targetUser) {
           return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
         }
+        entityLabel = targetUser.email || targetUser.displayName || scopeId;
         if (authUser && authUser.role === 'team_manager' && targetUser.teamId !== authUser.teamId) {
           return reply.code(403).send({
             error: 'Team managers can only modify budgets for users in their own team',
@@ -4099,6 +4354,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       delete (sanitizedPolicyInput as Record<string, unknown>).activeTopupGrants;
 
       const beforePolicy = await services.repo.getBudgetPolicy(scopeParsed, scopeId);
+      const beforeSnapshot = beforePolicy ? snapshotBudgetPolicyForAudit(beforePolicy) : null;
       const actorEmail = resolveActorEmail(req, 'ops-admin', sanitizedPolicyInput.updatedBy);
 
       const finalPolicyInput = { ...sanitizedPolicyInput };
@@ -4191,47 +4447,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           await services.budgetEngine.syncUserIdentityToRedis(targetUserObj);
         }
       }
+      const afterSnapshot = snapshotBudgetPolicyForAudit(policy);
       await recordAdminAudit(services, req, {
         action: 'budget.update',
         targetType: scopeParsed,
         targetId: scopeId,
-        summary: `Updated ${scopeParsed}:${scopeId} policy to ${policy.monthlyUncapped ? 'uncapped' : `$${policy.monthlyUsdLimit}/mo`}`,
-        before: beforePolicy
-          ? {
-              monthlyUsdLimit: beforePolicy.monthlyUsdLimit,
-              monthlyUncapped: beforePolicy.monthlyUncapped ?? false,
-              dailyUsdLimit: beforePolicy.dailyUsdLimit,
-              downgradePct: beforePolicy.downgradePct,
-              hardStopPct: beforePolicy.hardStopPct,
-              tpmLimit: beforePolicy.tpmLimit ?? null,
-              rpmLimit: beforePolicy.rpmLimit ?? null,
-              maxParallelRequests: beforePolicy.maxParallelRequests ?? null,
-              allowedModelIds: beforePolicy.allowedModelIds ?? null,
-              allowedMcpServers: beforePolicy.allowedMcpServers ?? null,
-              blockedMcpServers: beforePolicy.blockedMcpServers ?? null,
-              blockedTools: beforePolicy.blockedTools ?? null,
-              maxToolSchemaEstTokens: beforePolicy.maxToolSchemaEstTokens ?? null,
-              maxInputTokensPerRequest: beforePolicy.maxInputTokensPerRequest ?? null,
-              maxCostUsdPerRequest: beforePolicy.maxCostUsdPerRequest ?? null,
-            }
-          : null,
-        after: {
-          monthlyUsdLimit: policy.monthlyUsdLimit,
-          monthlyUncapped: policy.monthlyUncapped ?? false,
-          dailyUsdLimit: policy.dailyUsdLimit,
-          downgradePct: policy.downgradePct,
-          hardStopPct: policy.hardStopPct,
-          tpmLimit: policy.tpmLimit ?? null,
-          rpmLimit: policy.rpmLimit ?? null,
-          maxParallelRequests: policy.maxParallelRequests ?? null,
-          allowedModelIds: policy.allowedModelIds ?? null,
-          allowedMcpServers: policy.allowedMcpServers ?? null,
-          blockedMcpServers: policy.blockedMcpServers ?? null,
-          blockedTools: policy.blockedTools ?? null,
-          maxToolSchemaEstTokens: policy.maxToolSchemaEstTokens ?? null,
-          maxInputTokensPerRequest: policy.maxInputTokensPerRequest ?? null,
-          maxCostUsdPerRequest: policy.maxCostUsdPerRequest ?? null,
-        },
+        summary: formatBudgetPolicyAuditSummary(entityLabel, beforeSnapshot, afterSnapshot),
+        before: beforeSnapshot ? { ...beforeSnapshot } : null,
+        after: { ...afterSnapshot },
       });
       return policy;
     },

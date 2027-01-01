@@ -85,6 +85,17 @@ function isExternalDownloadUrl(url: string): boolean {
   }
 }
 
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+
+function isNewerSemver(candidate: string, baseline: string): boolean {
+  const a = candidate.split('.').map(Number);
+  const b = baseline.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
 function formatVersionTag(version: string | null | undefined): string | null {
   const trimmed = version?.trim();
   if (!trimmed) return null;
@@ -433,6 +444,7 @@ function ExtensionPackageCard({
     minVersion: settings.minClientVersion ?? '',
   });
 
+  const servedVersion = manifest?.extensionVersion?.trim().replace(/^v/i, '') || null;
   const versionTag = formatVersionTag(manifest?.extensionVersion);
   const buildHash = manifest?.extensionBuildHash?.trim() || null;
   const sha256 = manifest?.vsixSha256 ?? extension?.sha256 ?? null;
@@ -495,7 +507,11 @@ function ExtensionPackageCard({
           <Field
             label="Minimum extension version (optional)"
             htmlFor="ops-ext-min-client-version"
-            hint="Older versions receive HTTP 426 and prompt developers to update inside the IDE."
+            hint={
+              servedVersion
+                ? `Currently served: v${servedVersion}. Older versions prompt developers to update inside the IDE.`
+                : 'Older versions prompt developers to update inside the IDE.'
+            }
           >
             <input
               id="ops-ext-min-client-version"
@@ -516,12 +532,23 @@ function ExtensionPackageCard({
           if (!EXTENSION_PUBLISHER_ID_REGEX.test(extensionPublisherId)) {
             throw new Invalid(`Enter the publisher ID as publisher.extension (e.g., ${DEFAULT_PUBLISHER}).`);
           }
+          const minClientVersion = card.value.minVersion.trim() || null;
+          if (minClientVersion) {
+            if (!SEMVER_RE.test(minClientVersion)) {
+              throw new Invalid('Enter a version as major.minor.patch, such as 1.5.1.');
+            }
+            if (servedVersion && SEMVER_RE.test(servedVersion) && isNewerSemver(minClientVersion, servedVersion)) {
+              throw new Invalid(
+                `Your server hands out version ${servedVersion}. A higher minimum would stop everyone.`,
+              );
+            }
+          }
           return {
             distIdeExtensionEnabled: true,
             primaryDistributionChannel: 'ide_extension',
             extensionPublisherId,
             extensionMarketplaceUrl: httpsAddress(card.value.listing),
-            minClientVersion: card.value.minVersion.trim() || null,
+            minClientVersion,
           };
         }, 'Extension settings saved')
       }

@@ -1733,7 +1733,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
     // Enforce configured minimum client version floor before rotating the refresh token
     const minClientVersion = (opsSettings.minClientVersion ?? '').trim();
-    if (minClientVersion) {
+    if (minClientVersion && /^\d+\.\d+\.\d+$/.test(minClientVersion)) {
       const effectiveClientVersion = nextClientVersion || device.clientVersion?.trim() || '';
       if (
         !effectiveClientVersion ||

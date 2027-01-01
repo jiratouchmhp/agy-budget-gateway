@@ -50,6 +50,7 @@ import { cn } from '../../../utils/cn';
 import {
   formatDisplayCurrency,
   formatLatency,
+  formatModelRate,
   formatProviderLabel,
   formatRelativeTime,
   formatTierLabel,
@@ -154,6 +155,30 @@ const BACKENDS: ReadonlyArray<{ id: ModelDeploymentBackend; label: string }> = [
 const WIRE_PROTOCOLS: readonly ModelWireProtocol[] = ['genai', 'openai', 'anthropic'];
 
 const cents = (usd: number) => formatDisplayCurrency(usd, { decimals: 4 });
+
+type CacheWritePricingFields = {
+  cacheWriteUsdPer1m?: number | null;
+  cacheWriteEffectiveAt?: string | null;
+};
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidCalendarDate(dateText: string): boolean {
+  if (!ISO_DATE_RE.test(dateText)) return false;
+  const parsed = new Date(`${dateText}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(dateText);
+}
+
+function formatCacheWriteDate(dateText: string): string | null {
+  const day = dateText.trim().slice(0, 10);
+  if (!isValidCalendarDate(day)) return null;
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(`${day}T00:00:00Z`));
+}
 
 function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
   return (
@@ -277,6 +302,17 @@ export function ModelEditForm({
     globalFallbackModelIds ?? [],
   );
 
+  const savedCacheWrite = model as ModelCatalogEntry & CacheWritePricingFields;
+  const initialCacheWriteUsd =
+    typeof savedCacheWrite.cacheWriteUsdPer1m === 'number' && Number.isFinite(savedCacheWrite.cacheWriteUsdPer1m)
+      ? String(savedCacheWrite.cacheWriteUsdPer1m)
+      : '';
+  const initialCacheWriteDate =
+    typeof savedCacheWrite.cacheWriteEffectiveAt === 'string' &&
+    isValidCalendarDate(savedCacheWrite.cacheWriteEffectiveAt.trim().slice(0, 10))
+      ? savedCacheWrite.cacheWriteEffectiveAt.trim().slice(0, 10)
+      : '';
+
   const [form, setForm] = useState({
     displayName: model.displayName,
     tier: model.tier,
@@ -285,6 +321,8 @@ export function ModelEditForm({
     output: String(model.outputUsdPer1m),
     cached: String(model.cachedInputUsdPer1m),
     thinking: String(model.thinkingOutputUsdPer1m),
+    cacheWriteUsd: initialCacheWriteUsd,
+    cacheWriteEffectiveAt: initialCacheWriteDate,
     longFrom: String(model.longContextThreshold),
     longTimes: String(model.longContextMultiplier),
     cheaper: model.downgradeTargetModelId ?? '',
@@ -647,6 +685,19 @@ export function ModelEditForm({
     { id: 'output', label: 'Output', value: sample.outputCostUsd },
   ].map((p) => ({ ...p, color: colorFor('kind', p.id), display: cents(p.value) }));
 
+  const cacheWriteSummary = useMemo(() => {
+    const text = form.cacheWriteUsd.trim();
+    if (!text) return null;
+    const usd = Number(text);
+    if (!Number.isFinite(usd) || usd < 0 || usd > 10_000) return null;
+    const dateLabel = form.cacheWriteEffectiveAt.trim()
+      ? formatCacheWriteDate(form.cacheWriteEffectiveAt)
+      : null;
+    return dateLabel
+      ? `Cache writes: ${formatModelRate(usd)} / 1M from ${dateLabel}.`
+      : `Cache writes: ${formatModelRate(usd)} / 1M.`;
+  }, [form.cacheWriteUsd, form.cacheWriteEffectiveAt]);
+
   async function commitSave(force = false) {
     setError(null);
     const routingProblem = validateRoutingFields();
@@ -666,6 +717,32 @@ export function ModelEditForm({
       setShowLimitProblems(true);
       focusLimitProblem(limitProblems);
       return;
+    }
+    const cacheWritePatch: CacheWritePricingFields = {};
+    const cacheWriteUsdText = form.cacheWriteUsd.trim();
+    if (cacheWriteUsdText !== initialCacheWriteUsd) {
+      if (!cacheWriteUsdText) {
+        cacheWritePatch.cacheWriteUsdPer1m = null;
+      } else {
+        const parsed = Number(cacheWriteUsdText);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10_000) {
+          setError('Enter a cache write price from 0 to 10,000 USD per 1M tokens.');
+          return;
+        }
+        cacheWritePatch.cacheWriteUsdPer1m = parsed;
+      }
+    }
+    const cacheWriteDateText = form.cacheWriteEffectiveAt.trim();
+    if (cacheWriteDateText !== initialCacheWriteDate) {
+      if (!cacheWriteDateText) {
+        cacheWritePatch.cacheWriteEffectiveAt = null;
+      } else {
+        if (!isValidCalendarDate(cacheWriteDateText)) {
+          setError('Enter a valid cache write start date.');
+          return;
+        }
+        cacheWritePatch.cacheWriteEffectiveAt = `${cacheWriteDateText}T00:00:00Z`;
+      }
     }
     if (requiresConnectionTest && !connectionTestPassed) {
       setError('Run and pass the connection check before saving routing changes to a live model.');
@@ -720,6 +797,7 @@ export function ModelEditForm({
         ...(needsComplianceAck ? { complianceAcknowledged: true } : {}),
       };
 
+      Object.assign(payload, cacheWritePatch);
       await updateModel(model.modelId, payload, force ? { force: true } : undefined);
       set({ inlineApiKey: '' });
       setDowngradeConflict(null);
@@ -1534,7 +1612,36 @@ export function ModelEditForm({
                 className="ledger-input font-mono-tabular"
               />
             </Field>
+            <Field id="model-cache-write-usd" label="Cache write (optional)">
+              <input
+                id="model-cache-write-usd"
+                data-testid="model-cache-write-usd"
+                type="number"
+                step="0.001"
+                min="0"
+                max="10000"
+                placeholder="None"
+                value={form.cacheWriteUsd}
+                onChange={(e) => set({ cacheWriteUsd: e.target.value })}
+                className="ledger-input font-mono-tabular"
+              />
+            </Field>
+            <Field id="model-cache-write-effective-at" label="Cache write start date (optional)">
+              <input
+                id="model-cache-write-effective-at"
+                data-testid="model-cache-write-effective-at"
+                type="date"
+                value={form.cacheWriteEffectiveAt}
+                onChange={(e) => set({ cacheWriteEffectiveAt: e.target.value })}
+                className="ledger-input font-mono-tabular"
+              />
+            </Field>
           </div>
+          {cacheWriteSummary ? (
+            <p data-testid="model-cache-write-summary" className="mt-3 text-caption text-mid">
+              {cacheWriteSummary}
+            </p>
+          ) : null}
           <div className="mt-4 rounded-xl bg-paper p-3.5">
             <p className="mb-2 flex items-baseline justify-between gap-2 text-small text-mid">
               Sample request estimate

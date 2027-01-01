@@ -401,6 +401,28 @@ async function resolveVsixArtifactForRequest(
   return { status: 'ok', result };
 }
 
+/**
+ * Returns the semantic client version this server currently hands out (the hosted
+ * VSIX extension version when present, otherwise `clientLatestVersion`).
+ */
+export async function resolveServedClientVersion(
+  services: Pick<AppServices, 'config' | 'repo'>,
+  opsSettings?: Parameters<typeof resolvePublicEndpoints>[0],
+  isRelay = false,
+): Promise<string> {
+  const configured = (services.config.clientLatestVersion || DEFAULT_CLIENT_LATEST_VERSION)
+    .trim()
+    .replace(/^v/i, '');
+  const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+  const settings = opsSettings ?? (await services.repo.getOpsSettings());
+  const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir, settings, services, isRelay);
+  if (vsixResolved.status === 'ok' && vsixResolved.result.extensionVersion) {
+    const extVer = vsixResolved.result.extensionVersion.trim().replace(/^v/i, '');
+    if (extVer) return extVer;
+  }
+  return configured || DEFAULT_CLIENT_LATEST_VERSION;
+}
+
 function replaceVsixChecksumInText(
   content: string,
   vsixSha256: string,
@@ -1825,39 +1847,6 @@ for candidate in \\
   fi
 done
 
-# Merge pinned host policy into the active console user's editor settings.json without overwriting user preferences
-if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
-  USER_HOME="$(dscl . -read "/Users/\${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
-  if [ -n "\${USER_HOME}" ] && [ -d "\${USER_HOME}" ] && command -v python3 >/dev/null 2>&1; then
-    for rel_dir in "Library/Application Support/Antigravity/User" "Library/Application Support/Code/User"; do
-      SETTINGS_DIR="\${USER_HOME}/\${rel_dir}"
-      if [ -d "\$(dirname "\${SETTINGS_DIR}")" ]; then
-        mkdir -p "\${SETTINGS_DIR}"
-        python3 - "\${POLICY_FILE}" "\${SETTINGS_DIR}/settings.json" <<'PYEOF'
-import json, os, sys
-policy_path, target_path = sys.argv[1], sys.argv[2]
-with open(policy_path, "r", encoding="utf-8") as fh:
-    policy = json.load(fh)
-existing = {}
-if os.path.exists(target_path):
-    try:
-        with open(target_path, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-        if isinstance(loaded, dict):
-            existing = loaded
-    except Exception:
-        existing = {}
-existing.update(policy)
-with open(target_path, "w", encoding="utf-8") as fh:
-    json.dump(existing, fh, indent=2)
-    fh.write("\\n")
-PYEOF
-        chown "\${CONSOLE_USER}" "\${SETTINGS_DIR}/settings.json" >/dev/null 2>&1 || true
-      fi
-    done
-  fi
-fi
-
 echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
 `;
 
@@ -1883,7 +1872,8 @@ fi
       notes: [
         `Extension-only fleet push: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.`,
         'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `shasum -a 256` before calling `--install-extension` (failing closed on mismatch).',
-        'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "auto"`) so future updates apply automatically inside the IDE.',
+        'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "auto"`) to /Library/Application Support/Antigravity/managed_extension_settings.json so future updates apply automatically inside the IDE.',
+        'Leaves each developer\'s Antigravity and VS Code settings.json untouched. Replace any rollout kit downloaded before 1 January 2027.',
       ],
     };
   }
@@ -1932,7 +1922,6 @@ try {
     [System.IO.File]::WriteAllBytes($PolicyFile, $JsonBytes)
     & icacls $PolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
 
-    $PolicyObj = ([System.Text.Encoding]::UTF8.GetString($JsonBytes)) | ConvertFrom-Json
     $EditorBins = @()
     foreach ($cmdName in @('antigravity', 'code')) {
         $found = Get-Command $cmdName -ErrorAction SilentlyContinue
@@ -1959,28 +1948,6 @@ try {
             if ($LASTEXITCODE -eq 0) { $InstalledCount += 1 }
         } catch {
             Write-Warning "Failed installing extension via $bin ($($_.Exception.Message))"
-        }
-    }
-
-    # Merge pinned host policy into installed Antigravity / VS Code User settings.json
-    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    foreach ($appFolder in @('Antigravity', 'Code')) {
-        $AppRoot = Join-Path $env:APPDATA $appFolder
-        if (Test-Path -LiteralPath $AppRoot) {
-            $UserDir = Join-Path $AppRoot 'User'
-            New-Item -ItemType Directory -Path $UserDir -Force | Out-Null
-            $SettingsPath = Join-Path $UserDir 'settings.json'
-            $Merged = [ordered]@{}
-            if (Test-Path -LiteralPath $SettingsPath) {
-                try {
-                    $existing = (Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8) | ConvertFrom-Json
-                    if ($null -ne $existing) {
-                        foreach ($p in $existing.PSObject.Properties) { $Merged[$p.Name] = $p.Value }
-                    }
-                } catch { }
-            }
-            foreach ($p in $PolicyObj.PSObject.Properties) { $Merged[$p.Name] = $p.Value }
-            [System.IO.File]::WriteAllText($SettingsPath, (($Merged | ConvertTo-Json -Depth 10) + "\`n"), $Utf8NoBom)
         }
     }
 
@@ -2019,6 +1986,7 @@ try {
         `Extension-only Intune deployment: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero extra daemon or background service.`,
         'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `Get-FileHash -Algorithm SHA256` before calling `--install-extension` (failing closed on mismatch).',
         'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
+        'Leaves each developer\'s Antigravity and VS Code settings.json untouched. Replace any rollout kit downloaded before 1 January 2027.',
       ],
     };
   }

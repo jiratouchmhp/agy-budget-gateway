@@ -736,7 +736,7 @@ describe('Model limits', () => {
     expect(drawer.text('model-pictures-auto')).toBe('Automatic (yes)');
     expect(drawer.text('model-limits-picture')).toBe('Chat 983,040 Answer 65,536');
     expect(drawer.text('model-limits-section')).toContain(
-      'Copilot uses these to plan long chats. Leave them empty unless a model needs a correction.',
+      'Copilot uses these to plan long chats. Leaving context size empty defaults to 250,000 tokens for Copilot (or less to stay within the per-request input token limit). Set a number here to override it for this model, such as allowing a longer context.',
     );
     await save();
     expect(limitsIn(sent)).toEqual({});

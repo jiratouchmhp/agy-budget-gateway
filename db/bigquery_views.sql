@@ -38,7 +38,9 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   project_tag          STRING, -- optional cost-center / project tag for attribution
   workflow_type        STRING, -- interactive_ide, ci_agent, background_subagent, api
   conversation_id      STRING, -- optional agent conversation / session ID for session-level cost rollup
-  effort               STRING  -- thinking effort sent to the model: minimal, low, medium, high, xhigh, max
+  effort               STRING, -- thinking effort sent to the model: minimal, low, medium, high, xhigh, max
+  cache_creation_tokens INT64, -- prompt tokens written to the prompt cache (Anthropic or priced Gemini 4 cache writes)
+  web_search_queries   INT64   -- number of Google Search grounding queries billed on this request
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, served_model;

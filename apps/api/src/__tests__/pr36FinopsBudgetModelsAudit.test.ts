@@ -397,6 +397,9 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
       'local should_emit = (action ~= "BLOCK") or (item.scope_label == triggered_scope and item.is_hard_stop)',
     );
 
+    // Pin Date so demo seeding aligns with the hardcoded 2026-12-24 timestamps regardless of when tests run.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-24T12:00:00Z') });
+    try {
     const { mockRedis, hashes } = createMockRedis();
     built = await buildApp(
       {
@@ -554,6 +557,9 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
     });
     expect(enforceWins.action).toBe('BLOCK');
     expect(enforceWins.triggeredScope).toBe('team_monthly');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // =========================================================================
