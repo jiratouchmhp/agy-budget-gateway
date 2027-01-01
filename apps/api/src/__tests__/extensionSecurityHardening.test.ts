@@ -518,7 +518,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     });
     expect(directStamped.baseVsixSha256).toBe(baseSha256);
     expect(directStamped.extensionBuildHash).toBe(expectedBuildHash);
-    expect(directStamped.extensionVersion).toBe('1.7.0');
+    expect(directStamped.extensionVersion).toBe('1.8.0');
 
     const directEntries = parseZipEntries(directStamped.buffer);
     const directDefaults = JSON.parse(
@@ -540,7 +540,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     expect(cachedRes.stamped).toBe(true);
     expect(cachedRes.baseVsixSha256).toBe(baseSha256);
     expect(cachedRes.extensionBuildHash).toBe(expectedBuildHash);
-    expect(cachedRes.extensionVersion).toBe('1.7.0');
+    expect(cachedRes.extensionVersion).toBe('1.8.0');
 
     // Live API checks for /setup/manifest and /ops/mdm-bundle/:os
     built = await buildApp({
@@ -564,7 +564,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
 
     const liveStampedSha = crypto.createHash('sha256').update(vsixRes.rawPayload).digest('hex');
     const manifest = SetupManifestResponseSchema.parse(manifestRes.json());
-    expect(manifest.extensionVersion).toBe('1.7.0');
+    expect(manifest.extensionVersion).toBe('1.8.0');
     expect(manifest.extensionBuildHash).toBe(expectedBuildHash);
     expect(manifest.minClientVersion).toBe('1.1.5');
     expect(manifest.vsixSha256).toBe(liveStampedSha);
@@ -597,7 +597,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
       requirePinnedHost: true,
     });
     expect(verifiedPkg.sha256).toBe(liveStampedSha);
-    expect(verifiedPkg.version).toBe('1.7.0');
+    expect(verifiedPkg.version).toBe('1.8.0');
     expect(verifiedPkg.buildHash).toBe(expectedBuildHash);
 
     // Omitting ?mode defaults cleanly to extension_only

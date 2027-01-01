@@ -1,19 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   EXTENSION_DISPLAY_NAME,
   EXTENSION_PUBLISHER_ID_REGEX,
   describeConnections,
   describeDuration,
-  isModelSelectableForRouting,
   type ModelCatalogEntry,
   type OpsSettings,
   type SetupManifestArtifact,
   type SetupManifestResponse,
+  type SurfaceUsageRow,
 } from '@agy/shared';
 import {
   AlertTriangle,
   ArrowUpRight,
-  Blocks,
   CheckCircle2,
   Download,
   KeyRound,
@@ -25,19 +24,20 @@ import {
   Puzzle,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   Timer,
   UserCheck,
 } from 'lucide-react';
-import { getModels, getSetupManifest, revokePhase1Keys } from '../../api/client';
+import { getModels, getSetupManifest, getUsageAnalytics, revokePhase1Keys } from '../../api/client';
 import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
-import { AntigravityLogo, GitHubCopilotLogo } from '../icons/BrandIcons';
 import { useToast } from '../ToastProvider';
 import { Card, Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
+import { ApprovedToolsCard } from './ApprovedToolsCard';
 import { ConnectionPicture } from './ConnectionPicture';
 import { ManagedKitsCard } from './ManagedKitsCard';
 import { Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
@@ -124,7 +124,8 @@ export function evaluateWorkstationPosture(
 } {
   const readyVsix = (manifest?.artifacts ?? []).find((a) => a.available && a.kind === 'vsix');
   const preconfiguredHost = resolvePreconfiguredHost(manifest?.controlPlaneUrl);
-  const extensionOnly =
+  const terminalAgentEnabled = settings.distTerminalAgentEnabled === true;
+  const managedClientOnboarding =
     settings.distIdeExtensionEnabled !== false &&
     settings.distDesktopInstallerEnabled !== true &&
     settings.distBrowserWorkspaceEnabled !== true;
@@ -139,12 +140,14 @@ export function evaluateWorkstationPosture(
   const checks: SecurityPostureCheck[] = [
     {
       id: 'extension-only',
-      label: 'Extension-only onboarding',
-      detail: extensionOnly
-        ? 'Single IDE extension path active'
-        : 'Legacy desktop or browser channels still enabled',
-      ok: extensionOnly,
-      statusLabel: extensionOnly ? 'Active' : 'Action needed',
+      label: 'Managed client onboarding',
+      detail: !managedClientOnboarding
+        ? 'Legacy desktop or browser channels still enabled'
+        : terminalAgentEnabled
+          ? 'IDE extension and verified terminal agent active'
+          : 'Single IDE extension path active',
+      ok: managedClientOnboarding,
+      statusLabel: managedClientOnboarding ? 'Active' : 'Action needed',
     },
     {
       id: 'zero-static-keys',
@@ -251,7 +254,7 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
       pushToast({
         variant: 'success',
         title: 'Hardened posture enforced',
-        description: 'Extension-only onboarding, zero static keys, and 14-day rotating refresh tokens are active.',
+        description: 'Managed client onboarding, zero static keys, and 14-day rotating refresh tokens are active.',
       });
     } catch (err) {
       pushToast({
@@ -298,7 +301,7 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
       testId="dist-card-security-posture"
       title="Workstation Security Posture"
       finding={`**${passedCount} of ${checks.length}** controls hardened`}
-      info="Tracks extension-only onboarding, zero static keys, host pinning, verified auto-updates, blocked shell scripts, and short-lived device tokens."
+      info="Tracks managed client onboarding, zero static keys, host pinning, verified auto-updates, blocked shell scripts, and short-lived device tokens."
       action={
         <Chip tone={showLegacyRemediation ? 'bad' : needsHardening ? 'warn' : 'good'}>
           {showLegacyRemediation ? 'Action needed' : needsHardening ? 'Review needed' : 'Hardened'}
@@ -440,10 +443,13 @@ function ExtensionPackageCard({
       ? settings.extensionPublisherId
       : (capabilities.extensionPublisherId ?? settings.extensionPublisherId ?? DEFAULT_PUBLISHER);
 
+  const savedTerminalAgent = settings.distTerminalAgentEnabled ?? false;
+
   const card = useSettingsCard('ide_extension', {
     publisher,
     listing: settings.extensionMarketplaceUrl ?? '',
     minVersion: settings.minClientVersion ?? '',
+    terminalAgent: savedTerminalAgent,
   });
 
   const servedVersion = manifest?.extensionVersion?.trim().replace(/^v/i, '') || null;
@@ -545,13 +551,17 @@ function ExtensionPackageCard({
               );
             }
           }
-          return {
+          const patch: SettingsPatch = {
             distIdeExtensionEnabled: true,
             primaryDistributionChannel: 'ide_extension',
             extensionPublisherId,
             extensionMarketplaceUrl: httpsAddress(card.value.listing),
             minClientVersion,
+            ...(card.value.terminalAgent !== savedTerminalAgent
+              ? { distTerminalAgentEnabled: card.value.terminalAgent }
+              : {}),
           };
+          return patch;
         }, 'Extension settings saved')
       }
     >
@@ -580,7 +590,7 @@ function ExtensionPackageCard({
 
         {preconfiguredHost ? (
           <p data-testid="ide-extension-preconfigured-chip" className="text-caption text-mid">
-            Pre-configured for {preconfiguredHost} — downloads include portal URLs and locked trusted hosts.
+            Pre-configured for {preconfiguredHost}. Downloads include portal URLs and locked trusted hosts.
           </p>
         ) : null}
 
@@ -616,7 +626,26 @@ function ExtensionPackageCard({
         )}
       </div>
 
-      <div className="order-1 mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+      <div className="order-1 rounded-xl border border-line bg-paper px-3.5 py-2.5">
+        <SwitchRow
+          id="toggle-dist-terminal-agent"
+          label="Always-on terminal agent"
+          hint="Lets people also install the verified background agent so command-line tools keep working when their editor is closed."
+          mark={
+            <span
+              aria-hidden="true"
+              className="grid size-7 shrink-0 place-items-center rounded-lg bg-well text-plot"
+            >
+              <Terminal className="size-4" strokeWidth={1.75} />
+            </span>
+          }
+          canEdit={card.canEdit}
+          checked={card.value.terminalAgent}
+          onChange={(terminalAgent) => card.set({ terminalAgent })}
+        />
+      </div>
+
+      <div className="order-3 mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
         <span className="min-w-0 flex-1 text-caption text-mid">
           Check what developers see on Connect tools.
         </span>
@@ -640,56 +669,24 @@ const shareRefresh = (days: number) =>
   (100 * (Math.min(REFRESH_TTL_DAYS.max, Math.max(REFRESH_TTL_DAYS.min, days)) - REFRESH_TTL_DAYS.min)) /
   (REFRESH_TTL_DAYS.max - REFRESH_TTL_DAYS.min);
 
-type CopilotModelSettings = OpsSettings & {
-  copilotDefaultModelId?: string | null;
-  copilotSmallTaskModelId?: string | null;
-};
-
-type CopilotModelSettingsPatch = SettingsPatch & {
-  copilotDefaultModelId?: string | null;
-  copilotSmallTaskModelId?: string | null;
-};
-
 /**
- * Card 3 (`span=12`): Merged inline Token Broker & Device Policy.
- * Replaces 4 separate cards (Connection, Access TTL, Refresh TTL, Device Limits) with
- * a live visual flow strip + 3-column always-interactive inline controls, the tools that
- * may use the gateway, and ONE Save bar.
+ * Inline Token Broker & Device Policy card.
+ * Controls broker availability, access TTL, refresh TTL, and max active devices per person.
  */
-function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
+function TokenBrokerPolicyCard() {
   const { settings, canEdit } = useSettings();
   const { capabilities } = useSession();
 
   const savedAccess = settings.brokerAccessTokenTtlSeconds ?? TTL.usual;
   const savedRefresh = settings.brokerRefreshTokenTtlDays ?? REFRESH_TTL_DAYS.usual;
   const savedMax = settings.maxDevicesPerUser ?? 2;
-  const copilotSettings = settings as CopilotModelSettings;
-  const savedCopilotDefaultModel = copilotSettings.copilotDefaultModelId?.trim() ?? '';
-  const savedCopilotSmallTaskModel = copilotSettings.copilotSmallTaskModelId?.trim() ?? '';
 
   const card = useSettingsCard('broker-device-policy', {
     broker: settings.zeroExposureBrokerEnabled ?? true,
     accessSeconds: String(savedAccess),
     refreshDays: String(savedRefresh),
     maxDevices: String(savedMax),
-    approvedToolsOnly: settings.enforceAntigravityClientOnly ?? false,
-    copilot: settings.copilotEnabled ?? true,
-    copilotDefaultModelId: savedCopilotDefaultModel,
-    copilotSmallTaskModelId: savedCopilotSmallTaskModel,
   });
-
-  const enabledModels = useMemo(
-    () =>
-      models
-        .filter((model) => isModelSelectableForRouting(model))
-        .sort((a, b) => (a.displayName || a.modelId).localeCompare(b.displayName || b.modelId)),
-    [models],
-  );
-  const enabledModelIds = useMemo(() => new Set(enabledModels.map((model) => model.modelId)), [enabledModels]);
-  const modelLabels = useMemo(
-    () => new Map(models.map((model) => [model.modelId, model.displayName || model.modelId])),
-    [models],
-  );
 
   const [askingTurnOff, setAskingTurnOff] = useState(false);
 
@@ -728,21 +725,11 @@ function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
       if (!accessValid) throw new Invalid('Enter an access token lifetime from 300 to 3,600 seconds.');
       if (!refreshValid) throw new Invalid('Enter a refresh token lifetime from 1 to 90 days.');
       if (!devicesValid) throw new Invalid('Enter between 1 and 10 devices per person.');
-      const nextDefaultModel = card.value.copilotDefaultModelId.trim();
-      const nextSmallTaskModel = card.value.copilotSmallTaskModelId.trim();
-      const patch: CopilotModelSettingsPatch = {
+      const patch: SettingsPatch = {
         zeroExposureBrokerEnabled: card.value.broker,
         brokerAccessTokenTtlSeconds: Math.round(parsedAccess),
         brokerRefreshTokenTtlDays: parsedRefresh,
         maxDevicesPerUser: parsedDevices,
-        enforceAntigravityClientOnly: card.value.approvedToolsOnly,
-        copilotEnabled: card.value.copilot,
-        ...(nextDefaultModel !== savedCopilotDefaultModel
-          ? { copilotDefaultModelId: nextDefaultModel || null }
-          : {}),
-        ...(nextSmallTaskModel !== savedCopilotSmallTaskModel
-          ? { copilotSmallTaskModelId: nextSmallTaskModel || null }
-          : {}),
       };
       return patch;
     }, 'Token broker & device policy saved');
@@ -756,9 +743,7 @@ function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
       testId="gateway-zero-exposure-broker-card"
       title="Token Broker & Device Policy"
       finding={describeConnections({ token: card.value.broker, certificate, staticKey })}
-      info={
-        'Controls how enrolled workstations authenticate, how often short-lived tokens rotate, how many active devices each person may connect, and which tools may use the gateway. "Approved tools only" does not check CI tokens and static keys.'
-      }
+      info="Controls how enrolled workstations authenticate, how often short-lived tokens rotate, and how many active devices each person may connect."
       action={card.dirty ? <Chip tone="warn">Unsaved changes</Chip> : null}
     >
       <form noValidate onSubmit={handleSave} className="space-y-5">
@@ -1018,129 +1003,6 @@ function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
           </div>
         </div>
 
-        <div data-testid="approved-tools" className="rounded-xl border border-line bg-paper p-4">
-          <div className="flex items-center gap-2">
-            <Blocks className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-            <h3 className="text-small font-semibold text-secondary-ink">Tools</h3>
-          </div>
-          <div className="mt-3 grid grid-cols-1 divide-y divide-line lg:grid-cols-3 lg:divide-x lg:divide-y-0">
-            <div className="flex min-h-8 items-center justify-between gap-3 pb-3 lg:pr-5 lg:pb-0">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-well">
-                  <AntigravityLogo size={16} />
-                </span>
-                <span className="text-small text-ink">Antigravity</span>
-              </div>
-              <Chip tone="good">Always on</Chip>
-            </div>
-            <div className="grid items-center py-3 lg:px-5 lg:py-0">
-              <SwitchRow
-                id="toggle-copilot-enabled"
-                label="GitHub Copilot"
-                hint="Developers can pick your models in Copilot Chat and the Copilot CLI."
-                mark={
-                  <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-well text-ink">
-                    <GitHubCopilotLogo size={16} />
-                  </span>
-                }
-                canEdit={canEdit}
-                checked={card.value.copilot}
-                onChange={(copilot) => card.set({ copilot })}
-              />
-            </div>
-            <div className="grid items-center pt-3 lg:pt-0 lg:pl-5">
-              <SwitchRow
-                id="toggle-enforce-antigravity-client"
-                label="Approved tools only"
-                hint="Only Antigravity and the tools switched on here can use the gateway."
-                canEdit={canEdit}
-                checked={card.value.approvedToolsOnly}
-                onChange={(approvedToolsOnly) => card.set({ approvedToolsOnly })}
-              />
-            </div>
-          </div>
-          {card.value.copilot ? (
-            <div
-              data-testid="copilot-model-settings"
-              className="mt-3 grid grid-cols-1 gap-4 border-t border-line pt-3 sm:grid-cols-2"
-            >
-              <Field
-                label="Start model for Copilot"
-                htmlFor="ops-copilot-default-model"
-                hint="Used for new Copilot chats and Start Copilot CLI when the user has not picked one."
-              >
-                {canEdit ? (
-                  <select
-                    id="ops-copilot-default-model"
-                    data-testid="ops-copilot-default-model"
-                    value={card.value.copilotDefaultModelId}
-                    onChange={(e) => card.set({ copilotDefaultModelId: e.target.value })}
-                    className="ledger-input"
-                  >
-                    <option value="">No default (use picker)</option>
-                    {card.value.copilotDefaultModelId && !enabledModelIds.has(card.value.copilotDefaultModelId) ? (
-                      <option value={card.value.copilotDefaultModelId}>
-                        {modelLabels.get(card.value.copilotDefaultModelId) ?? card.value.copilotDefaultModelId}
-                      </option>
-                    ) : null}
-                    {enabledModels.map((model) => (
-                      <option key={model.modelId} value={model.modelId}>
-                        {model.displayName || model.modelId}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <p
-                    data-testid="ops-copilot-default-model-value"
-                    className="rounded-lg border border-line bg-card px-3 py-2 text-small font-medium text-ink"
-                  >
-                    {card.value.copilotDefaultModelId
-                      ? (modelLabels.get(card.value.copilotDefaultModelId) ?? card.value.copilotDefaultModelId)
-                      : 'No default (use picker)'}
-                  </p>
-                )}
-              </Field>
-              <Field
-                label="Model for small Copilot tasks"
-                htmlFor="ops-copilot-small-task-model"
-                hint="Used for chat titles and commit messages. Risky command checks stay on the picked model."
-              >
-                {canEdit ? (
-                  <select
-                    id="ops-copilot-small-task-model"
-                    data-testid="ops-copilot-small-task-model"
-                    value={card.value.copilotSmallTaskModelId}
-                    onChange={(e) => card.set({ copilotSmallTaskModelId: e.target.value })}
-                    className="ledger-input"
-                  >
-                    <option value="">Same as chat model</option>
-                    {card.value.copilotSmallTaskModelId &&
-                    !enabledModelIds.has(card.value.copilotSmallTaskModelId) ? (
-                      <option value={card.value.copilotSmallTaskModelId}>
-                        {modelLabels.get(card.value.copilotSmallTaskModelId) ?? card.value.copilotSmallTaskModelId}
-                      </option>
-                    ) : null}
-                    {enabledModels.map((model) => (
-                      <option key={model.modelId} value={model.modelId}>
-                        {model.displayName || model.modelId}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <p
-                    data-testid="ops-copilot-small-task-model-value"
-                    className="rounded-lg border border-line bg-card px-3 py-2 text-small font-medium text-ink"
-                  >
-                    {card.value.copilotSmallTaskModelId
-                      ? (modelLabels.get(card.value.copilotSmallTaskModelId) ?? card.value.copilotSmallTaskModelId)
-                      : 'Same as chat model'}
-                  </p>
-                )}
-              </Field>
-            </div>
-          ) : null}
-        </div>
-
         {canEdit ? (
           <div className="space-y-2.5 border-t border-line pt-3.5">
             {card.error ? (
@@ -1151,8 +1013,8 @@ function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-caption text-muted">
                 {card.dirty
-                  ? 'Save to update token lifetimes, device limits and tools together.'
-                  : 'All broker, device and tool policies are saved.'}
+                  ? 'Save to update token lifetimes and device limits.'
+                  : 'All broker and device policies are saved.'}
               </span>
               <div className="flex items-center gap-2">
                 {card.dirty ? (
@@ -1206,15 +1068,22 @@ function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
 export function SettingsWorkstationsView({
   initialManifest = null,
   initialModels,
+  initialSurfaceUsage,
 }: {
   /** Optional preloaded setup manifest (used by tests). */
   initialManifest?: SetupManifestResponse | null;
   /** Optional preloaded model catalog (used by tests). */
   initialModels?: ModelCatalogEntry[];
+  /** Optional preloaded 7-day usage rows by tool surface (used by tests). */
+  initialSurfaceUsage?: readonly SurfaceUsageRow[];
 }) {
   const { settings } = useSettings();
   const [manifest, setManifest] = useState<SetupManifestResponse | null>(initialManifest);
   const [models, setModels] = useState<ModelCatalogEntry[]>(initialModels ?? []);
+  const [modelsLoaded, setModelsLoaded] = useState(initialModels !== undefined);
+  const [surfaceUsage, setSurfaceUsage] = useState<readonly SurfaceUsageRow[]>(
+    initialSurfaceUsage ?? [],
+  );
 
   useEffect(() => {
     if (initialManifest) return;
@@ -1228,15 +1097,33 @@ export function SettingsWorkstationsView({
   }, [settings.updatedAt, initialManifest]);
 
   useEffect(() => {
-    if (initialModels) return;
+    if (initialModels !== undefined) return;
     let active = true;
     getModels()
-      .then((list) => active && setModels(list))
+      .then((list) => {
+        if (!active) return;
+        setModels(list);
+        setModelsLoaded(true);
+      })
       .catch(() => undefined);
     return () => {
       active = false;
     };
   }, [initialModels]);
+
+  useEffect(() => {
+    if (initialSurfaceUsage !== undefined) return;
+    let active = true;
+    getUsageAnalytics({ range: '7d' })
+      .then((res) => {
+        if (!active) return;
+        setSurfaceUsage(res.bySurface ?? []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [initialSurfaceUsage]);
 
   const ready = (manifest?.artifacts ?? []).filter((a) => a.available);
   const extension = ready.find((a) => a.kind === 'vsix');
@@ -1251,7 +1138,12 @@ export function SettingsWorkstationsView({
           extension={extension}
           preconfiguredHost={preconfiguredHost}
         />
-        <TokenBrokerPolicyCard models={models} />
+        <ApprovedToolsCard
+          models={models}
+          modelsLoaded={modelsLoaded}
+          surfaceUsage={surfaceUsage}
+        />
+        <TokenBrokerPolicyCard />
         <ManagedKitsCard />
       </Grid>
     </div>

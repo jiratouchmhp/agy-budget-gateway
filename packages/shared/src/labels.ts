@@ -55,7 +55,7 @@ const CLIENT_APPS = indexSpellings([
     ['jetbrains-plugin', 'jetbrains-acp', 'jetbrains-ext', 'acp', 'intellij'],
   ],
   ['cursor', 'Cursor', []],
-  ['claude-code', 'Claude Code', []],
+  ['claude-code', 'Claude Code', ['claude-cli', 'claude-code-cli', 'claude-code-vscode']],
   ['web', 'Browser workspace', ['browser', 'website', 'browser-workspace', 'web-browser']],
   ['ci', 'CI runner', ['ci-agent', 'ci-runner', 'ci-workload']],
   ['api', 'API client', ['sdk', 'api-client']],

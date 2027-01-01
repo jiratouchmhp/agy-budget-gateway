@@ -2626,6 +2626,7 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     distIdeExtensionEnabled: DEFAULT_OPS_SETTINGS.distIdeExtensionEnabled ?? true,
     distDesktopInstallerEnabled: DEFAULT_OPS_SETTINGS.distDesktopInstallerEnabled ?? false,
     distBrowserWorkspaceEnabled: DEFAULT_OPS_SETTINGS.distBrowserWorkspaceEnabled ?? false,
+    distTerminalAgentEnabled: DEFAULT_OPS_SETTINGS.distTerminalAgentEnabled ?? false,
     allowPipeToShellInstallers: DEFAULT_OPS_SETTINGS.allowPipeToShellInstallers ?? false,
     primaryDistributionChannel:
       DEFAULT_OPS_SETTINGS.primaryDistributionChannel ?? 'ide_extension',
@@ -2644,6 +2645,13 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
       DEFAULT_OPS_SETTINGS.copilotSmallTaskModelId !== undefined
         ? DEFAULT_OPS_SETTINGS.copilotSmallTaskModelId
         : 'gemini-4-hydrogen',
+    claudeCodeEnabled: DEFAULT_OPS_SETTINGS.claudeCodeEnabled ?? false,
+    claudeCodeDefaultModelId: DEFAULT_OPS_SETTINGS.claudeCodeDefaultModelId ?? null,
+    claudeCodeSmallTaskModelId: DEFAULT_OPS_SETTINGS.claudeCodeSmallTaskModelId ?? null,
+    claudeCodeOpusModelId: DEFAULT_OPS_SETTINGS.claudeCodeOpusModelId ?? null,
+    claudeCodeSonnetModelId: DEFAULT_OPS_SETTINGS.claudeCodeSonnetModelId ?? null,
+    claudeCodeDisableNonessentialTraffic:
+      DEFAULT_OPS_SETTINGS.claudeCodeDisableNonessentialTraffic ?? false,
     updatedAt: nowIso,
   };
 }
@@ -3415,6 +3423,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.dist_browser_workspace_enabled === undefined || r.dist_browser_workspace_enabled === null
         ? false
         : toBool(r.dist_browser_workspace_enabled),
+    distTerminalAgentEnabled:
+      r.dist_terminal_agent_enabled === undefined || r.dist_terminal_agent_enabled === null
+        ? false
+        : toBool(r.dist_terminal_agent_enabled),
     allowPipeToShellInstallers:
       r.allow_pipe_to_shell_installers === undefined || r.allow_pipe_to_shell_installers === null
         ? false
@@ -3471,6 +3483,19 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.copilot_small_task_model_id === undefined
         ? 'gemini-4-hydrogen'
         : toNullStr(r.copilot_small_task_model_id),
+    claudeCodeEnabled:
+      r.claude_code_enabled === undefined || r.claude_code_enabled === null
+        ? false
+        : toBool(r.claude_code_enabled),
+    claudeCodeDefaultModelId: toNullStr(r.claude_code_default_model_id),
+    claudeCodeSmallTaskModelId: toNullStr(r.claude_code_small_task_model_id),
+    claudeCodeOpusModelId: toNullStr(r.claude_code_opus_model_id),
+    claudeCodeSonnetModelId: toNullStr(r.claude_code_sonnet_model_id),
+    claudeCodeDisableNonessentialTraffic:
+      r.claude_code_disable_nonessential_traffic === undefined ||
+      r.claude_code_disable_nonessential_traffic === null
+        ? false
+        : toBool(r.claude_code_disable_nonessential_traffic),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -5049,6 +5074,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         copilot_enabled                 INTEGER NOT NULL DEFAULT 1,
         copilot_default_model_id        TEXT,
         copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
+        dist_terminal_agent_enabled     INTEGER NOT NULL DEFAULT 0,
+        claude_code_enabled             INTEGER NOT NULL DEFAULT 0,
+        claude_code_default_model_id    TEXT,
+        claude_code_small_task_model_id TEXT,
+        claude_code_opus_model_id       TEXT,
+        claude_code_sonnet_model_id     TEXT,
+        claude_code_disable_nonessential_traffic INTEGER NOT NULL DEFAULT 0,
         pending_default_daily_usd_limit   REAL,
         pending_default_monthly_usd_limit REAL,
         pending_default_monthly_uncapped  INTEGER,
@@ -6013,6 +6045,41 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       this.db.exec(
         "ALTER TABLE ops_settings ADD COLUMN copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';",
       );
+    }
+    const r1ClaudeCodeOpsMigrations: Array<[string, string]> = [
+      [
+        'dist_terminal_agent_enabled',
+        'ALTER TABLE ops_settings ADD COLUMN dist_terminal_agent_enabled INTEGER NOT NULL DEFAULT 0;',
+      ],
+      [
+        'claude_code_enabled',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_enabled INTEGER NOT NULL DEFAULT 0;',
+      ],
+      [
+        'claude_code_default_model_id',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_default_model_id TEXT;',
+      ],
+      [
+        'claude_code_small_task_model_id',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_small_task_model_id TEXT;',
+      ],
+      [
+        'claude_code_opus_model_id',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_opus_model_id TEXT;',
+      ],
+      [
+        'claude_code_sonnet_model_id',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_sonnet_model_id TEXT;',
+      ],
+      [
+        'claude_code_disable_nonessential_traffic',
+        'ALTER TABLE ops_settings ADD COLUMN claude_code_disable_nonessential_traffic INTEGER NOT NULL DEFAULT 0;',
+      ],
+    ];
+    for (const [colName, ddl] of r1ClaudeCodeOpsMigrations) {
+      if (!opsCols.some((c) => toStr(c.name) === colName)) {
+        this.db.exec(ddl);
+      }
     }
     const opsColNames = new Set(opsCols.map((c) => toStr(c.name)));
     const r3OpsMigrations: Array<[string, string]> = [
@@ -10036,6 +10103,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
       distBrowserWorkspaceEnabled:
         input.distBrowserWorkspaceEnabled ?? current.distBrowserWorkspaceEnabled ?? false,
+      distTerminalAgentEnabled:
+        input.distTerminalAgentEnabled ?? current.distTerminalAgentEnabled ?? false,
       allowPipeToShellInstallers:
         input.deploymentProfile === 'government_citizen' &&
         input.allowPipeToShellInstallers !== true
@@ -10129,6 +10198,27 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           : current.copilotSmallTaskModelId !== undefined
             ? current.copilotSmallTaskModelId
             : 'gemini-4-hydrogen',
+      claudeCodeEnabled: input.claudeCodeEnabled ?? current.claudeCodeEnabled ?? false,
+      claudeCodeDefaultModelId:
+        input.claudeCodeDefaultModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeDefaultModelId)
+          : (current.claudeCodeDefaultModelId ?? null),
+      claudeCodeSmallTaskModelId:
+        input.claudeCodeSmallTaskModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeSmallTaskModelId)
+          : (current.claudeCodeSmallTaskModelId ?? null),
+      claudeCodeOpusModelId:
+        input.claudeCodeOpusModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeOpusModelId)
+          : (current.claudeCodeOpusModelId ?? null),
+      claudeCodeSonnetModelId:
+        input.claudeCodeSonnetModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeSonnetModelId)
+          : (current.claudeCodeSonnetModelId ?? null),
+      claudeCodeDisableNonessentialTraffic:
+        input.claudeCodeDisableNonessentialTraffic ??
+        current.claudeCodeDisableNonessentialTraffic ??
+        false,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -10157,8 +10247,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action,
            pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled,
            copilot_default_model_id, copilot_small_task_model_id,
+           dist_terminal_agent_enabled, claude_code_enabled, claude_code_default_model_id,
+           claude_code_small_task_model_id, claude_code_opus_model_id, claude_code_sonnet_model_id,
+           claude_code_disable_nonessential_traffic,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -10221,6 +10314,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            copilot_enabled = excluded.copilot_enabled,
            copilot_default_model_id = excluded.copilot_default_model_id,
            copilot_small_task_model_id = excluded.copilot_small_task_model_id,
+           dist_terminal_agent_enabled = excluded.dist_terminal_agent_enabled,
+           claude_code_enabled = excluded.claude_code_enabled,
+           claude_code_default_model_id = excluded.claude_code_default_model_id,
+           claude_code_small_task_model_id = excluded.claude_code_small_task_model_id,
+           claude_code_opus_model_id = excluded.claude_code_opus_model_id,
+           claude_code_sonnet_model_id = excluded.claude_code_sonnet_model_id,
+           claude_code_disable_nonessential_traffic = excluded.claude_code_disable_nonessential_traffic,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -10286,6 +10386,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         (next.copilotEnabled ?? true) ? 1 : 0,
         next.copilotDefaultModelId ?? null,
         next.copilotSmallTaskModelId ?? null,
+        (next.distTerminalAgentEnabled ?? false) ? 1 : 0,
+        (next.claudeCodeEnabled ?? false) ? 1 : 0,
+        next.claudeCodeDefaultModelId ?? null,
+        next.claudeCodeSmallTaskModelId ?? null,
+        next.claudeCodeOpusModelId ?? null,
+        next.claudeCodeSonnetModelId ?? null,
+        (next.claudeCodeDisableNonessentialTraffic ?? false) ? 1 : 0,
         next.updatedBy ?? null,
         next.updatedAt,
       );

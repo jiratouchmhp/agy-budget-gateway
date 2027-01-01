@@ -460,27 +460,28 @@ var ErrCredentialsNotFound = errors.New("agy-connect credentials not found")
 // strictly inside the encrypted credential store under the cross-process refresh lock
 // so concurrent CLI processes reuse a fresh token instead of racing single-use refresh rotation.
 type StoredCredentials struct {
-	DevicePrivateKeyPKCS8 string              `json:"devicePrivateKeyPkcs8"`
-	DeviceID              string              `json:"deviceId"`
-	RefreshToken          string              `json:"refreshToken"`
-	AccessToken           string              `json:"accessToken,omitempty"`
-	AccessTokenExpiresAt  string              `json:"accessTokenExpiresAt,omitempty"`
-	ControlPlaneURL       string              `json:"controlPlaneUrl,omitempty"`
-	BrokerURL             string              `json:"brokerUrl"`
-	GatewayURL            string              `json:"gatewayUrl"`
-	OTLPEndpoint          string              `json:"otlpEndpoint,omitempty"`
-	UserEmail             string              `json:"userEmail"`
-	DisplayName           string              `json:"displayName,omitempty"`
-	TeamName              string              `json:"teamName,omitempty"`
-	CohortExpiresAt       string              `json:"cohortExpiresAt,omitempty"`
-	LocalSecret           string              `json:"localSecret"`
-	Port                  int                 `json:"port,omitempty"`
-	NoOtel                bool                `json:"noOtel,omitempty"`
-	ExportStandardOtel    bool                `json:"exportStandardOtel,omitempty"`
-	NoAttribution         bool                `json:"noAttribution,omitempty"`
-	AllowedModels         []AllowedModelEntry `json:"allowedModels,omitempty"`
-	CopilotSettings       *CopilotSettings    `json:"copilotSettings,omitempty"`
-	UpdatedAt             string              `json:"updatedAt,omitempty"`
+	DevicePrivateKeyPKCS8 string                    `json:"devicePrivateKeyPkcs8"`
+	DeviceID              string                    `json:"deviceId"`
+	RefreshToken          string                    `json:"refreshToken"`
+	AccessToken           string                    `json:"accessToken,omitempty"`
+	AccessTokenExpiresAt  string                    `json:"accessTokenExpiresAt,omitempty"`
+	ControlPlaneURL       string                    `json:"controlPlaneUrl,omitempty"`
+	BrokerURL             string                    `json:"brokerUrl"`
+	GatewayURL            string                    `json:"gatewayUrl"`
+	OTLPEndpoint          string                    `json:"otlpEndpoint,omitempty"`
+	UserEmail             string                    `json:"userEmail"`
+	DisplayName           string                    `json:"displayName,omitempty"`
+	TeamName              string                    `json:"teamName,omitempty"`
+	CohortExpiresAt       string                    `json:"cohortExpiresAt,omitempty"`
+	LocalSecret           string                    `json:"localSecret"`
+	Port                  int                       `json:"port,omitempty"`
+	NoOtel                bool                      `json:"noOtel,omitempty"`
+	ExportStandardOtel    bool                      `json:"exportStandardOtel,omitempty"`
+	NoAttribution         bool                      `json:"noAttribution,omitempty"`
+	AllowedModels         []AllowedModelEntry       `json:"allowedModels,omitempty"`
+	CopilotSettings       *CopilotSettings          `json:"copilotSettings,omitempty"`
+	ClaudeCodeSettings    *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
+	UpdatedAt             string                    `json:"updatedAt,omitempty"`
 }
 
 // ResolvedAccessTokenExpiry returns the effective UTC expiry time of the cached
@@ -540,6 +541,9 @@ func (c *StoredCredentials) Clone() *StoredCredentials {
 	}
 	if c.CopilotSettings != nil {
 		cp.CopilotSettings = cloneCopilotSettings(c.CopilotSettings)
+	}
+	if c.ClaudeCodeSettings != nil {
+		cp.ClaudeCodeSettings = cloneClaudeCodeSettings(c.ClaudeCodeSettings)
 	}
 	return &cp
 }

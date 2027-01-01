@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { BRAND_NAME } = require('./brand');
 const { removeFromCopilotCli } = require('./copilotCli');
+const { removeClaudeCodeConfig } = require('./claudeCode');
 const {
   parseJsonObjectOrNull,
   readFileOrNull,
@@ -1508,6 +1509,14 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     copilotCliWarning = err instanceof Error ? err.message : String(err);
   }
 
+  let claudeCodeWarning = null;
+  try {
+    removeClaudeCodeConfig({ homeDir });
+  } catch (err) {
+    // A problem with Claude Code's settings.json must not abort Antigravity backup/manifest cleanup.
+    claudeCodeWarning = err instanceof Error ? err.message : String(err);
+  }
+
   let clearedBackup = false;
   for (const p of [
     paths.manifestPath,
@@ -1535,6 +1544,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     restoredGatewayEnv,
     clearedBackup,
     ...(copilotCliWarning ? { copilotCliWarning } : {}),
+    ...(claudeCodeWarning ? { claudeCodeWarning } : {}),
   };
 }
 

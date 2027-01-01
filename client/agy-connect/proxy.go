@@ -45,14 +45,15 @@ const (
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
 type TokenRefreshResponse struct {
-	DeviceID        string              `json:"deviceId"`
-	AccessToken     string              `json:"accessToken"`
-	RefreshToken    string              `json:"refreshToken"`
-	ExpiresIn       int                 `json:"expiresIn"`
-	GatewayURL      string              `json:"gatewayUrl,omitempty"`
-	OTLPEndpoint    string              `json:"otlpEndpoint,omitempty"`
-	AllowedModels   []AllowedModelEntry `json:"allowedModels,omitempty"`
-	CopilotSettings *CopilotSettings    `json:"copilotSettings,omitempty"`
+	DeviceID           string                    `json:"deviceId"`
+	AccessToken        string                    `json:"accessToken"`
+	RefreshToken       string                    `json:"refreshToken"`
+	ExpiresIn          int                       `json:"expiresIn"`
+	GatewayURL         string                    `json:"gatewayUrl,omitempty"`
+	OTLPEndpoint       string                    `json:"otlpEndpoint,omitempty"`
+	AllowedModels      []AllowedModelEntry       `json:"allowedModels,omitempty"`
+	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
+	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
 }
 
 // HealthResponse is returned by authenticated loopback GET /_agy_connect/health (strictly no secrets).
@@ -101,17 +102,18 @@ type refreshCall struct {
 // TokenManager holds short-lived `agy_bt_<jwt>` access tokens strictly in RAM and performs
 // single-flight DPoP-authenticated refreshes 2 minutes before expiry.
 type TokenManager struct {
-	mu               sync.Mutex
-	store            SecretStore
-	creds            *StoredCredentials
-	privKey          *ecdsa.PrivateKey
-	httpClient       *http.Client
-	nowFn            func() time.Time
-	refreshBefore    time.Duration
-	expiryGrace      time.Duration
-	permanentBackoff time.Duration
-	configMgr        *ConfigManager
-	lockPath         string
+	mu                   sync.Mutex
+	store                SecretStore
+	creds                *StoredCredentials
+	privKey              *ecdsa.PrivateKey
+	httpClient           *http.Client
+	nowFn                func() time.Time
+	refreshBefore        time.Duration
+	expiryGrace          time.Duration
+	permanentBackoff     time.Duration
+	configMgr            *ConfigManager
+	lockPath             string
+	onClaudeCodeSettings func(*BrokerClaudeCodeSettings)
 
 	accessToken          string
 	expiresAt            time.Time
@@ -220,6 +222,48 @@ func (m *TokenManager) CopilotSettingsSnapshot() *CopilotSettings {
 		return nil
 	}
 	return cloneCopilotSettings(m.creds.CopilotSettings)
+}
+
+// SetClaudeCodeSettingsHandler registers a callback invoked outside the lock whenever
+// cached Claude Code settings are updated from a broker response or reloaded credentials.
+func (m *TokenManager) SetClaudeCodeSettingsHandler(fn func(*BrokerClaudeCodeSettings)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onClaudeCodeSettings = fn
+}
+
+// SetClaudeCodeSettings updates cached Claude Code settings safely under lock and notifies
+// any registered sync handler without holding the lock.
+func (m *TokenManager) SetClaudeCodeSettings(settings *BrokerClaudeCodeSettings) {
+	if m == nil || settings == nil {
+		return
+	}
+	cloned := cloneClaudeCodeSettings(settings)
+	m.mu.Lock()
+	if m.creds != nil {
+		m.creds.ClaudeCodeSettings = cloned
+	}
+	handler := m.onClaudeCodeSettings
+	m.mu.Unlock()
+	if handler != nil {
+		handler(cloneClaudeCodeSettings(cloned))
+	}
+}
+
+// ClaudeCodeSettingsSnapshot returns a cloned copy of cached Claude Code settings, or nil if unset.
+func (m *TokenManager) ClaudeCodeSettingsSnapshot() *BrokerClaudeCodeSettings {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds == nil {
+		return nil
+	}
+	return cloneClaudeCodeSettings(m.creds.ClaudeCodeSettings)
 }
 
 // PermanentRetryAfterSec returns the remaining permanent-error backoff in seconds (at least 1).
@@ -490,9 +534,15 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.creds.AccessToken = fresh.AccessToken
 				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
 			}
+			var reloadedClaudeSettings *BrokerClaudeCodeSettings
 			if fresh.CopilotSettings != nil {
 				m.creds.CopilotSettings = cloneCopilotSettings(fresh.CopilotSettings)
 			}
+			if fresh.ClaudeCodeSettings != nil {
+				m.creds.ClaudeCodeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
+				reloadedClaudeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
+			}
+			handler := m.onClaudeCodeSettings
 			reusable := unexpired && trimmedAccess != invalidatedTok && trimmedAccess != m.lastInvalidatedToken
 			if reusable {
 				exp, _ := fresh.ResolvedAccessTokenExpiry()
@@ -507,6 +557,9 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.inFlight = nil
 				close(call.done)
 				m.mu.Unlock()
+				if reloadedClaudeSettings != nil && handler != nil {
+					handler(reloadedClaudeSettings)
+				}
 				return
 			}
 			m.mu.Unlock()
@@ -549,8 +602,13 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		if len(resp.AllowedModels) > 0 {
 			m.creds.AllowedModels = normalizeAllowedModels(resp.AllowedModels)
 		}
+		var updatedClaudeSettings *BrokerClaudeCodeSettings
 		if resp.CopilotSettings != nil {
 			m.creds.CopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
+		}
+		if resp.ClaudeCodeSettings != nil {
+			m.creds.ClaudeCodeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
+			updatedClaudeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
 		}
 		var credsToPersist *StoredCredentials
 		if m.store != nil {
@@ -559,6 +617,7 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		}
 		cfgMgr := m.configMgr
 		allowedModels := resp.AllowedModels
+		claudeHandler := m.onClaudeCodeSettings
 		m.mu.Unlock()
 
 		// Persist rotated refresh token & fresh access token while STILL holding the
@@ -568,6 +627,9 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		}
 		if len(allowedModels) > 0 && cfgMgr != nil {
 			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
+		}
+		if updatedClaudeSettings != nil && claudeHandler != nil {
+			claudeHandler(updatedClaudeSettings)
 		}
 
 		m.mu.Lock()
@@ -1107,6 +1169,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.tokens != nil {
 			_, _, _, localSecret, _ = p.tokens.SnapshotMetadata()
 		}
+		if derived := parseDerivedToolRequest(r, localSecret); derived.surface == claudeCodeSurface && !derived.routeAllowed {
+			writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
+			return
+		}
 		providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
 		hasValidSecret := localSecret != "" && subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) == 1
 		w.Header().Set("Content-Type", "application/json")
@@ -1125,11 +1191,20 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). The Copilot CLI has a key of its own.
+	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). Derived tool keys
+	//    (Copilot CLI and Claude Code) are strictly scoped to their own route allowlists.
 	_, _, gatewayURL, localSecret, _ := p.tokens.SnapshotMetadata()
-	isCopilotCLI, copilotCWD := parseCopilotCLIRequest(r, localSecret)
+	derived := parseDerivedToolRequest(r, localSecret)
+	if derived.surface == claudeCodeSurface && !derived.routeAllowed {
+		writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
+		return
+	}
+	isCopilotCLI := derived.surface == copilotCLISurface && derived.routeAllowed
+	isClaudeCode := derived.surface == claudeCodeSurface && derived.routeAllowed
+	isDerivedTool := isCopilotCLI || isClaudeCode
+	derivedCWD := derived.cwd
 	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
-	if !isCopilotCLI && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
+	if !isDerivedTool && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
 		writeJSONError(w, http.StatusUnauthorized, "Invalid or missing X-AGY-Local-Secret")
 		return
 	}
@@ -1189,6 +1264,9 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if isCopilotCLI && writeCopilotCLIRefusal(w, refusal) {
 				return
 			}
+			if isClaudeCode && writeClaudeCodeRefusal(w, refusal) {
+				return
+			}
 			writeGoogleAPIError(
 				w,
 				brokerErr.HTTPStatus,
@@ -1221,7 +1299,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isCopilotVSCode := !isCopilotCLI && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
+	isCopilotVSCode := !isDerivedTool && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
 	isCopilotChat := (isCopilotCLI || isCopilotVSCode) && r.Method == http.MethodPost && cleanPath == "v1/chat/completions"
 
 	var reqBody io.Reader
@@ -1270,6 +1348,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upReq.Header.Set(AttributionClientSurfaceHeader, copilotCLISurface)
 		// We could not read the reason in a packed refusal.
 		upReq.Header.Del("Accept-Encoding")
+	} else if isClaudeCode {
+		upReq.Header.Set(AttributionClientSurfaceHeader, claudeCodeSurface)
+		// Strip Accept-Encoding after sanitizeRequestHeaders so final refusals can be inspected.
+		upReq.Header.Del("Accept-Encoding")
 	} else if isCopilotChat {
 		upReq.Header.Del("Accept-Encoding")
 	}
@@ -1279,8 +1361,8 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ensureOTLPUserAgent(upReq.Header)
 	}
 	noAttr, workDir := p.attributionConfig()
-	if isCopilotCLI {
-		// Map Copilot CLI's per-session ID header to X-AGY-Conversation-Id when not already set.
+	if isDerivedTool {
+		// Map the tool's per-session ID header to X-AGY-Conversation-Id when not already set.
 		if strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader)) == "" {
 			if sessionID := strings.TrimSpace(r.Header.Get("X-Client-Session-Id")); sessionID != "" && !containsControlChars(sessionID) {
 				if len(sessionID) > 128 {
@@ -1289,9 +1371,9 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				upReq.Header.Set(AttributionConversationHeader, sessionID)
 			}
 		}
-		// Never apply the daemon's startup cwd attribution to Copilot CLI requests.
-		if !noAttr && copilotCWD != "" {
-			for k, v := range ResolveDirectoryAttributionHeaders(copilotCWD) {
+		// Never apply the daemon's startup cwd attribution to derived-tool requests.
+		if !noAttr && derivedCWD != "" {
+			for k, v := range ResolveDirectoryAttributionHeaders(derivedCWD) {
 				if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
 					upReq.Header.Set(k, v)
 				}
@@ -1349,6 +1431,23 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
+	} else if isClaudeCode && upResp.StatusCode >= 400 && upResp.StatusCode != http.StatusUnauthorized {
+		// Stream compressed, SSE, >64 KiB, 401, and retryable 429/5xx bodies through unchanged.
+		contentEncoding := strings.TrimSpace(upResp.Header.Get("Content-Encoding"))
+		uncompressed := contentEncoding == "" || strings.EqualFold(contentEncoding, "identity")
+		isSSE := strings.HasPrefix(strings.ToLower(strings.TrimSpace(upResp.Header.Get("Content-Type"))), "text/event-stream")
+		if uncompressed && !isSSE {
+			start, _ := io.ReadAll(io.LimitReader(upResp.Body, maxRefusalBodySize+1))
+			if len(start) <= maxRefusalBodySize {
+				refusal := readGatewayRefusal(upResp.StatusCode, upResp.Header, start)
+				refusal.portalURL = p.portalURLForRefusal()
+				if writeClaudeCodeRefusal(w, refusal) {
+					obs.Finish()
+					return
+				}
+			}
+			upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
+		}
 	}
 
 	if isCopilotChat && upResp.StatusCode == http.StatusOK {
@@ -1430,6 +1529,66 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const maxCopilotCLICWDBytes = 4096
 
+type derivedToolAuth struct {
+	surface      string
+	cwd          string
+	routeAllowed bool
+}
+
+func matchDerivedToolKey(candidate, expectedKey string) (bool, string) {
+	if candidate == "" || expectedKey == "" {
+		return false, ""
+	}
+	keyPart, encodedCWD, hasDot := strings.Cut(candidate, ".")
+	if !hmac.Equal([]byte(keyPart), []byte(expectedKey)) {
+		return false, ""
+	}
+	if !hasDot || encodedCWD == "" {
+		return true, ""
+	}
+	return true, decodeCopilotCLICWD(encodedCWD)
+}
+
+func isAllowedClaudeCodeRoute(method, path string) bool {
+	switch method + " " + path {
+	case "POST /v1/messages", "POST /v1/messages/count_tokens", "GET /v1/models":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseDerivedToolRequest validates derived keys for Copilot CLI (Authorization: Bearer) and
+// Claude Code (X-Api-Key or Authorization: Bearer) in constant time. It rejects derived-key
+// auth whenever X-AGY-Local-Secret is present on the request.
+func parseDerivedToolRequest(r *http.Request, localSecret string) derivedToolAuth {
+	if localSecret == "" || len(r.Header.Values(LocalSecretHeaderName)) > 0 {
+		return derivedToolAuth{}
+	}
+	var bearerToken string
+	if scheme, token, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		bearerToken = strings.TrimSpace(token)
+	}
+	apiKeyToken := strings.TrimSpace(r.Header.Get("X-Api-Key"))
+
+	route := r.Method + " " + r.URL.Path
+	if ok, cwd := matchDerivedToolKey(bearerToken, deriveCopilotCLIKey(localSecret)); ok {
+		if route != "POST /v1/chat/completions" && route != "GET /v1/models" {
+			return derivedToolAuth{}
+		}
+		return derivedToolAuth{surface: copilotCLISurface, cwd: cwd, routeAllowed: true}
+	}
+
+	claudeKey := deriveClaudeCodeKey(localSecret)
+	if ok, cwd := matchDerivedToolKey(apiKeyToken, claudeKey); ok {
+		return derivedToolAuth{surface: claudeCodeSurface, cwd: cwd, routeAllowed: isAllowedClaudeCodeRoute(r.Method, r.URL.Path)}
+	}
+	if ok, cwd := matchDerivedToolKey(bearerToken, claudeKey); ok {
+		return derivedToolAuth{surface: claudeCodeSurface, cwd: cwd, routeAllowed: isAllowedClaudeCodeRoute(r.Method, r.URL.Path)}
+	}
+	return derivedToolAuth{}
+}
+
 // isCopilotCLIRequest is true for a call with the Copilot CLI's own key. That key opens the chat and the list of
 // models, and nothing else.
 func isCopilotCLIRequest(r *http.Request, localSecret string) bool {
@@ -1441,25 +1600,11 @@ func isCopilotCLIRequest(r *http.Request, localSecret string) bool {
 // When the optional second segment decodes to an existing absolute directory (<= 4096 bytes, no NUL),
 // it is returned as cwd; otherwise cwd is empty and the request is still accepted with home-team attribution.
 func parseCopilotCLIRequest(r *http.Request, localSecret string) (bool, string) {
-	if localSecret == "" || len(r.Header.Values(LocalSecretHeaderName)) > 0 {
+	auth := parseDerivedToolRequest(r, localSecret)
+	if auth.surface != copilotCLISurface || !auth.routeAllowed {
 		return false, ""
 	}
-	route := r.Method + " " + r.URL.Path
-	if route != "POST /v1/chat/completions" && route != "GET /v1/models" {
-		return false, ""
-	}
-	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "Bearer") {
-		return false, ""
-	}
-	keyPart, encodedCWD, hasDot := strings.Cut(strings.TrimSpace(token), ".")
-	if !hmac.Equal([]byte(keyPart), []byte(deriveCopilotCLIKey(localSecret))) {
-		return false, ""
-	}
-	if !hasDot || encodedCWD == "" {
-		return true, ""
-	}
-	return true, decodeCopilotCLICWD(encodedCWD)
+	return true, auth.cwd
 }
 
 func decodeCopilotCLICWD(encoded string) string {
@@ -1500,6 +1645,31 @@ func writeCopilotCLIRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": reason, "type": kind}})
+	return true
+}
+
+// writeClaudeCodeRefusal maps final non-retryable gateway refusals to the Anthropic error
+// envelope (HTTP 402 for budget, HTTP 400 otherwise). Returns false when another try may work.
+func writeClaudeCodeRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool {
+	if strings.TrimSpace(refusal.toolLabel) == "" {
+		refusal.toolLabel = "Claude Code"
+	}
+	reason := refusal.finalReason()
+	if reason == "" {
+		return false
+	}
+	status, kind := http.StatusBadRequest, "invalid_request_error"
+	if refusal.category == "budget" {
+		status, kind = http.StatusPaymentRequired, "rate_limit_error"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"type":  "error",
+		"error": map[string]string{"type": kind, "message": reason},
+	})
 	return true
 }
 
@@ -1910,8 +2080,10 @@ var hopByHopHeaders = map[string]struct{}{
 var strippedInboundHeaders = map[string]struct{}{
 	"host":                       {},
 	"authorization":              {},
+	"api-key":                    {},
 	"x-api-key":                  {},
 	"x-goog-api-key":             {},
+	"x-litellm-api-key":          {},
 	"dpop":                       {},
 	"x-agy-local-secret":         {},
 	"x-serverless-authorization": {},

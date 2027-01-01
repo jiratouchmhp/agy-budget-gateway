@@ -19,6 +19,7 @@ export function CopilotCard({
   heading,
   extensionVersions,
   copy,
+  compact = false,
 }: {
   /** False when an admin turned Copilot off for everybody. */
   enabled: boolean;
@@ -27,6 +28,8 @@ export function CopilotCard({
   /** On the connected devices. */
   extensionVersions: readonly string[];
   copy: PortalCopy;
+  /** Stacks steps vertically when paired beside another tool card. */
+  compact?: boolean;
 }) {
   const tp = copy.portal;
   if (!enabled) {
@@ -54,8 +57,17 @@ export function CopilotCard({
   ];
 
   return (
-    <Card span={12} flush icon={CopilotTileGlyph} tone="plain" title={tp.copilotTitle} finding={tp.copilotFinding} testId="portal-copilot-card">
-      <ol className="grid grid-cols-1 gap-2.5 px-[18px] pb-3 sm:grid-cols-3">
+    <Card
+      span={compact ? 6 : 12}
+      flush
+      icon={CopilotTileGlyph}
+      tone="plain"
+      title={tp.copilotTitle}
+      finding={tp.copilotFinding}
+      testId="portal-copilot-card"
+      className={compact ? 'h-full' : undefined}
+    >
+      <ol className={cn('grid grid-cols-1 gap-2.5 px-[18px] pb-3', !compact && 'sm:grid-cols-3')}>
         {steps.map((step, i) => (
           <li key={i} className="flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-paper px-3 py-2.5">
             <span aria-hidden="true" className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-subtle text-caption font-semibold text-plot">
@@ -73,7 +85,7 @@ export function CopilotCard({
           <Marked text={tp.copilotCliNote} />
         </span>
       </p>
-      <div className="overflow-hidden rounded-b-[15px] border-t border-line">
+      <div className="mt-auto overflow-hidden rounded-b-[15px] border-t border-line">
         <Disclosure
           icon={CircleHelp}
           title={tp.copilotMissingTitle}

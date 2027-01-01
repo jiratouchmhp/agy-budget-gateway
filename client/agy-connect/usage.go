@@ -222,6 +222,7 @@ type BrokerPersonalUsageResponse struct {
 	Devices            []BrokerEnrolledDevice    `json:"devices"`
 	Links              BrokerUsageLinks          `json:"links"`
 	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
+	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
 	SyncedAt           string                    `json:"syncedAt"`
 	DetailsLoaded      *bool                     `json:"detailsLoaded,omitempty"`
 }
@@ -815,8 +816,14 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 		u.lastCloudErr = err.Error()
 	}
 	var syncedCopilotSettings *CopilotSettings
-	if err == nil && resp != nil && resp.CopilotSettings != nil {
-		syncedCopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
+	var syncedClaudeCodeSettings *BrokerClaudeCodeSettings
+	if err == nil && resp != nil {
+		if resp.CopilotSettings != nil {
+			syncedCopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
+		}
+		if resp.ClaudeCodeSettings != nil {
+			syncedClaudeCodeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
+		}
 	}
 	tokens := u.tokens
 	flight.err = err
@@ -825,6 +832,9 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 	u.mu.Unlock()
 	if syncedCopilotSettings != nil && tokens != nil {
 		tokens.SetCopilotSettings(syncedCopilotSettings)
+	}
+	if syncedClaudeCodeSettings != nil && tokens != nil {
+		tokens.SetClaudeCodeSettings(syncedClaudeCodeSettings)
 	}
 
 	return err
@@ -960,6 +970,9 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 		cp.LimitingTeamName = cloneStringPtr(u.cloud.LimitingTeamName)
 		if u.cloud.CopilotSettings != nil {
 			cp.CopilotSettings = cloneCopilotSettings(u.cloud.CopilotSettings)
+		}
+		if u.cloud.ClaudeCodeSettings != nil {
+			cp.ClaudeCodeSettings = cloneClaudeCodeSettings(u.cloud.ClaudeCodeSettings)
 		}
 		cloudCopy = &cp
 	}

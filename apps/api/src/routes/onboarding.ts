@@ -1257,6 +1257,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
         distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
+        distTerminalAgentEnabled: opsSettings.distTerminalAgentEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
         copilotEnabled: opsSettings.copilotEnabled ?? true,
         copilotDefaultModelId: opsSettings.copilotDefaultModelId ?? null,
@@ -1264,6 +1265,13 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
           opsSettings.copilotSmallTaskModelId !== undefined
             ? opsSettings.copilotSmallTaskModelId
             : 'gemini-4-hydrogen',
+        claudeCodeEnabled: opsSettings.claudeCodeEnabled ?? false,
+        claudeCodeDefaultModelId: opsSettings.claudeCodeDefaultModelId ?? null,
+        claudeCodeSmallTaskModelId: opsSettings.claudeCodeSmallTaskModelId ?? null,
+        claudeCodeOpusModelId: opsSettings.claudeCodeOpusModelId ?? null,
+        claudeCodeSonnetModelId: opsSettings.claudeCodeSonnetModelId ?? null,
+        claudeCodeDisableNonessentialTraffic:
+          opsSettings.claudeCodeDisableNonessentialTraffic ?? false,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         extensionPublisherId: resolveEffectiveExtensionPublisherId(
           opsSettings.extensionPublisherId,

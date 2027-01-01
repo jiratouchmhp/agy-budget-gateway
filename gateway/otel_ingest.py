@@ -4384,6 +4384,8 @@ _ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
     "/chat/completions",
     "/v1/messages",
     "/messages",
+    "/v1/messages/count_tokens",
+    "/messages/count_tokens",
     "/v1/models",
     "/models",
     "/model/info",
@@ -4485,6 +4487,15 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
     if not is_scim_path(req_path):
         tok = _extract_models_request_token(request) if hasattr(request, "headers") else ""
         if not is_allowed_gateway_path(req_path, is_master=_is_master_key_token(tok)):
+            safe_req_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(req_path).split("?", 1)[0])[:256]
+            _log_structured(
+                "WARNING",
+                "Blocked disallowed gateway route",
+                agy_siem_event="policy_rejection",
+                http_status=403,
+                error_code="ENDPOINT_NOT_ALLOWED",
+                path=safe_req_path,
+            )
             if JSONResponse is not None:
                 return JSONResponse(
                     {
@@ -4572,6 +4583,15 @@ class _AdminUiLockdownASGI:
             if not is_allowed_gateway_path(
                 raw_path, is_master=_is_master_key_token(allowlist_tok)
             ):
+                safe_raw_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(raw_path).split("?", 1)[0])[:256]
+                _log_structured(
+                    "WARNING",
+                    "Blocked disallowed gateway route",
+                    agy_siem_event="policy_rejection",
+                    http_status=403,
+                    error_code="ENDPOINT_NOT_ALLOWED",
+                    path=safe_raw_path,
+                )
                 body = _ENDPOINT_NOT_ALLOWED_BODY
                 await send({
                     "type": "http.response.start",
@@ -6146,6 +6166,8 @@ async def invalidate_local_caches(
             ca_mod._enforce_client_cache = None
         if hasattr(ca_mod, "_broker_enabled_cache"):
             ca_mod._broker_enabled_cache = None
+        if isinstance(getattr(ca_mod, "_tool_enabled_cache", None), dict):
+            ca_mod._tool_enabled_cache.clear()
         if hasattr(ca_mod, "_copilot_enabled_cache"):
             ca_mod._copilot_enabled_cache = None
         if hasattr(ca_mod, "_jwks_cache"):

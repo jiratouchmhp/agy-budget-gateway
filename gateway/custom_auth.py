@@ -21,9 +21,10 @@ How it works (zero static API keys, zero Google login on developer laptops):
    proof (`typ=dpop+jwt`, `cnf.jkt` RFC 7638 thumbprint match, `htm`, `htu` path,
    `ath`, `iat` +-120s, Redis `SET NX EX 180` anti-replay), checks instant Redis
    device revocation (`agy:revoked:device:<did>`), live user status/cohort expiry/
-   velocity limits (`agy:user_id:<sub>`), the GitHub Copilot switch
-   (`agy:ops:settings.copilot_enabled`), and optional "approved tools only"
-   enforcement (`agy:ops:settings.enforce_antigravity_client_only`).
+   velocity limits (`agy:user_id:<sub>`), managed tool switches
+   (`agy:ops:settings.copilot_enabled`, `agy:ops:settings.claude_code_enabled`),
+   and optional "approved tools only" enforcement
+   (`agy:ops:settings.enforce_antigravity_client_only`).
 3. Standard LiteLLM virtual keys (`sk-...`, e.g., Phase 1 testing when enabled,
    Phase 2 loopback keys, or Control Plane model probes) raise `ValueError`,
    telling LiteLLM `mode: "auto"` to fall back cleanly to built-in virtual key auth.
@@ -41,12 +42,37 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger("agy.gateway.custom_auth")
+
+_structured_logger = logging.getLogger("agy.gateway.structured")
+if not _structured_logger.handlers:
+    _structured_handler = logging.StreamHandler(sys.stdout)
+    _structured_handler.setFormatter(logging.Formatter("%(message)s"))
+    _structured_logger.addHandler(_structured_handler)
+    _structured_logger.setLevel(logging.INFO)
+    _structured_logger.propagate = False
+
+
+def _log_structured(severity: str, message: str, **fields: Any) -> None:
+    """Emit a single-line JSON structured log matching `callbacks._log_structured`."""
+    payload: Dict[str, Any] = {
+        "severity": str(severity or "INFO").upper(),
+        "message": message,
+        "component": "agy-litellm-gateway",
+    }
+    for k, v in fields.items():
+        if v is not None:
+            payload[k] = v
+    try:
+        _structured_logger.info(json.dumps(payload, default=str, ensure_ascii=False))
+    except Exception:
+        pass
 
 try:
     import redis.asyncio as aioredis
@@ -157,6 +183,42 @@ COPILOT_ALLOWED_PATHS: Tuple[str, ...] = (
     "/v1/models",
     "/models",
 )
+CLAUDE_CODE_CLIENT_SURFACES: Tuple[str, ...] = (
+    "claude-code",
+    "claude-cli",
+    "claude-code-cli",
+    "claude-code-vscode",
+)
+CLAUDE_CODE_USER_AGENT_INDICATORS: Tuple[str, ...] = ("claude-code", "claude-cli")
+CLAUDE_CODE_ALLOWED_PATHS: Tuple[str, ...] = (
+    "/v1/messages",
+    "/messages",
+    "/v1/messages/count_tokens",
+    "/messages/count_tokens",
+    "/v1/models",
+    "/models",
+)
+
+_TOOL_SWITCH_CONFIG: Dict[str, Dict[str, Any]] = {
+    "copilot": {
+        "surfaces": COPILOT_CLIENT_SURFACES,
+        "ua_indicators": COPILOT_USER_AGENT_INDICATORS,
+        "redis_field": "copilot_enabled",
+        "default_when_absent": "legacy_not_strict",
+        "allowed_paths": COPILOT_ALLOWED_PATHS,
+        "error_code": "COPILOT_DISABLED",
+        "message": "COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.",
+    },
+    "claude_code": {
+        "surfaces": CLAUDE_CODE_CLIENT_SURFACES,
+        "ua_indicators": CLAUDE_CODE_USER_AGENT_INDICATORS,
+        "redis_field": "claude_code_enabled",
+        "default_when_absent": False,
+        "allowed_paths": CLAUDE_CODE_ALLOWED_PATHS,
+        "error_code": "CLAUDE_CODE_DISABLED",
+        "message": "CLAUDE_CODE_DISABLED: Your admin has turned off Claude Code for company models.",
+    },
+}
 
 EDGE_SECRET_HEADER = "x-agy-lb-edge-secret"
 TEAM_OVERRIDE_HEADER = "x-agy-team-id"
@@ -184,6 +246,8 @@ _jwks_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 _enforce_client_cache: Optional[Tuple[float, bool]] = None
 _broker_enabled_cache: Optional[Tuple[float, bool]] = None
 _copilot_enabled_cache: Optional[Tuple[float, bool]] = None
+_copilot_cache_synced: Optional[Tuple[float, bool]] = None
+_tool_enabled_cache: Dict[str, Tuple[float, bool]] = {}
 _redis_client: Any = None
 _redis_lock = asyncio.Lock()
 _temp_ca_path: Optional[str] = None
@@ -192,12 +256,14 @@ _temp_ca_path: Optional[str] = None
 def _reset_caches_for_tests(redis_override: Any = None) -> None:
     """Reset module caches (and optionally inject a mock async Redis client) for unit tests."""
     global _redis_client, _jwks_cache, _enforce_client_cache, _broker_enabled_cache
-    global _copilot_enabled_cache
+    global _copilot_enabled_cache, _copilot_cache_synced
     _identity_cache.clear()
     _jwks_cache = None
     _enforce_client_cache = None
     _broker_enabled_cache = None
     _copilot_enabled_cache = None
+    _copilot_cache_synced = None
+    _tool_enabled_cache.clear()
     _redis_client = redis_override
 
 
@@ -989,34 +1055,115 @@ async def _is_zero_exposure_broker_enabled(r: Any) -> bool:
     return enabled
 
 
-async def _is_copilot_enabled(r: Any) -> bool:
-    """Read `agy:ops:settings.copilot_enabled` from Redis (15s TTL cache, fail-closed).
+def _safe_client_surface_for_log(
+    headers: Optional[Mapping[str, str]],
+    tool_id: Optional[str] = None,
+) -> str:
+    """Return a bounded, sanitized client surface identifier for SIEM policy logs."""
+    if headers:
+        for k, v in headers.items():
+            if str(k).lower() == CLIENT_SURFACE_HEADER:
+                raw_surface = str(v or "").strip().lower()
+                if raw_surface:
+                    cleaned = re.sub(r"[^a-z0-9._-]", "-", raw_surface)[:48]
+                    if cleaned:
+                        return cleaned
+                break
+    if tool_id == "claude_code":
+        return "claude-code"
+    if tool_id == "copilot":
+        return "copilot"
+    return "unknown"
 
-    A console from before this switch leaves it out. Then Copilot is on, but not while that console
-    lets only Antigravity in.
-    """
-    global _copilot_enabled_cache
+
+def _safe_path_for_log(path: Optional[str]) -> str:
+    """Strip query strings and control characters before logging a request path."""
+    if not path:
+        return ""
+    cleaned = str(path).split("?", 1)[0]
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", cleaned)
+    return cleaned[:256]
+
+
+def _safe_actor_id_for_log(value: Optional[str]) -> Optional[str]:
+    """Return a bounded, control-char-free actor identifier for SIEM policy logs."""
+    if value is None:
+        return None
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(value)).strip()
+    return cleaned[:128] or None
+
+
+def _safe_request_id_for_log(headers: Optional[Mapping[str, str]]) -> Optional[str]:
+    """Extract and sanitize `x-request-id` / `x-agy-request-id` for SIEM policy logs."""
+    if not headers:
+        return None
+    lower_headers = {str(k).lower(): v for k, v in headers.items()}
+    for hdr_name in ("x-request-id", "x-agy-request-id"):
+        raw = lower_headers.get(hdr_name)
+        if raw is not None:
+            cleaned = re.sub(r"[^A-Za-z0-9._:-]", "", str(raw).strip())[:128]
+            if cleaned:
+                return cleaned
+    return None
+
+
+async def _is_tool_enabled(r: Any, tool_id: str) -> bool:
+    """Read a managed tool switch from `agy:ops:settings` (15s TTL cache, fail-closed 503)."""
+    global _copilot_enabled_cache, _copilot_cache_synced
+    cfg = _TOOL_SWITCH_CONFIG.get(tool_id)
+    if cfg is None:
+        return False
+
     now_mono = time.monotonic()
-    if (
-        _copilot_enabled_cache is not None
-        and (now_mono - _copilot_enabled_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
-    ):
-        return _copilot_enabled_cache[1]
+    if tool_id == "copilot":
+        t_cached = _tool_enabled_cache.get("copilot")
+        c_cached = _copilot_enabled_cache
+        t_changed = t_cached != _copilot_cache_synced
+        c_changed = c_cached != _copilot_cache_synced
+        if t_changed and not c_changed:
+            cached = t_cached
+        elif c_changed and not t_changed:
+            cached = c_cached
+        elif t_cached is None or c_cached is None:
+            cached = t_cached if t_changed else (c_cached if c_changed else None)
+        else:
+            cached = t_cached if t_cached[0] >= c_cached[0] else c_cached
+        if cached is None:
+            _tool_enabled_cache.pop("copilot", None)
+        else:
+            _tool_enabled_cache["copilot"] = cached
+        _copilot_enabled_cache = cached
+        _copilot_cache_synced = cached
+    else:
+        cached = _tool_enabled_cache.get(tool_id)
 
-    enabled = True
+    if cached is not None and (now_mono - cached[0]) < _OPS_SETTINGS_CACHE_TTL_SEC:
+        return cached[1]
+
+    redis_field = str(cfg["redis_field"])
+    default_spec = cfg["default_when_absent"]
+    enabled = True if default_spec == "legacy_not_strict" else bool(default_spec)
     if hasattr(r, "hget"):
         try:
-            raw_val = await r.hget("agy:ops:settings", "copilot_enabled")
+            raw_val = await r.hget("agy:ops:settings", redis_field)
             if isinstance(raw_val, bytes):
                 raw_val = raw_val.decode("utf-8", errors="replace")
             cleaned = str(raw_val or "").strip().lower()
             if cleaned:
-                enabled = cleaned not in ("false", "0", "no", "off")
-            else:
+                if default_spec is False:
+                    enabled = cleaned in ("true", "1", "yes", "on")
+                else:
+                    enabled = cleaned not in ("false", "0", "no", "off")
+            elif default_spec == "legacy_not_strict":
                 enabled = not await _is_strict_antigravity_client_enforced(r)
+            else:
+                enabled = bool(default_spec)
+        except ProxyException:
+            raise
         except Exception as exc:
             logger.exception(
-                "Failed to read agy:ops:settings.copilot_enabled (fail-closed): %s",
+                "Failed to read agy:ops:settings.%s (fail-closed): %s",
+                redis_field,
                 exc,
             )
             raise ProxyException(
@@ -1026,27 +1173,104 @@ async def _is_copilot_enabled(r: Any) -> bool:
                 code=503,
             ) from exc
 
-    _copilot_enabled_cache = (now_mono, enabled)
+    entry = (now_mono, enabled)
+    _tool_enabled_cache[tool_id] = entry
+    if tool_id == "copilot":
+        _copilot_enabled_cache = entry
+        _copilot_cache_synced = entry
     return enabled
+
+
+async def _is_copilot_enabled(r: Any) -> bool:
+    """Read `agy:ops:settings.copilot_enabled` from Redis (15s TTL cache, fail-closed).
+
+    A console from before this switch leaves it out. Then Copilot is on, but not while that console
+    lets only Antigravity in.
+    """
+    return await _is_tool_enabled(r, "copilot")
+
+
+def _detect_managed_tool(headers: Mapping[str, str]) -> Optional[str]:
+    """Identify a managed third-party tool (`copilot` or `claude_code`) by header or User-Agent."""
+    surface = ""
+    user_agent = ""
+    for k, v in headers.items():
+        kl = str(k).lower()
+        if kl == CLIENT_SURFACE_HEADER:
+            surface = str(v or "").strip().lower()
+        elif kl == "user-agent":
+            user_agent = str(v or "").lower()
+    if surface:
+        for tool_id, cfg in _TOOL_SWITCH_CONFIG.items():
+            if surface in cfg["surfaces"]:
+                return tool_id
+    if user_agent:
+        for tool_id, cfg in _TOOL_SWITCH_CONFIG.items():
+            if any(ind in user_agent for ind in cfg["ua_indicators"]):
+                return tool_id
+    return None
 
 
 def _is_copilot_request(headers: Mapping[str, str]) -> bool:
     """True when the request says it comes from GitHub Copilot, by header or by user agent."""
-    surface = str(headers.get(CLIENT_SURFACE_HEADER) or "").strip().lower()
-    if surface in COPILOT_CLIENT_SURFACES:
-        return True
-    user_agent = str(headers.get("user-agent") or "").lower()
-    return any(ind in user_agent for ind in COPILOT_USER_AGENT_INDICATORS)
+    return _detect_managed_tool(headers) == "copilot"
 
 
-async def _refuse_copilot_when_switched_off(r: Any) -> None:
-    if not await _is_copilot_enabled(r):
+async def _refuse_disabled_tool(
+    r: Any,
+    tool_id: str,
+    headers: Optional[Mapping[str, str]] = None,
+    path: Optional[str] = None,
+    *,
+    user_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    sa_id: Optional[str] = None,
+) -> None:
+    """Raise HTTP 403 and emit a structured policy_rejection log when a managed tool is disabled."""
+    cfg = _TOOL_SWITCH_CONFIG.get(tool_id)
+    if cfg is None:
+        return
+    if not await _is_tool_enabled(r, tool_id):
+        error_code = str(cfg["error_code"])
+        _log_structured(
+            "WARNING",
+            f"Blocked disabled managed tool '{tool_id}'",
+            agy_siem_event="policy_rejection",
+            http_status=403,
+            error_code=error_code,
+            client_surface=_safe_client_surface_for_log(headers, tool_id=tool_id),
+            path=_safe_path_for_log(path),
+            user_id=_safe_actor_id_for_log(user_id),
+            device_id=_safe_actor_id_for_log(device_id),
+            sa_id=_safe_actor_id_for_log(sa_id),
+            request_id=_safe_request_id_for_log(headers),
+        )
         raise ProxyException(
-            message="COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.",
+            message=str(cfg["message"]),
             type="auth_error",
             param=CLIENT_SURFACE_HEADER,
             code=403,
         )
+
+
+async def _refuse_copilot_when_switched_off(
+    r: Any,
+    headers: Optional[Mapping[str, str]] = None,
+    path: Optional[str] = None,
+    *,
+    user_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    sa_id: Optional[str] = None,
+) -> None:
+    await _refuse_disabled_tool(
+        r,
+        "copilot",
+        headers=headers,
+        path=path,
+        user_id=user_id,
+        device_id=device_id,
+        sa_id=sa_id,
+    )
 
 
 def _normalize_scheme_and_netloc(scheme: str, netloc: str) -> Tuple[str, str]:
@@ -1205,40 +1429,73 @@ async def _enforce_antigravity_client_policy(
     r: Any,
     headers: Dict[str, str],
     effective_path: Optional[str],
+    *,
+    user_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    sa_id: Optional[str] = None,
 ) -> None:
     """
-    Enforce the GitHub Copilot switch and "approved tools only" consistently across DPoP & mTLS.
+    Enforce managed tool switches and "approved tools only" consistently across DPoP & mTLS.
 
-    - `agy:ops:settings.copilot_enabled` off: Copilot is refused in every mode.
+    - Managed tool switch (`copilot_enabled`, `claude_code_enabled`) off: refused in every mode.
     - `agy:ops:settings.enforce_antigravity_client_only` on: only Antigravity may call the gateway,
-      plus Copilot on `COPILOT_ALLOWED_PATHS` while its switch is on.
+      plus enabled managed tools on their configured `allowed_paths` (`COPILOT_ALLOWED_PATHS`,
+      `CLAUDE_CODE_ALLOWED_PATHS`).
 
-    A caller chooses the tool name it sends, so this is a policy setting and not a security wall.
+    `User-Agent` / `X-AGY-Client-Surface` are policy guardrails while DPoP identity, revocation,
+    RBAC, budgets, route allowlist, and Model Armor are the server-side security boundary.
     """
-    is_copilot = _is_copilot_request(headers)
-    if is_copilot:
-        await _refuse_copilot_when_switched_off(r)
+    clean_path: Optional[str] = None
+    if isinstance(effective_path, str):
+        clean_path = effective_path.split("?", 1)[0]
+        if len(clean_path) > 1:
+            clean_path = clean_path.rstrip("/")
+
+    managed_tool = _detect_managed_tool(headers)
+    if managed_tool is not None:
+        await _refuse_disabled_tool(
+            r,
+            managed_tool,
+            headers=headers,
+            path=clean_path,
+            user_id=user_id,
+            device_id=device_id,
+            sa_id=sa_id,
+        )
     if not await _is_strict_antigravity_client_enforced(r):
         return
     # Strongly authenticated OTLP telemetry ingestion (`/agy-otel/*`) is exempt from User-Agent
     # rejection because standard OpenTelemetry HTTP exporters emit SDK-default User-Agents while
     # full DPoP/mTLS/CI auth, revocation, cohort, and rate-limit checks remain enforced.
-    if effective_path is not None and effective_path.startswith("/agy-otel/"):
+    if clean_path is not None and clean_path.startswith("/agy-otel/"):
         return
-    if is_copilot and effective_path in COPILOT_ALLOWED_PATHS:
+    if managed_tool is not None and clean_path in _TOOL_SWITCH_CONFIG[managed_tool]["allowed_paths"]:
         return
     path_allowed = (
         True
-        if effective_path is None
-        else any(effective_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES)
+        if clean_path is None
+        else any(clean_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES)
     )
     client_signal = (
         f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
     ).lower()
-    client_allowed = not is_copilot and any(
+    client_allowed = managed_tool is None and any(
         ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS
     )
     if not path_allowed or not client_allowed:
+        _log_structured(
+            "WARNING",
+            "Blocked unapproved client or disallowed client path",
+            agy_siem_event="policy_rejection",
+            http_status=403,
+            error_code="NON_ANTIGRAVITY_CLIENT_BLOCKED",
+            client_surface=_safe_client_surface_for_log(headers, tool_id=managed_tool),
+            path=_safe_path_for_log(clean_path),
+            user_id=_safe_actor_id_for_log(user_id),
+            device_id=_safe_actor_id_for_log(device_id),
+            sa_id=_safe_actor_id_for_log(sa_id),
+            request_id=_safe_request_id_for_log(headers),
+        )
         raise ProxyException(
             message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Only approved tools can use this gateway.",
             type="auth_error",
@@ -1747,8 +2004,16 @@ async def _authenticate_workload_broker_token(
             code=503,
         ) from exc
 
-    if _is_copilot_request(headers):
-        await _refuse_copilot_when_switched_off(r)
+    managed_tool = _detect_managed_tool(headers)
+    if managed_tool is not None:
+        await _refuse_disabled_tool(
+            r,
+            managed_tool,
+            headers=headers,
+            path=_extract_request_path(request),
+            user_id=mapped_user_id,
+            sa_id=sa_id,
+        )
 
     tok_allowed_models = _parse_string_list_any(tok_payload.get("allowed_models"))
     effective_sa_allowed_models: Optional[List[str]] = None
@@ -2211,7 +2476,9 @@ async def _authenticate_dpop_broker_token(
 
     # 4. Optional strict Antigravity client enforcement
     effective_path = req_path if req_path is not None else htu_path
-    await _enforce_antigravity_client_policy(r, headers, effective_path)
+    await _enforce_antigravity_client_policy(
+        r, headers, effective_path, user_id=sub, device_id=did
+    )
 
     dpop_metadata: Dict[str, Any] = {
         "org_id": effective_org_id,
@@ -2378,7 +2645,9 @@ async def _authenticate_mtls_workstation(
         await _check_team_policy_not_expired(r, team_id, param=TEAM_OVERRIDE_HEADER)
 
     # Enforce strict Antigravity client-only policy on mTLS workstations (parity with DPoP)
-    await _enforce_antigravity_client_policy(r, headers, _extract_request_path(request))
+    await _enforce_antigravity_client_policy(
+        r, headers, _extract_request_path(request), user_id=user_id
+    )
 
     tpm_limit = _opt_positive_int(record.get("tpm_limit"))
     rpm_limit = _opt_positive_int(record.get("rpm_limit"))
@@ -2429,6 +2698,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         candidate = token[7:].strip()
         if candidate.startswith(BROKER_TOKEN_PREFIX):
             token = candidate
+    has_delegated_key_header = False
     if not token:
         auth_hdr = headers.get("authorization", "")
         auth_lower = auth_hdr.lower()
@@ -2436,6 +2706,8 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             candidate = auth_hdr[7:].strip()
             if candidate.startswith(BROKER_TOKEN_PREFIX):
                 token = candidate
+            elif candidate and candidate != MTLS_SENTINEL_API_KEY:
+                has_delegated_key_header = True
         elif auth_lower.startswith("dpop "):
             candidate = auth_hdr[5:].strip()
             if candidate.startswith(BROKER_TOKEN_PREFIX):
@@ -2446,6 +2718,8 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
                 if candidate.startswith(BROKER_TOKEN_PREFIX):
                     token = candidate
                     break
+                if candidate and candidate != MTLS_SENTINEL_API_KEY:
+                    has_delegated_key_header = True
 
     # Zero-Exposure DPoP Citizen/Broker authentication path (`agy_bt_<es256-jwt>`)
     if token.startswith(BROKER_TOKEN_PREFIX):
@@ -2456,21 +2730,36 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
     has_edge_header = bool(headers.get(EDGE_SECRET_HEADER))
 
     # If caller presented a real LiteLLM virtual key / master key (not our mTLS sentinel),
-    # let LiteLLM built-in virtual key auth validate it cleanly in `mode: auto`.
-    if token and not is_mtls_sentinel:
-        if _is_copilot_request(headers):
+    # or supplied a non-broker key header that LiteLLM could delegate when `api_key` is absent,
+    # enforce managed-tool kill-switches before letting LiteLLM built-in auth validate it.
+    if (token and not is_mtls_sentinel) or (
+        not is_mtls_sentinel
+        and not cert_present
+        and not has_edge_header
+        and has_delegated_key_header
+    ):
+        managed_tool = _detect_managed_tool(headers)
+        if managed_tool is not None:
             try:
                 r = await _get_redis()
             except Exception as exc:
-                logger.exception("Redis connection unavailable during Copilot switch check: %s", exc)
+                logger.exception(
+                    "Redis connection unavailable during %s switch check: %s",
+                    managed_tool,
+                    exc,
+                )
                 raise ProxyException(
                     message="Enterprise policy store is temporarily unavailable (fail-closed).",
                     type="service_unavailable",
                     param=None,
                     code=503,
                 ) from exc
-            await _refuse_copilot_when_switched_off(r)
-        raise ValueError("delegate_to_litellm_virtual_key")
+            await _refuse_disabled_tool(
+                r, managed_tool, headers=headers, path=_extract_request_path(request)
+            )
+        if token:
+            raise ValueError("delegate_to_litellm_virtual_key")
+        raise ValueError("no_mtls_credentials_present")
 
     # If neither sentinel nor mTLS proxy headers are present, defer to LiteLLM standard 401 handling
     if not is_mtls_sentinel and not cert_present and not has_edge_header:

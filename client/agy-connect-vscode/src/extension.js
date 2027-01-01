@@ -76,6 +76,12 @@ const {
   parseRetryAfterSeconds,
 } = require('./usageTracker');
 const {
+  inspectClaudeCodeConfig,
+  normalizeClaudeCodeSettings,
+  removeClaudeCodeConfig,
+  syncClaudeCodeConfig,
+} = require('./claudeCode');
+const {
   addToCopilotCli,
   getCopilotCliCommand,
   isInCopilotCli,
@@ -106,7 +112,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.7.0';
+let PACKAGE_VERSION = '1.8.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -262,6 +268,8 @@ let reloadPromptTimer = null;
 let checkingUpdatesInteractively = false;
 let serverBehindNotifiedKey = null;
 let activeCopilotSettings = null;
+let activeClaudeCodeSettings = null;
+let claudeCodeStatus = null;
 let lastBrokerModelIdsByProfile = new Map();
 let lastUpstreamAlertByKey = new Map();
 let lastBudgetUpstreamAlertByScope = new Map();
@@ -1400,6 +1408,8 @@ async function switchProfileNow(context, profileName, options) {
   lastAuthError = null;
   lastRefreshFailure = null;
   activeCopilotSettings = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   cliTakeoverPending = false;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
@@ -1785,6 +1795,28 @@ function isConfigOwnedByCli(homeDir) {
   );
 }
 
+/** True when standalone Go `agy-connect` owns backup metadata or gateway config. */
+function isOwnedByStandaloneCli(homeDir) {
+  if (!homeDir) return false;
+  const paths = getBackupPaths(homeDir);
+  if (!fs.existsSync(paths.manifestPath) && fs.existsSync(paths.goMetadataPath)) {
+    return true;
+  }
+  return isConfigOwnedByCli(homeDir);
+}
+
+function clearClaudeCodeIfUnheld(homeDir, { force = false } = {}) {
+  if (!homeDir || isOwnedByStandaloneCli(homeDir)) return;
+  try {
+    removeClaudeCodeConfig({ homeDir, env: process.env, preserveIfLeaseHeld: !force });
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Claude Code: could not remove settings (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
 /**
  * Runs `fn` under a short lock shared by all windows. Synchronous, because activate() and
  * deactivate() need it before their first await. Goes ahead without the lock rather than wait long.
@@ -1857,6 +1889,8 @@ function restoreConfigIfLastWindow(homeDir, { alwaysRevert = false } = {}) {
           `Failed to restore ~/.gemini/config/config.json: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+    } else if (remaining === 0 || alwaysRevert) {
+      clearClaudeCodeIfUnheld(homeDir, { force: alwaysRevert });
     }
   });
 }
@@ -2032,6 +2066,8 @@ async function leaveGateway(context, { homeDir, alwaysRevert = false }) {
   restoreConfigIfLastWindow(homeDir, { alwaysRevert });
   activeCreds = null;
   activeLocalSecret = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   lastAuthError = null;
   lastRefreshFailure = null;
   cliTakeoverPending = false;
@@ -2071,6 +2107,7 @@ async function followRoutingChange(context) {
   if (cliOwned) {
     const prevCreds = activeCreds;
     const hadOwnProxy = Boolean(activeProxy || hasActiveLease || adoptedSiblingProxy);
+    claudeCodeStatus = null;
     if (hadOwnProxy) {
       await stopActiveProxy();
       releaseWindowLease(homeDir);
@@ -2608,6 +2645,8 @@ async function handleLiveUninstallDetected(context) {
         `Live uninstall failed to revert config.json: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  } else if (!externalDaemonHealthy || adoptedSiblingProxy) {
+    clearClaudeCodeIfUnheld(leaseHomeDir);
   }
 
   clearOtlpEnvironmentCollection(ctx);
@@ -2631,6 +2670,8 @@ async function handleLiveUninstallDetected(context) {
   activeProfileName = DEFAULT_PROFILE_NAME;
   activeCreds = null;
   activeLocalSecret = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
@@ -2745,6 +2786,8 @@ async function handleTerminalRevocation(context, err, options = {}) {
         `Failed to restore ~/.gemini/config/config.json on terminal revocation [${code}]: ${revertErr instanceof Error ? revertErr.message : String(revertErr)}`,
       );
     }
+  } else if (leaseRes.remainingActiveLeases === 0) {
+    clearClaudeCodeIfUnheld(leaseHomeDir);
   }
   clearOtlpEnvironmentCollection(ctx);
 
@@ -2780,6 +2823,8 @@ async function handleTerminalRevocation(context, err, options = {}) {
 
   activeCreds = null;
   activeLocalSecret = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   lastRefreshFailure = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
@@ -4224,6 +4269,144 @@ function getCopilotState() {
   return { ...copilot.getStatus(), hasChat: hasCopilot(vscode), cli, cliModelCount };
 }
 
+/** Keeps Claude Code settings aligned with the running local proxy and admin settings. */
+function syncClaudeCode() {
+  if (!activeProxy) return;
+  const isRemote = Boolean(vscode.env && vscode.env.remoteName);
+  if (isRemote) return;
+  const homeDir = activeHomeDir || os.homedir();
+  const prevKey = JSON.stringify(claudeCodeStatus);
+  let nextStatus = null;
+  let writeError = null;
+  try {
+    withRoutingLock(homeDir, () => {
+      if (!holdsSharedSession(homeDir)) return;
+      nextStatus = syncClaudeCodeConfig({
+        homeDir,
+        env: process.env,
+        platform: process.platform,
+        port: activePort,
+        localSecret: activeLocalSecret,
+        settings: activeClaudeCodeSettings,
+      });
+    });
+  } catch (err) {
+    writeError = err instanceof Error ? err.message : String(err);
+    nextStatus = { status: 'unwritable', path: null, defaultModelId: null };
+  }
+  if (writeError && (!claudeCodeStatus || claudeCodeStatus.status !== 'unwritable')) {
+    logMessage('WARN', `Claude Code: could not update settings.json (${writeError})`);
+  } else if (
+    nextStatus &&
+    (nextStatus.status === 'skipped_conflict' || nextStatus.status === 'skipped_invalid') &&
+    (!claudeCodeStatus || claudeCodeStatus.status !== nextStatus.status)
+  ) {
+    logMessage('WARN', `Claude Code: settings.json was not changed (${nextStatus.status})`);
+  }
+  if (nextStatus !== null) {
+    claudeCodeStatus = nextStatus;
+  }
+  if (JSON.stringify(claudeCodeStatus) !== prevKey && usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+}
+
+function updateClaudeCodeSettings(rawSettings) {
+  const normalized = normalizeClaudeCodeSettings(rawSettings);
+  if (!normalized) return;
+  const changed = JSON.stringify(activeClaudeCodeSettings) !== JSON.stringify(normalized);
+  activeClaudeCodeSettings = normalized;
+  if (activeProxy) {
+    syncClaudeCode();
+  } else if (changed && usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+}
+
+function getClaudeCodeState() {
+  if (!isExtensionConnected()) return null;
+  const isRemote = Boolean(vscode.env && vscode.env.remoteName);
+  if (isRemote) return null;
+  if (activeClaudeCodeSettings && activeClaudeCodeSettings.enabled === false) return null;
+  const homeDir = activeHomeDir || os.homedir();
+  const enabled = Boolean(activeClaudeCodeSettings && activeClaudeCodeSettings.enabled);
+  if (!enabled && !activeClaudeCodeSettings) {
+    try {
+      const inspected = inspectClaudeCodeConfig({ homeDir, env: process.env });
+      if (inspected && inspected.status === 'ready') {
+        return {
+          enabled: true,
+          status: 'ready',
+          path: inspected.path,
+          defaultModelId: inspected.defaultModelId || null,
+        };
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return null;
+  }
+  let inspected = null;
+  try {
+    inspected = inspectClaudeCodeConfig({ homeDir, env: process.env });
+  } catch {
+    inspected = null;
+  }
+  const status =
+    claudeCodeStatus && claudeCodeStatus.status === 'unwritable'
+      ? 'unwritable'
+      : inspected && ['ready', 'skipped_conflict', 'skipped_invalid'].includes(inspected.status)
+        ? inspected.status
+        : claudeCodeStatus && claudeCodeStatus.status
+          ? claudeCodeStatus.status
+          : 'disabled';
+  return {
+    enabled: true,
+    status,
+    path: (claudeCodeStatus && claudeCodeStatus.path) || (inspected && inspected.path) || null,
+    defaultModelId:
+      (activeClaudeCodeSettings && activeClaudeCodeSettings.defaultModelId) ||
+      (inspected && inspected.defaultModelId) ||
+      null,
+  };
+}
+
+async function handleOpenClaudeCode(context) {
+  if (!isExtensionConnected()) {
+    await handleSignInFromExtension(context);
+    return;
+  }
+  const ext =
+    vscode.extensions && typeof vscode.extensions.getExtension === 'function'
+      ? vscode.extensions.getExtension('anthropic.claude-code')
+      : null;
+  if (ext && vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+    for (const cmd of [
+      'claude-vscode.editor.open',
+      'claude-vscode.sidebar.open',
+      'claude-vscode.terminal.open',
+    ]) {
+      try {
+        await vscode.commands.executeCommand(cmd);
+        return;
+      } catch {
+        // Try next command or fall back to an integrated terminal
+      }
+    }
+  }
+  if (!vscode.window) return;
+  const terminals = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
+  let terminal = terminals.find((t) => t && t.name === 'Claude Code') || null;
+  let created = false;
+  if (!terminal && typeof vscode.window.createTerminal === 'function') {
+    terminal = vscode.window.createTerminal({ name: 'Claude Code' });
+    created = Boolean(terminal);
+  }
+  if (!terminal) return;
+  if (typeof terminal.show === 'function') terminal.show();
+  if (created && typeof terminal.sendText === 'function') terminal.sendText('claude');
+}
+
 function startCopilot(context) {
   stopCopilot();
   copilot = createCopilotProvider({
@@ -4761,6 +4944,9 @@ async function pollExternalDaemonOnce(
     if (snap.cloud && snap.cloud.copilotSettings) {
       updateCopilotSettings(context, snap.cloud.copilotSettings);
     }
+    if (snap.cloud && snap.cloud.claudeCodeSettings) {
+      updateClaudeCodeSettings(snap.cloud.claudeCodeSettings);
+    }
     refreshUsageUi({ animate });
     maybeNotifyTopUpDecision(context, snap);
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
@@ -5165,6 +5351,10 @@ async function ensureLoopbackProxyRunning(
         if (createdProxy !== activeProxy) return;
         updateCopilotSettings(context, settings);
       },
+      onClaudeCodeSettings: (settings) => {
+        if (createdProxy !== activeProxy) return;
+        updateClaudeCodeSettings(settings);
+      },
       onAuthFailure: (err) => {
         lastRefreshFailure = null;
         const shortMessage =
@@ -5440,11 +5630,18 @@ async function ensureLoopbackProxyRunning(
     externalDaemon: false,
   });
 
+  if (activeClaudeCodeSettings !== null) {
+    syncClaudeCode();
+  }
+
   if (proxy.usageTracker) {
     usageUnsubscribe = proxy.usageTracker.subscribe((snap) => {
       latestUsageSnapshot = snap;
       if (snap && snap.cloud && snap.cloud.copilotSettings) {
         updateCopilotSettings(context, snap.cloud.copilotSettings);
+      }
+      if (snap && snap.cloud && snap.cloud.claudeCodeSettings) {
+        updateClaudeCodeSettings(snap.cloud.claudeCodeSettings);
       }
       refreshUsageUi();
       maybeNotifyTopUpDecision(context, snap);
@@ -5801,6 +5998,9 @@ async function finalizeEnrolledCredentialsNow(
   lastBrokerModelIdsByProfile.delete(targetProfile);
   if (enrolled.copilotSettings) {
     updateCopilotSettings(context, enrolled.copilotSettings);
+  }
+  if (enrolled.claudeCodeSettings) {
+    updateClaudeCodeSettings(enrolled.claudeCodeSettings);
   }
   const effectiveAllowedModels =
     enrolledAllowedModels || getCachedAllowedModels(context, targetProfile);
@@ -7984,15 +8184,21 @@ async function disconnectAndRestore(context, cfg, homeDir) {
     SAVED_SESSION_STATE_KEY,
     profileStore.profiles[activeProfileName] ? { profile: activeProfileName } : null,
   );
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   await leaveCopilot(context);
 
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json & gateway.env
   let revertSummary = 'Original configuration restored.';
   try {
     // Without the check this would strip the user's own keys after another window has restored them
-    const revertResult = withRoutingLock(homeDir, () =>
-      isManagedByExtension({ homeDir }) ? revertGatewayConfig({ homeDir }) : null,
-    );
+    const revertResult = withRoutingLock(homeDir, () => {
+      if (isManagedByExtension({ homeDir })) {
+        return revertGatewayConfig({ homeDir });
+      }
+      clearClaudeCodeIfUnheld(homeDir);
+      return null;
+    });
     revertSummary = revertResult
       ? revertResult.description || revertSummary
       : 'Your own configuration is already in place.';
@@ -8172,6 +8378,8 @@ async function activate(context, options = {}) {
   cliTakeoverPending = false;
   serverBehindNotifiedKey = null;
   activeCopilotSettings = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   lastBrokerModelIdsByProfile = new Map();
   clearReloadPromptTimer();
   reloadPromptLastShownAt = 0;
@@ -8231,6 +8439,7 @@ async function activate(context, options = {}) {
           : null,
         updateState: getAutoUpdateState(context),
         copilot: getCopilotState(),
+        claudeCode: getClaudeCodeState(),
       };
     },
     onAction: async (msg) => {
@@ -8267,6 +8476,8 @@ async function activate(context, options = {}) {
         await handleOpenCopilotChat(context);
       } else if (msg.type === 'startCopilotCli') {
         await handleStartCopilotCli(context);
+      } else if (msg.type === 'open-claude-code' || msg.type === 'openClaudeCode') {
+        await handleOpenClaudeCode(context);
       } else if (msg.type === 'installAntigravity') {
         await handleInstallAntigravity();
       } else if (msg.type === 'checkForUpdates') {
@@ -8489,6 +8700,9 @@ async function activate(context, options = {}) {
     vscode.commands.registerCommand('agyConnect.startCopilotCli', () =>
       handleStartCopilotCli(context),
     ),
+    vscode.commands.registerCommand('agyConnect.openClaudeCode', () =>
+      handleOpenClaudeCode(context),
+    ),
     vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
       handleInstallAntigravity(),
     ),
@@ -8576,6 +8790,9 @@ async function activate(context, options = {}) {
         });
       } else {
         if (readSavedSession(context)) await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
+        activeClaudeCodeSettings = null;
+        claudeCodeStatus = null;
+        clearClaudeCodeIfUnheld(startupHomeDir);
         await leaveCopilot(context);
       }
     }
@@ -8649,6 +8866,8 @@ async function deactivate() {
   checkingUpdatesInteractively = false;
   serverBehindNotifiedKey = null;
   activeCopilotSettings = null;
+  activeClaudeCodeSettings = null;
+  claudeCodeStatus = null;
   lastBrokerModelIdsByProfile = new Map();
   externalDaemonStopped = false;
   cliTakeoverPending = false;
@@ -8807,6 +9026,7 @@ module.exports = {
   handleVerifyRoute,
   handleRestartAntigravity,
   handleInstallAntigravity,
+  handleOpenClaudeCode,
   handleUpstreamAlert,
   maybeNotifyThresholdAlert,
   maybeNotifyTopUpDecision,

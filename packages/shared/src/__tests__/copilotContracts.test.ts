@@ -243,3 +243,68 @@ describe('Names of the Copilot apps', () => {
     assert.equal(formatClientSurfaceLabel('hub'), 'Antigravity Hub');
   });
 });
+
+describe('Claude Code contracts and terminal agent defaults', () => {
+  it('defaults all seven new OpsSettings fields to off or null', () => {
+    assert.equal(DEFAULT_OPS_SETTINGS.distTerminalAgentEnabled, false);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeEnabled, false);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeDefaultModelId, null);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeSmallTaskModelId, null);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeOpusModelId, null);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeSonnetModelId, null);
+    assert.equal(DEFAULT_OPS_SETTINGS.claudeCodeDisableNonessentialTraffic, false);
+
+    const {
+      distTerminalAgentEnabled: _a,
+      claudeCodeEnabled: _b,
+      claudeCodeDefaultModelId: _c,
+      claudeCodeSmallTaskModelId: _d,
+      claudeCodeOpusModelId: _e,
+      claudeCodeSonnetModelId: _f,
+      claudeCodeDisableNonessentialTraffic: _g,
+      ...legacy
+    } = DEFAULT_OPS_SETTINGS;
+    const parsed = OpsSettingsSchema.parse({ ...legacy, updatedAt: '2027-01-01T00:00:00.000Z' });
+    assert.equal(parsed.distTerminalAgentEnabled, false);
+    assert.equal(parsed.claudeCodeEnabled, false);
+    assert.equal(parsed.claudeCodeDefaultModelId, null);
+    assert.equal(parsed.claudeCodeSmallTaskModelId, null);
+    assert.equal(parsed.claudeCodeOpusModelId, null);
+    assert.equal(parsed.claudeCodeSonnetModelId, null);
+    assert.equal(parsed.claudeCodeDisableNonessentialTraffic, false);
+  });
+
+  it('trims blank Claude Code model IDs to null and rejects oversized strings', () => {
+    const updated = UpdateOpsSettingsInputSchema.parse({
+      claudeCodeEnabled: true,
+      claudeCodeDefaultModelId: '  claude-sonnet-4-5  ',
+      claudeCodeSmallTaskModelId: '   ',
+      claudeCodeOpusModelId: '',
+      claudeCodeSonnetModelId: null,
+      claudeCodeDisableNonessentialTraffic: true,
+      distTerminalAgentEnabled: true,
+    });
+    assert.deepEqual(updated, {
+      claudeCodeEnabled: true,
+      claudeCodeDefaultModelId: 'claude-sonnet-4-5',
+      claudeCodeSmallTaskModelId: null,
+      claudeCodeOpusModelId: null,
+      claudeCodeSonnetModelId: null,
+      claudeCodeDisableNonessentialTraffic: true,
+      distTerminalAgentEnabled: true,
+    });
+    assert.equal(
+      UpdateOpsSettingsInputSchema.safeParse({ claudeCodeOpusModelId: 'a'.repeat(129) }).success,
+      false,
+    );
+  });
+
+  it('normalizes Claude Code client surface aliases', () => {
+    const spellings = ['claude-code', 'claude-cli', 'claude-code-cli', 'claude-code-vscode'];
+    for (const s of [...spellings, 'CLAUDE_CODE', 'Claude-CLI']) {
+      assert.equal(normalizeClientSurface(s), 'claude-code', s);
+      assert.equal(formatClientSurfaceLabel(s), 'Claude Code', s);
+    }
+    assert.deepEqual(clientSurfaceSpellings('claude-code').sort(), [...spellings].sort());
+  });
+});

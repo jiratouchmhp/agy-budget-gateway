@@ -1929,6 +1929,13 @@ export class BudgetEngine {
         settings.copilotSmallTaskModelId !== undefined
           ? (settings.copilotSmallTaskModelId ?? '')
           : 'gemini-4-hydrogen',
+      claude_code_enabled: (settings.claudeCodeEnabled ?? false) ? 'true' : 'false',
+      claude_code_default_model_id: settings.claudeCodeDefaultModelId ?? '',
+      claude_code_small_task_model_id: settings.claudeCodeSmallTaskModelId ?? '',
+      claude_code_opus_model_id: settings.claudeCodeOpusModelId ?? '',
+      claude_code_sonnet_model_id: settings.claudeCodeSonnetModelId ?? '',
+      claude_code_disable_nonessential_traffic:
+        (settings.claudeCodeDisableNonessentialTraffic ?? false) ? 'true' : 'false',
       allow_pipe_to_shell_installers:
         (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
       primary_distribution_channel:

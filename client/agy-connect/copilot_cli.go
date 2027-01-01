@@ -669,6 +669,7 @@ type copilotCLISync struct {
 	interval   time.Duration
 	log        io.Writer
 	reported   string
+	onTick     func()
 }
 
 // start returns a function that stops the updates and waits until the last one is over.
@@ -691,6 +692,9 @@ func (s *copilotCLISync) start(ctx context.Context) (stop func()) {
 }
 
 func (s *copilotCLISync) update(ctx context.Context) {
+	if s.onTick != nil {
+		s.onTick()
+	}
 	if !s.isSignedIn() {
 		return
 	}

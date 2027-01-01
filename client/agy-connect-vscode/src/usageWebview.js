@@ -6,6 +6,7 @@ const {
   BRAND_PRIMARY,
   BRAND_SECONDARY,
   PANEL_TITLE,
+  renderClaudeIconSvg,
   renderGitHubCopilotLogoSvg,
   renderPlatformLogoSvg,
 } = require('./brand');
@@ -58,7 +59,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.7.0';
+let DEFAULT_EXTENSION_VERSION = '1.8.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -1107,6 +1108,56 @@ function renderCopilotCard(copilot) {
             ${cliView ? row(cliView) : ''}
             ${cliView && cli === 'ready' ? button('startCopilotCli', 'Start Copilot CLI') : ''}
             ${isChatReady ? '<div class="routing-note">Models missing in the chat? A GitHub admin may need to allow your own models.</div>' : ''}
+          </section>
+`;
+}
+
+/** Shows on the Connection tab whether Claude Code is configured to use the gateway. */
+function renderClaudeCodeCard(claudeCode) {
+  if (!claudeCode || typeof claudeCode !== 'object') return '';
+  const status = typeof claudeCode.status === 'string' ? claudeCode.status : 'disabled';
+  const enabled = Boolean(claudeCode.enabled);
+  const isSkipped =
+    status === 'skipped_conflict' || status === 'skipped_invalid' || status === 'unwritable';
+  const isReady = status === 'ready';
+  if (!enabled && !isReady && !isSkipped) return '';
+
+  const dotClass = isReady ? 'dot-live' : isSkipped ? 'dot-warn' : 'dot-muted';
+  const statusLabel = isReady ? 'Ready' : isSkipped ? 'Config skipped' : 'Turned off';
+  const summaryText = isReady
+    ? 'Your company models are ready in Claude Code'
+    : isSkipped
+      ? 'Claude Code settings were left unchanged'
+      : 'Your admin has turned off Claude Code';
+  const defaultModel =
+    typeof claudeCode.defaultModelId === 'string' && claudeCode.defaultModelId.trim()
+      ? claudeCode.defaultModelId.trim()
+      : '';
+  const settingsPathLabel =
+    typeof claudeCode.path === 'string' && claudeCode.path.trim()
+      ? claudeCode.path.trim()
+      : '~/.claude/settings.json';
+  const hint =
+    status === 'skipped_conflict'
+      ? 'Check ~/.claude/settings.json for an existing ANTHROPIC_BASE_URL or apiKeyHelper.'
+      : status === 'skipped_invalid'
+        ? 'Check ~/.claude/settings.json because it does not contain valid JSON.'
+        : status === 'unwritable'
+          ? 'Could not update ~/.claude/settings.json. Check file permissions and try again.'
+          : '';
+  return `
+          <section class="card" aria-label="Claude Code">
+            <div class="section-head">
+              <span class="section-head-title">${renderClaudeIconSvg(16)}<span>Claude Code</span></span>
+              <span class="pill">${escapeHtml(statusLabel)}</span>
+            </div>
+            <div class="routing-status-row">
+              <span class="dot ${dotClass}"></span>
+              <span class="routing-status-text">${escapeHtml(summaryText)}</span>
+            </div>
+            ${defaultModel && isReady ? `<div class="routing-note">Default model: <span class="mono">${escapeHtml(defaultModel)}</span></div>` : ''}
+            ${hint ? `<div class="routing-note" title="${escapeHtml(settingsPathLabel)}">${escapeHtml(hint)}</div>` : ''}
+            ${isReady ? '<button type="button" class="btn" data-action="open-claude-code">Open Claude Code</button>' : ''}
           </section>
 `;
 }
@@ -2162,7 +2213,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       gap: 6px;
       min-width: 0;
     }
-    .copilot-svg {
+    .copilot-svg,
+    .claude-svg {
       flex: none;
       display: block;
     }
@@ -4911,6 +4963,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           </section>
 
           ${renderCopilotCard(state.copilot)}
+          ${renderClaudeCodeCard(state.claudeCode)}
 
           <section class="card" aria-label="Telemetry and workspace">
             <div class="telemetry-row" title="${escapeHtml(otlpTitle)}">

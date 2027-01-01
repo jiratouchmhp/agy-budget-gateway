@@ -384,6 +384,7 @@ def _block_category_for_error_code(error_code: str) -> str:
     if code in ("BUDGET_EXCEEDED", "REQUEST_COST_LIMIT_EXCEEDED", "EVAL_BUDGET_DOWNGRADE_BLOCKED"):
         return "budget"
     if code.startswith("RATE_LIMIT_") or code in (
+        "RATE_LIMITED",
         "REQUEST_TOKEN_LIMIT_EXCEEDED",
         "BUDGET_RESERVED_IN_FLIGHT",
         "CONCURRENCY_RESERVATION_LIMIT",
@@ -2968,6 +2969,8 @@ def _claimed_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
         return "copilot-cli"
     if "githubcopilot" in ua:
         return "copilot-vscode"
+    if "claude-code" in ua or "claude-cli" in ua:
+        return "claude-code"
     if "vscode" in ua or "visual studio" in ua:
         return "vscode"
     if "jetbrains" in ua or "intellij" in ua or "acp" in ua or "zed" in ua:
@@ -4532,6 +4535,98 @@ def _with_unique_tool_call_ids(messages: List[Any]) -> List[Any]:
             msg = {**msg, "tool_call_id": waiting[str(msg["tool_call_id"])].pop(0)}
         result.append(msg)
     return result
+
+
+def _extract_proxy_request_path(data: Any) -> str:
+    """Return the normalized lowercase request path from LiteLLM's `proxy_server_request`."""
+    if not isinstance(data, Mapping):
+        return ""
+    raw = ""
+    proxy_req = data.get("proxy_server_request")
+    if isinstance(proxy_req, Mapping):
+        raw = str(proxy_req.get("url") or proxy_req.get("path") or "").strip()
+    if not raw:
+        lp = data.get("litellm_params")
+        if isinstance(lp, Mapping):
+            lp_req = lp.get("proxy_server_request")
+            if isinstance(lp_req, Mapping):
+                raw = str(lp_req.get("url") or lp_req.get("path") or "").strip()
+    if not raw:
+        return ""
+    path_only = raw.split("?", 1)[0].strip()
+    if "://" in path_only:
+        path_only = urlparse(path_only).path or ""
+    if not path_only:
+        return ""
+    if not path_only.startswith("/"):
+        path_only = "/" + path_only
+    cleaned = re.sub(r"/+", "/", path_only).lower()
+    if len(cleaned) > 1:
+        cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+def _is_count_tokens_request(data: Any, call_type: str = "") -> bool:
+    """True for Anthropic `/v1/messages/count_tokens` or `/messages/count_tokens`."""
+    path = _extract_proxy_request_path(data)
+    if path:
+        if ".." in path.split("/"):
+            return False
+        return path in ("/v1/messages/count_tokens", "/messages/count_tokens")
+    return str(call_type or "").strip().lower() in ("count_tokens", "acount_tokens")
+
+
+def _is_anthropic_messages_request(data: Any, call_type: str = "") -> bool:
+    """True for Anthropic Messages API routes (`/v1/messages`, `/messages`, and `count_tokens`)."""
+    path = _extract_proxy_request_path(data)
+    if path:
+        if ".." in path.split("/"):
+            return False
+        return path in (
+            "/v1/messages",
+            "/messages",
+            "/v1/messages/count_tokens",
+            "/messages/count_tokens",
+        )
+    return str(call_type or "").strip().lower() in (
+        "anthropic_messages",
+        "messages",
+        "count_tokens",
+        "acount_tokens",
+    )
+
+
+def _anthropic_error_type_for_status(status_code: int) -> str:
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code in (400, 413):
+        return "invalid_request_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 401:
+        return "authentication_error"
+    if status_code in (503, 529):
+        return "overloaded_error"
+    return "api_error"
+
+
+def _format_refusal_detail(
+    status_code: int,
+    message: str,
+    *,
+    data: Any = None,
+    call_type: str = "",
+) -> Any:
+    """Format an HTTP refusal in Anthropic's error envelope for `/v1/messages` requests."""
+    if _is_anthropic_messages_request(data, call_type):
+        return {
+            "type": "error",
+            "error": {
+                "type": _anthropic_error_type_for_status(status_code),
+                "message": message,
+            },
+        }
+    return message
 
 
 def _is_chat_completions_request(data: Mapping[str, Any], call_type: str = "") -> bool:
@@ -7409,7 +7504,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     ctx_ma = _resolve_global_trusted_ctx(data)
                     raise HTTPException(
                         status_code=400,
-                        detail="Request blocked by Enterprise Model Armor policy.",
+                        detail=_format_refusal_detail(
+                            400,
+                            "Request blocked by Enterprise Model Armor policy.",
+                            data=data,
+                            call_type=call_type,
+                        ),
                         headers=_build_rejection_headers(
                             "MODEL_ARMOR_PROMPT_BLOCKED",
                             "model_armor_prompt",
@@ -7520,7 +7620,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ctx_ma = _resolve_global_trusted_ctx(request_data)
                 raise HTTPException(
                     status_code=400,
-                    detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
+                    detail=_format_refusal_detail(
+                        400,
+                        "MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
+                        data=request_data,
+                    ),
                     headers=_build_rejection_headers(
                         "MODEL_ARMOR_RESPONSE_BLOCKED",
                         "model_armor_response",
@@ -8198,6 +8302,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "texts": [],
             "structured_tool_slots": [],
             "is_terminal": False,
+            "flush_channels": [],
+            "closed_block_index": None,
         }
         if not data_lines:
             return empty_res
@@ -8221,6 +8327,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         texts: List[Tuple[Tuple[Any, ...], str, Callable[[Any], None]]] = []
         structured_tool_slots: List[Tuple[str, Callable[[str], None]]] = []
         is_terminal = False
+        flush_channels: List[Tuple[Any, ...]] = []
+        closed_block_index: Any = None
 
         # 1. Native GenAI candidates[*].content.parts[*].text & functionCall.args
         candidates = frame.get("candidates")
@@ -8280,6 +8388,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if isinstance(delta, dict):
                 if isinstance(delta.get("text"), str) and delta["text"]:
                     texts.append(((0, "content"), delta["text"], functools.partial(_set_field, delta, "text")))
+                if isinstance(delta.get("thinking"), str) and delta["thinking"]:
+                    texts.append(
+                        ((0, "thoughts"), delta["thinking"], functools.partial(_set_field, delta, "thinking"))
+                    )
                 if isinstance(delta.get("partial_json"), str):
                     channel = (0, "tool", frame.get("index"))
                     texts.append((channel, delta["partial_json"], functools.partial(_set_field, delta, "partial_json")))
@@ -8297,6 +8409,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     structured_tool_slots.append(
                         (cb_in, lambda val, b=cb_obj: b.__setitem__("input", val))
                     )
+        elif ev_type == "content_block_stop":
+            closed_block_index = frame.get("index")
+            if closed_block_index is not None:
+                flush_channels.append((0, "tool", closed_block_index))
+            flush_channels.append((0, "thoughts"))
+            flush_channels.append((0, "content"))
         elif ev_type in ("message_stop", "message_delta"):
             is_terminal = True
 
@@ -8321,6 +8439,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "texts": texts,
             "structured_tool_slots": structured_tool_slots,
             "is_terminal": is_terminal,
+            "flush_channels": flush_channels,
+            "closed_block_index": closed_block_index,
         }
 
     @classmethod
@@ -8655,10 +8775,24 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 streamed_thinking_chars += f_think
 
             channels = {channel for channel, _, _ in texts}
+            flush_channels = set(ch.get("flush_channels") or ())
+            closed_block_index = ch.get("closed_block_index")
             has_structured_tools = bool(ch["structured_tool_slots"])
             for channel in list(waiting):
-                if has_structured_tools or _has_ended(channel, channels):
+                if closed_block_index is not None:
+                    should_flush = channel in flush_channels or (
+                        channel[1] == "tool" and len(channel) > 2 and channel[2] == closed_block_index
+                    )
+                else:
+                    should_flush = (
+                        has_structured_tools
+                        or channel in flush_channels
+                        or _has_ended(channel, channels)
+                    )
+                if should_flush:
                     await _check(channel)
+                    if channel in flush_channels or closed_block_index is not None:
+                        overlaps.pop(channel, None)
 
             piece = {
                 "raw": raw,
@@ -8982,6 +9116,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._settle_bg_retry_max_pending: int = SETTLE_BG_RETRY_MAX_PENDING
         self._pending_settle_retries: Set[asyncio.Task[Any]] = set()
         self._settle_bg_retries_dropped: int = 0
+        self._count_tokens_rl_local: Dict[str, Tuple[int, float]] = {}
 
     def _register_trusted_ctx(self, ctx: _RequestState, data: Dict[str, Any]) -> str:
         """Register a live `_RequestState` under a 256-bit process-local token and sync metadata."""
@@ -12896,7 +13031,109 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         return int(round(total)) if total > 0 else None
 
+    async def _check_count_tokens_rate_limit(
+        self,
+        hierarchy: Mapping[str, str],
+    ) -> Tuple[int, int]:
+        """Enforce a lightweight per-identity minute rate limit for `/v1/messages/count_tokens`.
+
+        Uses Redis `INCR` + `EXPIRE 60` on `agy:rl:count_tokens:<user_id_or_anon>:<minute_bucket>`
+        and falls back to a bounded in-memory counter when Redis is unavailable (matching
+        `otel_ingest.RelayRateCounter`). Returns `(current_count, retry_after_sec)`.
+        """
+        now_epoch = time.time()
+        minute_bucket = int(now_epoch // 60)
+        retry_after_sec = max(1, 60 - int(now_epoch % 60))
+        raw_uid = str(hierarchy.get("user_id") or "").strip()
+        safe_uid = re.sub(r"[^A-Za-z0-9._:@-]", "_", raw_uid)[:128] if raw_uid else "anon"
+        if not safe_uid or safe_uid == "anonymous":
+            safe_uid = "anon"
+        redis_key = f"agy:rl:count_tokens:{safe_uid}:{minute_bucket}"
+
+        client = self._redis
+        if (
+            client is None
+            and os.getenv("REDIS_HOST", "").strip()
+            and not self._is_redis_circuit_open()
+        ):
+            try:
+                client = await self._get_redis()
+            except Exception as exc:
+                logger.warning(
+                    "count_tokens rate limit falling back to in-memory counter; Redis failed: %s",
+                    type(exc).__name__,
+                )
+                client = None
+
+        if client is not None and callable(getattr(client, "incr", None)):
+            try:
+                count = int(await client.incr(redis_key))
+                expire_fn = getattr(client, "expire", None)
+                if callable(expire_fn):
+                    try:
+                        await expire_fn(redis_key, 60, nx=True)
+                    except TypeError:
+                        should_expire = count == 1
+                        if not should_expire:
+                            ttl_fn = getattr(client, "ttl", None)
+                            if callable(ttl_fn):
+                                ttl_val = await ttl_fn(redis_key)
+                                should_expire = ttl_val is not None and int(ttl_val) == -1
+                        if should_expire:
+                            await expire_fn(redis_key, 60)
+                return count, retry_after_sec
+            except Exception as exc:
+                logger.warning(
+                    "count_tokens Redis INCR failed; falling back to in-memory counter: %s",
+                    type(exc).__name__,
+                )
+
+        now_mono = time.monotonic()
+        if (
+            len(self._count_tokens_rl_local) >= MAX_CACHE_ENTRIES
+            and redis_key not in self._count_tokens_rl_local
+        ):
+            live = {k: v for k, v in self._count_tokens_rl_local.items() if v[1] > now_mono}
+            if len(live) >= MAX_CACHE_ENTRIES:
+                for old_k in sorted(live, key=lambda k: live[k][1])[: max(1, len(live) // 10)]:
+                    del live[old_k]
+            self._count_tokens_rl_local = live
+        cur_count, expires_at = self._count_tokens_rl_local.get(redis_key, (0, 0.0))
+        if expires_at <= now_mono:
+            cur_count = 0
+            expires_at = now_mono + 60.0
+        cur_count += 1
+        self._count_tokens_rl_local[redis_key] = (cur_count, expires_at)
+        return cur_count, retry_after_sec
+
     async def async_pre_call_hook(
+        self,
+        user_api_key_dict: Any,
+        cache: Any,
+        data: Dict[str, Any],
+        call_type: str,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        try:
+            return await self._async_pre_call_hook_inner(
+                user_api_key_dict, cache, data, call_type, **kwargs
+            )
+        except HTTPException as exc:
+            if (
+                isinstance(exc.detail, str)
+                and exc.status_code in (400, 403, 413, 429, 503)
+                and _is_anthropic_messages_request(data, call_type)
+            ):
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=_format_refusal_detail(
+                        exc.status_code, exc.detail, data=data, call_type=call_type
+                    ),
+                    headers=exc.headers,
+                ) from exc
+            raise
+
+    async def _async_pre_call_hook_inner(
         self,
         user_api_key_dict: Any,
         cache: Any,
@@ -13710,6 +13947,109 @@ class HierarchicalBudgetCallback(CustomLogger):
                         trace_id=trace_id,
                     ),
                 )
+
+            # 3.5. Token-counting endpoints execute after auth/status/catalog/allowlist gates
+            #      (Steps 0-3), enforce their own per-user RPM limit, and bypass budget holds,
+            #      downgrades, and web-search rerouting so $0-budget callers can still count tokens.
+            if _is_count_tokens_request(data, call_type):
+                if self._is_redis_circuit_open():
+                    if "fail_closed_on_redis_error" in ops_cfg:
+                        ct_fail_closed = (
+                            str(ops_cfg["fail_closed_on_redis_error"]).strip().lower() != "false"
+                        )
+                    else:
+                        ct_fail_closed = not self._fail_open
+                    if ct_fail_closed:
+                        check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "REDIS_CIRCUIT_OPEN")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="redis_budget",
+                            http_status=503,
+                            error_code="REDIS_UNAVAILABLE",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms,
+                            model_armor_ms=ma_prompt_ms,
+                            message="Redis policy/budget service unavailable during count_tokens (fail-closed)",
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
+                            effort=effort,
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
+                            headers=_build_rejection_headers(
+                                "REDIS_UNAVAILABLE",
+                                "redis_budget",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                                extra={"Retry-After": "5"},
+                            ),
+                        )
+                rpm_limit = _parse_positive_int_env("COUNT_TOKENS_RPM_LIMIT", 120)
+                req_count, retry_after_ct = await self._check_count_tokens_rate_limit(hierarchy)
+                if req_count > rpm_limit:
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "RATE_LIMITED")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="count_tokens_rate_limit",
+                        http_status=429,
+                        error_code="RATE_LIMITED",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=(
+                            f"count_tokens rate limit exceeded ({req_count}/{rpm_limit} rpm); "
+                            f"retry after {retry_after_ct}s"
+                        ),
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=429,
+                        detail=_format_refusal_detail(
+                            429,
+                            f"RATE_LIMITED: Too many token-count requests. Try again in {retry_after_ct} seconds.",
+                            data=data,
+                            call_type=call_type,
+                        ),
+                        headers=_build_rejection_headers(
+                            "RATE_LIMITED",
+                            "count_tokens_rate_limit",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            extra={"Retry-After": str(retry_after_ct)},
+                        ),
+                    )
+                return data
 
             # 3a. Web search on Claude requires rerouting to an allowed Gemini model or rejecting 403
             routing_model = requested_model
@@ -14566,6 +14906,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                     next_reset,
                     team_name=checked_team_name,
                 )
+                if _is_anthropic_messages_request(data, call_type):
+                    if topup_url:
+                        block_headers["X-AGY-Topup-Url"] = topup_url
+                    raise HTTPException(
+                        status_code=429,
+                        detail=_format_refusal_detail(
+                            429, plain_reason, data=data, call_type=call_type
+                        ),
+                        headers=block_headers,
+                    )
                 if _is_chat_completions_request(data, call_type):
                     # Chat tools show this text to the developer as it is, so the link for a top-up
                     # goes into a header.
@@ -16746,6 +17096,9 @@ class HierarchicalBudgetCallback(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         kwargs = kwargs if isinstance(kwargs, dict) else {}
+        if _is_count_tokens_request(kwargs, str(kwargs.get("call_type") or "")):
+            self._resolve_trusted_ctx(kwargs, pop_on_final=True)
+            return
         ctx = self._resolve_trusted_ctx(kwargs, pop_on_final=True)
         if not ctx:
             return

@@ -20,6 +20,7 @@ const DEFAULTS = {
   // A replaced refresh token is accepted for this long. After that, using it signs the device out.
   graceMs: 60_000,
   copilotEnabled: true,
+  claudeCodeEnabled: false,
   budgetUsedUp: false,
 };
 const EFFORT_LEVELS = ['low', 'medium', 'high'];
@@ -110,6 +111,9 @@ export async function startBackend({ dir, logFile }) {
     const surface = headers['x-agy-client-surface'];
     if (surface?.startsWith('copilot-') && !options.copilotEnabled) {
       return send(403, { error: { message: 'COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.' } });
+    }
+    if (surface?.startsWith('claude-code') && !options.claudeCodeEnabled) {
+      return send(403, { error: { message: 'CLAUDE_CODE_DISABLED: Your admin has turned off Claude Code for company models.' } });
     }
     if (route.endsWith('/device/complete-bootstrap')) {
       tokens = { current: newRefreshToken(), previous: null, replacedAt: 0, revoked: false };

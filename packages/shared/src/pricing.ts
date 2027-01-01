@@ -430,8 +430,15 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   displayCurrency: 'USD',
   exchangeRateToUsd: 1,
   allowOrgAdminSelfApproval: true,
+  distTerminalAgentEnabled: false,
   copilotDefaultModelId: null,
   copilotSmallTaskModelId: 'gemini-4-hydrogen',
+  claudeCodeEnabled: false,
+  claudeCodeDefaultModelId: null,
+  claudeCodeSmallTaskModelId: null,
+  claudeCodeOpusModelId: null,
+  claudeCodeSonnetModelId: null,
+  claudeCodeDisableNonessentialTraffic: false,
   updatedBy: 'system-seed',
 };
 

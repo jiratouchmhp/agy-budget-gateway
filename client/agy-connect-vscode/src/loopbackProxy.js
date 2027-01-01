@@ -5,6 +5,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { BRAND_NAME } = require('./brand');
+const { CLAUDE_CODE_SURFACE, deriveClaudeCodeKey } = require('./claudeCode');
 const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
 const {
   BROKER_TOKEN_PREFIX,
@@ -30,7 +31,7 @@ const {
   findProjectConfigUpward,
 } = require('./workspaceAttribution');
 
-let PACKAGE_VERSION = '1.7.0';
+let PACKAGE_VERSION = '1.8.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -50,6 +51,11 @@ const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
 const CLIENT_SURFACE_HEADER = 'x-agy-client-surface';
 const COPILOT_CLI_ROUTES = new Set(['POST /v1/chat/completions', 'GET /v1/models']);
+const CLAUDE_CODE_ROUTES = new Set([
+  'POST /v1/messages',
+  'POST /v1/messages/count_tokens',
+  'GET /v1/models',
+]);
 const MAX_REFUSAL_BYTES = 64 * 1024;
 const MIN_CLIENT_VERSION_HEADER = 'x-agy-min-client-version';
 const BARE_OTLP_PATH_REWRITES = Object.freeze({
@@ -456,8 +462,10 @@ const HOP_BY_HOP_HEADERS = new Set([
 const STRIPPED_INBOUND_HEADERS = new Set([
   'host',
   'authorization',
+  'api-key',
   'x-api-key',
   'x-goog-api-key',
+  'x-litellm-api-key',
   'dpop',
   'x-agy-local-secret',
   'x-serverless-authorization',
@@ -1057,6 +1065,23 @@ function sendRefusalToCopilotCli(res, { statusCode, headers = {}, body }) {
   return true;
 }
 
+function sendRefusalToClaudeCode(res, { statusCode, headers = {}, body }) {
+  const reason = describeProblem({ statusCode, headers, body, toolLabel: 'Claude Code' });
+  if (!reason.isFinal) return false;
+  const isBudget = String(headers['x-agy-block-category'] || '').toLowerCase() === 'budget';
+  const status = isBudget ? 402 : 400;
+  const type = status === 402 ? 'rate_limit_error' : 'invalid_request_error';
+  writeJson(res, status, { type: 'error', error: { type, message: reason.text } });
+  return true;
+}
+
+function sendRefusalToDerivedTool(surface, res, info) {
+  if (surface === CLAUDE_CODE_SURFACE) {
+    return sendRefusalToClaudeCode(res, info);
+  }
+  return sendRefusalToCopilotCli(res, info);
+}
+
 /**
  * Hardened 127.0.0.1 loopback DPoP-signing proxy server.
  *
@@ -1117,6 +1142,7 @@ class LoopbackProxy {
     this._boundPort = null;
     this._localSecret = options.localSecret.trim();
     this._copilotCliKey = deriveCopilotCliKey(this._localSecret);
+    this._claudeCodeKey = deriveClaudeCodeKey(this._localSecret);
     this._deviceId = String(options.deviceId || '');
     this._privateJwk = options.privateJwk;
     this._publicJwk = options.publicJwk;
@@ -1147,6 +1173,8 @@ class LoopbackProxy {
       typeof options.onAllowedModels === 'function' ? options.onAllowedModels : null;
     this._onCopilotSettings =
       typeof options.onCopilotSettings === 'function' ? options.onCopilotSettings : null;
+    this._onClaudeCodeSettings =
+      typeof options.onClaudeCodeSettings === 'function' ? options.onClaudeCodeSettings : null;
     this._onUpgradeRequired =
       typeof options.onUpgradeRequired === 'function' ? options.onUpgradeRequired : null;
     this._onUpstreamAlert =
@@ -1941,6 +1969,18 @@ class LoopbackProxy {
         }
       }
 
+      if (data.claudeCodeSettings && typeof data.claudeCodeSettings === 'object' && this._onClaudeCodeSettings) {
+        try {
+          await this._onClaudeCodeSettings(data.claudeCodeSettings);
+        } catch (cbErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `onClaudeCodeSettings callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+            );
+          }
+        }
+      }
+
       return this._accessToken;
     }
 
@@ -2043,17 +2083,62 @@ class LoopbackProxy {
     });
   }
 
-  _parseCopilotCliRequest(req, decodedPath) {
+  _identifyDerivedTool(req) {
+    if (!this._localSecret || req.headers[LOCAL_SECRET_HEADER] !== undefined) return null;
+    const rawAuth = Array.isArray(req.headers.authorization)
+      ? req.headers.authorization[0]
+      : req.headers.authorization;
+    const [, bearerToken = ''] = /^Bearer\s+(\S+)$/i.exec(String(rawAuth || '').trim()) || [];
+    const rawApiKey = Array.isArray(req.headers['x-api-key'])
+      ? req.headers['x-api-key'][0]
+      : req.headers['x-api-key'];
+    const apiKeyToken = String(rawApiKey || '').trim();
+    const splitToken = (token) => {
+      const dotIdx = token.indexOf('.');
+      return {
+        keyPart: dotIdx >= 0 ? token.slice(0, dotIdx) : token,
+        cwdPart: dotIdx >= 0 ? token.slice(dotIdx + 1) : null,
+      };
+    };
+
+    if (bearerToken && this._copilotCliKey) {
+      const { keyPart, cwdPart } = splitToken(bearerToken);
+      if (timingSafeEqualStrings(keyPart, this._copilotCliKey)) {
+        return { surface: COPILOT_CLI_SURFACE, cwdPart };
+      }
+    }
+
+    if (this._claudeCodeKey) {
+      for (const candidate of [apiKeyToken, bearerToken]) {
+        if (!candidate || /\s/.test(candidate)) continue;
+        const { keyPart, cwdPart } = splitToken(candidate);
+        if (timingSafeEqualStrings(keyPart, this._claudeCodeKey)) {
+          return { surface: CLAUDE_CODE_SURFACE, cwdPart };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  _parseDerivedToolRequest(req, decodedPath) {
+    const identified = this._identifyDerivedTool(req);
+    if (!identified) return null;
     const route = `${(req.method || 'GET').toUpperCase()} ${decodedPath}`;
-    if (!COPILOT_CLI_ROUTES.has(route)) return null;
-    const [, token = ''] =
-      /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || '').trim()) || [];
-    if (!token) return null;
-    const dotIdx = token.indexOf('.');
-    const keyPart = dotIdx >= 0 ? token.slice(0, dotIdx) : token;
-    if (!timingSafeEqualStrings(keyPart, this._copilotCliKey)) return null;
-    const cwd = dotIdx >= 0 ? decodeCopilotCliCwd(token.slice(dotIdx + 1)) : null;
-    return { cwd };
+    const allowed =
+      identified.surface === COPILOT_CLI_SURFACE
+        ? COPILOT_CLI_ROUTES.has(route)
+        : CLAUDE_CODE_ROUTES.has(route);
+    if (!allowed) return null;
+    return {
+      surface: identified.surface,
+      cwd: identified.cwdPart !== null ? decodeCopilotCliCwd(identified.cwdPart) : null,
+    };
+  }
+
+  _parseCopilotCliRequest(req, decodedPath) {
+    const parsed = this._parseDerivedToolRequest(req, decodedPath);
+    return parsed && parsed.surface === COPILOT_CLI_SURFACE ? { cwd: parsed.cwd } : null;
   }
 
   /**
@@ -2109,6 +2194,10 @@ class LoopbackProxy {
         return;
       }
       const rawHealthSecret = req.headers[LOCAL_SECRET_HEADER];
+      if (rawHealthSecret === undefined && this._identifyDerivedTool(req)) {
+        writeJson(res, 403, { error: 'Forbidden: route not allowed for derived tool key' });
+        return;
+      }
       const providedHealthSecret = (
         Array.isArray(rawHealthSecret) ? rawHealthSecret[0] : rawHealthSecret || ''
       ).trim();
@@ -2170,18 +2259,21 @@ class LoopbackProxy {
       return;
     }
 
-    // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). The Copilot CLI
-    //    has a key of its own, which only opens the chat (optionally carrying base64url(cwd)).
+    // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). Derived CLI
+    //    keys (Copilot CLI and Claude Code) open only their allowlisted routes (optionally carrying
+    //    base64url(cwd)).
     const rawSecret = req.headers[LOCAL_SECRET_HEADER];
     const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
-    const copilotCli = rawSecret === undefined ? this._parseCopilotCliRequest(req, decodedPath) : null;
-    const isCopilotCli = Boolean(copilotCli);
-    if (!isCopilotCli && !timingSafeEqualStrings(providedSecret, this._localSecret)) {
+    const derivedTool = rawSecret === undefined ? this._parseDerivedToolRequest(req, decodedPath) : null;
+    const isDerivedTool = Boolean(derivedTool);
+    const isCopilotCli = Boolean(derivedTool && derivedTool.surface === COPILOT_CLI_SURFACE);
+    const isClaudeCode = Boolean(derivedTool && derivedTool.surface === CLAUDE_CODE_SURFACE);
+    if (!isDerivedTool && !timingSafeEqualStrings(providedSecret, this._localSecret)) {
       writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
       return;
     }
-    if (isCopilotCli) {
-      req.headers[CLIENT_SURFACE_HEADER] = COPILOT_CLI_SURFACE;
+    if (isDerivedTool) {
+      req.headers[CLIENT_SURFACE_HEADER] = derivedTool.surface;
       // Avoid compressed upstream refusals so we can inspect and map them for the CLI.
       delete req.headers['accept-encoding'];
     }
@@ -2270,9 +2362,9 @@ class LoopbackProxy {
       accessToken = await this.getValidAccessToken();
     } catch (err) {
       if (err instanceof BrokerAuthError) {
-        if (isCopilotCli) {
+        if (isDerivedTool) {
           const body = JSON.stringify({ error: err.message, code: err.code });
-          if (sendRefusalToCopilotCli(res, { statusCode: err.httpStatus, body })) return;
+          if (sendRefusalToDerivedTool(derivedTool.surface, res, { statusCode: err.httpStatus, body })) return;
         }
         const retryAfterSec =
           typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
@@ -2323,7 +2415,7 @@ class LoopbackProxy {
     const requestStartedAtMs = this._nowFn();
     const requestedModelHint = extractRequestedModelFromPath(upstreamCleanPath);
     const rawClientSurface = String(
-      (isCopilotCli ? COPILOT_CLI_SURFACE : req.headers[CLIENT_SURFACE_HEADER]) || '',
+      (isDerivedTool ? derivedTool.surface : req.headers[CLIENT_SURFACE_HEADER]) || '',
     )
       .trim()
       .toLowerCase();
@@ -2337,9 +2429,9 @@ class LoopbackProxy {
     ).trim();
 
     let resolvedAttributionHeaders = null;
-    if (isCopilotCli) {
-      // Never leak the open VS Code window's repo, team, language, or conversation ID to Copilot CLI.
-      resolvedAttributionHeaders = resolveCopilotCliCwdHeaders(copilotCli.cwd);
+    if (isDerivedTool) {
+      // Never leak the open VS Code window's repo, team, language, or conversation ID to derived CLI callers.
+      resolvedAttributionHeaders = resolveCopilotCliCwdHeaders(derivedTool.cwd);
       const rawSessionId = req.headers['x-client-session-id'];
       const sessionId = (Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId || '').trim();
       if (sessionId && !HEADER_CONTROL_CHAR_RE.test(sessionId)) {
@@ -2384,7 +2476,7 @@ class LoopbackProxy {
       if (this._clientVersion) {
         upstreamHeaders['X-AGY-Client-Version'] = this._clientVersion;
       }
-      if (isCopilotCli) {
+      if (isDerivedTool) {
         // Re-apply after sanitizeRequestHeaders (Connection: hopping) and attribution defaults.
         for (const key of Object.keys(upstreamHeaders)) {
           const lower = key.toLowerCase();
@@ -2392,7 +2484,7 @@ class LoopbackProxy {
             delete upstreamHeaders[key];
           }
         }
-        upstreamHeaders['X-AGY-Client-Surface'] = COPILOT_CLI_SURFACE;
+        upstreamHeaders['X-AGY-Client-Surface'] = derivedTool.surface;
       } else if (isCopilotChatRequest) {
         for (const key of Object.keys(upstreamHeaders)) {
           if (key.toLowerCase() === 'accept-encoding') {
@@ -2519,13 +2611,32 @@ class LoopbackProxy {
               upRes.pipe(res);
             };
 
+            const contentType = String(upRes.headers['content-type'] || '');
+            const contentEncoding = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
+            const isIdentityEncoding = !contentEncoding || contentEncoding === 'identity';
+            const isSseResponse = /\btext\/event-stream\b/i.test(contentType);
+            const upstreamContentLength = Number.parseInt(
+              String(upRes.headers['content-length'] || ''),
+              10,
+            );
+            const canBufferClaudeCodeRefusal =
+              isIdentityEncoding &&
+              !isSseResponse &&
+              !(Number.isFinite(upstreamContentLength) && upstreamContentLength > MAX_REFUSAL_BYTES);
+
             // After a 401 the CLI tries again by itself, and then this proxy has a new token.
-            if (isCopilotCli && statusCode >= 400 && statusCode !== 401) {
+            if (
+              isDerivedTool &&
+              statusCode >= 400 &&
+              statusCode !== 401 &&
+              (!isClaudeCode || canBufferClaudeCodeRefusal)
+            ) {
               const buffered = [];
               const prefix = [];
               let prefixBytes = 0;
+              let totalBytes = 0;
               let decided = false;
-              const decide = (alreadyEnded) => {
+              const decide = (alreadyEnded, skipRewrite = false) => {
                 if (decided) return;
                 decided = true;
                 upRes.removeListener('data', onData);
@@ -2533,8 +2644,13 @@ class LoopbackProxy {
                 upRes.removeListener('error', onError);
                 const body = Buffer.concat(prefix).toString('utf8');
                 if (
+                  !skipRewrite &&
                   !res.headersSent &&
-                  sendRefusalToCopilotCli(res, { statusCode, headers: upRes.headers, body })
+                  sendRefusalToDerivedTool(derivedTool.surface, res, {
+                    statusCode,
+                    headers: upRes.headers,
+                    body,
+                  })
                 ) {
                   if (streamTap && !alreadyEnded) streamTap.onEnd();
                   if (!alreadyEnded) upRes.destroy();
@@ -2550,12 +2666,18 @@ class LoopbackProxy {
               const onData = (chunk) => {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 buffered.push(buf);
+                totalBytes += buf.length;
+                if (isClaudeCode && totalBytes > MAX_REFUSAL_BYTES) {
+                  upRes.pause();
+                  decide(false, true);
+                  return;
+                }
                 if (prefixBytes < MAX_REFUSAL_BYTES) {
                   const take = buf.subarray(0, MAX_REFUSAL_BYTES - prefixBytes);
                   prefix.push(take);
                   prefixBytes += take.length;
                 }
-                if (prefixBytes >= MAX_REFUSAL_BYTES) {
+                if (!isClaudeCode && prefixBytes >= MAX_REFUSAL_BYTES) {
                   upRes.pause();
                   decide(false);
                 }
@@ -2581,10 +2703,6 @@ class LoopbackProxy {
               upRes.on('error', onError);
               return;
             }
-
-            const contentType = String(upRes.headers['content-type'] || '');
-            const contentEncoding = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
-            const isIdentityEncoding = !contentEncoding || contentEncoding === 'identity';
 
             const respBudgetAction = (hdrGet('x-agy-budget-action') || '').toUpperCase();
             const respServedModel = hdrGet('x-agy-served-model') || '';
@@ -2927,9 +3045,9 @@ class LoopbackProxy {
         refreshedToken = await this.getValidAccessToken();
       } catch (err) {
         if (err instanceof BrokerAuthError) {
-          if (isCopilotCli) {
+          if (isDerivedTool) {
             const body = JSON.stringify({ error: err.message, code: err.code });
-            if (sendRefusalToCopilotCli(res, { statusCode: err.httpStatus, body })) return;
+            if (sendRefusalToDerivedTool(derivedTool.surface, res, { statusCode: err.httpStatus, body })) return;
           }
           const retryAfterSec =
             typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0

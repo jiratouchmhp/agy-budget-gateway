@@ -402,20 +402,20 @@ describe('C7 & C9: Copilot default and small-task model settings', () => {
       { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
     ]);
 
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
 
     await page.select('ops-copilot-default-model', 'gemini-4-neon');
     await page.select('ops-copilot-small-task-model', '');
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(false);
+    expect(page.get('btn-save-approved-tools').props.disabled).toBeFalsy();
 
-    await page.press('btn-save-broker-policy');
+    await page.press('btn-save-approved-tools');
     expect(sent).toHaveLength(1);
     expect(sent[0].path).toBe('/api/v1/ops/settings');
     expect(sent[0].body.copilotDefaultModelId).toBe('gemini-4-neon');
     expect(sent[0].body.copilotSmallTaskModelId).toBeNull();
 
     await page.select('ops-copilot-default-model', '');
-    await page.press('btn-save-broker-policy');
+    await page.press('btn-save-approved-tools');
     expect(sent).toHaveLength(2);
     expect(sent[1].body.copilotDefaultModelId).toBeNull();
     // Unchanged field is omitted on subsequent save so unrelated edits do not re-send stale models.
@@ -429,7 +429,7 @@ describe('C7 & C9: Copilot default and small-task model settings', () => {
       copilotSmallTaskModelId: undefined,
     });
     expect(page.find('copilot-model-settings')).toBeUndefined();
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
 
     await page.press('toggle-copilot-enabled');
     expect(page.get('ops-copilot-default-model').props.value).toBe('');
@@ -437,7 +437,7 @@ describe('C7 & C9: Copilot default and small-task model settings', () => {
 
     await page.press('toggle-copilot-enabled');
     expect(page.find('copilot-model-settings')).toBeUndefined();
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
   });
 
   it('keeps a saved model ID visible if it is not in the enabled catalog and renders read-only text for viewers', async () => {
@@ -484,7 +484,7 @@ describe('C7 & C9: Copilot default and small-task model settings', () => {
       ),
     );
     const start = html.indexOf('data-testid="copilot-model-settings"');
-    const end = html.indexOf('All broker, device and tool policies are saved.', start);
+    const end = html.indexOf('All approved tool settings are saved.', start);
     expect(start).toBeGreaterThan(-1);
     const snippet = html.slice(start, end);
     expect(snippet).toContain('Start model for Copilot');

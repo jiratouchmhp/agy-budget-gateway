@@ -1,16 +1,301 @@
 import { useEffect, useState } from 'react';
-import { AppWindow, ChevronRight, LaptopMinimal, Undo2 } from 'lucide-react';
-import type { EnrolledDevice, PrimaryDistributionChannel } from '@agy/shared';
-import type { PortalCopy } from '../../../i18n/portalCopy';
+import {
+  AppWindow,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  LaptopMinimal,
+  Puzzle,
+  Terminal,
+  Undo2,
+} from 'lucide-react';
+import type {
+  EnrolledDevice,
+  PrimaryDistributionChannel,
+  SetupManifestArtifact,
+  SetupManifestArtifactArch,
+  SetupManifestArtifactOs,
+} from '@agy/shared';
+import { fill, type PortalCopy } from '../../../i18n/portalCopy';
+import { cn } from '../../../utils/cn';
 import { Card } from '../../ui/Card';
-import { IconTile } from '../../ui/Chip';
+import { Chip, IconTile } from '../../ui/Chip';
+import { Segmented } from '../../ui/KpiTabs';
+import { linkClass } from '../../ui/Page';
 import type { MyFormat } from '../format';
-import type { IdeEditorChoice, LaptopConnection } from './connection';
+import {
+  artifactName,
+  detectOs,
+  fileSize,
+  type IdeEditorChoice,
+  type LaptopConnection,
+} from './connection';
 import { IdePanel } from './IdePanel';
-import { Disclosure } from './parts';
+import { Command, CopyButton, Disclosure, Step } from './parts';
 import { useLaptopLink } from './useLaptopLink';
 
-/** Single-path AI Enterprise Gateway IDE extension onboarding. Folded away once connected. */
+type ConnectMode = 'ide' | 'terminal';
+type TerminalTarget = 'macos-arm64' | 'macos-amd64' | 'windows-amd64' | 'linux-amd64';
+
+const TARGET_META: Record<
+  TerminalTarget,
+  { os: SetupManifestArtifactOs; arch: SetupManifestArtifactArch; defaultFilename: string }
+> = {
+  'macos-arm64': { os: 'macos', arch: 'arm64', defaultFilename: 'agy-connect' },
+  'macos-amd64': { os: 'macos', arch: 'amd64', defaultFilename: 'agy-connect' },
+  'windows-amd64': { os: 'windows', arch: 'amd64', defaultFilename: 'agy-connect.exe' },
+  'linux-amd64': { os: 'linux', arch: 'amd64', defaultFilename: 'agy-connect' },
+};
+
+function detectTerminalTarget(): TerminalTarget {
+  if (typeof navigator === 'undefined') return 'macos-arm64';
+  const os = detectOs();
+  if (os === 'windows') return 'windows-amd64';
+  if (os === 'linux') return 'linux-amd64';
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (ua.includes('x86_64') || ua.includes('x64')) return 'macos-amd64';
+  return 'macos-arm64';
+}
+
+function isExternalDownloadUrl(url: string): boolean {
+  if (!url.startsWith('https://')) return false;
+  try {
+    return typeof window !== 'undefined' && new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function checksumVerifyCommand(os: SetupManifestArtifactOs, filename: string): string {
+  if (os === 'windows') {
+    return `Get-FileHash "$env:USERPROFILE\\Downloads\\${filename}" -Algorithm SHA256`;
+  }
+  if (os === 'linux') {
+    return `sha256sum ~/Downloads/${filename}`;
+  }
+  return `shasum -a 256 ~/Downloads/${filename}`;
+}
+
+function pickBinaryArtifact(
+  binaries: readonly SetupManifestArtifact[],
+  target: TerminalTarget,
+): { primary: SetupManifestArtifact | null; alternates: SetupManifestArtifact[] } {
+  const { os, arch } = TARGET_META[target];
+  const forOs = binaries.filter((a) => a.os === os);
+  const exact = forOs.find((a) => a.arch === arch) ?? null;
+  if (os === 'macos') {
+    return {
+      primary: exact ?? forOs.find((a) => a.arch === 'universal') ?? null,
+      alternates: [],
+    };
+  }
+  const primary = exact ?? forOs[0] ?? null;
+  return {
+    primary,
+    alternates: forOs.filter((a) => a !== primary),
+  };
+}
+
+function TerminalAgentPanel({
+  connection,
+  copy,
+}: {
+  connection: LaptopConnection;
+  copy: PortalCopy;
+}) {
+  const tp = copy.portal;
+  const [target, setTarget] = useState<TerminalTarget>(detectTerminalTarget);
+  const [verifyOpen, setVerifyOpen] = useState(false);
+
+  const binaries = connection.artifacts.filter((a) => a.kind === 'binary' && a.available);
+  const meta = TARGET_META[target];
+  const { primary, alternates } = pickBinaryArtifact(binaries, target);
+  const filename = primary?.filename ?? meta.defaultFilename;
+  const sha256 = primary?.sha256?.trim() || null;
+  const verifyCmd = checksumVerifyCommand(meta.os, filename);
+  const external = primary ? isExternalDownloadUrl(primary.downloadUrl) : false;
+
+  return (
+    <div data-testid="connect-terminal-agent-panel" className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Segmented
+          label={tp.terminalAgentOsAria}
+          testId="terminal-agent-os-selector"
+          value={target}
+          onChange={setTarget}
+          options={[
+            {
+              id: 'macos-arm64',
+              label: tp.terminalAgentOsMacArm,
+              testId: 'terminal-agent-os-macos-arm64',
+            },
+            {
+              id: 'macos-amd64',
+              label: tp.terminalAgentOsMacIntel,
+              testId: 'terminal-agent-os-macos-amd64',
+            },
+            {
+              id: 'windows-amd64',
+              label: tp.terminalAgentOsWindows,
+              testId: 'terminal-agent-os-windows-amd64',
+            },
+            {
+              id: 'linux-amd64',
+              label: tp.terminalAgentOsLinux,
+              testId: 'terminal-agent-os-linux-amd64',
+            },
+          ]}
+        />
+        <a
+          href={connection.checksumsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={`${linkClass} text-small`}
+        >
+          checksums.txt
+        </a>
+      </div>
+
+      <div className="grid grid-cols-1 gap-x-8 gap-y-6 lg:grid-cols-2">
+        <Step number={1} title={tp.terminalAgentStep1Title}>
+          <p className="text-small text-mid">{tp.terminalAgentStep1Desc}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {primary ? (
+              <a
+                href={primary.downloadUrl}
+                {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { download: primary.filename })}
+                data-testid="btn-download-terminal-agent"
+                className="ledger-btn-primary"
+              >
+                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                {fill(tp.terminalAgentDownloadBtn, { filename: primary.filename })}
+                {primary.sizeBytes ? ` (${fileSize(primary.sizeBytes)})` : ''}
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled
+                data-testid="btn-download-terminal-agent"
+                className="ledger-btn-secondary"
+              >
+                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                {tp.terminalAgentDownloadUnavailable}
+              </button>
+            )}
+          </div>
+
+          {!primary ? (
+            <p data-testid="terminal-agent-no-artifact" className="text-small text-warn">
+              {tp.terminalAgentNoArtifact}
+            </p>
+          ) : null}
+
+          {alternates.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted">
+              <span>{tp.terminalAgentOtherArchLabel}</span>
+              {alternates.map((alt) => {
+                const altExternal = isExternalDownloadUrl(alt.downloadUrl);
+                return (
+                  <a
+                    key={alt.id}
+                    href={alt.downloadUrl}
+                    {...(altExternal ? { target: '_blank', rel: 'noopener noreferrer' } : { download: alt.filename })}
+                    className={linkClass}
+                  >
+                    {artifactName(alt)}
+                  </a>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {sha256 ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted">
+                <span
+                  data-testid="terminal-agent-sha256"
+                  title={sha256}
+                  className="font-mono-tabular break-all"
+                >
+                  SHA-256: {sha256}
+                </span>
+                <CopyButton
+                  quiet
+                  value={sha256}
+                  copy={copy}
+                  label={tp.copySha256}
+                  testId="btn-copy-terminal-agent-sha256"
+                />
+              </div>
+              <div className="overflow-hidden rounded-xl border border-line bg-paper">
+                <button
+                  type="button"
+                  data-testid="terminal-agent-verify-toggle"
+                  aria-expanded={verifyOpen}
+                  onClick={() => setVerifyOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-caption font-medium text-ink transition-colors hover:bg-well/70"
+                >
+                  <span>{tp.terminalAgentVerifyToggle}</span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                    className={cn(
+                      'size-3.5 shrink-0 text-muted transition-transform duration-200',
+                      verifyOpen && 'rotate-180',
+                    )}
+                  />
+                </button>
+                {verifyOpen ? (
+                  <div
+                    data-testid="terminal-agent-verify-panel"
+                    className="anim-fade border-t border-line p-2.5 [--d:0ms]"
+                  >
+                    <Command
+                      title={tp.terminalAgentVerifyTitle}
+                      value={verifyCmd}
+                      copy={copy}
+                      testId="terminal-agent-verify-cmd"
+                      copyTestId="btn-copy-terminal-agent-verify"
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </Step>
+
+        <Step number={2} title={tp.terminalAgentStep2Title}>
+          <p className="text-small text-mid">{tp.terminalAgentStep2Desc}</p>
+          <Command
+            title={tp.terminalAgentLoginTitle}
+            value="agy-connect login"
+            copy={copy}
+            copyLabel={tp.btnCopyCliCommand}
+            testId="terminal-agent-login-cmd"
+            copyTestId="btn-copy-terminal-agent-login"
+          />
+          <p className="text-caption text-muted">{tp.terminalAgentPathHint}</p>
+        </Step>
+
+        <div className="border-t border-line pt-5 lg:col-span-2">
+          <Step number={3} title={tp.terminalAgentStep3Title}>
+            <div className="flex items-start gap-2.5 rounded-xl border border-line bg-paper px-3.5 py-3 text-small text-mid">
+              <CheckCircle2
+                className="mt-0.5 size-4 shrink-0 text-good"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <p>{tp.terminalAgentStep3Desc}</p>
+            </div>
+          </Step>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** AI Enterprise Gateway IDE extension and optional always-on terminal agent onboarding. */
 export function ConnectLaptopCard({
   connection,
   activeDevices,
@@ -38,6 +323,18 @@ export function ConnectLaptopCard({
 }) {
   const tp = copy.portal;
   const extensionEnabled = connection.channels.includes('ide_extension');
+  const terminalAgentEnabled = connection.terminalAgentEnabled === true;
+  const bothEnabled = extensionEnabled && terminalAgentEnabled;
+  const anyEnabled = extensionEnabled || terminalAgentEnabled;
+
+  const [mode, setMode] = useState<ConnectMode>(() => (extensionEnabled ? 'ide' : 'terminal'));
+  const activeMode: ConnectMode =
+    !extensionEnabled && terminalAgentEnabled
+      ? 'terminal'
+      : !terminalAgentEnabled
+        ? 'ide'
+        : mode;
+
   const link = useLaptopLink(copy);
   const connected = activeDevices > 0;
   const [open, setOpen] = useState<boolean | null>(() => (expandNonce > 0 ? true : null));
@@ -96,20 +393,66 @@ export function ConnectLaptopCard({
         ) : null
       }
     >
-      {!extensionEnabled ? (
+      {!anyEnabled ? (
         <p data-testid="portal-no-distribution-channels" className="px-[18px] pb-5 text-body text-mid">
           {tp.noChannelsEnabled}
         </p>
       ) : (
         <div className="space-y-4 px-[18px] pb-5">
+          {bothEnabled ? (
+            <div
+              role="group"
+              aria-label={tp.connectModeAria}
+              data-testid="connect-mode-toggle"
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-line bg-well p-1"
+            >
+              <button
+                type="button"
+                data-testid="connect-mode-ide"
+                aria-pressed={activeMode === 'ide'}
+                onClick={() => setMode('ide')}
+                className={cn(
+                  'inline-flex min-h-10 items-center gap-2 rounded-lg px-3 py-1.5 text-small font-medium transition-colors sm:min-h-8',
+                  activeMode === 'ide'
+                    ? 'bg-card text-ink shadow-[var(--elevation-ledger)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                <Puzzle className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>{tp.channelIdeExtension}</span>
+                <Chip tone="blue">{tp.badgeRecommended}</Chip>
+              </button>
+              <button
+                type="button"
+                data-testid="connect-mode-terminal"
+                aria-pressed={activeMode === 'terminal'}
+                onClick={() => setMode('terminal')}
+                className={cn(
+                  'inline-flex min-h-10 items-center gap-2 rounded-lg px-3 py-1.5 text-small font-medium transition-colors sm:min-h-8',
+                  activeMode === 'terminal'
+                    ? 'bg-card text-ink shadow-[var(--elevation-ledger)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                <Terminal className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>{tp.channelTerminalAgent}</span>
+                <Chip tone={activeMode === 'terminal' ? 'good' : 'plain'}>{tp.badgeAlwaysOn}</Chip>
+              </button>
+            </div>
+          ) : null}
+
           {link.error ? (
             <p role="alert" className="rounded-xl border border-status-blocked-border bg-bad-soft/40 px-3.5 py-2.5 text-small text-bad">
               {link.error}
             </p>
           ) : null}
 
-          <div className="anim-fade [--d:0ms]">
-            <IdePanel {...panel} requestedEditor={requestedEditor} fromExtension={fromExtension} />
+          <div className="anim-fade [--d:0ms]" key={activeMode}>
+            {activeMode === 'terminal' ? (
+              <TerminalAgentPanel connection={connection} copy={copy} />
+            ) : (
+              <IdePanel {...panel} requestedEditor={requestedEditor} fromExtension={fromExtension} />
+            )}
           </div>
         </div>
       )}

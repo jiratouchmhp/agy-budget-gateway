@@ -190,7 +190,10 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	// 8. Company models in the GitHub Copilot CLI.
 	check7 := doctorCheckCopilotCLI(cfgMgr, creds.CopilotDefaultModelID())
 
-	checks := []DoctorCheck{check1, check2, check3, checkClock, check4, check5, check6, check7}
+	// 9. Claude Code local settings status (read-only, never prints key bytes).
+	check8 := doctorCheckClaudeCode(cfgMgr)
+
+	checks := []DoctorCheck{check1, check2, check3, checkClock, check4, check5, check6, check7, check8}
 	var summary DoctorSummary
 	for _, c := range checks {
 		switch c.Status {
@@ -624,6 +627,23 @@ func doctorCheckCopilotCLI(cfgMgr *ConfigManager, preferredModelID ...string) Do
 		Message: describeCopilotCLI(command, err),
 	}
 	if err != nil {
+		check.Status = DoctorStatusWarn
+	}
+	return check
+}
+
+// doctorCheckClaudeCode reports read-only Claude Code settings status without printing key contents.
+func doctorCheckClaudeCode(cfgMgr *ConfigManager) DoctorCheck {
+	info := cfgMgr.InspectClaudeCodeConfig()
+	check := DoctorCheck{
+		ID:      "claude_code",
+		Name:    "Claude Code",
+		Status:  DoctorStatusPass,
+		Message: describeClaudeCodeStatus(info),
+	}
+	if info.Status == ClaudeCodeStatusSkippedConflict ||
+		info.Status == ClaudeCodeStatusSkippedInvalid ||
+		(info.Status == ClaudeCodeStatusNotConfigured && info.Reason != "") {
 		check.Status = DoctorStatusWarn
 	}
 	return check

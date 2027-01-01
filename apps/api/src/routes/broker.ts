@@ -23,6 +23,7 @@ import {
   resolveModelAlias,
   resolveModelEffortLevels,
   type BrokerAllowedModelEntry,
+  type BrokerClaudeCodeSettings,
   type BrokerCopilotSettings,
   type BrokerLatestTopUpRequest,
   type BrokerModelPricingEntry,
@@ -814,6 +815,17 @@ function buildBrokerCopilotSettings(opsSettings: OpsSettings): BrokerCopilotSett
   };
 }
 
+function buildBrokerClaudeCodeSettings(opsSettings: OpsSettings): BrokerClaudeCodeSettings {
+  return {
+    enabled: opsSettings.claudeCodeEnabled ?? false,
+    defaultModelId: opsSettings.claudeCodeDefaultModelId ?? null,
+    smallTaskModelId: opsSettings.claudeCodeSmallTaskModelId ?? null,
+    opusModelId: opsSettings.claudeCodeOpusModelId ?? null,
+    sonnetModelId: opsSettings.claudeCodeSonnetModelId ?? null,
+    disableNonessentialTraffic: opsSettings.claudeCodeDisableNonessentialTraffic ?? false,
+  };
+}
+
 async function enrollDeviceAndMintTokens(params: {
   req: FastifyRequest;
   services: AppServices;
@@ -930,6 +942,7 @@ async function enrollDeviceAndMintTokens(params: {
     cohortExpiresAt: team.expiresAt ?? null,
     allowedModels,
     copilotSettings: buildBrokerCopilotSettings(opsSettings),
+    claudeCodeSettings: buildBrokerClaudeCodeSettings(opsSettings),
   };
 }
 
@@ -1914,6 +1927,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       otlpEndpoint: endpoints.otlpEndpoint,
       allowedModels,
       copilotSettings: buildBrokerCopilotSettings(opsSettings),
+      claudeCodeSettings: buildBrokerClaudeCodeSettings(opsSettings),
     };
   };
 
@@ -2469,6 +2483,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         limitingTeamName,
         telemetryHealth,
         copilotSettings: buildBrokerCopilotSettings(authCtx.opsSettings),
+        claudeCodeSettings: buildBrokerClaudeCodeSettings(authCtx.opsSettings),
         modelPricing,
       };
     },

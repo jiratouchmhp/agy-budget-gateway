@@ -358,9 +358,10 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(hardenedHtml).toContain('6 of 6');
     expect(hardenedHtml).not.toContain('btn-enforce-hardened-posture');
 
-    // Extension-only MDM with zero daemon mode selector or GCP project field
+    // MDM fleet rollout defaults to extension_only with optional extension_and_agent and zero GCP project field
     expect(hardenedHtml).toContain('dist-card-mdm-kits');
-    expect(hardenedHtml).toContain('IT Fleet Rollout (Extension-Only MDM)');
+    expect(hardenedHtml).toContain('IT Fleet Rollout (MDM)');
+    expect(hardenedHtml).toContain('data-testid="mdm-bundle-mode"');
     expect(hardenedHtml).toContain('macOS · Jamf Pro');
     expect(hardenedHtml).toContain('Windows · Microsoft Intune');
     expect(hardenedHtml).toContain('Linux · Ansible');
@@ -374,12 +375,13 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(hardenedHtml).not.toContain('dist-card-pipe-to-shell');
     expect(hardenedHtml).not.toContain('primary-distribution-channel-selector');
 
-    // Verify ManagedKitsCard strictly requests mode: 'extension_only'
+    // Verify ManagedKitsCard supports extension_only (default) and extension_and_agent, never direct_paygo
     const mdmSrc = readFileSync(
       resolve(import.meta.dirname, '../components/settings/ManagedKitsCard.tsx'),
       'utf8',
     );
-    expect(mdmSrc).toContain("mode: 'extension_only'");
+    expect(mdmSrc).toContain("useState<RolloutKitMode>('extension_only')");
+    expect(mdmSrc).toContain("'extension_and_agent'");
     expect(mdmSrc).not.toContain('direct_paygo');
 
     // 2. Legacy state: shows Enforce hardened posture button

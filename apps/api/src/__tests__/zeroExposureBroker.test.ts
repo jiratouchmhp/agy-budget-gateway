@@ -1473,6 +1473,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       desktopInstaller: false,
       mdmKits: true,
       browserWorkspace: false,
+      terminalAgent: false,
       pipeToShell: false,
     });
     expect(manifest.extensionPublisherId).toBe('dga-thailand.agy-connect');

@@ -156,7 +156,7 @@ async function enrollDevice(built: BuiltApp, user: User) {
       deviceName: `${user.displayName} laptop`,
       os: 'darwin',
       arch: 'arm64',
-      clientVersion: '1.7.0',
+      clientVersion: '1.8.0',
       publicJwk: kp.publicJwk,
       codeChallenge,
     },
@@ -1131,10 +1131,10 @@ describe('Release 3: Asking for more budget (B1, B2, B5, B6, B7, B8, B9, M7)', (
     ]);
   });
 
-  it('keeps PG DDL, SQLite upgrade migration, 62-placeholder ops_settings insert, and 1.7.0 version in sync', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.7.0');
+  it('keeps PG DDL, SQLite upgrade migration, 69-placeholder ops_settings insert, and 1.8.0 version in sync', async () => {
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.8.0');
     const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.7\.0/g)).toHaveLength(2);
+    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.8\.0/g)).toHaveLength(2);
 
     const schemaSql = fs.readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8');
     const pgSrc = fs.readFileSync(new URL('../db/pgRepository.ts', import.meta.url), 'utf8');
@@ -1161,7 +1161,7 @@ describe('Release 3: Asking for more budget (B1, B2, B5, B6, B7, B8, B9, M7)', (
     );
     expect(insertMatch).not.toBeNull();
     const placeholders = Array.from(insertMatch![2].matchAll(/\$(\d+)/g)).map((m) => Number(m[1]));
-    expect(placeholders).toEqual(Array.from({ length: 62 }, (_, i) => i + 1));
+    expect(placeholders).toEqual(Array.from({ length: 69 }, (_, i) => i + 1));
 
     // SQLite upgrade migration
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-r3-mig-'));

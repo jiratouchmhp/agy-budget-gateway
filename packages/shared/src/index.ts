@@ -118,6 +118,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   distDesktopInstallerEnabled: boolean;
   distMdmKitsEnabled: boolean;
   distBrowserWorkspaceEnabled: boolean;
+  distTerminalAgentEnabled: boolean;
   allowPipeToShellInstallers: boolean;
   primaryDistributionChannel: PrimaryDistributionChannel;
   extensionPublisherId: string;
@@ -133,6 +134,12 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   copilotEnabled: boolean;
   copilotDefaultModelId: string | null;
   copilotSmallTaskModelId: string | null;
+  claudeCodeEnabled: boolean;
+  claudeCodeDefaultModelId: string | null;
+  claudeCodeSmallTaskModelId: string | null;
+  claudeCodeOpusModelId: string | null;
+  claudeCodeSonnetModelId: string | null;
+  claudeCodeDisableNonessentialTraffic: boolean;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   modelArmorToolResultPiAction: 'leave_out',
@@ -153,6 +160,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   distDesktopInstallerEnabled: false,
   distMdmKitsEnabled: true,
   distBrowserWorkspaceEnabled: false,
+  distTerminalAgentEnabled: false,
   allowPipeToShellInstallers: false,
   primaryDistributionChannel: 'ide_extension',
   extensionPublisherId: DEFAULT_EXTENSION_PUBLISHER_ID,
@@ -168,4 +176,10 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   copilotEnabled: true,
   copilotDefaultModelId: null,
   copilotSmallTaskModelId: 'gemini-4-hydrogen',
+  claudeCodeEnabled: false,
+  claudeCodeDefaultModelId: null,
+  claudeCodeSmallTaskModelId: null,
+  claudeCodeOpusModelId: null,
+  claudeCodeSonnetModelId: null,
+  claudeCodeDisableNonessentialTraffic: false,
 };

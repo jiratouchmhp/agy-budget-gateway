@@ -360,7 +360,7 @@ describe('The Copilot switch in Settings', () => {
   ])('loads as %s', async (_name, copilotEnabled, shown) => {
     const { page } = await openSettings({ copilotEnabled });
     expect(page.get('toggle-copilot-enabled').props['aria-checked']).toBe(shown);
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
     expect(page.text()).not.toContain('Unsaved changes');
   });
 
@@ -372,16 +372,25 @@ describe('The Copilot switch in Settings', () => {
       copilotSmallTaskModelId: null,
     };
     const { page } = await openSettings(saved);
-    expect(page.text('approved-tools')).toBe(
-      'Tools Antigravity Always on ' +
-        'GitHub Copilot Developers can pick your models in Copilot Chat and the Copilot CLI. ' +
-        'Approved tools only Only Antigravity and the tools switched on here can use the gateway. ' +
-        'Start model for Copilot No default (use picker) Used for new Copilot chats and Start Copilot CLI when the user has not picked one. ' +
-        'Model for small Copilot tasks Same as chat model Used for chat titles and commit messages. Risky command checks stay on the picked model.',
+    const toolsText = page.text('approved-tools');
+    expect(toolsText).toContain('Approved AI tools');
+    expect(toolsText).toContain('2 of 3 tools enabled');
+    expect(toolsText).toContain('Antigravity Editor and command line via extension or agent Always on');
+    expect(toolsText).toContain('GitHub Copilot Editor chat and command line.');
+    expect(toolsText).toContain('Claude Code Command line and editor extensions.');
+    expect(toolsText).toContain(
+      'Approved tools only Only Antigravity and the tools switched on here can use the gateway.',
+    );
+    expect(toolsText).toContain(
+      'Start model for Copilot No default (use picker) Used for new Copilot chats and Start Copilot CLI when the user has not picked one.',
+    );
+    expect(toolsText).toContain(
+      'Model for small Copilot tasks Same as chat model Used for chat titles and commit messages. Risky command checks stay on the picked model.',
     );
     expect(page.text()).not.toContain('Antigravity IDE only');
     for (const [id, name] of [
       ['toggle-copilot-enabled', 'GitHub Copilot'],
+      ['toggle-claude-code-enabled', 'Claude Code'],
       ['toggle-enforce-antigravity-client', 'Approved tools only'],
     ]) {
       const { props } = page.get(id);
@@ -392,7 +401,7 @@ describe('The Copilot switch in Settings', () => {
 
   it('says what the rule does not check', async () => {
     const { page } = await openSettings({});
-    await page.press('About Token Broker & Device Policy');
+    await page.press('About Approved AI tools');
     expect(page.text()).toContain('"Approved tools only" does not check CI tokens and static keys.');
   });
 
@@ -422,31 +431,31 @@ describe('The Copilot switch in Settings', () => {
     expect(page.find('btn-apply-tenant-import')).toBeUndefined();
   });
 
-  it('is saved together with the rest of the card', async () => {
-    const { page, sent } = await openSettings({ maxDevicesPerUser: 3, enforceAntigravityClientOnly: true });
+  it('is saved from the Approved AI tools card', async () => {
+    const { page, sent } = await openSettings({ enforceAntigravityClientOnly: true });
     await page.press('toggle-copilot-enabled');
     expect(page.get('toggle-copilot-enabled').props['aria-checked']).toBe(false);
     expect(page.text()).toContain('Unsaved changes');
     expect(sent).toEqual([]);
 
-    await page.press('btn-save-broker-policy');
+    await page.press('btn-save-approved-tools');
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({
       path: '/api/v1/ops/settings',
-      body: { copilotEnabled: false, enforceAntigravityClientOnly: true, maxDevicesPerUser: 3 },
+      body: { copilotEnabled: false, enforceAntigravityClientOnly: true },
     });
     expect(toasts.map((toast) => toast.variant)).toEqual(['success']);
     expect(page.get('toggle-copilot-enabled').props['aria-checked']).toBe(false);
     expect(page.text()).not.toContain('Unsaved changes');
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
   });
 
   it('leaves nothing to save when it is switched back', async () => {
     const { page, sent } = await openSettings({ copilotEnabled: false });
     await page.press('toggle-copilot-enabled');
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(false);
+    expect(page.get('btn-save-approved-tools').props.disabled).toBeFalsy();
     await page.press('toggle-copilot-enabled');
-    expect(page.get('btn-save-broker-policy').props.disabled).toBe(true);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
     expect(page.text()).not.toContain('Unsaved changes');
     expect(sent).toEqual([]);
   });
@@ -455,7 +464,7 @@ describe('The Copilot switch in Settings', () => {
     const { page, sent } = await openSettings({ copilotEnabled: false });
     await page.press('toggle-enforce-antigravity-client');
     expect(page.get('toggle-copilot-enabled').props['aria-checked']).toBe(false);
-    await page.press('btn-save-broker-policy');
+    await page.press('btn-save-approved-tools');
     expect(sent[0].body).toMatchObject({ copilotEnabled: false, enforceAntigravityClientOnly: true });
   });
 
@@ -463,8 +472,11 @@ describe('The Copilot switch in Settings', () => {
     const { page } = await openSettings({ copilotEnabled: false, enforceAntigravityClientOnly: true }, 'bu_admin');
     expect(page.find('toggle-copilot-enabled')).toBeUndefined();
     expect(page.find('toggle-enforce-antigravity-client')).toBeUndefined();
-    expect(page.find('btn-save-broker-policy')).toBeUndefined();
-    expect(page.text('approved-tools')).toMatch(/Copilot CLI\. Off Approved tools only .* use the gateway\. On$/);
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
+    expect(page.text('tool-card-copilot')).toMatch(/Editor chat and command line\. Off$/);
+    expect(page.text('approved-tools')).toContain(
+      'Approved tools only Only Antigravity and the tools switched on here can use the gateway. On',
+    );
   });
 });
 
@@ -655,7 +667,7 @@ describe('GitHub Copilot on Connect tools', () => {
       ),
     );
     const start = wsHtml.indexOf('data-testid="approved-tools"');
-    const end = wsHtml.indexOf('All broker, device and tool policies are saved.', start);
+    const end = wsHtml.indexOf('All approved tool settings are saved.', start);
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const approvedToolsHtml = wsHtml.slice(start, end);

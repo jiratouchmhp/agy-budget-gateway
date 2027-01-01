@@ -9,6 +9,7 @@ const { BRAND_NAME } = require('./brand');
 const TEXT = {
   signedOut: `You are signed out. Sign in again in the ${BRAND_NAME} panel, then send your message once more.`,
   off: 'Your admin has turned off GitHub Copilot for company models.',
+  claudeCodeOff: 'Your admin has turned off Claude Code for company models.',
   notApproved: 'Your company only allows approved tools for its models. Ask your admin about GitHub Copilot.',
   noAccess: 'Your company does not let you use its models right now. Ask your admin.',
   projectTeamUnavailable:
@@ -56,7 +57,14 @@ function parseBody(text) {
 
 function readErrorMessage(json) {
   if (!isObject(json)) return '';
-  const candidates = [isObject(json.error) ? json.error.message : json.error, json.detail, json.message];
+  const detailObj = isObject(json.detail) ? json.detail : null;
+  const detailErr = detailObj && isObject(detailObj.error) ? detailObj.error : null;
+  const candidates = [
+    isObject(json.error) ? json.error.message : json.error,
+    detailErr ? detailErr.message : detailObj ? detailObj.error : null,
+    detailObj ? detailObj.message : json.detail,
+    json.message,
+  ];
   return String(candidates.find((value) => typeof value === 'string' && value.trim()) || '').trim();
 }
 
@@ -69,7 +77,7 @@ function plainMessage(message) {
  * Copilot repeats a failed request five times without a word, so `isFinal` marks the reasons that
  * another try cannot change. Those are shown as an answer instead.
  *
- * @param {{ statusCode: number, headers?: Record<string, any>, body?: string, modelName?: string }} input
+ * @param {{ statusCode: number, headers?: Record<string, any>, body?: string, modelName?: string, toolLabel?: string }} input
  * @returns {{ isFinal: boolean, text: string, details: string, listChanged?: boolean }}
  *   `text` is for the developer and `details` for the log.
  */
@@ -79,15 +87,32 @@ function describeProblem(input) {
   return { ...explain(input, json, message), details: message.slice(0, MAX_DETAILS_LENGTH) };
 }
 
-function explain({ statusCode, headers = {}, modelName = 'this model' }, json, message) {
+function explain({ statusCode, headers = {}, modelName = 'this model', toolLabel }, json, message) {
   const plain = plainMessage(message);
   const category = String(headers['x-agy-block-category'] || '').toLowerCase();
-  const code = String(headers['x-agy-error-code'] || json?.code || json?.error?.code || '').toUpperCase();
+  const detailObj = isObject(json?.detail) ? json.detail : null;
+  const detailErr = detailObj && isObject(detailObj.error) ? detailObj.error : null;
+  const code = String(
+    headers['x-agy-error-code'] ||
+      json?.code ||
+      json?.error?.code ||
+      detailObj?.code ||
+      detailErr?.code ||
+      '',
+  ).toUpperCase();
+  const customTool = typeof toolLabel === 'string' && toolLabel.trim() ? toolLabel.trim() : '';
   const is = (name) => code === name || message.startsWith(name);
   const final = (text, extra = {}) => ({ isFinal: true, text, ...extra });
 
   if (is('COPILOT_DISABLED')) return final(TEXT.off, { listChanged: true });
-  if (is('NON_ANTIGRAVITY_CLIENT_BLOCKED')) return final(TEXT.notApproved);
+  if (is('CLAUDE_CODE_DISABLED')) return final(TEXT.claudeCodeOff, { listChanged: true });
+  if (is('NON_ANTIGRAVITY_CLIENT_BLOCKED')) {
+    return final(
+      customTool
+        ? `Your company only allows approved tools for its models. Ask your admin about ${customTool}.`
+        : TEXT.notApproved,
+    );
+  }
   if (statusCode === 426 || is('CLIENT_VERSION_UNSUPPORTED') || is('CLIENT_UPGRADE_REQUIRED')) {
     return final(TEXT.update);
   }
@@ -119,8 +144,20 @@ function explain({ statusCode, headers = {}, modelName = 'this model' }, json, m
     }
     return final(`${plain || TEXT.budget} ${TEXT.askForMore}`);
   }
-  if (is('TOOL_SCHEMA_LIMIT_EXCEEDED')) return final(TEXT.tooManyTools);
-  if (category === 'tool_policy') return final(TEXT.toolBlocked);
+  if (is('TOOL_SCHEMA_LIMIT_EXCEEDED')) {
+    return final(
+      customTool
+        ? `${customTool} has more tools switched on than your company allows. Turn some of them off in the chat.`
+        : TEXT.tooManyTools,
+    );
+  }
+  if (category === 'tool_policy') {
+    return final(
+      customTool
+        ? `Your company has blocked a tool that ${customTool} wants to use. Ask your admin about it.`
+        : TEXT.toolBlocked,
+    );
+  }
   if (category === 'model_policy' || statusCode === 404) {
     return final(`You cannot use ${modelName} right now. Pick another model.`, { listChanged: true });
   }

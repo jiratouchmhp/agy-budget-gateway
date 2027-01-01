@@ -32,6 +32,8 @@ export interface LaptopConnection {
   /** The recommended way comes first. */
   channels: PrimaryDistributionChannel[];
   primaryChannel: PrimaryDistributionChannel;
+  /** Whether the optional always-on `agy-connect` terminal agent is enabled. */
+  terminalAgentEnabled?: boolean;
 }
 
 const trimSlash = (url: string) => url.replace(/\/+$/, '');
@@ -62,6 +64,11 @@ export function readLaptopConnection(
     pipe_to_shell:
       manifest?.channels.pipeToShell ?? me.allowPipeToShellInstallers ?? capabilities.allowPipeToShellInstallers ?? false,
   };
+  const terminalAgentEnabled =
+    manifest?.channels.terminalAgent ??
+    me.distTerminalAgentEnabled ??
+    capabilities.distTerminalAgentEnabled ??
+    false;
   const order: PrimaryDistributionChannel[] = ['ide_extension', 'desktop_installer', 'browser_workspace', 'pipe_to_shell'];
   const artifacts = manifest?.artifacts ?? [];
   const vsixArtifact = artifacts.find((a) => a.kind === 'vsix' || a.id === 'extension-vsix') ?? null;
@@ -82,6 +89,7 @@ export function readLaptopConnection(
     artifacts,
     channels: order.filter((c) => on[c]).sort((a, b) => Number(b === primaryChannel) - Number(a === primaryChannel)),
     primaryChannel,
+    terminalAgentEnabled,
   };
 }
 

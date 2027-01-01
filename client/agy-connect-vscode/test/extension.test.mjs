@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.7.0',
+            '1.8.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -856,7 +856,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.7.0');
+      assert.equal(result.version, '1.8.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -923,6 +923,7 @@ describe('build_vsix.mjs', () => {
         'extension/src/antigravityBridge.js',
         'extension/src/autoUpdater.js',
         'extension/src/brand.js',
+        'extension/src/claudeCode.js',
         'extension/src/configBackup.js',
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
@@ -947,7 +948,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.7.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.8.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -956,7 +957,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.7.0');
+      assert.equal(inspected.pkg.version, '1.8.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -5235,7 +5236,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.7.0');
+    assert.equal(pkg.version, '1.8.0');
     assert.equal(pkg.displayName, 'AI Enterprise Gateway');
     assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
     assert.equal(
@@ -10611,9 +10612,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.7.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.8.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.7.0');
+    assert.equal(pkg.version, '1.8.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -14503,8 +14504,8 @@ describe('Release 2: connections that hold', () => {
 
   it('A3: flags serverBehindMinVersion without looping install when server version is below minClientVersion', async () => {
     const decision = autoUpdater.shouldOfferUpdate({
-      currentVersion: '1.7.0',
-      remoteVersion: '1.7.0',
+      currentVersion: '1.8.0',
+      remoteVersion: '1.8.0',
       minClientVersion: '1.60.0',
     });
     assert.equal(decision.available, false);
@@ -14524,7 +14525,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.7.0',
+          extensionVersion: '1.8.0',
           minClientVersion: '1.60.0',
           vsixSha256: 'a'.repeat(64),
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
@@ -14537,7 +14538,7 @@ describe('Release 2: connections that hold', () => {
       assert.equal(installs, 0);
       assert.ok(
         h.warningModals.some(
-          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.7.0. Tell your admin.',
+          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.8.0. Tell your admin.',
         ),
       );
     } finally {
@@ -14909,13 +14910,13 @@ describe('Release 2: connections that hold', () => {
     const pres = h.ext.formatStatusBarPresentation({
       state: 'connected',
       creds: { userEmail: 'dev@acme.test' },
-      updateReadyVersion: '1.8.0',
+      updateReadyVersion: '1.9.0',
     });
     assert.ok(pres.text.includes('Update ready, reload'));
     assert.ok(pres.tooltipText.includes('stops any running agent'));
 
     const vsixBuf = createZipBuffer([
-      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.8.0' }), 'utf8') },
+      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.9.0' }), 'utf8') },
       { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify({ requirePinnedHost: true, trustedBrokerHosts: ['ai.acme.test'] }), 'utf8') },
     ]);
     const sha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
@@ -14925,7 +14926,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.8.0',
+          extensionVersion: '1.9.0',
           vsixSha256: sha256,
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
         }),
@@ -14939,24 +14940,24 @@ describe('Release 2: connections that hold', () => {
       await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true });
       assert.ok(
         h.infoModals.some(
-          (m) => m.msg === 'v1.8.0 is installed. Reload the window to use it (this stops any running agent).',
+          (m) => m.msg === 'v1.9.0 is installed. Reload the window to use it (this stops any running agent).',
         ),
       );
 
       // Re-prompt blocked within 24h and when a model call ran <3m ago
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
-      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.8.0' }, { nowMs }), false);
+      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.9.0' }, { nowMs }), false);
       nowMs = Date.now() + 25 * 60 * 60 * 1000;
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.8.0' },
+          { version: '1.9.0' },
           { nowMs, lastModelCallAtMs: nowMs - 60_000 },
         ),
         false,
       );
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.8.0' },
+          { version: '1.9.0' },
           { nowMs, lastModelCallAtMs: nowMs - 4 * 60_000 },
         ),
         true,

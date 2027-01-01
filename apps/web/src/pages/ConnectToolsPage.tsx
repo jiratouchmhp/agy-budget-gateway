@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Gauge } from 'lucide-react';
 import type { PrimaryDistributionChannel } from '@agy/shared';
 import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
-import { CopilotCard } from '../components/me/connect/CopilotCard';
+import { ConnectedToolsGrid } from '../components/me/connect/ConnectedToolsGrid';
 import {
   normalizeEditorChoice,
   readLaptopConnection,
@@ -163,6 +163,8 @@ export function ConnectToolsPage() {
     const activeDevices = connected.length;
     const connection = readLaptopConnection(me, manifest, capabilities);
     const canConnect = me.zeroExposureBrokerEnabled ?? capabilities.zeroExposureBrokerEnabled ?? true;
+    const showCopilot = connection.channels.includes('ide_extension');
+    const claudeCodeEnabled = me.claudeCodeEnabled ?? capabilities.claudeCodeEnabled ?? false;
     const shared = { copy, format };
 
     body = (
@@ -183,10 +185,12 @@ export function ConnectToolsPage() {
               fromExtension={appliedConnect?.fromExtension ?? false}
             />
           ) : null}
-          {canConnect && activeDevices > 0 && connection.channels.includes('ide_extension') ? (
-            <CopilotCard
-              enabled={capabilities.copilotEnabled ?? true}
-              heading={manifest?.copilotModelHeading}
+          {canConnect && activeDevices > 0 && (showCopilot || claudeCodeEnabled) ? (
+            <ConnectedToolsGrid
+              showCopilot={showCopilot}
+              copilotEnabled={capabilities.copilotEnabled ?? true}
+              copilotHeading={manifest?.copilotModelHeading}
+              claudeCodeEnabled={claudeCodeEnabled}
               extensionVersions={connected.map((d) => d.clientVersion)}
               copy={copy}
             />

@@ -1055,6 +1055,10 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.dist_browser_workspace_enabled === undefined || r.dist_browser_workspace_enabled === null
         ? false
         : toBool(r.dist_browser_workspace_enabled),
+    distTerminalAgentEnabled:
+      r.dist_terminal_agent_enabled === undefined || r.dist_terminal_agent_enabled === null
+        ? false
+        : toBool(r.dist_terminal_agent_enabled),
     allowPipeToShellInstallers:
       r.allow_pipe_to_shell_installers === undefined || r.allow_pipe_to_shell_installers === null
         ? false
@@ -1111,6 +1115,19 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.copilot_small_task_model_id === undefined
         ? 'gemini-4-hydrogen'
         : toNullStr(r.copilot_small_task_model_id),
+    claudeCodeEnabled:
+      r.claude_code_enabled === undefined || r.claude_code_enabled === null
+        ? false
+        : toBool(r.claude_code_enabled),
+    claudeCodeDefaultModelId: toNullStr(r.claude_code_default_model_id),
+    claudeCodeSmallTaskModelId: toNullStr(r.claude_code_small_task_model_id),
+    claudeCodeOpusModelId: toNullStr(r.claude_code_opus_model_id),
+    claudeCodeSonnetModelId: toNullStr(r.claude_code_sonnet_model_id),
+    claudeCodeDisableNonessentialTraffic:
+      r.claude_code_disable_nonessential_traffic === undefined ||
+      r.claude_code_disable_nonessential_traffic === null
+        ? false
+        : toBool(r.claude_code_disable_nonessential_traffic),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -2907,6 +2924,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         copilot_enabled                     BOOLEAN NOT NULL DEFAULT TRUE,
         copilot_default_model_id            TEXT,
         copilot_small_task_model_id         TEXT DEFAULT 'gemini-4-hydrogen',
+        dist_terminal_agent_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+        claude_code_enabled                 BOOLEAN NOT NULL DEFAULT FALSE,
+        claude_code_default_model_id        TEXT,
+        claude_code_small_task_model_id     TEXT,
+        claude_code_opus_model_id           TEXT,
+        claude_code_sonnet_model_id         TEXT,
+        claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE,
         updated_by                          TEXT,
         updated_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -2972,6 +2996,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       END $$;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_default_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_terminal_agent_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_default_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_small_task_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_opus_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_sonnet_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;
@@ -7182,6 +7213,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
       distBrowserWorkspaceEnabled:
         input.distBrowserWorkspaceEnabled ?? current.distBrowserWorkspaceEnabled ?? false,
+      distTerminalAgentEnabled:
+        input.distTerminalAgentEnabled ?? current.distTerminalAgentEnabled ?? false,
       allowPipeToShellInstallers:
         input.deploymentProfile === 'government_citizen' &&
         input.allowPipeToShellInstallers !== true
@@ -7275,6 +7308,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           : current.copilotSmallTaskModelId !== undefined
             ? current.copilotSmallTaskModelId
             : 'gemini-4-hydrogen',
+      claudeCodeEnabled: input.claudeCodeEnabled ?? current.claudeCodeEnabled ?? false,
+      claudeCodeDefaultModelId:
+        input.claudeCodeDefaultModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeDefaultModelId)
+          : (current.claudeCodeDefaultModelId ?? null),
+      claudeCodeSmallTaskModelId:
+        input.claudeCodeSmallTaskModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeSmallTaskModelId)
+          : (current.claudeCodeSmallTaskModelId ?? null),
+      claudeCodeOpusModelId:
+        input.claudeCodeOpusModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeOpusModelId)
+          : (current.claudeCodeOpusModelId ?? null),
+      claudeCodeSonnetModelId:
+        input.claudeCodeSonnetModelId !== undefined
+          ? toTrimmedNull(input.claudeCodeSonnetModelId)
+          : (current.claudeCodeSonnetModelId ?? null),
+      claudeCodeDisableNonessentialTraffic:
+        input.claudeCodeDisableNonessentialTraffic ??
+        current.claudeCodeDisableNonessentialTraffic ??
+        false,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -7297,8 +7351,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled, copilot_default_model_id, copilot_small_task_model_id, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, $60, $61, $62, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled, copilot_default_model_id, copilot_small_task_model_id, dist_terminal_agent_enabled, claude_code_enabled, claude_code_default_model_id, claude_code_small_task_model_id, claude_code_opus_model_id, claude_code_sonnet_model_id, claude_code_disable_nonessential_traffic, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -7361,6 +7415,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          copilot_enabled = EXCLUDED.copilot_enabled,
          copilot_default_model_id = EXCLUDED.copilot_default_model_id,
          copilot_small_task_model_id = EXCLUDED.copilot_small_task_model_id,
+         dist_terminal_agent_enabled = EXCLUDED.dist_terminal_agent_enabled,
+         claude_code_enabled = EXCLUDED.claude_code_enabled,
+         claude_code_default_model_id = EXCLUDED.claude_code_default_model_id,
+         claude_code_small_task_model_id = EXCLUDED.claude_code_small_task_model_id,
+         claude_code_opus_model_id = EXCLUDED.claude_code_opus_model_id,
+         claude_code_sonnet_model_id = EXCLUDED.claude_code_sonnet_model_id,
+         claude_code_disable_nonessential_traffic = EXCLUDED.claude_code_disable_nonessential_traffic,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -7427,6 +7488,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.copilotEnabled ?? true,
         next.copilotDefaultModelId ?? null,
         next.copilotSmallTaskModelId ?? null,
+        next.distTerminalAgentEnabled ?? false,
+        next.claudeCodeEnabled ?? false,
+        next.claudeCodeDefaultModelId ?? null,
+        next.claudeCodeSmallTaskModelId ?? null,
+        next.claudeCodeOpusModelId ?? null,
+        next.claudeCodeSonnetModelId ?? null,
+        next.claudeCodeDisableNonessentialTraffic ?? false,
       ],
     );
     return mapOpsRow(res.rows[0]);

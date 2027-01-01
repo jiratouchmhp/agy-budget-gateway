@@ -361,6 +361,13 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     copilot_enabled                 BOOLEAN NOT NULL DEFAULT TRUE,
     copilot_default_model_id        TEXT,
     copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
+    dist_terminal_agent_enabled     BOOLEAN NOT NULL DEFAULT FALSE,
+    claude_code_enabled             BOOLEAN NOT NULL DEFAULT FALSE,
+    claude_code_default_model_id    TEXT,
+    claude_code_small_task_model_id TEXT,
+    claude_code_opus_model_id       TEXT,
+    claude_code_sonnet_model_id     TEXT,
+    claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE,
     pending_default_daily_usd_limit   NUMERIC(14, 4),
     pending_default_monthly_usd_limit NUMERIC(14, 4),
     pending_default_monthly_uncapped  BOOLEAN,
@@ -846,6 +853,13 @@ BEGIN
 END $$;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_default_model_id TEXT;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_terminal_agent_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_default_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_small_task_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_opus_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_sonnet_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;

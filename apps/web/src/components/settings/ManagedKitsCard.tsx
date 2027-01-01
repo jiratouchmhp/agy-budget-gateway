@@ -15,10 +15,13 @@ import { useSession } from '../../session';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
+import { Segmented } from '../ui/KpiTabs';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { CopyButton, Field, OnOff } from './SettingsCard';
 import { ToggleSwitch, downloadTextFile } from './SettingsShared';
 import { useSettings, useSettingsCard } from './settingsStore';
+
+type RolloutKitMode = 'extension_only' | 'extension_and_agent';
 
 const SYSTEMS: ReadonlyArray<{ os: WorkstationOs; name: string; tool: string; icon: LucideIcon }> = [
   { os: 'macos', name: 'macOS', tool: 'Jamf Pro', icon: Laptop },
@@ -40,7 +43,7 @@ function downloadKit(kit: MdmBundleResponse, timers: number[]) {
   });
 }
 
-/** Extension-only IT Fleet Rollout kits for Jamf Pro, Microsoft Intune, and Ansible. */
+/** IT Fleet Rollout kits for Jamf Pro, Microsoft Intune, and Ansible. */
 export function ManagedKitsCard() {
   const { settings } = useSettings();
   const { tree, role, buId } = useSession();
@@ -56,6 +59,7 @@ export function ManagedKitsCard() {
     };
   }, []);
 
+  const [mode, setMode] = useState<RolloutKitMode>('extension_only');
   const [scope, setScope] = useState('');
   const [busy, setBusy] = useState<WorkstationOs | 'preview' | null>(null);
   const [kit, setKit] = useState<MdmBundleResponse | null>(null);
@@ -77,20 +81,25 @@ export function ManagedKitsCard() {
     [tree, role, buId],
   );
 
+  const includesAgent = mode === 'extension_and_agent';
+
   async function build(os: WorkstationOs, what: WorkstationOs | 'preview') {
     setBusy(what);
     const { name } = SYSTEMS.find((s) => s.os === os) ?? SYSTEMS[0];
     try {
       const chosen = scopes.find((s) => s.value === scope);
       const next = await getMdmBundle(os, {
-        mode: 'extension_only',
+        mode,
         buId: chosen?.buId,
         teamId: chosen?.teamId,
       });
       setKit(next);
       if (what === 'preview') return;
       downloadKit(next, timersRef.current);
-      pushToast({ variant: 'success', title: `${name} extension-only MDM kit downloaded` });
+      pushToast({
+        variant: 'success',
+        title: `${name} ${includesAgent ? 'extension and background agent' : 'extension-only'} MDM kit downloaded`,
+      });
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -113,9 +122,13 @@ export function ManagedKitsCard() {
         icon={LaptopMinimalCheck}
         tone={on ? 'blue' : 'plain'}
         testId="turnkey-mdm-kits-card"
-        title="IT Fleet Rollout (Extension-Only MDM)"
-        finding={`Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops, with no extra background daemon required.`}
-        info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
+        title="IT Fleet Rollout (MDM)"
+        finding={
+          includesAgent
+            ? `Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension, the verified agy-connect binary, and pinned-host policy across managed laptops.`
+            : `Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops, with no extra background agent required.`
+        }
+        info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked pinned-host JSON policy. Choose Extension and background agent to also install and verify the agy-connect binary with pinned-host policy. On macOS, it runs agy-connect service install for a signed-in console user when present (best effort). On Windows and Linux, each developer runs agy-connect login once to register their user background service."
         action={
           <div className="flex flex-wrap items-center gap-2">
             {card.dirty ? (
@@ -184,31 +197,61 @@ export function ManagedKitsCard() {
           {on ? (
             <div className="space-y-4" data-testid="mdm-kit-downloads">
               <div className="flex flex-wrap items-end justify-between gap-4">
-                <div className="w-full max-w-sm">
-                  <Field label="Model access scope" htmlFor="mdm-kit-scope">
-                    <SearchableSelect
-                      id="mdm-kit-scope"
-                      testId="mdm-kit-scope"
-                      ariaLabel="Model access scope"
-                      value={scope}
+                <div className="flex flex-wrap items-end gap-4">
+                  <div className="space-y-1.5">
+                    <span className="ledger-label block whitespace-normal">Kit contents</span>
+                    <Segmented
+                      label="Rollout kit mode"
+                      testId="mdm-bundle-mode"
+                      value={mode}
                       onChange={(next) => {
-                        setScope(next);
+                        setMode(next);
                         setKit(null);
                       }}
                       options={[
-                        { value: '', label: role === 'bu_admin' ? 'My business unit' : 'Entire organization' },
-                        ...scopes.map((s) => ({ value: s.value, label: s.label })),
+                        {
+                          id: 'extension_only',
+                          label: 'Extension only',
+                          testId: 'mdm-bundle-mode-extension_only',
+                        },
+                        {
+                          id: 'extension_and_agent',
+                          label: 'Extension and background agent',
+                          testId: 'mdm-bundle-mode-extension_and_agent',
+                        },
                       ]}
-                      placeholder={role === 'bu_admin' ? 'My business unit' : 'Entire organization'}
-                      searchPlaceholder="Search business units or teams…"
                     />
-                  </Field>
+                  </div>
+                  <div className="w-full min-w-[240px] max-w-sm">
+                    <Field label="Model access scope" htmlFor="mdm-kit-scope">
+                      <SearchableSelect
+                        id="mdm-kit-scope"
+                        testId="mdm-kit-scope"
+                        ariaLabel="Model access scope"
+                        value={scope}
+                        onChange={(next) => {
+                          setScope(next);
+                          setKit(null);
+                        }}
+                        options={[
+                          { value: '', label: role === 'bu_admin' ? 'My business unit' : 'Entire organization' },
+                          ...scopes.map((s) => ({ value: s.value, label: s.label })),
+                        ]}
+                        placeholder={role === 'bu_admin' ? 'My business unit' : 'Entire organization'}
+                        searchPlaceholder="Search business units or teams…"
+                      />
+                    </Field>
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 pb-1">
                   <Chip tone="good" icon={ShieldCheck}>
-                    Extension-only · Zero daemon
+                    {includesAgent ? 'Extension and background agent' : 'Extension only'}
                   </Chip>
-                  <Chip tone="plain">.vsix + SHA-256 + pinned-host JSON</Chip>
+                  <Chip tone="plain">
+                    {includesAgent
+                      ? '.vsix + agy-connect + SHA-256 + policy'
+                      : '.vsix + SHA-256 + pinned-host JSON'}
+                  </Chip>
                 </div>
               </div>
 
@@ -219,7 +262,7 @@ export function ManagedKitsCard() {
                     type="button"
                     id={`btn-download-mdm-kit-${os}`}
                     data-testid={`btn-download-mdm-kit-${os}`}
-                    aria-label={`Download ${name} ${tool} extension-only kit`}
+                    aria-label={`Download ${name} ${tool} ${includesAgent ? 'extension and background agent' : 'extension-only'} kit`}
                     aria-busy={busy === os || undefined}
                     disabled={busy !== null}
                     onClick={() => void build(os, os)}
@@ -231,7 +274,11 @@ export function ManagedKitsCard() {
                         {name} · {tool}
                       </b>
                       <span className="block text-caption text-muted">
-                        {busy === os ? 'Preparing kit…' : 'Verified .vsix + pinned-host JSON'}
+                        {busy === os
+                          ? 'Preparing kit…'
+                          : includesAgent
+                            ? 'Verified .vsix + agy-connect + policy'
+                            : 'Verified .vsix + pinned-host JSON'}
                       </span>
                     </span>
                     <Download className="size-4 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
@@ -255,6 +302,11 @@ export function ManagedKitsCard() {
                   Old kits stop working after an upgrade or a new organization name, so download them again.
                 </p>
               </div>
+              {includesAgent ? (
+                <p data-testid="mdm-kit-agent-service-note" className="text-caption text-mid">
+                  On macOS, this kit runs <code className="font-code">agy-connect service install</code> for a signed-in console user when present (best effort). On Windows and Linux, each developer runs <code className="font-code">agy-connect login</code> once to register their user background service.
+                </p>
+              ) : null}
 
               {kit && shown ? (
                 <div data-testid="mdm-kit-preview" className="anim-fade space-y-3 rounded-xl bg-paper p-3.5">
@@ -277,7 +329,7 @@ export function ManagedKitsCard() {
           ) : (
             <p data-testid="mdm-kits-disabled-notice" className="text-small text-mid">
               {card.canEdit
-                ? 'Enable this option in the card header to download extension-only MDM rollout kits.'
+                ? 'Enable this option in the card header to download MDM rollout kits.'
                 : 'Disabled by an organization admin.'}
             </p>
           )}

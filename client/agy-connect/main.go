@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.7.0"
+var Version = "1.8.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -75,19 +75,20 @@ type deviceCompleteBootstrapRequest struct {
 }
 
 type deviceCompleteResponse struct {
-	DeviceID        string              `json:"deviceId"`
-	AccessToken     string              `json:"accessToken"`
-	RefreshToken    string              `json:"refreshToken"`
-	ExpiresIn       int                 `json:"expiresIn"`
-	GatewayURL      string              `json:"gatewayUrl"`
-	OTLPEndpoint    string              `json:"otlpEndpoint,omitempty"`
-	BrokerURL       string              `json:"brokerUrl,omitempty"`
-	UserEmail       string              `json:"userEmail"`
-	DisplayName     string              `json:"displayName,omitempty"`
-	TeamName        string              `json:"teamName,omitempty"`
-	CohortExpiresAt string              `json:"cohortExpiresAt,omitempty"`
-	AllowedModels   []AllowedModelEntry `json:"allowedModels,omitempty"`
-	CopilotSettings *CopilotSettings    `json:"copilotSettings,omitempty"`
+	DeviceID           string                    `json:"deviceId"`
+	AccessToken        string                    `json:"accessToken"`
+	RefreshToken       string                    `json:"refreshToken"`
+	ExpiresIn          int                       `json:"expiresIn"`
+	GatewayURL         string                    `json:"gatewayUrl"`
+	OTLPEndpoint       string                    `json:"otlpEndpoint,omitempty"`
+	BrokerURL          string                    `json:"brokerUrl,omitempty"`
+	UserEmail          string                    `json:"userEmail"`
+	DisplayName        string                    `json:"displayName,omitempty"`
+	TeamName           string                    `json:"teamName,omitempty"`
+	CohortExpiresAt    string                    `json:"cohortExpiresAt,omitempty"`
+	AllowedModels      []AllowedModelEntry       `json:"allowedModels,omitempty"`
+	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
+	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
 }
 
 type revokeRequest struct {
@@ -635,6 +636,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		NoAttribution:         opts.NoAttribution,
 		AllowedModels:         normalizeAllowedModels(enrolled.AllowedModels),
 		CopilotSettings:       cloneCopilotSettings(enrolled.CopilotSettings),
+		ClaudeCodeSettings:    cloneClaudeCodeSettings(enrolled.ClaudeCodeSettings),
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
@@ -660,6 +662,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	// Take ownership of config.json from the VS Code extension (keep original-config.json and metadata.json).
 	cfgMgr.ClearVSCodeExtensionRoutingFiles()
 	fmt.Fprintf(stdout, "[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
+	syncClaudeCodeAfterLogin(cfgMgr, targetPort, localSecret, enrolled.ClaudeCodeSettings, stdout, stderr)
 
 	// 5. Install & start user background service unless --no-service.
 	if !opts.NoService {
@@ -728,6 +731,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 					return fmt.Errorf("update Antigravity config for fallback port %d: %w", targetPort, err)
 				}
 				cfgMgr.ClearVSCodeExtensionRoutingFiles()
+				syncClaudeCodeAfterLogin(cfgMgr, targetPort, localSecret, enrolled.ClaudeCodeSettings, stdout, stderr)
 				if svcRes2, svcErr2 := installSvc("", targetPort, homeDir); svcErr2 != nil {
 					fmt.Fprintf(stderr, "[WARN] Background service setup on fallback port %d failed: %v\n", targetPort, svcErr2)
 					fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", targetPort)
@@ -975,6 +979,11 @@ func cmdServe(args []string) error {
 	if *noAttributionFlag || creds.NoAttribution {
 		proxy.SetNoAttribution(true)
 	}
+	var claudeSync *claudeCodeSync
+	if cfgMgr != nil {
+		claudeSync = newClaudeCodeSync(cfgMgr, tokenMgr, port, os.Stderr)
+		tokenMgr.SetClaudeCodeSettingsHandler(claudeSync.sync)
+	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
 	proxy.StartUsagePoller(serveCtx)
@@ -993,6 +1002,9 @@ func cmdServe(args []string) error {
 			port:       port,
 			interval:   copilotCLISyncInterval,
 			log:        os.Stderr,
+			onTick: func() {
+				claudeSync.sync(nil)
+			},
 		}
 		stopCopilotCLI := copilotCLI.start(serveCtx)
 		defer stopCopilotCLI()
@@ -1094,6 +1106,7 @@ func cmdStatus(args []string) error {
 		Backup             BackupStatus        `json:"backup"`
 		AgyCLIPath         string              `json:"agyCliPath,omitempty"`
 		CopilotCLICommand  string              `json:"copilotCliCommand,omitempty"`
+		ClaudeCodeStatus   string              `json:"claudeCodeStatus,omitempty"`
 	}
 
 	activeProfile, _ := ResolveActiveProfile(homeDir)
@@ -1118,6 +1131,8 @@ func cmdStatus(args []string) error {
 	}
 	copilotCommand, copilotErr := cfgMgr.CopilotCLICommand(creds.CopilotDefaultModelID())
 	rep.CopilotCLICommand = copilotCommand
+	claudeInfo := cfgMgr.InspectClaudeCodeConfig()
+	rep.ClaudeCodeStatus = claudeInfo.Status
 	if creds != nil {
 		rep.UserEmail = creds.UserEmail
 		rep.TeamName = creds.TeamName
@@ -1265,6 +1280,7 @@ func cmdStatus(args []string) error {
 		fmt.Println("  agy CLI:      not found on PATH")
 	}
 	fmt.Printf("  Copilot CLI:  %s\n", describeCopilotCLI(copilotCommand, copilotErr))
+	fmt.Printf("  Claude Code:  %s\n", describeClaudeCodeStatus(claudeInfo))
 	return nil
 }
 
@@ -1349,6 +1365,9 @@ func cmdRevert(args []string, isUninstall bool) error {
 	if revertRes.RemovedCopilotCLI {
 		fmt.Printf("[OK] %s\n", copilotCLIRemoved)
 	}
+	if revertRes.RemovedClaudeCode {
+		fmt.Printf("[OK] %s\n", claudeCodeRemoved)
+	}
 	for _, w := range revertRes.Warnings {
 		fmt.Fprintf(os.Stderr, "[WARN] %s\n", w)
 	}
@@ -1386,6 +1405,7 @@ func cmdLogout(args []string) error {
 		if errors.Is(err, ErrCredentialsNotFound) {
 			fmt.Println("Already logged out (no stored device credentials found).")
 			removeCopilotCLIOnLogout()
+			removeClaudeCodeOnLogout(nil)
 			return nil
 		}
 		return fmt.Errorf("load credentials: %w", err)
@@ -1400,6 +1420,7 @@ func cmdLogout(args []string) error {
 	err = store.Delete()
 	// Not earlier: a running service would add the models again.
 	removeCopilotCLIOnLogout()
+	removeClaudeCodeOnLogout(creds)
 	if err != nil {
 		return fmt.Errorf("clear credentials from %s: %w", store.BackendName(), err)
 	}
@@ -1418,6 +1439,41 @@ func removeCopilotCLIOnLogout() {
 	}
 	if removed {
 		fmt.Printf("[OK] %s\n", copilotCLIRemoved)
+	}
+}
+
+func removeClaudeCodeOnLogout(creds *StoredCredentials) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	cfgMgr := NewConfigManager(homeDir)
+	if isClaudeCodeOwnedByAnotherSession(cfgMgr, creds) {
+		return
+	}
+	removed, err := cfgMgr.RemoveClaudeCodeConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] %s: %v\n", claudeCodeNotRemoved, err)
+	}
+	if removed {
+		fmt.Printf("[OK] %s\n", claudeCodeRemoved)
+	}
+}
+
+func syncClaudeCodeAfterLogin(cfgMgr *ConfigManager, port int, localSecret string, settings *BrokerClaudeCodeSettings, stdout, stderr io.Writer) {
+	if cfgMgr == nil {
+		return
+	}
+	res, err := cfgMgr.SyncClaudeCodeConfig(port, localSecret, settings)
+	if err != nil {
+		fmt.Fprintf(stderr, "[WARN] Could not update Claude Code settings (%s): %v\n", res.SettingsPath, err)
+		return
+	}
+	switch res.Status {
+	case ClaudeCodeStatusReady:
+		fmt.Fprintf(stdout, "[OK] Updated Claude Code settings (%s)\n", res.SettingsPath)
+	case ClaudeCodeStatusSkippedConflict, ClaudeCodeStatusSkippedInvalid:
+		fmt.Fprintf(stderr, "[WARN] Skipped Claude Code settings (%s): %s\n", res.SettingsPath, res.Reason)
 	}
 }
 

@@ -43,6 +43,7 @@ import {
   getAuthenticatedUser,
   getIapIdentity,
   parseOrReply,
+  recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
   resolvePublicEndpoints,
   resolveVerifiedOidcBearerUser,
@@ -2075,6 +2076,249 @@ echo "OK: ${policyPath} present (mode=extension_only, extension=${safePublisherI
   };
 }
 
+function renderExtensionAndAgentMdmBundle(
+  os: WorkstationOs,
+  params: {
+    adminSettingsJson: string;
+    setupBaseUrl: string;
+    vsixSha256: string | null;
+    extensionPublisherId: string;
+    extensionVersion: string;
+  },
+): Omit<MdmBundleResponse, 'generatedAt'> {
+  const base = renderExtensionOnlyMdmBundle(os, params);
+  const safePublisherId = params.extensionPublisherId.replace(/[^a-zA-Z0-9._-]/g, '');
+
+  if (os === 'macos') {
+    const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
+    const binPath = '/usr/local/bin/agy-connect';
+    const agentSnippet = `
+# Optional always-on terminal agent binary (extension_and_agent, macOS)
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  *)             ARCH_NAME="amd64" ;;
+esac
+BIN_FILENAME="agy-connect-darwin-\${ARCH_NAME}"
+BIN_TMP="\${TMP_DIR}/\${BIN_FILENAME}"
+echo "==> Downloading \${BIN_FILENAME}..."
+curl -fsSL "\${SETUP_BASE_URL}/binary/darwin/\${ARCH_NAME}" -o "\${BIN_TMP}"
+if [ ! -f "\${TMP_DIR}/checksums.txt" ]; then
+  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+fi
+BIN_EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+if [ -z "\${BIN_EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 checksum for \${BIN_FILENAME} is unavailable (failing closed)" >&2
+  exit 1
+fi
+BIN_ACTUAL_SHA="$(shasum -a 256 "\${BIN_TMP}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${BIN_ACTUAL_SHA}" != "\${BIN_EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for \${BIN_FILENAME}" >&2
+  echo "  Expected: \${BIN_EXPECTED_SHA}" >&2
+  echo "  Actual:   \${BIN_ACTUAL_SHA}" >&2
+  exit 1
+fi
+mkdir -p /usr/local/bin
+install -o root -g wheel -m 0755 "\${BIN_TMP}" "${binPath}"
+echo "[OK] Verified SHA-256 and installed ${binPath}"
+
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
+  su - "\${CONSOLE_USER}" -c "'${binPath}' service install" >/dev/null 2>&1 || true
+elif [ "$(id -u)" != "0" ]; then
+  "${binPath}" service install >/dev/null 2>&1 || true
+fi
+`;
+
+    const detectScript = `#!/usr/bin/env bash
+# Jamf Extension Attribute / Compliance Check - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
+set -euo pipefail
+POLICY_FILE="${policyPath}"
+BIN_FILE="${binPath}"
+if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}" && [ -x "\${BIN_FILE}" ]; then
+  echo "<result>Installed:extension_and_agent:${safePublisherId}</result>"
+else
+  echo "<result>Missing</result>"
+fi
+`;
+
+    return {
+      os: 'macos',
+      mode: 'extension_and_agent',
+      adminSettingsJson: base.adminSettingsJson,
+      installScriptFilename: 'jamf_install_antigravity_extension_and_agent.sh',
+      installScriptContent:
+        base.installScriptContent.replace('(extension_only, macOS)', '(extension_and_agent, macOS)') +
+        agentSnippet,
+      detectOrServiceFilename: 'jamf_detect_antigravity_extension_and_agent.sh',
+      detectOrServiceContent: detectScript,
+      notes: [
+        `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
+        'Verifies both agy-connect.vsix and agy-connect-darwin-<arch> against SHA-256 checksums before installing (failing closed on mismatch).',
+        'Writes pinned-host policy JSON to /Library/Application Support/Antigravity/managed_extension_settings.json and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
+        'Installs the per-user launchd background service for the active console user with `agy-connect service install` when a console user is signed in. Users who sign in later can run `agy-connect login` or `agy-connect service install`.',
+      ],
+    };
+  }
+
+  if (os === 'windows') {
+    const policyPath = 'C:\\ProgramData\\Antigravity\\managed_extension_settings.json';
+    const installBinDir = 'C:\\Program Files\\Antigravity';
+    const binPath = 'C:\\Program Files\\Antigravity\\agy-connect.exe';
+    const agentSnippet = `
+# Optional always-on terminal agent binary (extension_and_agent, Windows)
+$AgentTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-agent-mdm-" + [System.Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $AgentTempDir -Force | Out-Null
+try {
+    $ArchName      = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'amd64' }
+    $BinFilename   = "agy-connect-windows-$ArchName.exe"
+    $InstallBinDir = '${installBinDir}'
+    $BinPath       = '${binPath}'
+    $TempBin       = Join-Path $AgentTempDir $BinFilename
+    $AgentSums     = Join-Path $AgentTempDir 'checksums.txt'
+
+    Write-Host "==> Downloading $BinFilename..."
+    Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/binary/windows/$ArchName" -OutFile $TempBin
+    Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/checksums.txt" -OutFile $AgentSums
+
+    $BinExpectedHash = $null
+    foreach ($line in (Get-Content -LiteralPath $AgentSums)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^([0-9a-fA-F]{64})\\s+\\*?(.+)$' -and $Matches[2].Trim() -eq $BinFilename) {
+            $BinExpectedHash = $Matches[1].ToLowerInvariant()
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($BinExpectedHash)) {
+        throw "SHA-256 checksum for $BinFilename is unavailable (failing closed)"
+    }
+
+    $BinActualHash = (Get-FileHash -LiteralPath $TempBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($BinActualHash -ne $BinExpectedHash) {
+        throw "SHA-256 verification failed for $BinFilename (expected $BinExpectedHash, got $BinActualHash)"
+    }
+
+    Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $InstallBinDir -Force | Out-Null
+    Copy-Item -LiteralPath $TempBin -Destination $BinPath -Force
+    & icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+
+    # Add C:\\Program Files\\Antigravity to Machine PATH so all interactive users can run agy-connect.exe
+    $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $PathParts = if ([string]::IsNullOrWhiteSpace($MachinePath)) { @() } else { $MachinePath.Split(';') }
+    if ($PathParts -notcontains $InstallBinDir) {
+        $UpdatedPath = if ([string]::IsNullOrWhiteSpace($MachinePath)) { $InstallBinDir } else { "$MachinePath;$InstallBinDir" }
+        [Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')
+    }
+
+    Write-Host "[OK] Verified SHA-256 and installed $BinPath"
+    Write-Host "[INFO] Note: each signed-in user should run \`"$BinPath\`" login (or register a per-user Windows Scheduled Task with \`"$BinPath\`" service install) to keep the terminal agent running."
+}
+finally {
+    Remove-Item -LiteralPath $AgentTempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+`;
+
+    const detectScript = `# Microsoft Intune Win32 Detection Script - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
+$ErrorActionPreference = 'Stop'
+$PolicyFile = '${policyPath}'
+$BinFile    = '${binPath}'
+try {
+    if (-not (Test-Path -LiteralPath $PolicyFile)) { exit 1 }
+    if (-not (Test-Path -LiteralPath $BinFile)) { exit 1 }
+    $policy = (Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $policy) { exit 1 }
+    if ($policy.'agyConnect.requirePinnedHost' -ne $true) { exit 1 }
+    if ($null -eq $policy.'agyConnect.trustedBrokerHosts' -or $policy.'agyConnect.trustedBrokerHosts'.Count -lt 1) { exit 1 }
+    Write-Output "Installed:extension_and_agent:${safePublisherId}"
+    exit 0
+} catch {
+    exit 1
+}
+`;
+
+    return {
+      os: 'windows',
+      mode: 'extension_and_agent',
+      adminSettingsJson: base.adminSettingsJson,
+      installScriptFilename: 'intune_install_antigravity_extension_and_agent.ps1',
+      installScriptContent:
+        base.installScriptContent.replace(
+          '(extension_only, Windows)',
+          '(extension_and_agent, Windows)',
+        ) + agentSnippet,
+      detectOrServiceFilename: 'intune_detect_antigravity_extension_and_agent.ps1',
+      detectOrServiceContent: detectScript,
+      notes: [
+        `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect.exe terminal agent binary to ${binPath}.`,
+        'Verifies both agy-connect.vsix and agy-connect-windows-<arch>.exe via Get-FileHash -Algorithm SHA256 against checksums.txt before installing (failing closed on mismatch).',
+        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
+        'Per-user Windows Scheduled Task: after deployment, each developer runs `agy-connect.exe login` (or `agy-connect.exe service install`) in their own session so credentials stay isolated per user.',
+      ],
+    };
+  }
+
+  // Linux
+  const policyPath = '/etc/antigravity/managed_extension_settings.json';
+  const binPath = '/usr/local/bin/agy-connect';
+  const agentSnippet = `
+# Optional always-on terminal agent binary (extension_and_agent, Linux)
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  *)             ARCH_NAME="amd64" ;;
+esac
+BIN_FILENAME="agy-connect-linux-\${ARCH_NAME}"
+BIN_TMP="\${TMP_DIR}/\${BIN_FILENAME}"
+echo "==> Downloading \${BIN_FILENAME}..."
+curl -fsSL "\${SETUP_BASE_URL}/binary/linux/\${ARCH_NAME}" -o "\${BIN_TMP}"
+if [ ! -f "\${TMP_DIR}/checksums.txt" ]; then
+  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+fi
+BIN_EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+if [ -z "\${BIN_EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 checksum for \${BIN_FILENAME} is unavailable (failing closed)" >&2
+  exit 1
+fi
+BIN_ACTUAL_SHA="$(sha256sum "\${BIN_TMP}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${BIN_ACTUAL_SHA}" != "\${BIN_EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for \${BIN_FILENAME}" >&2
+  echo "  Expected: \${BIN_EXPECTED_SHA}" >&2
+  echo "  Actual:   \${BIN_ACTUAL_SHA}" >&2
+  exit 1
+fi
+mkdir -p /usr/local/bin
+install -o root -g root -m 0755 "\${BIN_TMP}" "${binPath}"
+echo "[OK] Verified SHA-256 and installed ${binPath}"
+echo "[INFO] Note: each signed-in user should run '${binPath} login' or '${binPath} service install' to enable the systemd --user background service."
+`;
+
+  const verifyScript = `#!/usr/bin/env bash
+# Linux Compliance Verification Script - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
+set -euo pipefail
+test -f "${policyPath}"
+grep -q '"agyConnect.requirePinnedHost": true' "${policyPath}"
+test -x "${binPath}"
+echo "Installed:extension_and_agent:${safePublisherId}"
+`;
+
+  return {
+    os: 'linux',
+    mode: 'extension_and_agent',
+    adminSettingsJson: base.adminSettingsJson,
+    installScriptFilename: 'install_antigravity_extension_and_agent_linux.sh',
+    installScriptContent:
+      base.installScriptContent.replace('(extension_only)', '(extension_and_agent)') + agentSnippet,
+    detectOrServiceFilename: 'verify_antigravity_extension_and_agent_linux.sh',
+    detectOrServiceContent: verifyScript,
+    notes: [
+      `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
+      'Verifies both agy-connect.vsix and agy-connect-linux-<arch> via sha256sum against checksums.txt before installing (failing closed on mismatch).',
+      'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
+      'Per-user systemd --user service: after deployment, each developer runs `agy-connect login` or `agy-connect service install` in their own user session to register and start the background service.',
+    ],
+  };
+}
+
 export function registerSetupRoutes(app: FastifyInstance, services: AppServices): void {
   // 1. Hosted macOS / Linux 1-line installer (hard server-side kill switch + Bash 3.2 portable + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
@@ -2291,6 +2535,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         desktopInstaller: opsSettings.distDesktopInstallerEnabled ?? false,
         mdmKits: opsSettings.distMdmKitsEnabled ?? true,
         browserWorkspace: opsSettings.distBrowserWorkspaceEnabled ?? false,
+        terminalAgent: opsSettings.distTerminalAgentEnabled ?? false,
         pipeToShell: opsSettings.allowPipeToShellInstallers ?? false,
       },
       extensionPublisherId: resolveEffectiveExtensionPublisherId(
@@ -2561,12 +2806,14 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const rawMode = (req.query.mode ?? 'extension_only').trim().toLowerCase();
     if (
       rawMode !== 'extension_only' &&
+      rawMode !== 'extension_and_agent' &&
       rawMode !== 'mtls' &&
       rawMode !== 'broker' &&
       rawMode !== 'direct_paygo'
     ) {
       return reply.code(400).send({
-        error: "Mode must be 'extension_only', 'broker', 'mtls', or 'direct_paygo'",
+        error:
+          "Mode must be 'extension_only', 'extension_and_agent', 'broker', 'mtls', or 'direct_paygo'",
         code: 'INVALID_MODE',
       });
     }
@@ -2624,7 +2871,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
     const resolvedOrgId = scopedTeam?.orgId ?? scopedBu?.orgId ?? orgs[0]?.orgId ?? '';
 
-    if (mode === 'extension_only') {
+    if (mode === 'extension_only' || mode === 'extension_and_agent') {
       const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
       let safeControlPlaneUrl: string;
       let safeBrokerUrl: string;
@@ -2682,18 +2929,36 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         services.config,
       );
 
-      const bundleCore = renderExtensionOnlyMdmBundle(os, {
+      const bundleParams = {
         adminSettingsJson,
         setupBaseUrl: safeSetupBaseUrl,
         vsixSha256,
         extensionPublisherId,
         extensionVersion,
-      });
+      };
+      const bundleCore =
+        mode === 'extension_and_agent'
+          ? renderExtensionAndAgentMdmBundle(os, bundleParams)
+          : renderExtensionOnlyMdmBundle(os, bundleParams);
 
       const response: MdmBundleResponse = {
         ...bundleCore,
         generatedAt: new Date().toISOString(),
       };
+      await recordAdminAudit(services, req, {
+        action: 'ops.mdm_bundle_download',
+        targetType: 'mdm_bundle',
+        targetId: `${os}:${mode}`,
+        buId: resolvedBuId || null,
+        summary: `Generated ${os} MDM bundle (${mode} mode)`,
+        after: {
+          os,
+          mode,
+          teamId: reqTeamId || null,
+          buId: resolvedBuId || null,
+          includeSafety: false,
+        },
+      });
       return response;
     }
 
@@ -2955,6 +3220,20 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       ...bundleCore,
       generatedAt: new Date().toISOString(),
     };
+    await recordAdminAudit(services, req, {
+      action: 'ops.mdm_bundle_download',
+      targetType: 'mdm_bundle',
+      targetId: `${os}:${mode}`,
+      buId: resolvedBuId || null,
+      summary: `Generated ${os} MDM bundle (${mode} mode)`,
+      after: {
+        os,
+        mode,
+        teamId: reqTeamId || null,
+        buId: resolvedBuId || null,
+        includeSafety,
+      },
+    });
     return response;
   });
 }

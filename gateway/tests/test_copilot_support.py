@@ -1639,7 +1639,6 @@ class UsedUpBudgetTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_other_routes_keep_their_text(self) -> None:
         for url, call_type in (
-            ("https://gw.example.com/v1/messages", "anthropic_messages"),
             ("https://gw.example.com/v1beta/models/claude-opus-5-6:generateContent", "agenerate_content"),
             ("", "completion"),
         ):
@@ -1649,6 +1648,17 @@ class UsedUpBudgetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("request_id=", blocked.detail)
                 self.assertIn("https://ai.corp.example/?mode=portal&action=topup", blocked.detail)
                 self.assertNotIn("X-AGY-Topup-Url", blocked.headers)
+
+        blocked_anth = await self._blocked(
+            "user_daily",
+            url="https://gw.example.com/v1/messages",
+            call_type="anthropic_messages",
+        )
+        self.assertEqual(blocked_anth.status_code, 429)
+        self.assertEqual(blocked_anth.detail["type"], "error")
+        self.assertEqual(blocked_anth.detail["error"]["type"], "rate_limit_error")
+        self.assertIn("budget for today", blocked_anth.detail["error"]["message"])
+        self.assertEqual(blocked_anth.headers["X-AGY-Error-Code"], "BUDGET_EXCEEDED")
 
     def test_the_reset_time_is_the_one_the_company_uses(self) -> None:
         bangkok = callbacks._resolve_org_tz("Asia/Bangkok")

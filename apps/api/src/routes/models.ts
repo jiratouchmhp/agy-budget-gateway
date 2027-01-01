@@ -1160,6 +1160,7 @@ export async function buildOpsCapabilities(
     distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
     distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
     distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
+    distTerminalAgentEnabled: opsSettings.distTerminalAgentEnabled ?? false,
     allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
     copilotEnabled: opsSettings.copilotEnabled ?? true,
     copilotDefaultModelId: opsSettings.copilotDefaultModelId ?? null,
@@ -1167,6 +1168,12 @@ export async function buildOpsCapabilities(
       opsSettings.copilotSmallTaskModelId !== undefined
         ? opsSettings.copilotSmallTaskModelId
         : 'gemini-4-hydrogen',
+    claudeCodeEnabled: opsSettings.claudeCodeEnabled ?? false,
+    claudeCodeDefaultModelId: opsSettings.claudeCodeDefaultModelId ?? null,
+    claudeCodeSmallTaskModelId: opsSettings.claudeCodeSmallTaskModelId ?? null,
+    claudeCodeOpusModelId: opsSettings.claudeCodeOpusModelId ?? null,
+    claudeCodeSonnetModelId: opsSettings.claudeCodeSonnetModelId ?? null,
+    claudeCodeDisableNonessentialTraffic: opsSettings.claudeCodeDisableNonessentialTraffic ?? false,
     primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
     extensionPublisherId: resolveEffectiveExtensionPublisherId(
       opsSettings.extensionPublisherId,
@@ -6377,6 +6384,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     for (const [field, modelId] of [
       ['copilotDefaultModelId', input.copilotDefaultModelId],
       ['copilotSmallTaskModelId', input.copilotSmallTaskModelId],
+      ['claudeCodeDefaultModelId', input.claudeCodeDefaultModelId],
+      ['claudeCodeSmallTaskModelId', input.claudeCodeSmallTaskModelId],
+      ['claudeCodeOpusModelId', input.claudeCodeOpusModelId],
+      ['claudeCodeSonnetModelId', input.claudeCodeSonnetModelId],
     ] as const) {
       if (typeof modelId === 'string' && modelId.length > 0 && modelId !== (before[field] ?? null)) {
         const found = await services.repo.getModel(modelId);

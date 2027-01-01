@@ -3403,6 +3403,7 @@ export const OpsSettingsSchema = z.object({
   distDesktopInstallerEnabled: z.boolean().optional().default(false),
   distMdmKitsEnabled: z.boolean().optional().default(true),
   distBrowserWorkspaceEnabled: z.boolean().optional().default(false),
+  distTerminalAgentEnabled: z.boolean().optional().default(false),
   allowPipeToShellInstallers: z.boolean().optional().default(false),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional().default('ide_extension'),
   extensionPublisherId: ExtensionPublisherIdSchema.optional().default(DEFAULT_EXTENSION_PUBLISHER_ID),
@@ -3423,6 +3424,12 @@ export const OpsSettingsSchema = z.object({
   copilotEnabled: z.boolean().optional().default(true),
   copilotDefaultModelId: z.string().nullable().optional().default(null),
   copilotSmallTaskModelId: z.string().nullable().optional().default('gemini-4-hydrogen'),
+  claudeCodeEnabled: z.boolean().optional().default(false),
+  claudeCodeDefaultModelId: z.string().nullable().optional().default(null),
+  claudeCodeSmallTaskModelId: z.string().nullable().optional().default(null),
+  claudeCodeOpusModelId: z.string().nullable().optional().default(null),
+  claudeCodeSonnetModelId: z.string().nullable().optional().default(null),
+  claudeCodeDisableNonessentialTraffic: z.boolean().optional().default(false),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -3470,6 +3477,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   distDesktopInstallerEnabled: z.boolean().optional(),
   distMdmKitsEnabled: z.boolean().optional(),
   distBrowserWorkspaceEnabled: z.boolean().optional(),
+  distTerminalAgentEnabled: z.boolean().optional(),
   allowPipeToShellInstallers: z.boolean().optional(),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
   extensionPublisherId: ExtensionPublisherIdSchema.optional(),
@@ -3520,6 +3528,48 @@ export const UpdateOpsSettingsInputSchema = z.object({
         .transform((val) => (val === '' ? null : val)),
     ])
     .optional(),
+  claudeCodeEnabled: z.boolean().optional(),
+  claudeCodeDefaultModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  claudeCodeSmallTaskModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  claudeCodeOpusModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  claudeCodeSonnetModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  claudeCodeDisableNonessentialTraffic: z.boolean().optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -5122,10 +5172,17 @@ export const OpsCapabilitiesSchema = z.object({
   distDesktopInstallerEnabled: z.boolean().optional(),
   distMdmKitsEnabled: z.boolean().optional(),
   distBrowserWorkspaceEnabled: z.boolean().optional(),
+  distTerminalAgentEnabled: z.boolean().optional(),
   allowPipeToShellInstallers: z.boolean().optional(),
   copilotEnabled: z.boolean().optional(),
   copilotDefaultModelId: z.string().nullable().optional(),
   copilotSmallTaskModelId: z.string().nullable().optional(),
+  claudeCodeEnabled: z.boolean().optional(),
+  claudeCodeDefaultModelId: z.string().nullable().optional(),
+  claudeCodeSmallTaskModelId: z.string().nullable().optional(),
+  claudeCodeOpusModelId: z.string().nullable().optional(),
+  claudeCodeSonnetModelId: z.string().nullable().optional(),
+  claudeCodeDisableNonessentialTraffic: z.boolean().optional(),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
   extensionPublisherId: z.string().optional(),
   extensionMarketplaceUrl: z.string().nullable().optional(),
@@ -6048,6 +6105,7 @@ export const SetupManifestResponseSchema = z.object({
     desktopInstaller: z.boolean(),
     mdmKits: z.boolean(),
     browserWorkspace: z.boolean(),
+    terminalAgent: z.boolean().optional(),
     pipeToShell: z.boolean(),
   }),
   extensionPublisherId: z.string().min(1),
@@ -6072,7 +6130,13 @@ export const SetupManifestResponseSchema = z.object({
   artifacts: z.array(SetupManifestArtifactSchema),
 });
 
-export const MdmBundleModeSchema = z.enum(['extension_only', 'broker', 'mtls', 'direct_paygo']);
+export const MdmBundleModeSchema = z.enum([
+  'extension_only',
+  'extension_and_agent',
+  'broker',
+  'mtls',
+  'direct_paygo',
+]);
 
 export const MdmBundleResponseSchema = z.object({
   os: z.enum(['macos', 'windows', 'linux']),

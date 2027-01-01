@@ -1,7 +1,9 @@
 'use strict';
 
 const os = require('node:os');
-const { isManagedByExtension, revertGatewayConfig } = require('./configBackup');
+const { removeClaudeCodeConfig } = require('./claudeCode');
+const { getBackupPaths, isManagedByExtension, revertGatewayConfig } = require('./configBackup');
+const { readFileOrNull } = require('./jsonFiles');
 const { clearAllSessionLeases } = require('./sessionLease');
 
 /**
@@ -27,6 +29,21 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
         : 0;
 
     if (!isManagedByExtension({ homeDir })) {
+      const backupPaths = getBackupPaths(homeDir);
+      const goOwned =
+        readFileOrNull(backupPaths.manifestPath) === null &&
+        readFileOrNull(backupPaths.goMetadataPath) !== null;
+      if (!goOwned) {
+        try {
+          removeClaudeCodeConfig({ homeDir });
+        } catch (claudeErr) {
+          if (logger && typeof logger.warn === 'function') {
+            logger.warn(
+              `[agy-connect] Uninstall cleanup could not remove Claude Code config: ${claudeErr instanceof Error ? claudeErr.message : String(claudeErr)}`,
+            );
+          }
+        }
+      }
       if (clearedLeases > 0 && logger && typeof logger.info === 'function') {
         logger.info(
           `[agy-connect] Uninstall cleanup cleared ${clearedLeases} stale session lease(s); config already native or unmanaged.`,
@@ -41,6 +58,17 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
     }
 
     const result = revertGatewayConfig({ homeDir });
+    if (!result.claudeCodeWarning) {
+      try {
+        removeClaudeCodeConfig({ homeDir });
+      } catch (claudeErr) {
+        if (logger && typeof logger.warn === 'function') {
+          logger.warn(
+            `[agy-connect] Uninstall cleanup could not remove Claude Code config: ${claudeErr instanceof Error ? claudeErr.message : String(claudeErr)}`,
+          );
+        }
+      }
+    }
     if (logger && typeof logger.info === 'function') {
       let envNote = '';
       if (result.restoredGatewayEnv) {

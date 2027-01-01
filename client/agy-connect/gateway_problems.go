@@ -13,6 +13,7 @@ import (
 const (
 	problemSignedOut     = "You are signed out. Run agy-connect login, then try again."
 	problemCopilotOff    = "Your admin has turned off GitHub Copilot for company models."
+	problemClaudeCodeOff = "Your admin has turned off Claude Code for company models."
 	problemNotApproved   = "Your company only allows approved tools for its models. Ask your admin about GitHub Copilot."
 	problemProjectTeam   = "This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project."
 	problemNoAccess      = "Your company does not let you use its models right now. Ask your admin."
@@ -53,6 +54,7 @@ type gatewayRefusal struct {
 	teamName       string
 	topUpURL       string
 	portalURL      string
+	toolLabel      string
 }
 
 func readGatewayRefusal(status int, headers http.Header, body []byte) gatewayRefusal {
@@ -64,11 +66,13 @@ func readGatewayRefusal(status int, headers http.Header, body []byte) gatewayRef
 		}
 	}
 	problem, _ := answer["error"].(map[string]any)
+	detailObj, _ := answer["detail"].(map[string]any)
+	detailProblem, _ := detailObj["error"].(map[string]any)
 	return gatewayRefusal{
 		status:         status,
 		category:       strings.ToLower(strings.TrimSpace(headers.Get("X-AGY-Block-Category"))),
-		code:           strings.ToUpper(firstText(headers.Get("X-AGY-Error-Code"), answer["code"], problem["code"])),
-		message:        firstText(problem["message"], answer["error"], answer["detail"], answer["message"]),
+		code:           strings.ToUpper(firstText(headers.Get("X-AGY-Error-Code"), answer["code"], problem["code"], detailObj["code"], detailProblem["code"])),
+		message:        firstText(problem["message"], answer["error"], detailProblem["message"], detailObj["error"], detailObj["message"], answer["detail"], answer["message"]),
 		triggeredScope: strings.ToLower(strings.TrimSpace(firstText(headers.Get("X-AGY-Triggered-Scope"), answer["triggeredScope"], problem["triggeredScope"]))),
 		teamID:         sanitizeInlineLabel(headers.Get("X-AGY-Team-Id"), maxTeamNameRunes),
 		teamName:       sanitizeInlineLabel(headers.Get("X-AGY-Team-Name"), maxTeamNameRunes),
@@ -188,10 +192,16 @@ func (r gatewayRefusal) finalReason() string {
 // finalReasonWithPortal formats finalReason using an optional configured portal URL for budget stops.
 func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 	plain := r.plainMessage()
+	customTool := strings.TrimSpace(r.toolLabel)
 	switch {
 	case r.is("COPILOT_DISABLED"):
 		return problemCopilotOff
+	case r.is("CLAUDE_CODE_DISABLED"):
+		return problemClaudeCodeOff
 	case r.is("NON_ANTIGRAVITY_CLIENT_BLOCKED"):
+		if customTool != "" {
+			return fmt.Sprintf("Your company only allows approved tools for its models. Ask your admin about %s.", customTool)
+		}
 		return problemNotApproved
 	case r.status == http.StatusUpgradeRequired, r.is("CLIENT_VERSION_UNSUPPORTED"), r.is("CLIENT_UPGRADE_REQUIRED"):
 		return problemUpdate
@@ -210,8 +220,14 @@ func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 	case r.category == "budget":
 		return r.budgetReason(plain, portalURL)
 	case r.is("TOOL_SCHEMA_LIMIT_EXCEEDED"):
+		if customTool != "" {
+			return fmt.Sprintf("%s has more tools switched on than your company allows. Turn some of them off in the chat.", customTool)
+		}
 		return problemTooManyTools
 	case r.category == "tool_policy":
+		if customTool != "" {
+			return fmt.Sprintf("Your company has blocked a tool that %s wants to use. Ask your admin about it.", customTool)
+		}
 		return problemToolBlocked
 	case r.category == "model_policy", r.status == http.StatusNotFound:
 		return problemWrongModel

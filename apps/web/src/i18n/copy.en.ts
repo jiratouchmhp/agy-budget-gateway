@@ -236,12 +236,39 @@ export const EN_COPY = {
     noChannelsEnabled:
       'Self-serve setup is disabled by your organization. Contact IT if your device is managed centrally.',
     channelIdeExtension: 'IDE extension',
+    channelTerminalAgent: 'Terminal agent',
     channelDesktopInstaller: 'Desktop installer (IDE + CLI)',
     channelBrowserWorkspace: 'Browser workspace',
     channelShellScript: 'Shell script (dev lab)',
+    connectModeAria: 'Choose how to connect this device',
     badgeRecommended: 'Recommended',
+    badgeAlwaysOn: 'Always on',
     badgeZeroInstall: 'No install',
     badgeInternalOnly: 'Internal only',
+    terminalAgentOsAria: 'Choose your operating system',
+    terminalAgentOsMacArm: 'macOS Apple Silicon',
+    terminalAgentOsMacIntel: 'macOS Intel',
+    terminalAgentOsWindows: 'Windows',
+    terminalAgentOsLinux: 'Linux',
+    terminalAgentStep1Title: 'Download and verify agy-connect',
+    terminalAgentStep1Desc:
+      'Download the binary for your machine and verify its SHA-256 checksum before running it.',
+    terminalAgentDownloadBtn: 'Download {filename}',
+    terminalAgentDownloadUnavailable: 'Download unavailable',
+    terminalAgentNoArtifact:
+      'No binary is published for this operating system yet. Contact your admin or switch to IDE extension.',
+    terminalAgentOtherArchLabel: 'Other architecture:',
+    terminalAgentVerifyToggle: 'Verify SHA-256 checksum command',
+    terminalAgentVerifyTitle: 'Check downloaded file checksum',
+    terminalAgentStep2Title: 'Sign in from your terminal',
+    terminalAgentStep2Desc:
+      'Run agy-connect login in your terminal to sign in with your company account and start the background agent.',
+    terminalAgentLoginTitle: 'Sign in and start agent',
+    terminalAgentPathHint:
+      'On macOS and Linux, mark the file executable and place it in a folder on your PATH first.',
+    terminalAgentStep3Title: 'Keep working when your editor closes',
+    terminalAgentStep3Desc:
+      'The agent stays running when your editor closes and uses the same short-lived session with no stored API keys.',
     step1InstallExtension: 'Install extension',
     fileMissing: 'Not uploaded yet.',
     vsixReadyTag: 'Package ready',
@@ -328,6 +355,23 @@ export const EN_COPY = {
     copilotMissingRemote:
       'Copilot does not show these models in SSH, WSL or dev container windows yet.',
     copilotOff: 'Your admin has turned off GitHub Copilot.',
+    claudeCodeTitle: 'Claude Code',
+    claudeCodeFinding: 'The same sign-in connects Claude Code CLI and editor extensions.',
+    claudeCodeReadyChip: 'Ready automatically',
+    claudeCodeUpdateChip: 'Update to 1.8.0 or newer',
+    claudeCodeStepInstall: 'Install Claude Code CLI or editor extension',
+    claudeCodeStepSignIn: 'Sign in once with the extension or terminal agent',
+    claudeCodeStepStart: 'Open Claude Code and start chatting with your company models',
+    claudeCodeHelpTitle: 'Need help?',
+    claudeCodeHelpVersion: 'Claude Code routing needs version 1.8.0 or newer of the extension or terminal agent.',
+    claudeCodeHelpVersionOld:
+      'None of your devices has version 1.8.0 or newer yet. Update the extension or terminal agent to connect Claude Code.',
+    claudeCodeHelpBackup:
+      'Your existing ~/.claude/settings.json file (or CLAUDE_CONFIG_DIR when set to an absolute path) is backed up before any change is made.',
+    claudeCodeHelpConflict:
+      'If settings.json is not valid JSON or already sets another ANTHROPIC_BASE_URL or apiKeyHelper, AI Enterprise Gateway leaves it untouched.',
+    claudeCodeHelpRestore:
+      'Signing out or disconnecting removes the local derived key and restores settings.json to its previous state.',
     desktopStep3Desc: 'Verify the local helper health and send a quick test prompt from any terminal.',
     desktopStep3DoctorTitle: 'Check local helper health',
     desktopStep3PromptTitle: 'Send a test prompt',

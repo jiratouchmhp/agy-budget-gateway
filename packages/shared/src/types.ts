@@ -1675,6 +1675,8 @@ export interface OpsSettings {
   distMdmKitsEnabled?: boolean;
   /** Enables hosted browser cloud IDE workspace distribution channel. */
   distBrowserWorkspaceEnabled?: boolean;
+  /** Enables the optional always-on terminal agent (`agy-connect`) distribution channel (default false). */
+  distTerminalAgentEnabled?: boolean;
   /** Explicit admin opt-in for pipe-to-shell setup/uninstall scripts (default false globally). */
   allowPipeToShellInstallers?: boolean;
   /** Primary user-facing onboarding distribution channel. */
@@ -1719,6 +1721,18 @@ export interface OpsSettings {
   copilotDefaultModelId?: string | null;
   /** Optional small/fast task model ID suggested to GitHub Copilot clients (default `'gemini-4-hydrogen'`, `null` = cleared). */
   copilotSmallTaskModelId?: string | null;
+  /** Lets Claude Code use the company's models (default false). When false, the Gateway refuses requests from Claude Code. */
+  claudeCodeEnabled?: boolean;
+  /** Optional default model ID suggested to Claude Code clients (`null` = unset). */
+  claudeCodeDefaultModelId?: string | null;
+  /** Optional small/fast task model ID suggested to Claude Code clients (`null` = unset). */
+  claudeCodeSmallTaskModelId?: string | null;
+  /** Optional Opus-tier model ID override suggested to Claude Code clients (`null` = unset). */
+  claudeCodeOpusModelId?: string | null;
+  /** Optional Sonnet-tier model ID override suggested to Claude Code clients (`null` = unset). */
+  claudeCodeSonnetModelId?: string | null;
+  /** When true, instructs Claude Code clients to disable non-essential outbound traffic (default false). */
+  claudeCodeDisableNonessentialTraffic?: boolean;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1763,6 +1777,7 @@ export interface UpdateOpsSettingsInput {
   distDesktopInstallerEnabled?: boolean;
   distMdmKitsEnabled?: boolean;
   distBrowserWorkspaceEnabled?: boolean;
+  distTerminalAgentEnabled?: boolean;
   allowPipeToShellInstallers?: boolean;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
@@ -1786,6 +1801,12 @@ export interface UpdateOpsSettingsInput {
   copilotEnabled?: boolean;
   copilotDefaultModelId?: string | null;
   copilotSmallTaskModelId?: string | null;
+  claudeCodeEnabled?: boolean;
+  claudeCodeDefaultModelId?: string | null;
+  claudeCodeSmallTaskModelId?: string | null;
+  claudeCodeOpusModelId?: string | null;
+  claudeCodeSonnetModelId?: string | null;
+  claudeCodeDisableNonessentialTraffic?: boolean;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -3450,6 +3471,7 @@ export interface OpsCapabilities {
   distDesktopInstallerEnabled?: boolean;
   distMdmKitsEnabled?: boolean;
   distBrowserWorkspaceEnabled?: boolean;
+  distTerminalAgentEnabled?: boolean;
   allowPipeToShellInstallers?: boolean;
   /** False when an admin turned GitHub Copilot off. Omitted means on. */
   copilotEnabled?: boolean;
@@ -3457,6 +3479,18 @@ export interface OpsCapabilities {
   copilotDefaultModelId?: string | null;
   /** Optional small-task model ID configured for GitHub Copilot (`null` = cleared). */
   copilotSmallTaskModelId?: string | null;
+  /** True when an admin turned Claude Code on. Omitted or false means off. */
+  claudeCodeEnabled?: boolean;
+  /** Optional default model ID configured for Claude Code (`null` = unset). */
+  claudeCodeDefaultModelId?: string | null;
+  /** Optional small-task model ID configured for Claude Code (`null` = unset). */
+  claudeCodeSmallTaskModelId?: string | null;
+  /** Optional Opus-tier model ID configured for Claude Code (`null` = unset). */
+  claudeCodeOpusModelId?: string | null;
+  /** Optional Sonnet-tier model ID configured for Claude Code (`null` = unset). */
+  claudeCodeSonnetModelId?: string | null;
+  /** True when an admin disabled non-essential outbound traffic for Claude Code. */
+  claudeCodeDisableNonessentialTraffic?: boolean;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -5197,6 +5231,15 @@ export interface BrokerCopilotSettings {
   smallTaskModelId: string | null;
 }
 
+export interface BrokerClaudeCodeSettings {
+  enabled: boolean;
+  defaultModelId: string | null;
+  smallTaskModelId: string | null;
+  opusModelId: string | null;
+  sonnetModelId: string | null;
+  disableNonessentialTraffic: boolean;
+}
+
 export interface BrokerModelPricingEntry {
   inputUsdPer1m: number;
   outputUsdPer1m: number;
@@ -5265,6 +5308,8 @@ export interface BrokerPersonalUsageResponse {
   limitingTeamName?: string | null;
   /** Organization-level GitHub Copilot settings for client configuration. */
   copilotSettings?: BrokerCopilotSettings;
+  /** Organization-level Claude Code settings for client configuration. */
+  claudeCodeSettings?: BrokerClaudeCodeSettings;
   /** Per-model catalog pricing (enabled models) for client-side call cost calculation. */
   modelPricing?: Record<string, BrokerModelPricingEntry>;
   links: {
@@ -5301,6 +5346,7 @@ export interface SetupManifestResponse {
     desktopInstaller: boolean;
     mdmKits: boolean;
     browserWorkspace: boolean;
+    terminalAgent?: boolean;
     pipeToShell: boolean;
   };
   extensionPublisherId: string;
@@ -5423,7 +5469,10 @@ export interface PortalMeResponse {
   distDesktopInstallerEnabled?: boolean;
   distMdmKitsEnabled?: boolean;
   distBrowserWorkspaceEnabled?: boolean;
+  distTerminalAgentEnabled?: boolean;
   allowPipeToShellInstallers?: boolean;
+  /** True when an admin turned Claude Code on. */
+  claudeCodeEnabled?: boolean;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -5454,7 +5503,12 @@ export interface PortalMeResponse {
   };
 }
 
-export type MdmBundleMode = 'extension_only' | 'broker' | 'mtls' | 'direct_paygo';
+export type MdmBundleMode =
+  | 'extension_only'
+  | 'extension_and_agent'
+  | 'broker'
+  | 'mtls'
+  | 'direct_paygo';
 
 export interface MdmBundleResponse {
   os: 'macos' | 'windows' | 'linux';

@@ -238,12 +238,39 @@ export const TH_COPY: PortalCopy = {
     noChannelsEnabled:
       'หน่วยงานปิดการเชื่อมต่อด้วยตนเอง กรุณาติดต่อฝ่ายไอทีหากอุปกรณ์ของคุณถูกจัดการจากส่วนกลาง',
     channelIdeExtension: 'ส่วนขยาย IDE',
+    channelTerminalAgent: 'เอเจนต์เทอร์มินัล',
     channelDesktopInstaller: 'ตัวติดตั้งเดสก์ท็อป (IDE + CLI)',
     channelBrowserWorkspace: 'ใช้งานผ่านเบราว์เซอร์',
     channelShellScript: 'สคริปต์เทอร์มินัล (ทดสอบภายใน)',
+    connectModeAria: 'เลือกวิธีเชื่อมต่ออุปกรณ์นี้',
     badgeRecommended: 'แนะนำ',
+    badgeAlwaysOn: 'ทำงานต่อเนื่อง',
     badgeZeroInstall: 'ไม่ต้องติดตั้ง',
     badgeInternalOnly: 'ภายในเท่านั้น',
+    terminalAgentOsAria: 'เลือกระบบปฏิบัติการของคุณ',
+    terminalAgentOsMacArm: 'macOS Apple Silicon',
+    terminalAgentOsMacIntel: 'macOS Intel',
+    terminalAgentOsWindows: 'Windows',
+    terminalAgentOsLinux: 'Linux',
+    terminalAgentStep1Title: 'ดาวน์โหลดและตรวจสอบ agy-connect',
+    terminalAgentStep1Desc:
+      'ดาวน์โหลดไฟล์ไบนารีสำหรับเครื่องของคุณและตรวจสอบค่า SHA-256 ก่อนใช้งาน',
+    terminalAgentDownloadBtn: 'ดาวน์โหลด {filename}',
+    terminalAgentDownloadUnavailable: 'ยังไม่มีไฟล์ให้ดาวน์โหลด',
+    terminalAgentNoArtifact:
+      'ยังไม่มีไฟล์ไบนารีสำหรับระบบปฏิบัติการนี้ กรุณาติดต่อผู้ดูแลระบบหรือสลับไปใช้ส่วนขยาย IDE',
+    terminalAgentOtherArchLabel: 'สถาปัตยกรรมอื่น:',
+    terminalAgentVerifyToggle: 'คำสั่งตรวจสอบค่า SHA-256',
+    terminalAgentVerifyTitle: 'ตรวจสอบเช็กซัมของไฟล์ที่ดาวน์โหลด',
+    terminalAgentStep2Title: 'เข้าสู่ระบบจากเทอร์มินัล',
+    terminalAgentStep2Desc:
+      'รันคำสั่ง agy-connect login ในเทอร์มินัลเพื่อเข้าสู่ระบบด้วยบัญชีบริษัทและเริ่มเอเจนต์เบื้องหลัง',
+    terminalAgentLoginTitle: 'เข้าสู่ระบบและเริ่มเอเจนต์',
+    terminalAgentPathHint:
+      'บน macOS และ Linux ให้กำหนดสิทธิ์รันไฟล์และวางไว้ในโฟลเดอร์ที่อยู่ใน PATH ก่อน',
+    terminalAgentStep3Title: 'ใช้งานต่อได้แม้ปิดโปรแกรมแก้ไขโค้ด',
+    terminalAgentStep3Desc:
+      'เอเจนต์จะทำงานต่อเนื่องเมื่อคุณปิดโปรแกรมแก้ไขโค้ด และใช้เซสชันระยะสั้นเดียวกันโดยไม่เก็บคีย์ API ไว้บนเครื่อง',
     step1InstallExtension: 'ติดตั้งส่วนขยาย',
     fileMissing: 'ยังไม่ได้อัปโหลดไฟล์นี้',
     vsixReadyTag: 'ไฟล์พร้อมใช้',
@@ -330,6 +357,23 @@ export const TH_COPY: PortalCopy = {
     copilotMissingRemote:
       'Copilot ยังไม่แสดงโมเดลเหล่านี้ในหน้าต่างที่ใช้ SSH, WSL หรือ dev container',
     copilotOff: 'ผู้ดูแลระบบปิดการใช้งาน GitHub Copilot ไว้',
+    claudeCodeTitle: 'Claude Code',
+    claudeCodeFinding: 'การเข้าสู่ระบบเดียวกันนี้เชื่อมต่อทั้ง Claude Code CLI และส่วนขยายในโปรแกรมแก้ไขโค้ด',
+    claudeCodeReadyChip: 'พร้อมใช้อัตโนมัติ',
+    claudeCodeUpdateChip: 'อัปเดตเป็น 1.8.0 ขึ้นไป',
+    claudeCodeStepInstall: 'ติดตั้ง Claude Code CLI หรือส่วนขยายในโปรแกรมแก้ไขโค้ด',
+    claudeCodeStepSignIn: 'เข้าสู่ระบบครั้งเดียวผ่านส่วนขยายหรือเอเจนต์เทอร์มินัล',
+    claudeCodeStepStart: 'เปิด Claude Code แล้วเริ่มใช้งานโมเดลของหน่วยงานคุณ',
+    claudeCodeHelpTitle: 'ต้องการความช่วยเหลือ?',
+    claudeCodeHelpVersion: 'การใช้งาน Claude Code ต้องใช้ส่วนขยายหรือเอเจนต์เทอร์มินัลเวอร์ชัน 1.8.0 ขึ้นไป',
+    claudeCodeHelpVersionOld:
+      'อุปกรณ์ของคุณยังไม่มีเครื่องใดใช้เวอร์ชัน 1.8.0 ขึ้นไป กรุณาอัปเดตส่วนขยายหรือเอเจนต์เทอร์มินัลเพื่อเชื่อมต่อ Claude Code',
+    claudeCodeHelpBackup:
+      'ระบบจะสำรองไฟล์ ~/.claude/settings.json เดิมของคุณ (หรือ CLAUDE_CONFIG_DIR เมื่อระบุเป็นพาธเต็ม) ก่อนแก้ไขทุกครั้ง',
+    claudeCodeHelpConflict:
+      'หาก settings.json ไม่ใช่ JSON ที่ถูกต้อง หรือมีค่า ANTHROPIC_BASE_URL หรือ apiKeyHelper อื่นอยู่แล้ว AI Enterprise Gateway จะไม่แก้ไขไฟล์นั้น',
+    claudeCodeHelpRestore:
+      'เมื่อออกจากระบบหรือยกเลิกการเชื่อมต่อ ระบบจะลบคีย์ชั่วคราวบนเครื่องและคืนค่า settings.json กลับเป็นสภาพเดิม',
     desktopStep3Desc: 'ตรวจสอบสถานะตัวช่วยบนเครื่องและลองส่งพรอมต์ทดสอบจากเทอร์มินัล',
     desktopStep3DoctorTitle: 'ตรวจสอบสถานะตัวช่วยบนเครื่อง',
     desktopStep3PromptTitle: 'ส่งพรอมต์ทดสอบ',

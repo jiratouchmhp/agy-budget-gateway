@@ -105,6 +105,7 @@ describe('Hardened Day-0 OpsSettings defaults', () => {
 describe('SetupManifestResponseSchema auto-update fields', () => {
   it('accepts auto-update metadata fields and remains backward-compatible when omitted', () => {
     const minimal = SetupManifestResponseSchema.parse(BASE_MANIFEST);
+    assert.equal(minimal.channels.terminalAgent, undefined);
     assert.equal(minimal.extensionVersion, undefined);
     assert.equal(minimal.extensionBuildHash, undefined);
     assert.equal(minimal.minClientVersion, undefined);
@@ -155,7 +156,13 @@ describe('SetupManifestResponseSchema auto-update fields', () => {
 
 describe('MdmBundleModeSchema & MdmBundleResponseSchema', () => {
   it('accepts extension_only alongside broker, mtls, and direct_paygo', () => {
-    const validModes: MdmBundleMode[] = ['extension_only', 'broker', 'mtls', 'direct_paygo'];
+    const validModes: MdmBundleMode[] = [
+      'extension_only',
+      'extension_and_agent',
+      'broker',
+      'mtls',
+      'direct_paygo',
+    ];
     for (const mode of validModes) {
       assert.equal(MdmBundleModeSchema.parse(mode), mode);
     }
