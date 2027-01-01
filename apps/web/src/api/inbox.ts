@@ -3,17 +3,37 @@ import type {
   InboxActionResponse,
   InboxCloseRoutineInput,
   InboxCloseRoutineResponse,
+  InboxItem,
   InboxItemDetail,
   InboxKind,
   InboxResponse,
+  ScopeType,
 } from '@agy/shared';
 import { requestJson, toQueryString } from './client';
+
+export type RequestInboxItem = InboxItem & {
+  requesterCount?: number;
+};
 
 export type RequestInboxItemDetail = InboxItemDetail & {
   monthlyCeilingUsd?: number;
   monthlySpentUsd?: number;
   monthlyRemainingAfterApprovalUsd?: number;
   blockedByMonthlyCeiling?: boolean;
+  requesterCount?: number;
+  decided?: boolean;
+  status?: string;
+  approverName?: string | null;
+  approverEmail?: string | null;
+  decidedAt?: string | null;
+  decisionNote?: string | null;
+  id?: string;
+  kind?: InboxKind;
+  approvedUsd?: number | null;
+  requestedUsd?: number;
+  scopeType?: ScopeType | null;
+  scopeId?: string | null;
+  scopeName?: string | null;
 };
 
 export interface InboxCloseAllSpendInput {

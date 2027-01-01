@@ -1030,7 +1030,7 @@ func TestProxyTellsTheCopilotCLIWhyACallWasRefused(t *testing.T) {
 		"budget": {
 			429, map[string]string{"X-AGY-Block-Category": "budget", "X-AGY-Error-Code": "BUDGET_EXCEEDED", "Retry-After": "3600"},
 			`{"error": {"message": "You have used $5.00 of your $5.00 for today.", "code": "429"}}`,
-			402, "budget_exceeded", "You have used $5.00 of your $5.00 for today. You can ask for more in the portal.",
+			402, "budget_exceeded", "You have used $5.00 of your $5.00 for today. " + problemAskForMore,
 		},
 		"Copilot is switched off": {
 			403, nil, `{"error": {"message": "COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.", "code": "403"}}`,

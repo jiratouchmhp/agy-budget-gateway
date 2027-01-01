@@ -956,6 +956,8 @@ describe('Cascading Developer Allowances, Model Routing Rules & Privacy Redactio
     expect(devPortalDowngraded.sharedPoolNotice).toEqual({
       scope: 'team',
       scopeName: team.name,
+      teamId: team.teamId,
+      teamName: team.name,
       state: 'downgraded',
       downgradeModelName: 'Gemini 4 Hydrogen',
     });
@@ -968,6 +970,8 @@ describe('Cascading Developer Allowances, Model Routing Rules & Privacy Redactio
     expect(brokerDowngraded.sharedPoolNotice).toEqual({
       scope: 'team',
       scopeName: team.name,
+      teamId: team.teamId,
+      teamName: team.name,
       state: 'downgraded',
       downgradeModelName: 'Gemini 4 Hydrogen',
     });

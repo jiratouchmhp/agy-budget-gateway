@@ -365,15 +365,15 @@ describe('Release 3 #57 (pg1): Top-up notification routing, team name, and reque
     expect(createRes.statusCode, createRes.body).toBe(201);
     const createdId = createRes.json().requestId as string;
 
-    // Sent individually per recipient (no bundled To: header on created)
-    await vi.waitFor(() => expect(emails.length).toBe(4));
-    const step1Emails = emails.slice(0, 4);
+    // Sent individually per recipient, nearest approver first (central + team manager only on creation)
+    await vi.waitFor(() => expect(emails.length).toBe(2));
+    const step1Emails = emails.slice(0, 2);
     expect(step1Emails.every((e) => e.to.length === 1)).toBe(true);
     const step1Recipients = step1Emails.flatMap((e) => e.to);
     expect(step1Recipients).toContain('central-finops@acme.example');
     expect(step1Recipients).toContain(f.mgrA.email);
-    expect(step1Recipients).toContain(f.buAdminA.email);
-    expect(step1Recipients).toContain(f.orgAdmin.email);
+    expect(step1Recipients).not.toContain(f.buAdminA.email);
+    expect(step1Recipients).not.toContain(f.orgAdmin.email);
     expect(step1Recipients).not.toContain('stale-fallback@acme.example');
     expect(step1Recipients).not.toContain(f.inactiveMgrA.email);
     expect(step1Recipients).not.toContain(f.mgrB.email);
@@ -429,13 +429,13 @@ describe('Release 3 #57 (pg1): Top-up notification routing, team name, and reque
       },
     });
     expect(teamReqRes.statusCode, teamReqRes.body).toBe(201);
-    await vi.waitFor(() => expect(emails.length).toBe(7));
-    const step3Emails = emails.slice(4, 7);
+    await vi.waitFor(() => expect(emails.length).toBe(4));
+    const step3Emails = emails.slice(2, 4);
     expect(step3Emails.every((e) => e.to.length === 1)).toBe(true);
     const step3Recipients = step3Emails.flatMap((e) => e.to);
     expect(step3Recipients).toContain('central-finops@acme.example');
     expect(step3Recipients).toContain(f.buAdminA.email);
-    expect(step3Recipients).toContain(f.orgAdmin.email);
+    expect(step3Recipients).not.toContain(f.orgAdmin.email);
     expect(step3Recipients).not.toContain(f.mgrA.email);
     expect(step3Recipients).not.toContain('stale-fallback@acme.example');
     expect(step3Emails[0].text).toContain('Core Ledger');
@@ -454,8 +454,8 @@ describe('Release 3 #57 (pg1): Top-up notification routing, team name, and reque
       },
     });
     expect(buReqRes.statusCode, buReqRes.body).toBe(201);
-    await vi.waitFor(() => expect(emails.length).toBe(9));
-    const step4Emails = emails.slice(7, 9);
+    await vi.waitFor(() => expect(emails.length).toBe(6));
+    const step4Emails = emails.slice(4, 6);
     expect(step4Emails.every((e) => e.to.length === 1)).toBe(true);
     const step4Recipients = step4Emails.flatMap((e) => e.to);
     expect(step4Recipients).toContain('central-finops@acme.example');
@@ -487,8 +487,8 @@ describe('Release 3 #57 (pg1): Top-up notification routing, team name, and reque
       payload: { decision: 'approved', decisionNote: 'Approved for release week' },
     });
     expect(approveRes.statusCode, approveRes.body).toBe(200);
-    await vi.waitFor(() => expect(emails.length).toBe(11));
-    const approveEmails = emails.slice(9, 11);
+    await vi.waitFor(() => expect(emails.length).toBe(8));
+    const approveEmails = emails.slice(6, 8);
     const approveCentral = approveEmails.find((e) => e.to.includes('central-finops@acme.example'));
     const approveDev = approveEmails.find((e) => e.to.includes(f.devA.email));
     expect(approveCentral?.to).toEqual(['central-finops@acme.example']);
@@ -505,8 +505,8 @@ describe('Release 3 #57 (pg1): Top-up notification routing, team name, and reque
       payload: { decision: 'rejected', decisionNote: 'Wait until next billing cycle' },
     });
     expect(rejectRes.statusCode, rejectRes.body).toBe(200);
-    await vi.waitFor(() => expect(emails.length).toBe(13));
-    const rejectEmails = emails.slice(11, 13);
+    await vi.waitFor(() => expect(emails.length).toBe(10));
+    const rejectEmails = emails.slice(8, 10);
     expect(rejectEmails.find((e) => e.to.includes('central-finops@acme.example'))?.to).toEqual([
       'central-finops@acme.example',
     ]);
@@ -1380,7 +1380,7 @@ describe('Release 3 review fixes (B4, B5, I8, I9)', () => {
     expect(longTeam.json().durationDays).toBe(31);
 
     await vi.waitFor(() => expect(slackTexts.length).toBe(1));
-    await vi.waitFor(() => expect(emailPayloads.length).toBe(3));
+    await vi.waitFor(() => expect(emailPayloads.length).toBe(2));
     expect(slackTexts[0]).toContain('2027-06-01');
     expect(slackTexts[0]).toContain('163d');
     expect(emailPayloads.every((e) => e.text.includes('2027-06-01') && e.text.includes('163d'))).toBe(true);

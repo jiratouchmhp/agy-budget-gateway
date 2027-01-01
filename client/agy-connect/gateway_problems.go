@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -12,9 +14,13 @@ const (
 	problemSignedOut     = "You are signed out. Run agy-connect login, then try again."
 	problemCopilotOff    = "Your admin has turned off GitHub Copilot for company models."
 	problemNotApproved   = "Your company only allows approved tools for its models. Ask your admin about GitHub Copilot."
+	problemProjectTeam   = "This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project."
 	problemNoAccess      = "Your company does not let you use its models right now. Ask your admin."
 	problemBudget        = "You have used your allowance."
-	problemAskForMore    = "You can ask for more in the portal."
+	problemOrgBudget     = "The organization budget for this month is used up."
+	problemRunTopUp      = "Run 'agy-connect topup' to ask for more."
+	problemAskForMore    = "You can ask for more in the portal. " + problemRunTopUp
+	problemAdminsTold    = "Your admins have been told."
 	problemTooExpensive  = "This request costs more than your company allows for one request. Start a new chat or pick a cheaper model."
 	problemChatTooLong   = "This chat is too long for one request. Start a new chat."
 	problemToolBlocked   = "Your company has blocked a tool that Copilot wants to use. Ask your admin about it."
@@ -26,6 +32,7 @@ const (
 	problemBadRequest    = "The gateway could not use this request"
 
 	maxProblemMessageRunes = 300
+	maxTeamNameRunes       = 120
 )
 
 var (
@@ -37,10 +44,15 @@ var (
 
 // gatewayRefusal is an answer in which the Gateway, or the broker, refuses a call.
 type gatewayRefusal struct {
-	status   int
-	category string
-	code     string
-	message  string
+	status         int
+	category       string
+	code           string
+	message        string
+	triggeredScope string
+	teamID         string
+	teamName       string
+	topUpURL       string
+	portalURL      string
 }
 
 func readGatewayRefusal(status int, headers http.Header, body []byte) gatewayRefusal {
@@ -53,11 +65,41 @@ func readGatewayRefusal(status int, headers http.Header, body []byte) gatewayRef
 	}
 	problem, _ := answer["error"].(map[string]any)
 	return gatewayRefusal{
-		status:   status,
-		category: strings.ToLower(strings.TrimSpace(headers.Get("X-AGY-Block-Category"))),
-		code:     strings.ToUpper(firstText(headers.Get("X-AGY-Error-Code"), answer["code"], problem["code"])),
-		message:  firstText(problem["message"], answer["error"], answer["detail"], answer["message"]),
+		status:         status,
+		category:       strings.ToLower(strings.TrimSpace(headers.Get("X-AGY-Block-Category"))),
+		code:           strings.ToUpper(firstText(headers.Get("X-AGY-Error-Code"), answer["code"], problem["code"])),
+		message:        firstText(problem["message"], answer["error"], answer["detail"], answer["message"]),
+		triggeredScope: strings.ToLower(strings.TrimSpace(firstText(headers.Get("X-AGY-Triggered-Scope"), answer["triggeredScope"], problem["triggeredScope"]))),
+		teamID:         sanitizeInlineLabel(headers.Get("X-AGY-Team-Id"), maxTeamNameRunes),
+		teamName:       sanitizeInlineLabel(headers.Get("X-AGY-Team-Name"), maxTeamNameRunes),
+		topUpURL:       strings.TrimSpace(headers.Get("X-AGY-Topup-Url")),
 	}
+}
+
+func sanitizeInlineLabel(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || containsControlChars(trimmed) {
+		return ""
+	}
+	if runes := []rune(trimmed); len(runes) > maxRunes {
+		return strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return trimmed
+}
+
+func sanitizeSafeHTTPURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || containsControlChars(trimmed) || strings.ContainsAny(trimmed, " \t") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return ""
+	}
+	return strings.TrimRight(trimmed, "/")
 }
 
 func firstText(values ...any) string {
@@ -84,8 +126,67 @@ func (r gatewayRefusal) plainMessage() string {
 	return r.message
 }
 
+func ensureSentenceEnd(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	last := trimmed[len(trimmed)-1]
+	if last == '.' || last == '?' || strings.HasSuffix(trimmed, "…") {
+		return trimmed
+	}
+	return trimmed + "."
+}
+
+func (r gatewayRefusal) budgetReason(plain, portalURL string) string {
+	lead := plain
+	if r.triggeredScope == "team_monthly" && r.teamName != "" {
+		switch {
+		case lead == "":
+			lead = fmt.Sprintf("The %s budget for this month is used up.", r.teamName)
+		case strings.Contains(strings.ToLower(lead), strings.ToLower(r.teamName)):
+			// Gateway already named the team cleanly.
+		case strings.HasPrefix(lead, "Your team's "):
+			lead = fmt.Sprintf("The %s %s", r.teamName, strings.TrimPrefix(lead, "Your team's "))
+		case strings.HasPrefix(lead, "Your team "):
+			lead = fmt.Sprintf("Your team (%s) %s", r.teamName, strings.TrimPrefix(lead, "Your team "))
+		default:
+			lead = fmt.Sprintf("The %s budget for this month is used up. %s", r.teamName, lead)
+		}
+	}
+	if lead == "" {
+		if r.triggeredScope == "org_monthly" {
+			lead = problemOrgBudget
+		} else {
+			lead = problemBudget
+		}
+	}
+	lead = ensureSentenceEnd(lead)
+
+	if r.triggeredScope == "org_monthly" {
+		if strings.Contains(lead, problemAdminsTold) {
+			return lead
+		}
+		return lead + " " + problemAdminsTold
+	}
+
+	link := sanitizeSafeHTTPURL(firstText(r.topUpURL, portalURL, r.portalURL))
+	if link != "" {
+		if strings.Contains(lead, link) {
+			return lead + " " + problemRunTopUp
+		}
+		return fmt.Sprintf("%s You can ask for more at %s. %s", lead, link, problemRunTopUp)
+	}
+	return lead + " " + problemAskForMore
+}
+
 // finalReason says in plain words why another try cannot help. It is empty when one can.
 func (r gatewayRefusal) finalReason() string {
+	return r.finalReasonWithPortal(r.portalURL)
+}
+
+// finalReasonWithPortal formats finalReason using an optional configured portal URL for budget stops.
+func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 	plain := r.plainMessage()
 	switch {
 	case r.is("COPILOT_DISABLED"):
@@ -107,13 +208,15 @@ func (r gatewayRefusal) finalReason() string {
 	case r.is("REQUEST_TOKEN_LIMIT_EXCEEDED"), r.status == http.StatusRequestEntityTooLarge, tooLongRE.MatchString(r.message):
 		return problemChatTooLong
 	case r.category == "budget":
-		return firstText(plain, problemBudget) + " " + problemAskForMore
+		return r.budgetReason(plain, portalURL)
 	case r.is("TOOL_SCHEMA_LIMIT_EXCEEDED"):
 		return problemTooManyTools
 	case r.category == "tool_policy":
 		return problemToolBlocked
 	case r.category == "model_policy", r.status == http.StatusNotFound:
 		return problemWrongModel
+	case r.is("TEAM_MEMBERSHIP_REQUIRED"), r.is("COHORT_EXPIRED"), r.is("TEAM_INACTIVE"):
+		return problemProjectTeam
 	case r.status == http.StatusForbidden:
 		return problemNoAccess
 	case r.status < http.StatusBadRequest, r.status == http.StatusTooManyRequests, r.status == http.StatusRequestTimeout, r.status == http.StatusConflict, r.status >= 500:

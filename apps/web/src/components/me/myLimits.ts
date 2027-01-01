@@ -4,10 +4,21 @@ import {
   type MyLimit,
   type MyLimitState,
   type PersonalAllowanceMeta,
+  type PersonalUsageTeamOption,
   type SharedPoolNotice,
 } from '@agy/shared';
 import type { PortalMeResponse } from '../../api/client';
-import type { PortalLocale } from '../../i18n/portalCopy';
+import { fill, type PortalCopy, type PortalLocale } from '../../i18n/portalCopy';
+
+export type ExtendedSharedPoolNotice = SharedPoolNotice & {
+  scopeId?: string | null;
+  teamId?: string | null;
+  teamName?: string | null;
+};
+
+export type PortalTeamOption = PersonalUsageTeamOption & {
+  status?: BudgetStatus;
+};
 
 export interface MyGauge extends MyLimit {
   /** Only personal limits are shown on My usage. */
@@ -95,28 +106,178 @@ export function formatMidnightCountdown(
   }
 }
 
+interface CompactPortalTeamEntry {
+  teamId: string;
+  name?: string;
+  teamName?: string;
+  status?: BudgetStatus;
+  isPrimary?: boolean;
+}
+
+/**
+ * Returns primary and secondary teams attached to the portal payload, merging compact `me.teams`
+ * status entries into `me.availableTeams` so redacted project teams keep their live status.
+ */
+export function readPortalTeams(me: PortalMeResponse): PortalTeamOption[] {
+  const compact = (me as unknown as { teams?: CompactPortalTeamEntry[] }).teams;
+  const available = Array.isArray(me.availableTeams) ? (me.availableTeams as PortalTeamOption[]) : [];
+  const compactById = new Map<string, CompactPortalTeamEntry>();
+  if (Array.isArray(compact)) {
+    for (const entry of compact) {
+      if (entry?.teamId && !compactById.has(entry.teamId)) {
+        compactById.set(entry.teamId, entry);
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const out: PortalTeamOption[] = [];
+  for (const item of available) {
+    if (!item?.teamId || seen.has(item.teamId)) continue;
+    seen.add(item.teamId);
+    const meta = compactById.get(item.teamId);
+    out.push({
+      ...item,
+      teamName: item.teamName || meta?.name || meta?.teamName || item.teamId,
+      isPrimary: item.isPrimary ?? Boolean(meta?.isPrimary),
+      status: item.status ?? meta?.status,
+    });
+  }
+  for (const meta of compactById.values()) {
+    if (!meta?.teamId || seen.has(meta.teamId)) continue;
+    seen.add(meta.teamId);
+    out.push({
+      teamId: meta.teamId,
+      teamName: meta.name || meta.teamName || meta.teamId,
+      isPrimary: Boolean(meta.isPrimary),
+      status: meta.status,
+      redacted: true,
+    });
+  }
+  return out;
+}
+
+/** Infers whether a team membership entry is currently blocked or downgraded. */
+export function inferTeamConstraintState(
+  option: PortalTeamOption | null | undefined,
+): 'blocked' | 'downgraded' | null {
+  if (!option || option.monthlyUncapped) return null;
+  if (option.status === 'blocked') return 'blocked';
+  if (option.status === 'downgraded') return 'downgraded';
+  if (
+    typeof option.monthlyLimitUsd === 'number' &&
+    Number.isFinite(option.monthlyLimitUsd) &&
+    option.monthlyLimitUsd > 0 &&
+    typeof option.monthlySpentUsd === 'number' &&
+    Number.isFinite(option.monthlySpentUsd) &&
+    option.monthlySpentUsd >= option.monthlyLimitUsd
+  ) {
+    return 'blocked';
+  }
+  if (typeof option.utilizationPct === 'number' && Number.isFinite(option.utilizationPct)) {
+    if (option.utilizationPct >= 100) return 'blocked';
+    if (option.utilizationPct >= 90) return 'downgraded';
+  }
+  return null;
+}
+
 /**
  * Non-dollar shared-pool constraint notice. Returns null whenever Team/BU/Org guardrails are healthy
  * so regular developers only see shared-pool status if it actively downgrades or pauses their requests.
  */
-export function readSharedPoolNotice(me: PortalMeResponse): SharedPoolNotice | null {
-  if (me.sharedPoolNotice) {
-    return me.sharedPoolNotice;
+export function readSharedPoolNotice(
+  me: PortalMeResponse,
+  preferredTeamId?: string | null,
+): ExtendedSharedPoolNotice | null {
+  const serverNotice = (me.sharedPoolNotice ?? null) as ExtendedSharedPoolNotice | null;
+  if (me.org?.status === 'blocked' && !(serverNotice?.scope === 'org' && serverNotice?.state === 'blocked')) {
+    return { scope: 'org', state: 'blocked' };
   }
-  const scopes: Array<{ scope: 'team' | 'bu' | 'org'; status?: BudgetStatus }> = [
-    { scope: 'team', status: me.team?.status },
-    { scope: 'bu', status: me.bu?.status },
+
+  const activeTeamId = preferredTeamId?.trim() || me.selectedTeamId?.trim() || '';
+  const teams = readPortalTeams(me);
+  const selectedSecondary =
+    activeTeamId && activeTeamId !== me.team?.teamId
+      ? teams.find((t) => t.teamId === activeTeamId)
+      : undefined;
+  const secondaryState = inferTeamConstraintState(selectedSecondary);
+
+  if (serverNotice) {
+    if (
+      secondaryState === 'blocked' &&
+      selectedSecondary &&
+      !(serverNotice.state === 'blocked' && (serverNotice.scope === 'org' || serverNotice.scope === 'bu')) &&
+      (serverNotice.teamId ?? serverNotice.scopeId) !== selectedSecondary.teamId
+    ) {
+      return {
+        scope: 'team',
+        state: 'blocked',
+        scopeName: selectedSecondary.teamName,
+        scopeId: selectedSecondary.teamId,
+        teamId: selectedSecondary.teamId,
+      };
+    }
+    return serverNotice;
+  }
+
+  const scopes: Array<{ scope: 'org' | 'bu' | 'team'; status?: BudgetStatus }> = [
     { scope: 'org', status: me.org?.status },
+    { scope: 'bu', status: me.bu?.status },
+    { scope: 'team', status: me.team?.status },
   ];
   const blocked = scopes.find((s) => s.status === 'blocked');
   if (blocked) {
     return { scope: blocked.scope, state: 'blocked' };
   }
+  if (secondaryState === 'blocked' && selectedSecondary) {
+    return {
+      scope: 'team',
+      state: 'blocked',
+      scopeName: selectedSecondary.teamName,
+      scopeId: selectedSecondary.teamId,
+      teamId: selectedSecondary.teamId,
+    };
+  }
   const downgraded = scopes.find((s) => s.status === 'downgraded');
   if (downgraded) {
     return { scope: downgraded.scope, state: 'downgraded' };
   }
+  if (secondaryState === 'downgraded' && selectedSecondary) {
+    return {
+      scope: 'team',
+      state: 'downgraded',
+      scopeName: selectedSecondary.teamName,
+      scopeId: selectedSecondary.teamId,
+      teamId: selectedSecondary.teamId,
+    };
+  }
   return null;
+}
+
+/** Formats plain-language shared-pool notice copy in English or Thai without em-dashes. */
+export function formatSharedPoolNoticeText(
+  notice: ExtendedSharedPoolNotice,
+  tp: PortalCopy['portal'],
+): string {
+  if (notice.scope === 'org' && notice.state === 'blocked') {
+    return tp.sharedPoolOrgBlocked.replace(/\s*—\s*/g, '. ');
+  }
+  const teamLabel = notice.teamName?.trim() || notice.scopeName?.trim() || '';
+  if (notice.scope === 'team' && notice.state === 'blocked' && teamLabel) {
+    return fill(tp.sharedPoolTeamBlocked, { team: teamLabel }).replace(/\s*—\s*/g, '. ');
+  }
+  const scopeLabel =
+    notice.scope === 'team'
+      ? tp.sharedPoolTeamName
+      : notice.scope === 'bu'
+        ? tp.sharedPoolBuName
+        : tp.sharedPoolOrgName;
+  const raw =
+    notice.state === 'blocked'
+      ? fill(tp.sharedPoolBlocked, { scope: scopeLabel })
+      : notice.downgradeModelName
+        ? fill(tp.sharedPoolDowngradedWithModel, { scope: scopeLabel, model: notice.downgradeModelName })
+        : fill(tp.sharedPoolDowngradedGeneric, { scope: scopeLabel });
+  return raw.replace(/\s*—\s*/g, '. ');
 }
 
 /** Resolves personal allowance inheritance source and safe daily pace, with client-side fallback. */

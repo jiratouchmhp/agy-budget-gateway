@@ -6,6 +6,7 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   DEPRECATED_LEGACY_MODEL_IDS,
   NO_DOWNGRADE_SENTINEL,
+  addDaysToDateKey,
   computeActiveTopupUsd,
   computeBudgetStatus,
   computeEffectiveLimitUsd,
@@ -169,6 +170,33 @@ export function getLocalMidnightIsoInTz(dateKey: string, tz?: string | null): st
   // Second pass handles DST transition days where the offset at local midnight differs from UTC midnight.
   const firstCandidate = approxUtcMs - offsetAt(approxUtcMs);
   return new Date(approxUtcMs - offsetAt(firstCandidate)).toISOString();
+}
+
+/**
+ * Computes the UTC ISO expiry timestamp for a daily user top-up at local midnight (`00:00:00`)
+ * in the organization's reset timezone. Grants granted at or after 18:00 local time include an
+ * extra day so late-evening approvals last through the next full day.
+ */
+export function computeDailyTopUpExpiresAt(
+  now: Date,
+  durationDays: number,
+  tz?: string | null,
+): string {
+  const safeTz = normalizeTimeZone(tz);
+  const safeDays = Math.max(1, Math.trunc(Number.isFinite(durationDays) ? durationDays : 1));
+  const todayKey = getDateKeyInTz(now, safeTz);
+  let localHour: number;
+  if (safeTz === 'UTC') {
+    localHour = now.getUTCHours();
+  } else {
+    const rawHour = Number(
+      formatterFor('second', safeTz).formatToParts(now).find((p) => p.type === 'hour')?.value ?? 0,
+    );
+    localHour = rawHour === 24 ? 0 : rawHour;
+  }
+  const extraDay = localHour >= 18 ? 1 : 0;
+  const endDateKey = addDaysToDateKey(todayKey, safeDays + extraDay);
+  return getLocalMidnightIsoInTz(endDateKey, safeTz);
 }
 
 export function getUtcMonthStartIso(now: Date = new Date()): string {
@@ -1467,6 +1495,7 @@ export class BudgetEngine {
     pipe: ReturnType<Redis['pipeline']>,
     policy: BudgetPolicy,
     nowMs: number,
+    teamName?: string | null,
   ): number {
     const topupExpEpoch = policy.tempTopupExpiresAt
       ? Math.floor(Date.parse(policy.tempTopupExpiresAt) / 1000)
@@ -1540,6 +1569,9 @@ export class BudgetEngine {
           ? String(policy.maxCostUsdPerRequest)
           : '',
       enforcement_mode: policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce',
+      ...(policy.scopeType === 'team' && teamName && teamName.trim()
+        ? { team_name: teamName.trim() }
+        : {}),
     });
     let ops = 1;
     if (policy.scopeType === 'user') {
@@ -1570,8 +1602,13 @@ export class BudgetEngine {
     if (!this.redis) {
       throw new Error('Redis client is not initialized');
     }
+    let teamName: string | null = null;
+    if (policy.scopeType === 'team' && typeof this.repo.getTeam === 'function') {
+      const team = await this.repo.getTeam(policy.scopeId).catch(() => null);
+      teamName = team?.name?.trim() || null;
+    }
     const pipe = this.redis.pipeline();
-    this.enqueuePolicyToPipeline(pipe, policy, Date.now());
+    this.enqueuePolicyToPipeline(pipe, policy, Date.now(), teamName);
     const results = await pipe.exec();
     if (!results) {
       throw new Error(
@@ -2260,6 +2297,7 @@ export class BudgetEngine {
         pipe.hset(`agy:policy:team:${teamId}`, {
           team_active: team.active ? 'true' : 'false',
           cohort_expires_at: team.expiresAt ?? '',
+          ...(team.name && team.name.trim() ? { team_name: team.name.trim() } : {}),
         });
         const results = await pipe.exec();
         if (results) {
@@ -2276,6 +2314,7 @@ export class BudgetEngine {
         await this.redis.hset(`agy:policy:team:${teamId}`, {
           team_active: team.active ? 'true' : 'false',
           cohort_expires_at: team.expiresAt ?? '',
+          ...(team.name && team.name.trim() ? { team_name: team.name.trim() } : {}),
         });
       }
     } catch (err) {
@@ -2301,6 +2340,7 @@ export class BudgetEngine {
         pipe.hset(`agy:policy:team:${team.teamId}`, {
           team_active: team.active ? 'true' : 'false',
           cohort_expires_at: team.expiresAt ?? '',
+          ...(team.name && team.name.trim() ? { team_name: team.name.trim() } : {}),
         });
         return 2;
       },

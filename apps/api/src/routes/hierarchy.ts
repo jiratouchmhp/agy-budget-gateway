@@ -50,6 +50,7 @@ import {
   hasConfiguredExternalIdp,
   isStandaloneIdpProvider,
 } from '../config.js';
+import { getTopUpLimitUsd } from './topups.js';
 
 const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
   'bu_admin',
@@ -2344,6 +2345,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       before.buId !== refreshed.buId ||
       (before.expiresAt ?? null) !== (refreshed.expiresAt ?? null) ||
       before.active !== refreshed.active;
+    if (!teamScopeOrStatusChanged && before.name !== refreshed.name) {
+      await services.budgetEngine.syncTeamStatusToRedis(refreshed);
+    }
 
     if (teamScopeOrStatusChanged) {
       await services.budgetEngine.syncTeamStatusToRedis(refreshed);
@@ -4085,6 +4089,83 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return dryRunResponse;
     }
 
+    if (
+      authUser &&
+      (authUser.role === 'team_manager' || authUser.role === 'bu_admin') &&
+      !resetToInherited
+    ) {
+      const maxApproveUsd = getTopUpLimitUsd(authUser.role, opsSettings);
+      if (maxApproveUsd !== null) {
+        const needsParentPolicies = targetUsers.some((u) => {
+          const ex = policyByKey.get(`user:${u.userId}`);
+          return !ex || (ex.dailyUsdLimit === null && ex.allowanceSource !== 'custom');
+        });
+        if (needsParentPolicies) {
+          const orgIds = Array.from(new Set(targetUsers.map((u) => u.orgId)));
+          const buIds = Array.from(new Set(targetUsers.map((u) => u.buId)));
+          const teamIds = Array.from(new Set(targetUsers.map((u) => u.teamId)));
+          const [orgPolicies, buPolicies, teamPolicies] = await Promise.all([
+            services.repo.listBudgetPoliciesByScopeIds('org', orgIds),
+            services.repo.listBudgetPoliciesByScopeIds('bu', buIds),
+            services.repo.listBudgetPoliciesByScopeIds('team', teamIds),
+          ]);
+          for (const p of [...orgPolicies, ...buPolicies, ...teamPolicies]) {
+            policyByKey.set(`${p.scopeType}:${p.scopeId}`, p);
+          }
+        }
+        const escalationRole =
+          authUser.role === 'team_manager'
+            ? 'business unit or organization admin'
+            : 'organization admin';
+        for (const u of targetUsers) {
+          const existing = policyByKey.get(`user:${u.userId}`) ?? null;
+          const target = resolveTargetForUser(u, existing);
+          if (onlyLower) {
+            const currentForCheck = resolveCurrentMonthlyForOnlyLower(u, existing);
+            if (
+              shouldSkipBecauseLower(
+                currentForCheck.curUncapped,
+                currentForCheck.curMonthly,
+                target.nextMonthlyUncapped,
+                target.nextMonthlyLimit,
+              )
+            ) {
+              continue;
+            }
+          }
+          const prevDaily =
+            existing !== null && existing.allowanceSource === 'custom'
+              ? existing.dailyUsdLimit
+              : existing?.dailyUsdLimit !== undefined && existing?.dailyUsdLimit !== null
+                ? existing.dailyUsdLimit
+                : resolveEffectiveMemberAllowance({
+                    userPolicy: null,
+                    teamPolicy: policyByKey.get(`team:${u.teamId}`) ?? null,
+                    buPolicy: policyByKey.get(`bu:${u.buId}`) ?? null,
+                    orgPolicy: policyByKey.get(`org:${u.orgId}`) ?? null,
+                    opsSettings,
+                  }).dailyUsdLimit;
+          if (prevDaily !== null && target.nextDaily === null) {
+            return reply.code(403).send({
+              error: `Removing the $${prevDaily.toFixed(2)} daily limit is above your $${maxApproveUsd.toFixed(2)} limit. Ask a ${escalationRole} to make this change.`,
+              code: 'APPROVAL_LIMIT_EXCEEDED',
+            });
+          }
+          if (
+            prevDaily !== null &&
+            target.nextDaily !== null &&
+            target.nextDaily - prevDaily > maxApproveUsd + 1e-9
+          ) {
+            const delta = target.nextDaily - prevDaily;
+            return reply.code(403).send({
+              error: `Raising the daily limit from $${prevDaily.toFixed(2)} to $${target.nextDaily.toFixed(2)} (+$${delta.toFixed(2)}) is above your $${maxApproveUsd.toFixed(2)} limit. Ask a ${escalationRole} to make this change.`,
+              code: 'APPROVAL_LIMIT_EXCEEDED',
+            });
+          }
+        }
+      }
+    }
+
     const actorEmail = resolveActorEmail(req, 'ops-admin');
     const savedTargets: Array<{ userId: string; policy: BudgetPolicy }> = [];
     let skippedLowerCount = 0;
@@ -4390,6 +4471,43 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           );
           if (!matchesInherited) {
             finalPolicyInput.allowanceSource = 'custom';
+          }
+        }
+        if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+          const opsSettings = await services.repo.getOpsSettings();
+          const maxApproveUsd = getTopUpLimitUsd(authUser.role, opsSettings);
+          if (maxApproveUsd !== null) {
+            const prevDaily =
+              beforePolicy !== null && beforePolicy.allowanceSource === 'custom'
+                ? beforePolicy.dailyUsdLimit
+                : beforePolicy?.dailyUsdLimit !== undefined && beforePolicy?.dailyUsdLimit !== null
+                  ? beforePolicy.dailyUsdLimit
+                  : inherited.dailyUsdLimit;
+            const nextDaily =
+              finalPolicyInput.dailyUsdLimit !== undefined
+                ? finalPolicyInput.dailyUsdLimit
+                : (beforePolicy?.dailyUsdLimit ?? null);
+            if (prevDaily !== null && nextDaily === null) {
+              const escalationRole =
+                authUser.role === 'team_manager'
+                  ? 'business unit or organization admin'
+                  : 'organization admin';
+              return reply.code(403).send({
+                error: `Removing the $${prevDaily.toFixed(2)} daily limit is above your $${maxApproveUsd.toFixed(2)} limit. Ask a ${escalationRole} to make this change.`,
+                code: 'APPROVAL_LIMIT_EXCEEDED',
+              });
+            }
+            if (prevDaily !== null && nextDaily !== null && nextDaily - prevDaily > maxApproveUsd + 1e-9) {
+              const delta = nextDaily - prevDaily;
+              const escalationRole =
+                authUser.role === 'team_manager'
+                  ? 'business unit or organization admin'
+                  : 'organization admin';
+              return reply.code(403).send({
+                error: `Raising the daily limit from $${prevDaily.toFixed(2)} to $${nextDaily.toFixed(2)} (+$${delta.toFixed(2)}) is above your $${maxApproveUsd.toFixed(2)} limit. Ask a ${escalationRole} to make this change.`,
+                code: 'APPROVAL_LIMIT_EXCEEDED',
+              });
+            }
           }
         }
       }

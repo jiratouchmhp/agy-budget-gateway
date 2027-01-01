@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import type { InboxItem } from '@agy/shared';
 import { ApiError, decideTopUp } from '../../api/client';
-import { getInboxItem } from '../../api/inbox';
+import { getInboxItem, type RequestInboxItem } from '../../api/inbox';
 import { BudgetGauge, ParentRoom } from '../inbox/BudgetPicture';
+import { isDecidedInboxDetail } from '../inbox/InboxDetailPane';
 import { useToast } from '../ToastProvider';
+import { Callout } from '../ui/Callout';
+import { Chip } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
 import { FactList, Skeleton } from '../ui/Page';
 import { formatMoney } from '../viz';
@@ -15,7 +18,9 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
   const { data: detail, loading, error } = useLoad(item.id, (signal) => getInboxItem(item.id, signal), 'Details could not be loaded.');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
-  const picture = detail?.picture?.type === 'budget' ? detail.picture : null;
+  const decided = isDecidedInboxDetail(detail);
+  const requesterCount = detail?.requesterCount ?? (item as RequestInboxItem).requesterCount ?? 1;
+  const picture = !decided && detail?.picture?.type === 'budget' ? detail.picture : null;
 
   async function approve() {
     setBusy(true);
@@ -39,6 +44,19 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
         onDecided();
         return;
       }
+      if (err instanceof ApiError && err.code === 'APPROVAL_LIMIT_EXCEEDED') {
+        const msg = err.message.trim();
+        pushToast({
+          variant: 'error',
+          title: 'Approval failed',
+          description:
+            msg && !msg.includes('APPROVAL_LIMIT_EXCEEDED') && /admin/i.test(msg)
+              ? msg
+              : 'This amount is above your approval limit. Ask a business unit or organization admin instead.',
+        });
+        setBusy(false);
+        return;
+      }
       pushToast({ variant: 'error', title: 'Approval failed', description: err instanceof Error ? err.message : 'Please try again.' });
       setBusy(false);
     }
@@ -53,11 +71,13 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
       footer={
         <>
           <button type="button" disabled={busy} onClick={onClose} className="ledger-btn-secondary">
-            Cancel
+            {decided ? 'Close' : 'Cancel'}
           </button>
-          <button type="button" disabled={busy || loading} aria-busy={busy} onClick={() => void approve()} className="ledger-btn-primary">
-            {item.amountUsd === null ? 'Approve' : `Approve ${formatMoney(item.amountUsd)}`}
-          </button>
+          {decided ? null : (
+            <button type="button" disabled={busy || loading} aria-busy={busy} onClick={() => void approve()} className="ledger-btn-primary">
+              {item.amountUsd === null ? 'Approve' : `Approve ${formatMoney(item.amountUsd)}`}
+            </button>
+          )}
         </>
       }
     >
@@ -66,8 +86,27 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
           <Skeleton className="h-64 w-full" />
         ) : error ? (
           <p className="text-body text-mid">{error} You can still approve the request, or open it in the Inbox.</p>
+        ) : detail && decided ? (
+          <Callout
+            tone={detail.status === 'approved' ? 'good' : detail.status === 'rejected' ? 'bad' : 'info'}
+            title={
+              detail.status === 'approved'
+                ? `Approved by ${detail.approverName?.trim() || detail.approverEmail?.trim() || 'an administrator'}`
+                : detail.status === 'rejected'
+                  ? `Declined by ${detail.approverName?.trim() || detail.approverEmail?.trim() || 'an administrator'}`
+                  : 'Already decided'
+            }
+            testId="inbox-request-decided"
+          >
+            {detail.decisionNote ? <p className="text-small text-mid">{detail.decisionNote}</p> : null}
+          </Callout>
         ) : detail ? (
           <>
+            {requesterCount > 1 ? (
+              <Chip tone="blue">
+                <span data-testid="inbox-requester-count">{requesterCount} people asked</span>
+              </Chip>
+            ) : null}
             {detail.quote ? <p className="text-body text-mid">“{detail.quote}”</p> : null}
             {picture ? (
               <>
@@ -76,18 +115,20 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
               </>
             ) : null}
             <FactList
-              items={detail.effects
+              items={(detail.effects ?? [])
                 .filter((ef) => !(picture?.parent && ef.label === `Room left in the ${picture.parent.name} budget`))
                 .map((ef) => ({ label: ef.label, value: ef.before && ef.before !== ef.after ? `${ef.before} → ${ef.after}` : ef.after }))}
             />
           </>
         ) : null}
-        <div>
-          <label htmlFor="home-approve-note" className="ledger-label">
-            Note for the audit log (optional)
-          </label>
-          <input id="home-approve-note" type="text" value={note} onChange={(e) => setNote(e.target.value)} className="ledger-input" />
-        </div>
+        {decided ? null : (
+          <div>
+            <label htmlFor="home-approve-note" className="ledger-label">
+              Note for the audit log (optional)
+            </label>
+            <input id="home-approve-note" type="text" value={note} onChange={(e) => setNote(e.target.value)} className="ledger-input" />
+          </div>
+        )}
       </div>
     </Dialog>
   );

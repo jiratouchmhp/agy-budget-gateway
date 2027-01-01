@@ -250,6 +250,39 @@ export async function resolveBuAdminEmails(
   return normalizeRecipients([fallback]);
 }
 
+/**
+ * Resolves email addresses for active organization administrators, skipping the starter
+ * placeholder address.
+ */
+export async function resolveOrgAdminEmails(
+  services: Pick<AppServices, 'repo'>,
+): Promise<string[]> {
+  let users: Awaited<ReturnType<AppServices['repo']['listUsers']>> = [];
+  if (typeof services.repo.getUserDirectoryFacetSummary === 'function') {
+    const facets = await services.repo.getUserDirectoryFacetSummary();
+    const orgAdminCount = facets.byRole.org_admin ?? 0;
+    if (orgAdminCount <= 0) return [];
+    const probeLimit = orgAdminCount + 1;
+    users = await services.repo.listUsers({
+      status: 'active',
+      sortBy: 'role_asc',
+      limit: probeLimit,
+    });
+    const last = users[users.length - 1];
+    if (users.length === probeLimit && last?.role === 'org_admin') {
+      users = await services.repo.listUsers({ status: 'active', sortBy: 'role_asc' });
+    }
+  } else {
+    users = await services.repo.listUsers({ status: 'active' });
+  }
+  return normalizeRecipients(
+    users
+      .filter((u) => u.role === 'org_admin')
+      .map((u) => u.email.trim())
+      .filter((email) => email && !PLACEHOLDER_FALLBACK_EMAILS.has(email.toLowerCase())),
+  );
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -1446,11 +1479,27 @@ export async function dispatchBudgetAlertNotification(
       services.repo.getBudgetPolicy(policyScope, alert.scopeId),
       options.emailRecipients !== undefined
         ? Promise.resolve<string[]>([])
-        : policyScope === 'team'
-          ? resolveTeamManagerEmails(services, alert.scopeId)
-          : policyScope === 'bu'
-            ? resolveBuAdminEmails(services, alert.scopeId)
-            : Promise.resolve<string[]>([]),
+        : (async () => {
+            if (policyScope === 'org') {
+              return resolveOrgAdminEmails(services);
+            }
+            if (policyScope === 'team') {
+              const managers = await resolveTeamManagerEmails(services, alert.scopeId);
+              if (managers.length > 0) return managers;
+              const team = await services.repo.getTeam(alert.scopeId).catch(() => null);
+              if (team?.buId) {
+                const buAdmins = await resolveBuAdminEmails(services, team.buId);
+                if (buAdmins.length > 0) return buAdmins;
+              }
+              return resolveOrgAdminEmails(services);
+            }
+            if (policyScope === 'bu') {
+              const buAdmins = await resolveBuAdminEmails(services, alert.scopeId);
+              if (buAdmins.length > 0) return buAdmins;
+              return resolveOrgAdminEmails(services);
+            }
+            return [];
+          })(),
     ]);
     opsSettings = settings;
     watchOnly = policy?.enforcementMode === 'shadow';

@@ -2435,6 +2435,23 @@ export const DeveloperAllowanceOverrideScopeSchema = z.object({
   inheritingUserCount: z.number().int().min(0),
 });
 
+export const PendingDeveloperAllowanceDefaultSchema = z.object({
+  dailyUsdLimit: z.number().min(0).max(500_000).nullable(),
+  monthlyUsdLimit: z.number().min(0).max(10_000_000),
+  monthlyUncapped: z.boolean(),
+  resetCustomOverrides: z.boolean(),
+  effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  updatedBy: z.string().nullable(),
+  setAt: z.string(),
+});
+
+export const DeveloperAllowanceAlreadyOverUserSchema = z.object({
+  userId: z.string().min(1),
+  email: z.string(),
+  displayName: z.string(),
+  todaySpendUsd: z.number().min(0),
+});
+
 export const DeveloperAllowanceDefaultsResponseSchema = z.object({
   orgId: z.string().min(1),
   orgName: z.string().min(1),
@@ -2446,6 +2463,7 @@ export const DeveloperAllowanceDefaultsResponseSchema = z.object({
   inheritingScopeOverrideCount: z.number().int().min(0),
   customOverrideCount: z.number().int().min(0),
   scopeOverrides: z.array(DeveloperAllowanceOverrideScopeSchema),
+  pendingDefault: PendingDeveloperAllowanceDefaultSchema.nullable().optional(),
 });
 
 export const UpdateDeveloperAllowanceDefaultsSchema = z.object({
@@ -2454,6 +2472,7 @@ export const UpdateDeveloperAllowanceDefaultsSchema = z.object({
   monthlyUncapped: z.boolean().optional(),
   dryRun: z.boolean().optional(),
   resetCustomOverrides: z.boolean().optional(),
+  effectiveMode: z.enum(['immediate', 'tomorrow']).optional(),
 });
 
 export const UpdateDeveloperAllowanceDefaultsInputSchema = UpdateDeveloperAllowanceDefaultsSchema;
@@ -2476,11 +2495,17 @@ export const UpdateDeveloperAllowanceDefaultsResponseSchema =
     preservedCustomCount: z.number().int().min(0),
     preservedLowerOverrideCount: z.number().int().min(0),
     sampleUsers: z.array(DeveloperAllowanceSampleUserSchema).optional(),
+    alreadyOverNewLimitCount: z.number().int().min(0).optional(),
+    sampleAlreadyOverUsers: z.array(DeveloperAllowanceAlreadyOverUserSchema).optional(),
+    scheduledForDate: z.string().nullable().optional(),
+    undoToken: z.string().nullable().optional(),
   });
 
 export const SharedPoolNoticeSchema = z.object({
   scope: z.enum(['team', 'bu', 'org']),
   scopeName: z.string().optional(),
+  teamId: z.string().nullable().optional(),
+  teamName: z.string().nullable().optional(),
   state: z.enum(['downgraded', 'blocked']),
   downgradeModelName: z.string().nullable().optional(),
 });
@@ -3549,21 +3574,30 @@ export const TopUpRequestSchema = z.object({
   decidedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
   expiryWarningSentAt: z.string().nullable().optional(),
+  requesterCount: z.number().int().min(1).optional(),
+  supporterUserIds: z.array(z.string()).optional(),
+  escalationStage: z.number().int().min(0).optional(),
+  lastEscalatedAt: z.string().nullable().optional(),
   canDecide: z.boolean().optional(),
   canWithdraw: z.boolean().optional(),
   selfAdminOverride: z.boolean().optional(),
   createdAt: z.string(),
 });
 
-export const CreateTopUpInputSchema = z.object({
-  requesterUserId: z.string().trim().min(1).optional(),
-  scopeType: TopUpScopeTypeSchema,
-  scopeId: z.string().trim().min(1),
-  requestedUsd: z.number().positive().max(100_000),
-  durationDays: z.number().int().min(1).max(31).default(7),
-  targetPeriod: TopUpTargetPeriodSchema.optional(),
-  justification: z.string().trim().min(5).max(500),
-});
+export const CreateTopUpInputSchema = z
+  .object({
+    requesterUserId: z.string().trim().min(1).optional(),
+    scopeType: TopUpScopeTypeSchema,
+    scopeId: z.string().trim().min(1),
+    requestedUsd: z.number().positive().max(100_000),
+    durationDays: z.number().int().min(1).max(31).optional(),
+    targetPeriod: TopUpTargetPeriodSchema.optional(),
+    justification: z.string().trim().min(5).max(500),
+  })
+  .transform((val) => ({
+    ...val,
+    durationDays: val.durationDays ?? (val.scopeType === 'user' ? 1 : 7),
+  }));
 
 export const DecideTopUpInputSchema = z
   .object({
@@ -3612,15 +3646,20 @@ export const DecideTopUpInputSchema = z
     },
   );
 
-export const EmergencyTopUpInputSchema = z.object({
-  scopeType: ScopeTypeSchema,
-  scopeId: z.string().trim().min(1),
-  amountUsd: z.number().positive().max(500_000),
-  durationDays: z.number().int().min(1).max(31).default(7),
-  targetPeriod: TopUpTargetPeriodSchema.optional(),
-  reason: z.string().trim().min(3).max(500).default('Emergency Ops budget top-up'),
-  operatorEmail: z.string().trim().email().optional(),
-});
+export const EmergencyTopUpInputSchema = z
+  .object({
+    scopeType: ScopeTypeSchema,
+    scopeId: z.string().trim().min(1),
+    amountUsd: z.number().positive().max(500_000),
+    durationDays: z.number().int().min(1).max(31).optional(),
+    targetPeriod: TopUpTargetPeriodSchema.optional(),
+    reason: z.string().trim().min(3).max(500).default('Emergency Ops budget top-up'),
+    operatorEmail: z.string().trim().email().optional(),
+  })
+  .transform((val) => ({
+    ...val,
+    durationDays: val.durationDays ?? (val.scopeType === 'user' ? 1 : 7),
+  }));
 
 // ---------------------------------------------------------------------------
 // (f) Identity & Access Schemas
@@ -5781,14 +5820,20 @@ export const BrokerTokenRefreshInputSchema = z.object({
   clientVersion: z.string().trim().min(1).max(64).optional(),
 });
 
-export const BrokerTopUpRequestSchema = z.object({
-  scopeType: TopUpScopeTypeSchema.default('user'),
-  scopeId: z.string().trim().min(1).max(128).optional(),
-  requestedUsd: z.number().positive().max(100_000),
-  durationDays: z.number().int().min(1).max(31).default(7),
-  targetPeriod: TopUpTargetPeriodSchema.optional(),
-  justification: z.string().trim().min(5).max(500),
-});
+export const BrokerTopUpRequestSchema = z
+  .object({
+    scopeType: TopUpScopeTypeSchema.default('user'),
+    scopeId: z.string().trim().min(1).max(128).optional(),
+    teamId: z.string().trim().min(1).max(128).optional(),
+    requestedUsd: z.number().positive().max(100_000),
+    durationDays: z.number().int().min(1).max(31).optional(),
+    targetPeriod: TopUpTargetPeriodSchema.optional(),
+    justification: z.string().trim().min(5).max(500),
+  })
+  .transform((val) => ({
+    ...val,
+    durationDays: val.durationDays ?? (val.scopeType === 'user' ? 1 : 7),
+  }));
 
 export const BrokerRevokeInputSchema = z.object({
   deviceId: z.string().trim().min(1).max(128),

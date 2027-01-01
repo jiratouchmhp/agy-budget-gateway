@@ -10,7 +10,7 @@ This page is for the IT admin who sets it up. Follow it from top to bottom.
 | :--- | :--- |
 | **Models** | Developers see the models you allow for their team. In VS Code they appear under your company's name; in the CLI they appear under `company-gateway`. Effort levels, context size, pictures, and tools work. |
 | **Sign-in** | One sign-in covers Antigravity and Copilot. No long-lived API key is stored on the laptop. The models disappear when the developer signs out. |
-| **Budgets and safety checks** | The same as for Antigravity. When a budget is used up, Copilot shows the reason right away. |
+| **Budgets and safety checks** | The same as for Antigravity. When a budget reaches 90% and automatic downgrade is on, Copilot Chat and the Copilot CLI print one note at the start of the first downgraded reply in a chat (`Your budget is nearly used up, so <model> answers.`). When a budget is used up, Copilot shows the reason right away. Images and tool descriptions are not checked by the content check. |
 | **Reports** | Cost and usage reports list **GitHub Copilot** (VS Code Chat) and **GitHub Copilot CLI** as their own apps. |
 | **GitHub account** | Not needed to chat with your models. A Copilot seat is not needed either. |
 

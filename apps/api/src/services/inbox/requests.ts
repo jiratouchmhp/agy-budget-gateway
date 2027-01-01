@@ -18,12 +18,17 @@ import {
 } from '@agy/shared';
 import type { AppServices } from '../../routes/context.js';
 import { evaluateTopUpCanDecide } from '../../routes/topups.js';
-import { computeDailyActiveTopup, getLocalMidnightIsoInTz } from '../budgetEngine.js';
+import {
+  computeDailyActiveTopup,
+  computeDailyTopUpExpiresAt,
+  getLocalMidnightIsoInTz,
+} from '../budgetEngine.js';
 import {
   canSeeRequests,
   DAY_MS,
   explainCannotDecide,
   fmtMoney,
+  formatDateTimeShort,
   formatDayMonth,
   getScopeLiveMonthlySpendUsd,
   hydrateUsersIntoContext,
@@ -34,12 +39,26 @@ import {
 import { buildDailySeries, buildModelBreakdown, fetchScopeUsageBuckets } from './usage.js';
 
 export type RequestInboxItemDetail = InboxItemDetail & {
+  requesterCount?: number;
   monthlyCeilingUsd?: number;
   baseMonthlyCeilingUsd?: number;
   activeMonthlyTopupUsd?: number;
   monthlySpentUsd?: number;
   monthlyRemainingAfterApprovalUsd?: number;
   blockedByMonthlyCeiling?: boolean;
+  id?: string;
+  kind?: 'request';
+  decided?: boolean;
+  status?: TopUpRequest['status'];
+  approverName?: string | null;
+  approverEmail?: string | null;
+  decidedAt?: string | null;
+  decisionNote?: string | null;
+  approvedUsd?: number | null;
+  requestedUsd?: number;
+  scopeType?: TopUpRequest['scopeType'];
+  scopeId?: string;
+  scopeName?: string;
 };
 
 interface RequestStatusSnapshot {
@@ -226,6 +245,7 @@ function buildRequestItem(
       : '/budgets';
   const openLabel = req.scopeType === 'user' ? 'Open in User caps' : 'Open budgets';
 
+  const requesterCount = Math.max(1, req.requesterCount ?? 1);
   return {
     item: {
       id: `request:${req.requestId}`,
@@ -238,7 +258,7 @@ function buildRequestItem(
       scopeName: targetName,
       amountUsd: req.requestedUsd,
       openedAt: req.createdAt,
-      count: 1,
+      count: requesterCount,
       actions,
       note,
       openPath,
@@ -247,7 +267,8 @@ function buildRequestItem(
       selfAdminOverride,
       targetPeriod,
       requesterRole: requester?.role ?? null,
-    },
+      ...( { requesterCount } as Record<string, unknown> ),
+    } as InboxItem,
     maxApproveUsd: evalRes.maxApproveUsd,
   };
 }
@@ -289,11 +310,117 @@ export async function getRequestItemDetail(
 ): Promise<RequestInboxItemDetail | null> {
   if (!canSeeRequests(authUser)) return null;
   const req = await services.repo.getTopUpRequest(requestId);
-  if (!req || req.status !== 'pending') return null;
+  if (!req) return null;
   await hydrateUsersIntoContext(services, ctx, {
     userIds: [req.requesterUserId, ...(req.scopeType === 'user' ? [req.scopeId] : [])],
+    emails: req.approverEmail ? [req.approverEmail] : [],
   });
   if (!isScopeVisibleToUser(ctx, req.scopeType, req.scopeId, authUser)) return null;
+  if (req.status !== 'pending') {
+    const requester = ctx.userById.get(req.requesterUserId);
+    const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
+    const requesterCount = Math.max(1, req.requesterCount ?? 1);
+    const approverName =
+      req.approverName ||
+      (req.approverEmail
+        ? (ctx.userByEmail.get(req.approverEmail.toLowerCase())?.displayName ?? null)
+        : null);
+    const approverLabel = approverName || req.approverEmail || 'an approver';
+    const decidedWhen = req.decidedAt ? formatDateTimeShort(req.decidedAt, ctx.timeZone) : null;
+    const statusLabel =
+      req.status === 'approved'
+        ? 'Approved'
+        : req.status === 'rejected'
+          ? 'Declined'
+          : 'Expired';
+    const decisionSummary =
+      req.status === 'expired'
+        ? 'This request has expired.'
+        : decidedWhen
+          ? `${statusLabel} by ${approverLabel} at ${decidedWhen}.`
+          : `${statusLabel} by ${approverLabel}.`;
+    const facts: InboxFact[] = [
+      { label: 'Status', value: statusLabel },
+      { label: 'Requested amount', value: fmtMoney(ctx.opsSettings, req.requestedUsd) },
+    ];
+    if (req.approvedUsd !== null && req.approvedUsd !== undefined) {
+      facts.push({ label: 'Approved amount', value: fmtMoney(ctx.opsSettings, req.approvedUsd) });
+    }
+    if (req.approverEmail || approverName) {
+      facts.push({ label: 'Decided by', value: approverLabel });
+    }
+    if (decidedWhen) {
+      facts.push({ label: 'Decided at', value: decidedWhen });
+    }
+    if (req.decisionNote) {
+      facts.push({ label: 'Note', value: req.decisionNote });
+    }
+    if (requesterCount > 1) {
+      facts.push({ label: 'People asking', value: `${requesterCount} people asked` });
+    }
+    const targetUser = req.scopeType === 'user' ? ctx.userById.get(req.scopeId) : undefined;
+    const openPath =
+      req.scopeType === 'user'
+        ? `/budgets/users?q=${encodeURIComponent(targetUser?.email || targetName)}`
+        : '/budgets';
+    const openLabel = req.scopeType === 'user' ? 'Open in User caps' : 'Open budgets';
+    const targetPeriod: TopUpTargetPeriod =
+      req.targetPeriod ?? (req.scopeType === 'user' ? 'daily' : 'monthly');
+    return {
+      item: {
+        id: `request:${req.requestId}`,
+        kind: 'request',
+        title: `${targetName}: ${statusLabel}`,
+        detail: decisionSummary,
+        urgent: false,
+        scopeType: req.scopeType,
+        scopeId: req.scopeId,
+        scopeName: targetName,
+        amountUsd: req.approvedUsd ?? req.requestedUsd,
+        openedAt: req.createdAt,
+        count: requesterCount,
+        actions: ['open'],
+        note: decisionSummary,
+        openPath,
+        openLabel,
+        canWithdraw: false,
+        selfAdminOverride: false,
+        targetPeriod,
+        requesterRole: requester?.role ?? null,
+        ...({ requesterCount } as Record<string, unknown>),
+      } as InboxItem,
+      headline: decisionSummary,
+      quote: req.justification,
+      facts,
+      daily: [],
+      dailyTitle: null,
+      breakdown: [],
+      breakdownTitle: null,
+      effects: [],
+      effectsTitle: null,
+      records: [],
+      maxApproveUsd: null,
+      picture: null,
+      canWithdraw: false,
+      selfAdminOverride: false,
+      targetPeriod,
+      requesterRole: requester?.role ?? null,
+      id: `request:${req.requestId}`,
+      kind: 'request',
+      decided: true,
+      status: req.status,
+      approverName,
+      approverEmail: req.approverEmail ?? null,
+      decidedAt: req.decidedAt ?? null,
+      decisionNote: req.decisionNote ?? null,
+      approvedUsd: req.approvedUsd ?? null,
+      requestedUsd: req.requestedUsd,
+      scopeType: req.scopeType,
+      scopeId: req.scopeId,
+      scopeName: targetName,
+      requesterCount,
+    };
+  }
   const requesterCheck = ctx.userById.get(req.requesterUserId);
   if (requesterCheck && requesterCheck.status !== 'active') return null;
   if (req.scopeType === 'user') {
@@ -330,12 +457,19 @@ export async function getRequestItemDetail(
 
   const facts: InboxFact[] = [];
   const requester = ctx.userById.get(req.requesterUserId);
+  const requesterCount = Math.max(1, req.requesterCount ?? 1);
   if (req.scopeType !== 'user' || req.requesterUserId !== req.scopeId) {
     facts.push({
       label: 'Requested by',
       value: requester
         ? `${requester.displayName} (${requester.email})`
         : req.requesterName || req.requesterEmail,
+    });
+  }
+  if (requesterCount > 1) {
+    facts.push({
+      label: 'People asking',
+      value: `${requesterCount} people asked`,
     });
   }
   const spendUsd = snap?.spendUsd ?? 0;
@@ -382,7 +516,9 @@ export async function getRequestItemDetail(
   const targetExpiryIso =
     req.expiresAt && Number.isFinite(Date.parse(req.expiresAt)) && Date.parse(req.expiresAt) > ctx.now.getTime()
       ? req.expiresAt
-      : new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString();
+      : isUserDaily
+        ? computeDailyTopUpExpiresAt(ctx.now, req.durationDays, ctx.timeZone)
+        : new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString();
   const untilDate = formatDayMonth(targetExpiryIso, ctx.timeZone);
   const effects: InboxEffect[] = isUserDaily
     ? [
@@ -419,24 +555,49 @@ export async function getRequestItemDetail(
     });
   }
 
-  // Check parent budget room (user -> team & unit, team -> unit, bu -> org)
+  // Check parent budget room (user -> team, unit & org; team -> unit & org; bu -> org)
   const parentChain: Array<{ scopeType: ScopeType; scopeId: string; name: string }> = [];
+  const seenParents = new Set<string>();
+  const pushParent = (scopeType: ScopeType, scopeId: string, name: string) => {
+    const key = `${scopeType}:${scopeId}`;
+    if (!seenParents.has(key)) {
+      seenParents.add(key);
+      parentChain.push({ scopeType, scopeId, name });
+    }
+  };
+  let resolvedOrgId: string | null = null;
   if (req.scopeType === 'user') {
     const user = ctx.userById.get(req.scopeId);
     if (user) {
+      resolvedOrgId = user.orgId;
       const team = ctx.teamById.get(user.teamId);
-      if (team) parentChain.push({ scopeType: 'team', scopeId: team.teamId, name: team.name });
+      if (team) {
+        resolvedOrgId = resolvedOrgId || team.orgId;
+        pushParent('team', team.teamId, team.name);
+      }
       const bu = ctx.buById.get(user.buId);
-      if (bu) parentChain.push({ scopeType: 'bu', scopeId: bu.buId, name: bu.name });
+      if (bu) {
+        resolvedOrgId = resolvedOrgId || bu.orgId;
+        pushParent('bu', bu.buId, bu.name);
+      }
     }
   } else if (req.scopeType === 'team') {
     const team = ctx.teamById.get(req.scopeId);
+    if (team) resolvedOrgId = team.orgId;
     const bu = team ? ctx.buById.get(team.buId) : undefined;
-    if (bu) parentChain.push({ scopeType: 'bu', scopeId: bu.buId, name: bu.name });
+    if (bu) {
+      resolvedOrgId = resolvedOrgId || bu.orgId;
+      pushParent('bu', bu.buId, bu.name);
+    }
   } else if (req.scopeType === 'bu') {
     const bu = ctx.buById.get(req.scopeId);
-    const org = bu ? ctx.orgById.get(bu.orgId) : undefined;
-    if (org) parentChain.push({ scopeType: 'org', scopeId: org.orgId, name: org.name });
+    if (bu) resolvedOrgId = bu.orgId;
+  }
+  const orgNode =
+    (resolvedOrgId ? ctx.orgById.get(resolvedOrgId) : undefined) ??
+    ctx.orgById.values().next().value;
+  if (orgNode) {
+    pushParent('org', orgNode.orgId, orgNode.name);
   }
 
   let blockedParentName: string | null = null;
@@ -551,6 +712,7 @@ export async function getRequestItemDetail(
     selfAdminOverride: item.selfAdminOverride,
     targetPeriod: item.targetPeriod,
     requesterRole: item.requesterRole,
+    requesterCount,
     ...(hasMonthlyCeiling
       ? {
           monthlyCeilingUsd: Number(effLimitUsd.toFixed(2)),

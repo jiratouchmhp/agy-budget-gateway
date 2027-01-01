@@ -102,10 +102,11 @@ const {
   formatSharedPoolNoticeText,
   formatTokensCompact,
   openUsagePanel,
+  resolveBudgetStopState,
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.6.0';
+let PACKAGE_VERSION = '1.7.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -141,6 +142,10 @@ const UPDATE_CHECK_TIMEOUT_MS = 8000;
 const UPDATE_REPROMPT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_IDLE_BEFORE_PROMPT_MS = 3 * 60 * 1000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
+const BUDGET_STOP_ALERT_DEDUP_MS = 30 * 1000;
+const TOPUP_DECISION_NOTIFIED_STATE_KEY = 'agyConnect.topUpDecisionNotified.v1';
+const TOPUP_PENDING_IDS_STATE_KEY = 'agyConnect.topUpPendingIds.v1';
+const MAX_TRACKED_TOPUP_IDS = 20;
 const DEVICE_POLL_INTERVAL_MS = 2500;
 const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
 const DEVICE_POLL_RETRY_AFTER_DEFAULT_SEC = 5;
@@ -259,6 +264,11 @@ let serverBehindNotifiedKey = null;
 let activeCopilotSettings = null;
 let lastBrokerModelIdsByProfile = new Map();
 let lastUpstreamAlertByKey = new Map();
+let lastBudgetUpstreamAlertByScope = new Map();
+let pendingTopUpIdsByStore = new WeakMap();
+let notifiedTopUpDecisionsByStore = new WeakMap();
+const FALLBACK_TOPUP_STORE_KEY = {};
+let refreshedApprovedTopUpIds = new Set();
 let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
 let activePendingSignIn = null;
 let routingState = createDefaultRoutingState();
@@ -1393,6 +1403,10 @@ async function switchProfileNow(context, profileName, options) {
   cliTakeoverPending = false;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
+  lastBudgetUpstreamAlertByScope = new Map();
+  pendingTopUpIdsByStore = new WeakMap();
+  notifiedTopUpDecisionsByStore = new WeakMap();
+  refreshedApprovedTopUpIds = new Set();
   externalAlertEvaluator.reset();
 
   if (targetCreds) {
@@ -3531,6 +3545,11 @@ function formatStatusBarPresentation({
     const cloudMonthly = cloud && cloud.limits ? cloud.limits.monthly : null;
     const cloudDaily = cloud && cloud.limits ? cloud.limits.daily : null;
     const sharedPoolNotice = resolveSharedPoolNotice(cloud);
+    const latestTopUpReq =
+      cloud && cloud.latestTopUpRequest && typeof cloud.latestTopUpRequest === 'object'
+        ? cloud.latestTopUpRequest
+        : null;
+    const hasPendingTopUp = Boolean(latestTopUpReq && latestTopUpReq.status === 'pending');
 
     const hasHeaderSpend = Boolean(
       local &&
@@ -3538,7 +3557,15 @@ function formatStatusBarPresentation({
           typeof local.lastHeaderDailySpendUsd === 'number'),
     );
     const hasLocalCalls = Boolean(local && local.requestCount > 0);
-    const hasUsageData = Boolean(cloudMonthly || cloudDaily || hasHeaderSpend || hasLocalCalls);
+    const hasUsageData = Boolean(
+      cloudMonthly ||
+        cloudDaily ||
+        hasHeaderSpend ||
+        hasLocalCalls ||
+        hasPendingTopUp ||
+        sharedPoolNotice ||
+        (cloud && cloud.limitingScope),
+    );
 
     const proxyDesc = externalDaemon
       ? `127.0.0.1:${port} (standalone daemon)`
@@ -3608,22 +3635,30 @@ function formatStatusBarPresentation({
     const cloudDailySpend =
       cloudDaily && typeof cloudDaily.spendUsd === 'number' ? cloudDaily.spendUsd : null;
 
+    const hasNewerDailyHeader = Boolean(
+      !cloudIsFresherThanHeaders &&
+        (hdrDailyLimit !== null ||
+          hdrDailyPct !== null ||
+          hdrDailySpend !== null ||
+          Boolean(local && local.lastHeaderDailyUncapped)),
+    );
     const dailySpendUsd =
       hdrDailySpend !== null
         ? hdrDailySpend
         : cloudDailySpend !== null
           ? cloudDailySpend
           : null;
-    const dailyUncapped = cloudDaily
-      ? Boolean(cloudDaily.uncapped)
-      : local && local.lastHeaderDailyUncapped
+    const dailyUncapped =
+      !cloudIsFresherThanHeaders && local && local.lastHeaderDailyUncapped
         ? true
-        : hdrDailyLimit !== null && hdrDailyLimit > 0
+        : hdrDailyLimit !== null
           ? false
-          : !(hdrDailyPct !== null && hdrDailyPct > 0 && dailySpendUsd !== null && dailySpendUsd > 0);
+          : cloudDaily
+            ? Boolean(cloudDaily.uncapped)
+            : !(hdrDailyPct !== null && hdrDailyPct > 0 && dailySpendUsd !== null && dailySpendUsd > 0);
     const dailyLimitUsd = dailyUncapped
       ? null
-      : hdrDailyLimit !== null && hdrDailyLimit > 0
+      : hdrDailyLimit !== null && hdrDailyLimit >= 0
         ? hdrDailyLimit
         : cloudDaily && typeof cloudDaily.limitUsd === 'number'
           ? cloudDaily.limitUsd
@@ -3635,6 +3670,13 @@ function formatStatusBarPresentation({
     if (!dailyUncapped) {
       if (hdrDailyPct !== null) {
         dailyPct = hdrDailyPct;
+      } else if (
+        (hdrDailyLimit !== null || hdrDailySpend !== null) &&
+        dailyLimitUsd !== null &&
+        dailyLimitUsd > 0 &&
+        dailySpendUsd !== null
+      ) {
+        dailyPct = (dailySpendUsd / dailyLimitUsd) * 100;
       } else if (cloudDaily && typeof cloudDaily.utilizationPct === 'number') {
         dailyPct = cloudDaily.utilizationPct;
       } else if (dailyLimitUsd !== null && dailyLimitUsd > 0 && dailySpendUsd !== null) {
@@ -3704,7 +3746,18 @@ function formatStatusBarPresentation({
     const hasCappedMonthly = Boolean(
       !monthlyUncapped && monthlyLimitUsd !== null && monthlyLimitUsd > 0,
     );
-    const useDailyHeadline = hasCappedDaily || (!hasCappedMonthly && dailySpendUsd !== null);
+    const cloudLimitingScope =
+      cloud && typeof cloud.limitingScope === 'string'
+        ? cloud.limitingScope.trim().toLowerCase()
+        : '';
+    const monthlyExplicitlyTighter = Boolean(
+      cloudLimitingScope === 'user_monthly' &&
+        hasCappedMonthly &&
+        monthlyPct !== null &&
+        (dailyPct === null || monthlyPct > dailyPct),
+    );
+    const useDailyHeadline =
+      !monthlyExplicitlyTighter && (hasCappedDaily || (!hasCappedMonthly && dailySpendUsd !== null));
 
     // Detect active transient rate limit (amber warning that auto-clears after 15s or on cloud sync)
     const localAction = local && typeof local.lastBudgetAction === 'string'
@@ -3752,17 +3805,32 @@ function formatStatusBarPresentation({
             }).category !== 'budget')),
     );
 
+    const hasNewerMonthlyHeader = Boolean(
+      !cloudIsFresherThanHeaders && (hdrLimit !== null || hdrPct !== null || hdrSpend !== null),
+    );
     const dailyBlocked = Boolean(
-      (cloudDaily &&
-        !cloudDaily.uncapped &&
-        (cloudDaily.status === 'blocked' || cloudDaily.limitUsd === 0)) ||
-        (!dailyUncapped && dailyPct !== null && dailyPct >= 100),
+      (!dailyUncapped && dailyPct !== null && dailyPct >= 100) ||
+        (!dailyUncapped && dailyLimitUsd === 0) ||
+        (!hasNewerDailyHeader &&
+          cloudDaily &&
+          !cloudDaily.uncapped &&
+          (cloudDaily.status === 'blocked' || cloudDaily.limitUsd === 0)),
     );
     const monthlyBlocked = Boolean(
-      (cloudMonthly && !cloudMonthly.uncapped && cloudMonthly.status === 'blocked') ||
-        (!monthlyUncapped && monthlyPct !== null && monthlyPct >= 100),
+      (!monthlyUncapped && monthlyPct !== null && monthlyPct >= 100) ||
+        (!hasNewerMonthlyHeader &&
+          cloudMonthly &&
+          !cloudMonthly.uncapped &&
+          cloudMonthly.status === 'blocked'),
     );
-    const sharedBlocked = Boolean(sharedPoolNotice && sharedPoolNotice.state === 'blocked');
+    const budgetStopState = resolveBudgetStopState(snapshot);
+    const sharedBlocked = Boolean(
+      (sharedPoolNotice && sharedPoolNotice.state === 'blocked') ||
+        (budgetStopState &&
+          (budgetStopState.scope === 'org_monthly' ||
+            budgetStopState.scope === 'team_monthly' ||
+            budgetStopState.scope === 'bu_monthly')),
+    );
     const cloudConfirmsNotBlocked = Boolean(
       cloud &&
         !dailyBlocked &&
@@ -3785,7 +3853,7 @@ function formatStatusBarPresentation({
       !monthlyUncapped && monthlyPct !== null ? monthlyPct : 0,
     );
     const isBlocked = Boolean(
-      dailyBlocked || monthlyBlocked || sharedBlocked || localBudgetBlocked,
+      budgetStopState || dailyBlocked || monthlyBlocked || sharedBlocked || localBudgetBlocked,
     );
     const isDowngraded = Boolean(
       !isBlocked &&
@@ -3798,7 +3866,7 @@ function formatStatusBarPresentation({
     const isWarning = !isBlocked && (isTransientRateLimitActive || isDowngraded || maxPct >= 85);
 
     const icon = isBlocked ? '$(error)' : isWarning ? '$(warning)' : '$(pulse)';
-    const backgroundColorId = isBlocked
+    let backgroundColorId = isBlocked
       ? 'statusBarItem.errorBackground'
       : isWarning
         ? 'statusBarItem.warningBackground'
@@ -3818,7 +3886,10 @@ function formatStatusBarPresentation({
     const activePct = useDailyHeadline ? dailyPct : monthlyPct;
 
     let text;
-    if (isTransientRateLimitActive && !isBlocked) {
+    if (hasPendingTopUp) {
+      text = `$(clock) ${STATUS_TAG} Waiting for approval`;
+      backgroundColorId = isBlocked ? 'statusBarItem.warningBackground' : null;
+    } else if (isTransientRateLimitActive && !isBlocked) {
       const retrySec =
         local &&
         typeof local.lastRetryAfterSec === 'number' &&
@@ -3829,6 +3900,18 @@ function formatStatusBarPresentation({
       text = retrySec
         ? `$(warning) ${STATUS_TAG} Rate limited · retry ${retrySec}s`
         : `$(warning) ${STATUS_TAG} Rate limited · retry shortly`;
+    } else if (budgetStopState && budgetStopState.scope !== 'user_daily') {
+      let scopeTag = 'budget';
+      if (budgetStopState.scope === 'user_monthly') {
+        scopeTag = 'month';
+      } else if (budgetStopState.scope === 'org_monthly') {
+        scopeTag = 'company';
+      } else if (budgetStopState.scope === 'team_monthly') {
+        scopeTag = budgetStopState.teamName ? budgetStopState.teamName.slice(0, 24) : 'team';
+      } else if (budgetStopState.scope === 'bu_monthly') {
+        scopeTag = budgetStopState.scopeName ? budgetStopState.scopeName.slice(0, 24) : 'unit';
+      }
+      text = `$(error) ${STATUS_TAG} Stopped (${scopeTag})`;
     } else if (format === 'minimal') {
       text =
         activePct !== null
@@ -3900,6 +3983,23 @@ function formatStatusBarPresentation({
       if (noticeText) {
         mdLines.push(`- **Shared budget:** ${noticeText}`);
       }
+    } else if (budgetStopState && budgetStopState.scope === 'org_monthly') {
+      mdLines.push(
+        '- **Shared budget:** The company budget for this month is used up. Your admins have been told.',
+      );
+    }
+    if (hasPendingTopUp) {
+      const pendingAmt =
+        typeof latestTopUpReq.requestedUsd === 'number' && Number.isFinite(latestTopUpReq.requestedUsd)
+          ? Math.abs(latestTopUpReq.requestedUsd - Math.round(latestTopUpReq.requestedUsd)) < 0.005
+            ? String(Math.round(latestTopUpReq.requestedUsd))
+            : latestTopUpReq.requestedUsd.toFixed(2)
+          : null;
+      mdLines.push(
+        pendingAmt
+          ? `- **Budget request:** Waiting for approval ($${pendingAmt} more)`
+          : '- **Budget request:** Waiting for approval',
+      );
     }
 
     const todayWin = cloud && cloud.windows ? cloud.windows.today : null;
@@ -4285,13 +4385,24 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
   const isCopilot = /^copilot/i.test(alert.clientSurface || '');
   // Copilot's chat already shows why a call was denied
   if (isCopilot && alert.statusCode === 403) return null;
-  const tool = isCopilot ? 'Copilot' : 'Antigravity';
-  const dedupKey = `${alert.statusCode}:${alert.errorCode || ''}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
+  const isRateLimit = isRateLimitBlock({
+    errorCode: alert.errorCode,
+    blockCategory: alert.blockCategory,
+    budgetAction: alert.budgetAction,
+  });
+  const isBudget429 = alert.statusCode === 429 && !isRateLimit;
+  const scopeKey = String(alert.triggeredScope || '').trim().toLowerCase() || '__unspecified__';
+  const dedupKey = isBudget429
+    ? `429:budget:${scopeKey}`
+    : `${alert.statusCode}:${alert.errorCode || ''}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
   const lastFired = lastUpstreamAlertByKey.get(dedupKey) || 0;
   if (nowMs - lastFired < UPSTREAM_ALERT_COOLDOWN_MS) {
     return null;
   }
   lastUpstreamAlertByKey.set(dedupKey, nowMs);
+  if (isBudget429) {
+    lastBudgetUpstreamAlertByScope.set(scopeKey, nowMs);
+  }
 
   const retryAfterSec = parseRetryAfterSeconds(alert.retryAfter, nowMs);
   const blockInfo = formatBlockReason({
@@ -4303,24 +4414,38 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
     retryAfterSec,
   });
   const modelLabel = alert.requestedModel ? ` for ${alert.requestedModel}` : '';
-  const scopeLabel = alert.triggeredScope ? ` (${alert.triggeredScope})` : '';
 
   let message;
   let buttons;
-  if (
-    isRateLimitBlock({
-      errorCode: alert.errorCode,
-      blockCategory: alert.blockCategory,
-      budgetAction: alert.budgetAction,
-    })
-  ) {
-    message = `${tool} request hit a transient rate limit: ${blockInfo.label}${modelLabel}.`;
+  if (isRateLimit) {
+    message = `Request hit a transient rate limit: ${blockInfo.label}${modelLabel}.`;
     buttons = ['Open Usage Monitor'];
   } else if (alert.statusCode === 429) {
-    message = `${tool} request reached its budget limit: ${blockInfo.label}${scopeLabel}${modelLabel}.`;
-    buttons = ['Request Top-Up', 'View Models'];
+    if (scopeKey === 'org_monthly') {
+      message = 'The company budget for this month is used up. Your admins have been told.';
+      buttons = ['Open portal'];
+    } else if (scopeKey === 'user_daily') {
+      message = 'Your daily budget is used up.';
+      buttons = ['Request Top-Up', 'View Models'];
+    } else if (scopeKey === 'user_monthly') {
+      message = 'Your monthly budget is used up.';
+      buttons = ['Request Top-Up', 'View Models'];
+    } else if (scopeKey === 'team_monthly') {
+      const teamName =
+        typeof alert.teamName === 'string' && alert.teamName.trim() ? alert.teamName.trim() : '';
+      message = teamName
+        ? `The ${teamName} budget for this month is used up.`
+        : 'Your team budget for this month is used up.';
+      buttons = ['Request Top-Up', 'View Models'];
+    } else if (scopeKey === 'bu_monthly') {
+      message = 'Your business unit budget for this month is used up.';
+      buttons = ['Request Top-Up', 'View Models'];
+    } else {
+      message = 'Your budget is used up.';
+      buttons = ['Request Top-Up', 'View Models'];
+    }
   } else {
-    message = `Antigravity access denied (HTTP 403): ${blockInfo.label}${modelLabel}. Check your allowed models or request additional budget.`;
+    message = `Access denied (HTTP 403): ${blockInfo.label}${modelLabel}. Check your allowed models or ask for more budget.`;
     buttons = ['View Models', 'Request Top-Up'];
   }
 
@@ -4366,8 +4491,15 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
       if (choice === 'Open Usage Monitor') {
         return handleOpenUsageMonitor(context);
       }
+      if (choice === 'Open portal') {
+        return openPortalInBrowser(context);
+      }
       if (choice === 'Request Top-Up') {
-        return handleRequestTopUp(context, { scope: alert.triggeredScope || null });
+        return handleRequestTopUp(context, {
+          scope: alert.triggeredScope || null,
+          ...(alert.teamId ? { teamId: alert.teamId } : {}),
+          ...(alert.teamName ? { teamName: alert.teamName } : {}),
+        });
       }
       if (choice === 'View Models') {
         return openModelsPage();
@@ -4379,7 +4511,125 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
   return { statusCode: alert.statusCode, message, buttons };
 }
 
-function maybeNotifyThresholdAlert(context, snapshot, evaluator = null) {
+function getTopUpTrackingSet(mapByStore, context, stateKey) {
+  const storeKey = (context && context.globalState) || FALLBACK_TOPUP_STORE_KEY;
+  let set = mapByStore.get(storeKey);
+  if (!set) {
+    set = new Set();
+    mapByStore.set(storeKey, set);
+  }
+  const persisted = readGlobalState(context, stateKey);
+  if (Array.isArray(persisted)) {
+    for (const item of persisted) {
+      if (typeof item === 'string' && item.trim()) {
+        set.add(item.trim());
+      }
+    }
+  }
+  return set;
+}
+
+function persistTopUpTrackingSet(context, stateKey, set) {
+  const items = Array.from(set).slice(-MAX_TRACKED_TOPUP_IDS);
+  set.clear();
+  for (const item of items) set.add(item);
+  void writeGlobalState(context, stateKey, items);
+}
+
+function recordPendingTopUpRequestId(context, requestId) {
+  const id = typeof requestId === 'string' ? requestId.trim() : '';
+  if (!id) return;
+  const pendingSet = getTopUpTrackingSet(pendingTopUpIdsByStore, context, TOPUP_PENDING_IDS_STATE_KEY);
+  if (pendingSet.has(id)) return;
+  pendingSet.add(id);
+  persistTopUpTrackingSet(context, TOPUP_PENDING_IDS_STATE_KEY, pendingSet);
+}
+
+function formatTopUpAmountShort(usd) {
+  const n = typeof usd === 'number' && Number.isFinite(usd) ? Math.max(0, usd) : 0;
+  return Math.abs(n - Math.round(n)) < 0.005 ? String(Math.round(n)) : n.toFixed(2);
+}
+
+function maybeNotifyTopUpDecision(context, snapshot) {
+  const req =
+    snapshot &&
+    snapshot.cloud &&
+    snapshot.cloud.latestTopUpRequest &&
+    typeof snapshot.cloud.latestTopUpRequest === 'object'
+      ? snapshot.cloud.latestTopUpRequest
+      : null;
+  if (!req || typeof req.requestId !== 'string' || !req.requestId.trim()) {
+    return null;
+  }
+  const requestId = req.requestId.trim();
+  const status = String(req.status || '').trim().toLowerCase();
+
+  if (status === 'pending') {
+    recordPendingTopUpRequestId(context, requestId);
+    return null;
+  }
+  if (status !== 'approved' && status !== 'rejected') {
+    return null;
+  }
+
+  const pendingSet = getTopUpTrackingSet(pendingTopUpIdsByStore, context, TOPUP_PENDING_IDS_STATE_KEY);
+  if (!pendingSet.has(requestId)) {
+    return null;
+  }
+
+  const dedupKey = `${requestId}:${status}`;
+  const notifiedSet = getTopUpTrackingSet(
+    notifiedTopUpDecisionsByStore,
+    context,
+    TOPUP_DECISION_NOTIFIED_STATE_KEY,
+  );
+  if (notifiedSet.has(dedupKey)) {
+    pendingSet.delete(requestId);
+    persistTopUpTrackingSet(context, TOPUP_PENDING_IDS_STATE_KEY, pendingSet);
+    return null;
+  }
+
+  notifiedSet.add(dedupKey);
+  persistTopUpTrackingSet(context, TOPUP_DECISION_NOTIFIED_STATE_KEY, notifiedSet);
+  pendingSet.delete(requestId);
+  persistTopUpTrackingSet(context, TOPUP_PENDING_IDS_STATE_KEY, pendingSet);
+
+  if (status === 'approved') {
+    const rawAmt =
+      typeof req.approvedUsd === 'number' && Number.isFinite(req.approvedUsd) && req.approvedUsd > 0
+        ? req.approvedUsd
+        : req.requestedUsd;
+    const amt = formatTopUpAmountShort(rawAmt);
+    const days =
+      typeof req.durationDays === 'number' && Number.isFinite(req.durationDays) && req.durationDays > 0
+        ? Math.floor(req.durationDays)
+        : 1;
+    const period =
+      req.targetPeriod === 'monthly' ? 'this month' : days > 1 ? `${days} days` : 'today';
+    const message = `You got $${amt} more for ${period}.`;
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      Promise.resolve(vscode.window.showInformationMessage(message)).catch(() => {});
+    }
+    if (
+      context &&
+      !refreshedApprovedTopUpIds.has(requestId) &&
+      ((activeProxy && activeProxy.usageTracker) || externalDaemonHealthy)
+    ) {
+      refreshedApprovedTopUpIds.add(requestId);
+      handleRefreshUsage(context, { force: true }).catch(() => {});
+    }
+    return { requestId, status: 'approved', message };
+  }
+
+  const note = typeof req.decisionNote === 'string' ? req.decisionNote.trim() : '';
+  const message = `Declined: ${note || 'Check the portal for details.'}`;
+  if (vscode.window && typeof vscode.window.showWarningMessage === 'function') {
+    Promise.resolve(vscode.window.showWarningMessage(message)).catch(() => {});
+  }
+  return { requestId, status: 'rejected', message };
+}
+
+function maybeNotifyThresholdAlert(context, snapshot, evaluator = null, nowMs = Date.now()) {
   if (!snapshot) return null;
   const evalObj =
     evaluator ||
@@ -4392,6 +4642,18 @@ function maybeNotifyThresholdAlert(context, snapshot, evaluator = null) {
         : null
     : null;
   if (!alert) return null;
+
+  if (alert.tier >= 100) {
+    const scopeKey = String(alert.scope || '').trim().toLowerCase() || '__unspecified__';
+    const lastScopeMs = lastBudgetUpstreamAlertByScope.get(scopeKey) || 0;
+    const lastUnspecifiedMs = lastBudgetUpstreamAlertByScope.get('__unspecified__') || 0;
+    if (
+      (lastScopeMs > 0 && nowMs - lastScopeMs < BUDGET_STOP_ALERT_DEDUP_MS) ||
+      (lastUnspecifiedMs > 0 && nowMs - lastUnspecifiedMs < BUDGET_STOP_ALERT_DEDUP_MS)
+    ) {
+      return null;
+    }
+  }
 
   const cfg = getExtensionConfig();
   if (!cfg.usageAlertsEnabled) {
@@ -4452,9 +4714,17 @@ function startExternalUsagePoller(context, creds, port, homeDir, initialDelayMs 
           snapshot: latestUsageSnapshot,
           overrideIntervalMs: overrideMs,
         });
+        const hasPendingTopUp = Boolean(
+          latestUsageSnapshot &&
+            latestUsageSnapshot.cloud &&
+            latestUsageSnapshot.cloud.latestTopUpRequest &&
+            latestUsageSnapshot.cloud.latestTopUpRequest.status === 'pending',
+        );
         const nextDelay = overrideMs
           ? overrideMs
-          : Math.min(EXTERNAL_DAEMON_POLL_MAX_MS, adaptiveMs);
+          : hasPendingTopUp
+            ? 30 * 1000
+            : Math.min(EXTERNAL_DAEMON_POLL_MAX_MS, adaptiveMs);
         scheduleNext(nextDelay);
       }
     }, delayMs);
@@ -4492,6 +4762,7 @@ async function pollExternalDaemonOnce(
       updateCopilotSettings(context, snap.cloud.copilotSettings);
     }
     refreshUsageUi({ animate });
+    maybeNotifyTopUpDecision(context, snap);
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
   } else if (isStandalone) {
     externalDaemonStopped = true;
@@ -5176,6 +5447,7 @@ async function ensureLoopbackProxyRunning(
         updateCopilotSettings(context, snap.cloud.copilotSettings);
       }
       refreshUsageUi();
+      maybeNotifyTopUpDecision(context, snap);
       maybeNotifyThresholdAlert(context, snap, proxy.usageTracker);
     });
     const cfgNow = getExtensionConfig();
@@ -6611,6 +6883,7 @@ function buildTopUpPortalUrl({
   creds = null,
   defaultBrokerUrl = '',
   scope = null,
+  teamId = null,
   allowInsecureLocalhost = false,
 } = {}) {
   let rawBase = '';
@@ -6658,6 +6931,12 @@ function buildTopUpPortalUrl({
   const cleanedScope = typeof scope === 'string' ? scope.trim() : '';
   if (cleanedScope) {
     parsed.searchParams.set('scope', cleanedScope);
+  }
+  const cleanedTeamId = typeof teamId === 'string' ? teamId.trim() : '';
+  if (cleanedTeamId) {
+    parsed.searchParams.set('scopeType', 'team');
+    parsed.searchParams.set('scopeId', cleanedTeamId);
+    parsed.searchParams.set('teamId', cleanedTeamId);
   }
 
   const validated = validateEndpointUrl(parsed.toString(), 'topUpUrl', {
@@ -6845,7 +7124,16 @@ function submitTopUpViaLocalDaemon({
           }
           const topup = json.topup && typeof json.topup === 'object' ? json.topup : json;
           const requestId = String(topup.requestId || topup.id || '').trim();
-          resolve({ handled: true, topup: { ...topup, requestId } });
+          resolve({
+            handled: true,
+            topup: {
+              ...topup,
+              requestId,
+              ...(json.joined !== undefined ? { joined: Boolean(json.joined) } : {}),
+              ...(json.requesterCount !== undefined ? { requesterCount: json.requesterCount } : {}),
+              ...(typeof json.message === 'string' ? { message: json.message } : {}),
+            },
+          });
         });
       },
     );
@@ -6872,7 +7160,9 @@ async function submitBrokerTopUp({
   requestedUsd,
   justification,
   scopeType = 'user',
-  durationDays = 7,
+  scopeId = null,
+  teamId = null,
+  durationDays = 1,
   targetPeriod = null,
   proxy = null,
   localDaemonPort = null,
@@ -6899,10 +7189,15 @@ async function submitBrokerTopUp({
     throw new Error(`Invalid top-up scope "${scopeType}" (expected user, team, or bu)`);
   }
 
-  const parsedDays = Math.floor(Number(durationDays) || 7);
+  const parsedDays = Math.floor(Number(durationDays) || (normalizedScope === 'user' ? 1 : 7));
   if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 31) {
     throw new Error('Top-up durationDays must be an integer between 1 and 31');
   }
+
+  const cleanedScopeId =
+    typeof scopeId === 'string' && scopeId.trim() ? scopeId.trim().slice(0, 128) : null;
+  const cleanedTeamId =
+    typeof teamId === 'string' && teamId.trim() ? teamId.trim().slice(0, 128) : null;
 
   const rawTargetPeriod = String(targetPeriod || '').trim().toLowerCase();
   const resolvedTargetPeriod =
@@ -6914,6 +7209,8 @@ async function submitBrokerTopUp({
 
   const payload = {
     scopeType: normalizedScope,
+    ...(cleanedScopeId ? { scopeId: cleanedScopeId } : {}),
+    ...(cleanedTeamId ? { teamId: cleanedTeamId } : {}),
     requestedUsd: Math.round(amount * 100) / 100,
     durationDays: parsedDays,
     targetPeriod: resolvedTargetPeriod,
@@ -7015,24 +7312,109 @@ async function submitBrokerTopUp({
     return {
       ...topup,
       requestId,
+      ...(resp.json.joined !== undefined ? { joined: Boolean(resp.json.joined) } : {}),
+      ...(resp.json.requesterCount !== undefined
+        ? { requesterCount: resp.json.requesterCount }
+        : {}),
+      ...(typeof resp.json.message === 'string' ? { message: resp.json.message } : {}),
     };
   }
 
   throw lastError || new Error('Top-up request failed');
 }
 
+function computeDaysUntilEndOfMonth(resetAtIso = null, nowMs = Date.now()) {
+  if (resetAtIso && typeof resetAtIso === 'string') {
+    const resetMs = Date.parse(resetAtIso);
+    if (Number.isFinite(resetMs) && resetMs > nowMs) {
+      return Math.max(1, Math.min(31, Math.ceil((resetMs - nowMs) / (24 * 60 * 60 * 1000))));
+    }
+  }
+  const d = new Date(nowMs);
+  const endOfMonthMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+  return Math.max(1, Math.min(31, Math.ceil((endOfMonthMs - nowMs) / (24 * 60 * 60 * 1000))));
+}
+
 async function handleRequestTopUp(context, options = {}) {
   const cfg = getExtensionConfig();
   const creds = activeCreds || (await loadStoredCredentials(context));
+  const nowMs =
+    options && typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const snapshot =
+    options && options.snapshot && typeof options.snapshot === 'object'
+      ? options.snapshot
+      : latestUsageSnapshot;
+  const stopState = resolveBudgetStopState(snapshot);
+  const cloud = snapshot && snapshot.cloud ? snapshot.cloud : null;
+  const local = snapshot && snapshot.localSession ? snapshot.localSession : null;
   const requestedScope =
     options && typeof options.scope === 'string' && options.scope.trim()
       ? options.scope.trim()
       : null;
+  const effectiveScope = requestedScope || (stopState && stopState.scope) || null;
+  const effectiveScopeLower = String(effectiveScope || '').trim().toLowerCase();
 
-  const cloudLinks =
-    latestUsageSnapshot && latestUsageSnapshot.cloud && latestUsageSnapshot.cloud.links
-      ? latestUsageSnapshot.cloud.links
-      : null;
+  if (effectiveScopeLower === 'org_monthly') {
+    const choice = await vscode.window.showInformationMessage(
+      'The company budget for this month is used up. Your admins have been told.',
+      'Open portal',
+    );
+    if (choice === 'Open portal') {
+      await openPortalInBrowser(context);
+    }
+    return { ok: false, blockedByOrg: true };
+  }
+
+  const resolvedTeamId = (() => {
+    if (options && typeof options.teamId === 'string' && options.teamId.trim()) {
+      return options.teamId.trim();
+    }
+    if (stopState && stopState.scope === 'team_monthly' && stopState.teamId) {
+      return stopState.teamId;
+    }
+    if (
+      local &&
+      String(local.lastTriggeredScope || '').trim().toLowerCase() === 'team_monthly' &&
+      local.lastTriggeredTeamId
+    ) {
+      return String(local.lastTriggeredTeamId).trim();
+    }
+    if (
+      cloud &&
+      String(cloud.limitingScope || '').trim().toLowerCase() === 'team_monthly' &&
+      cloud.limitingTeamId
+    ) {
+      return String(cloud.limitingTeamId).trim();
+    }
+    return null;
+  })();
+  const resolvedTeamName = (() => {
+    if (options && typeof options.teamName === 'string' && options.teamName.trim()) {
+      return options.teamName.trim();
+    }
+    if (stopState && stopState.scope === 'team_monthly' && stopState.teamName) {
+      return stopState.teamName;
+    }
+    if (
+      local &&
+      String(local.lastTriggeredScope || '').trim().toLowerCase() === 'team_monthly' &&
+      local.lastTriggeredTeamName
+    ) {
+      return String(local.lastTriggeredTeamName).trim();
+    }
+    if (
+      cloud &&
+      String(cloud.limitingScope || '').trim().toLowerCase() === 'team_monthly' &&
+      cloud.limitingTeamName
+    ) {
+      return String(cloud.limitingTeamName).trim();
+    }
+    return null;
+  })();
+
+  const cloudLinks = cloud && cloud.links ? cloud.links : null;
 
   const openInBrowser = async () => {
     let targetUrl = '';
@@ -7041,7 +7423,8 @@ async function handleRequestTopUp(context, options = {}) {
         cloudLinks,
         creds,
         defaultBrokerUrl: cfg.defaultBrokerUrl,
-        scope: requestedScope,
+        scope: effectiveScope,
+        teamId: effectiveScopeLower === 'team_monthly' ? resolvedTeamId : null,
       });
     } catch (err) {
       vscode.window.showErrorMessage(
@@ -7079,22 +7462,32 @@ async function handleRequestTopUp(context, options = {}) {
     return openInBrowser();
   }
 
+  const defaultScope = normalizeTopUpScopeType(effectiveScope);
+  const teamPromptTitle =
+    resolvedTeamName ? `Ask for more budget for ${resolvedTeamName}` : 'Ask for more budget';
+
   const picked = await vscode.window.showQuickPick(
     [
       {
-        label: '$(add) Submit Top-Up Request Now (In-IDE)',
-        description: 'Send a DPoP-authenticated top-up request without leaving your IDE',
+        label: '$(add) Ask for more budget now',
+        description:
+          defaultScope === 'team' && resolvedTeamName
+            ? `Ask for more budget for ${resolvedTeamName} without leaving your editor`
+            : 'Send a budget request without leaving your editor',
         action: 'in_ide',
       },
       {
-        label: '$(globe) Open Developer Portal in Browser',
-        description: 'Open the Developer Portal top-up page in your web browser',
+        label: '$(globe) Open portal in browser',
+        description: 'Open the portal budget page in your web browser',
         action: 'browser',
       },
     ],
     {
-      title: `${BRAND_NAME}: Request Budget Top-Up`,
-      placeHolder: 'Choose how to submit your temporary budget top-up request',
+      title: `${BRAND_NAME}: ${teamPromptTitle}`,
+      placeHolder:
+        defaultScope === 'team' && resolvedTeamName
+          ? `Ask for more budget for ${resolvedTeamName}`
+          : 'Choose how to submit your budget request',
     },
   );
   if (!picked) {
@@ -7106,21 +7499,24 @@ async function handleRequestTopUp(context, options = {}) {
   }
 
   // Step 1/4: Target budget scope (user / team / bu)
-  const defaultScope = normalizeTopUpScopeType(requestedScope);
   const allScopeChoices = [
     {
       label: '$(account) Daily allowance boost (personal)',
-      description: 'Boost your personal daily allowance (e.g. +$25/day for 1 or 7 days)',
+      description: 'Add more to your daily budget (for example, +$25 today)',
       scopeType: 'user',
     },
     {
-      label: '$(organization) Team Monthly Pool (team)',
-      description: 'Temporary cap increase for your team monthly pool',
+      label: resolvedTeamName
+        ? `$(organization) ${resolvedTeamName} (team)`
+        : '$(organization) Team Monthly Pool (team)',
+      description: resolvedTeamName
+        ? `Ask for more budget for ${resolvedTeamName}`
+        : 'Temporary increase for your team monthly budget',
       scopeType: 'team',
     },
     {
       label: '$(briefcase) Business Unit Monthly Pool (bu)',
-      description: 'Temporary cap increase for your business unit monthly pool',
+      description: 'Temporary increase for your business unit monthly budget',
       scopeType: 'bu',
     },
   ];
@@ -7129,7 +7525,10 @@ async function handleRequestTopUp(context, options = {}) {
   );
   const pickedScope = await vscode.window.showQuickPick(allScopeChoices, {
     title: 'Request Budget Top-Up (1/4): Scope',
-    placeHolder: `Select target budget scope (default: ${defaultScope === 'user' ? 'personal daily allowance' : defaultScope})`,
+    placeHolder:
+      defaultScope === 'team' && resolvedTeamName
+        ? `Ask for more budget for ${resolvedTeamName}`
+        : `Select target budget scope (default: ${defaultScope === 'user' ? 'personal daily allowance' : defaultScope})`,
   });
   if (!pickedScope) {
     return false;
@@ -7137,15 +7536,22 @@ async function handleRequestTopUp(context, options = {}) {
   const scopeType = normalizeTopUpScopeType(pickedScope.scopeType || defaultScope);
   const targetPeriod = scopeType === 'user' ? 'daily' : 'monthly';
   const isPersonalDaily = scopeType === 'user';
+  const stepTitlePrefix = isPersonalDaily
+    ? 'Request Daily Allowance Boost'
+    : scopeType === 'team' && resolvedTeamName
+      ? `Ask for more budget for ${resolvedTeamName}`
+      : 'Request Budget Top-Up';
 
   // Step 2/4: Amount (USD/day for personal daily allowance boost, USD for monthly pools)
   const rawAmount = await vscode.window.showInputBox({
     title: isPersonalDaily
-      ? 'Request Daily Allowance Boost (2/4): Amount (USD/day)'
-      : 'Request Budget Top-Up (2/4): Amount (USD)',
+      ? `${stepTitlePrefix} (2/4): Amount (USD/day)`
+      : `${stepTitlePrefix} (2/4): Amount (USD)`,
     prompt: isPersonalDaily
-      ? 'Enter additional daily allowance in USD/day (e.g. 25 for +$25/day)'
-      : 'Enter the additional monthly pool budget in USD (e.g. 250)',
+      ? 'Enter additional daily allowance in USD/day (for example, 25 for +$25/day)'
+      : scopeType === 'team' && resolvedTeamName
+        ? `Enter additional monthly budget in USD for ${resolvedTeamName} (for example, 250)`
+        : 'Enter the additional monthly budget in USD (for example, 250)',
     placeHolder: isPersonalDaily ? '25' : '250',
     ignoreFocusOut: true,
     validateInput: (val) => {
@@ -7164,27 +7570,54 @@ async function handleRequestTopUp(context, options = {}) {
   const requestedUsd = Number(String(rawAmount).trim().replace(/^\$/, ''));
 
   // Step 3/4: Duration (1-31 days)
+  const sharedResetIso =
+    scopeType === 'team'
+      ? (cloud && cloud.limits && cloud.limits.teamMonthly && cloud.limits.teamMonthly.resetAtIso) ||
+        (cloud && cloud.limits && cloud.limits.monthly && cloud.limits.monthly.resetAtIso) ||
+        null
+      : (cloud && cloud.limits && cloud.limits.buMonthly && cloud.limits.buMonthly.resetAtIso) ||
+        (cloud && cloud.limits && cloud.limits.monthly && cloud.limits.monthly.resetAtIso) ||
+        null;
+  const monthEndDays = computeDaysUntilEndOfMonth(sharedResetIso, nowMs);
+  const sharedPresets = [
+    {
+      label: `$(calendar) End of budget month (${monthEndDays} ${monthEndDays === 1 ? 'day' : 'days'})`,
+      description: 'Default for shared team and unit budgets',
+      durationDays: monthEndDays,
+    },
+    { label: '$(calendar) 7 days', description: 'One week', durationDays: 7 },
+    { label: '$(calendar) 14 days', description: 'Two weeks', durationDays: 14 },
+    { label: '$(calendar) 1 day', description: 'Today, until midnight', durationDays: 1 },
+    { label: '$(calendar) 3 days', description: 'Three days', durationDays: 3 },
+  ];
+  const seenSharedDays = new Set();
+  const dedupedSharedChoices = sharedPresets.filter((item) => {
+    if (seenSharedDays.has(item.durationDays)) return false;
+    seenSharedDays.add(item.durationDays);
+    return true;
+  });
+  dedupedSharedChoices.push({
+    label: '$(edit) Custom duration (1-31 days)...',
+    description: 'Enter an exact number of days',
+    durationDays: null,
+  });
+
   const durationChoices = isPersonalDaily
     ? [
-        { label: '$(calendar) 1 day', description: "Boost today's daily allowance (24 hours)", durationDays: 1 },
-        { label: '$(calendar) 7 days', description: 'Boost daily allowance for 1 week', durationDays: 7 },
-        { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
+        {
+          label: '$(calendar) 1 day (Today, until midnight)',
+          description: 'If approved after 18:00, covers tomorrow too',
+          durationDays: 1,
+        },
+        { label: '$(calendar) 3 days', description: 'Until midnight after the third day', durationDays: 3 },
+        { label: '$(calendar) 7 days', description: 'Until midnight after 1 week', durationDays: 7 },
         { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
         { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
         { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
       ]
-    : [
-        { label: '$(calendar) 7 days', description: 'Recommended default temporary grant', durationDays: 7 },
-        { label: '$(calendar) 1 day', description: 'Short burst (24 hours)', durationDays: 1 },
-        { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
-        { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
-        { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
-        { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
-      ];
+    : dedupedSharedChoices;
   const pickedDuration = await vscode.window.showQuickPick(durationChoices, {
-    title: isPersonalDaily
-      ? 'Request Daily Allowance Boost (3/4): Duration'
-      : 'Request Budget Top-Up (3/4): Duration',
+    title: `${stepTitlePrefix} (3/4): Duration`,
     placeHolder: isPersonalDaily
       ? 'How many days should the daily allowance boost apply? (1-31 days)'
       : 'Select temporary grant duration (1-31 days)',
@@ -7194,13 +7627,12 @@ async function handleRequestTopUp(context, options = {}) {
   }
   let durationDays = pickedDuration.durationDays;
   if (durationDays === null) {
+    const defaultCustomDays = isPersonalDaily ? '1' : String(monthEndDays);
     const rawDays = await vscode.window.showInputBox({
-      title: isPersonalDaily
-        ? 'Request Daily Allowance Boost (3/4): Custom Duration (Days)'
-        : 'Request Budget Top-Up (3/4): Custom Duration (Days)',
+      title: `${stepTitlePrefix} (3/4): Custom Duration (Days)`,
       prompt: 'Enter number of days for the temporary boost (integer between 1 and 31)',
-      value: isPersonalDaily ? '1' : '7',
-      placeHolder: isPersonalDaily ? '1' : '7',
+      value: defaultCustomDays,
+      placeHolder: defaultCustomDays,
       ignoreFocusOut: true,
       validateInput: (val) => {
         const trimmed = String(val || '').trim();
@@ -7218,9 +7650,7 @@ async function handleRequestTopUp(context, options = {}) {
 
   // Step 4/4: Justification
   const rawReason = await vscode.window.showInputBox({
-    title: isPersonalDaily
-      ? 'Request Daily Allowance Boost (4/4): Justification'
-      : 'Request Budget Top-Up (4/4): Justification',
+    title: `${stepTitlePrefix} (4/4): Justification`,
     prompt: isPersonalDaily
       ? 'Explain why this daily allowance boost is needed (5-500 characters)'
       : 'Explain why this temporary budget increase is needed (5-500 characters)',
@@ -7247,6 +7677,9 @@ async function handleRequestTopUp(context, options = {}) {
       requestedUsd,
       justification: String(rawReason).trim(),
       scopeType,
+      ...(scopeType === 'team' && resolvedTeamId
+        ? { scopeId: resolvedTeamId, teamId: resolvedTeamId }
+        : {}),
       durationDays,
       targetPeriod,
       proxy: activeProxy,
@@ -7255,13 +7688,29 @@ async function handleRequestTopUp(context, options = {}) {
       context,
     });
     const reqId = created.requestId || 'submitted';
-    const statusLabel = created.status ? ` (${created.status})` : '';
-    const amountDesc = isPersonalDaily
-      ? `+$${requestedUsd.toFixed(2)}/day (${durationDays}d daily allowance boost)`
-      : `+$${requestedUsd.toFixed(2)} (${scopeType}, ${durationDays}d)`;
-    vscode.window.showInformationMessage(
-      `${BRAND_NAME}: Top-up request submitted for ${amountDesc} — Request ID: ${reqId}${statusLabel}.`,
-    );
+    if (created.requestId && (created.status === 'pending' || created.joined)) {
+      recordPendingTopUpRequestId(context, created.requestId);
+    }
+    if (created.joined) {
+      const count =
+        typeof created.requesterCount === 'number' && created.requesterCount > 0
+          ? Math.floor(created.requesterCount)
+          : 2;
+      vscode.window.showInformationMessage(
+        `Added your name to the open request (${count} people asked).`,
+      );
+    } else {
+      const statusLabel = created.status ? ` (${created.status})` : '';
+      const amountDesc = isPersonalDaily
+        ? `+$${requestedUsd.toFixed(2)}/day (${durationDays}d daily allowance boost)`
+        : `+$${requestedUsd.toFixed(2)} (${scopeType === 'team' && resolvedTeamName ? resolvedTeamName : scopeType}, ${durationDays}d)`;
+      vscode.window.showInformationMessage(
+        `${BRAND_NAME}: Request sent for ${amountDesc}. Request ID: ${reqId}${statusLabel}.`,
+      );
+    }
+    if ((activeProxy && activeProxy.usageTracker) || externalDaemonHealthy) {
+      handleRefreshUsage(context, { force: true }).catch(() => {});
+    }
     return { ok: true, mode: 'in_ide', topup: created };
   } catch (err) {
     vscode.window.showErrorMessage(
@@ -7498,6 +7947,10 @@ async function disconnectAndRestore(context, cfg, homeDir) {
   lastAuthError = null;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
+  lastBudgetUpstreamAlertByScope = new Map();
+  pendingTopUpIdsByStore = new WeakMap();
+  notifiedTopUpDecisionsByStore = new WeakMap();
+  refreshedApprovedTopUpIds = new Set();
   externalAlertEvaluator.reset();
   routingState = createDefaultRoutingState();
   activePort = cfg.localPort;
@@ -7801,7 +8254,11 @@ async function activate(context, options = {}) {
           await handleRefreshUsage(context, { force: false, details: true });
         }
       } else if (msg.type === 'requestTopUp') {
-        await handleRequestTopUp(context);
+        await handleRequestTopUp(context, {
+          ...(typeof msg.scope === 'string' && msg.scope ? { scope: msg.scope } : {}),
+          ...(typeof msg.teamId === 'string' && msg.teamId ? { teamId: msg.teamId } : {}),
+          ...(typeof msg.teamName === 'string' && msg.teamName ? { teamName: msg.teamName } : {}),
+        });
       } else if (msg.type === 'verifyRoute') {
         await handleVerifyRoute(context);
       } else if (msg.type === 'restartAntigravity') {
@@ -8239,6 +8696,10 @@ async function deactivate() {
   latestUsageSnapshot = null;
   usagePanelVisible = false;
   lastUpstreamAlertByKey = new Map();
+  lastBudgetUpstreamAlertByScope = new Map();
+  pendingTopUpIdsByStore = new WeakMap();
+  notifiedTopUpDecisionsByStore = new WeakMap();
+  refreshedApprovedTopUpIds = new Set();
   externalAlertEvaluator.reset();
   routingState = createDefaultRoutingState();
   extensionSelfObserved = false;
@@ -8273,6 +8734,8 @@ module.exports = {
   CACHED_ALLOWED_MODELS_STATE_KEY,
   SAVED_SESSION_STATE_KEY,
   AFTER_RESTART_STATE_KEY,
+  TOPUP_DECISION_NOTIFIED_STATE_KEY,
+  TOPUP_PENDING_IDS_STATE_KEY,
   DEFAULT_PROFILE_NAME,
   PROFILE_NAME_RE,
   CLI_TEST_COMMAND,
@@ -8345,6 +8808,10 @@ module.exports = {
   handleRestartAntigravity,
   handleInstallAntigravity,
   handleUpstreamAlert,
+  maybeNotifyThresholdAlert,
+  maybeNotifyTopUpDecision,
+  recordPendingTopUpRequestId,
+  computeDaysUntilEndOfMonth,
   buildTopUpPortalUrl,
   submitTopUpViaLocalDaemon,
   submitBrokerTopUp,

@@ -11,6 +11,8 @@ const TEXT = {
   off: 'Your admin has turned off GitHub Copilot for company models.',
   notApproved: 'Your company only allows approved tools for its models. Ask your admin about GitHub Copilot.',
   noAccess: 'Your company does not let you use its models right now. Ask your admin.',
+  projectTeamUnavailable:
+    'This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project.',
   budget: 'You have used your allowance.',
   askForMore: `You can ask for more in the ${BRAND_NAME} panel.`,
   tooExpensive:
@@ -92,6 +94,9 @@ function explain({ statusCode, headers = {}, modelName = 'this model' }, json, m
   if (statusCode === 401 || is('LOCAL_AUTH_DISABLED')) {
     return final(TEXT.signedOut, { listChanged: true });
   }
+  if (is('TEAM_MEMBERSHIP_REQUIRED') || is('COHORT_EXPIRED') || is('TEAM_INACTIVE')) {
+    return final(TEXT.projectTeamUnavailable);
+  }
   if (is('MODEL_ARMOR_RESPONSE_BLOCKED')) return final(TEXT.answerStopped);
   if (
     is('MODEL_ARMOR_UNAVAILABLE') ||
@@ -106,7 +111,14 @@ function explain({ statusCode, headers = {}, modelName = 'this model' }, json, m
   if (is('REQUEST_TOKEN_LIMIT_EXCEEDED') || statusCode === 413 || TOO_LONG.test(message)) {
     return final(TEXT.chatTooLong);
   }
-  if (category === 'budget') return final(`${plain || TEXT.budget} ${TEXT.askForMore}`);
+  if (category === 'budget') {
+    const scope = String(headers['x-agy-triggered-scope'] || '').toLowerCase();
+    if (scope === 'org_monthly') {
+      const base = plain || 'The company budget for this month is used up.';
+      return final(/admins have been told/i.test(base) ? base : `${base} Your admins have been told.`);
+    }
+    return final(`${plain || TEXT.budget} ${TEXT.askForMore}`);
+  }
   if (is('TOOL_SCHEMA_LIMIT_EXCEEDED')) return final(TEXT.tooManyTools);
   if (category === 'tool_policy') return final(TEXT.toolBlocked);
   if (category === 'model_policy' || statusCode === 404) {

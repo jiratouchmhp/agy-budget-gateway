@@ -23,6 +23,8 @@ import {
 import { dispatchAlert, getEmailTransport, type AlertSeverity } from '../services/alertDispatcher.js';
 import {
   computeDailyActiveTopup,
+  computeDailyTopUpExpiresAt,
+  getDateKeyInTz,
   getLocalMidnightIsoInTz,
   getMonthKey,
   getMonthStartIsoInTz,
@@ -80,6 +82,51 @@ function mergeUniqueEmailRecipients(
     }
   }
   return merged;
+}
+
+export function formatJoinedTopUpResponse(
+  joinedReq: TopUpRequest,
+  viewerUserId: string,
+  allowFullDetails = false,
+): Record<string, unknown> {
+  const requesterCount = Math.max(1, joinedReq.requesterCount ?? 1);
+  if (allowFullDetails || joinedReq.requesterUserId === viewerUserId) {
+    return {
+      ...joinedReq,
+      joined: true,
+      requesterCount,
+      message: 'Added your name to the open request.',
+    };
+  }
+  return {
+    requestId: joinedReq.requestId,
+    scopeType: joinedReq.scopeType,
+    scopeId: joinedReq.scopeId,
+    scopeName: joinedReq.scopeName,
+    status: joinedReq.status,
+    requestedUsd: joinedReq.requestedUsd,
+    durationDays: joinedReq.durationDays,
+    targetPeriod: joinedReq.targetPeriod ?? (joinedReq.scopeType === 'user' ? 'daily' : 'monthly'),
+    createdAt: joinedReq.createdAt,
+    expiresAt: joinedReq.expiresAt ?? null,
+    escalationStage: joinedReq.escalationStage ?? 0,
+    joined: true,
+    requesterCount,
+    message: 'Added your name to the open request.',
+  };
+}
+
+function countLocalCalendarDaysSpanned(start: Date, endIso: string, tz: string): number {
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(endMs) || endMs <= start.getTime()) return 1;
+  // Treat an exact local midnight boundary as exclusive of the following day.
+  const lastActive = new Date(Math.max(start.getTime(), endMs - 1));
+  const startKey = getDateKeyInTz(start, tz);
+  const endKey = getDateKeyInTz(lastActive, tz);
+  if (endKey <= startKey) return 1;
+  const startUtc = Date.parse(`${startKey}T00:00:00Z`);
+  const endUtc = Date.parse(`${endKey}T00:00:00Z`);
+  return Math.max(1, Math.round((endUtc - startUtc) / DAY_MS) + 1);
 }
 
 /**
@@ -198,16 +245,32 @@ function buildNewLimitLabel(
 }
 
 /**
- * Resolves the email addresses of every active user who can decide a pending top-up request,
- * reusing `evaluateTopUpCanDecide`. Prefers active users with `team_manager`, `bu_admin`, or
- * `org_admin` roles, and only falls back to `team.managerEmail` on personal requests when no
- * active `team_manager` exists for that team (skipping the starter placeholder address).
+ * Checks whether `user` belongs to `teamId` via either primary placement (`user.teamId`)
+ * or an active secondary/project team membership.
  */
-export async function resolveTopUpApproverEmails(
+export async function isUserMemberOfTeam(
+  services: Pick<AppServices, 'repo'>,
+  user: Pick<User, 'userId' | 'teamId'>,
+  teamId: string,
+): Promise<boolean> {
+  if (!teamId) return false;
+  if (user.teamId === teamId) return true;
+  if (typeof services.repo.listUserMemberships !== 'function') return false;
+  const memberships = await services.repo.listUserMemberships(user.userId).catch(() => []);
+  return memberships.some((m) => m.teamId === teamId);
+}
+
+type TopUpApproversByStage = {
+  stage0: string[];
+  stage1: string[];
+  stage2: string[];
+};
+
+async function collectEligibleTopUpApproversByStage(
   services: Pick<AppServices, 'repo'>,
   request: Pick<TopUpRequest, 'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'>,
   opsSettings: TopUpThresholds,
-): Promise<string[]> {
+): Promise<TopUpApproversByStage> {
   const targetUser =
     request.scopeType === 'user'
       ? await services.repo.getUser(request.scopeId).catch(() => null)
@@ -267,7 +330,9 @@ export async function resolveTopUpApproverEmails(
       return diff !== 0 ? diff : a.email.localeCompare(b.email);
     });
 
-  const resolved: string[] = [];
+  const stage0: string[] = [];
+  const stage1: string[] = [];
+  const stage2: string[] = [];
   const pendingReq = { ...request, status: 'pending' as const };
   for (const candidate of candidates) {
     const evalRes = evaluateTopUpCanDecide(pendingReq, {
@@ -277,7 +342,9 @@ export async function resolveTopUpApproverEmails(
       teamBuById,
     });
     if (evalRes.allowed && !evalRes.selfAdminOverride) {
-      resolved.push(candidate.email);
+      if (candidate.role === 'team_manager') stage0.push(candidate.email);
+      else if (candidate.role === 'bu_admin') stage1.push(candidate.email);
+      else if (candidate.role === 'org_admin') stage2.push(candidate.email);
     }
   }
 
@@ -299,12 +366,68 @@ export async function resolveTopUpApproverEmails(
           knownUser.userId === request.requesterUserId ||
           knownUser.userId === request.scopeId);
       if (!blockedByUserState) {
-        resolved.unshift(fallbackEmail);
+        stage0.unshift(fallbackEmail);
       }
     }
   }
 
-  return mergeUniqueEmailRecipients(resolved);
+  return {
+    stage0: mergeUniqueEmailRecipients(stage0),
+    stage1: mergeUniqueEmailRecipients(stage1),
+    stage2: mergeUniqueEmailRecipients(stage2),
+  };
+}
+
+/**
+ * Resolves the email addresses of every active user who can decide a pending top-up request,
+ * reusing `evaluateTopUpCanDecide`. Prefers active users with `team_manager`, `bu_admin`, or
+ * `org_admin` roles, and only falls back to `team.managerEmail` on personal requests when no
+ * active `team_manager` exists for that team (skipping the starter placeholder address).
+ */
+export async function resolveTopUpApproverEmails(
+  services: Pick<AppServices, 'repo'>,
+  request: Pick<TopUpRequest, 'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'>,
+  opsSettings: TopUpThresholds,
+): Promise<string[]> {
+  const byStage = await collectEligibleTopUpApproversByStage(services, request, opsSettings);
+  return mergeUniqueEmailRecipients(byStage.stage0, byStage.stage1, byStage.stage2);
+}
+
+/** Resolves eligible approver email addresses for a single escalation tier (0 = manager, 1 = unit, 2 = org). */
+export async function resolveTopUpApproverEmailsForStage(
+  services: Pick<AppServices, 'repo'>,
+  request: Pick<TopUpRequest, 'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'>,
+  opsSettings: TopUpThresholds,
+  stage: 0 | 1 | 2,
+): Promise<string[]> {
+  const byStage = await collectEligibleTopUpApproversByStage(services, request, opsSettings);
+  if (stage === 0) return byStage.stage0;
+  if (stage === 1) return byStage.stage1;
+  return byStage.stage2;
+}
+
+/**
+ * Picks the nearest approver tier that has at least one eligible recipient:
+ * - `user`: team manager (0) -> unit admin (1) -> org admin (2)
+ * - `team`: unit admin (1) -> org admin (2)
+ * - `bu`: org admin (2)
+ */
+export async function resolveNearestTopUpApproverStage(
+  services: Pick<AppServices, 'repo'>,
+  request: Pick<TopUpRequest, 'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'>,
+  opsSettings: TopUpThresholds,
+): Promise<{ stage: 0 | 1 | 2; emails: string[] }> {
+  const byStage = await collectEligibleTopUpApproversByStage(services, request, opsSettings);
+  if (request.scopeType === 'user') {
+    if (byStage.stage0.length > 0) return { stage: 0, emails: byStage.stage0 };
+    if (byStage.stage1.length > 0) return { stage: 1, emails: byStage.stage1 };
+    return { stage: 2, emails: byStage.stage2 };
+  }
+  if (request.scopeType === 'team') {
+    if (byStage.stage1.length > 0) return { stage: 1, emails: byStage.stage1 };
+    return { stage: 2, emails: byStage.stage2 };
+  }
+  return { stage: 2, emails: byStage.stage2 };
 }
 
 async function resolveTopUpScopeOrgContext(
@@ -437,7 +560,8 @@ export async function dispatchTopUpWebhookNotification(
     let extraEmails: readonly string[] = params.extraEmailRecipients ?? [];
     if (params.extraEmailRecipients === undefined && resolvedRequest) {
       if (event === 'created') {
-        extraEmails = await resolveTopUpApproverEmails(services, resolvedRequest, opsSettings);
+        const nearest = await resolveNearestTopUpApproverStage(services, resolvedRequest, opsSettings);
+        extraEmails = nearest.emails;
       } else if (
         event === 'approved' ||
         event === 'auto_approved' ||
@@ -940,7 +1064,7 @@ export function computeAutoApproveExpiresAt(
   tz?: string | null,
   billingCycleStartDay = 1,
 ): string {
-  const requestedMs = now.getTime() + durationDays * 86_400_000;
+  const requestedMs = Date.parse(computeDailyTopUpExpiresAt(now, durationDays, tz));
   const safeTz = normalizeTimeZone(tz);
   const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
   const currentMonthKey = getMonthKey(now, safeTz, startDay);
@@ -1378,9 +1502,9 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             code: 'FORBIDDEN_USER_SCOPE',
           });
         }
-        if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
+        if (input.scopeType === 'team' && !(await isUserMemberOfTeam(services, authUser, input.scopeId))) {
           return reply.code(403).send({
-            error: 'Developers can only request team top-ups for their own team',
+            error: 'Developers can only request team top-ups for teams they belong to',
             code: 'FORBIDDEN_USER_SCOPE',
           });
         }
@@ -1397,9 +1521,9 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
-        if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
+        if (input.scopeType === 'team' && !(await isUserMemberOfTeam(services, authUser, input.scopeId))) {
           return reply.code(403).send({
-            error: 'Team managers can only request team top-ups for their own team',
+            error: 'Team managers can only request team top-ups for teams they belong to',
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
@@ -1631,19 +1755,74 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
-    const created = await services.repo.createTopUpRequest({
-      requesterUserId,
-      scopeType: input.scopeType,
-      scopeId: input.scopeId,
-      requestedUsd: input.requestedUsd,
-      durationDays: effectiveDurationDays,
-      targetPeriod,
-      justification: input.justification,
-      expiresAt: pendingExpiresAt,
-      status: 'pending',
-    });
+    // Serialize check-and-join/create per scope so concurrent submissions cannot create duplicate pending rows.
+    const nowIso = now.toISOString();
+    const pendingLockKey = `${input.scopeType}:${input.scopeId}`;
+    const submitOutcome = await withAutoApproveTargetLock(pendingLockKey, async () =>
+      services.repo.withTransaction(async () => {
+        await services.repo.lockBudgetPolicyScope(input.scopeType, input.scopeId);
+        const existingPending = await services.repo.findPendingTopUpRequest(
+          input.scopeType,
+          input.scopeId,
+        );
+        if (
+          existingPending &&
+          (input.scopeType !== 'user' || existingPending.requesterUserId === requesterUserId)
+        ) {
+          const joinedReq = await services.repo.addTopUpRequestSupporter(
+            existingPending.requestId,
+            requesterUserId,
+          );
+          if (joinedReq) {
+            return { joined: true as const, request: joinedReq };
+          }
+        }
 
-    // Non-blocking approver notification via configured alert channels (BUD-05)
+        const initialRouting = await resolveNearestTopUpApproverStage(
+          services,
+          {
+            status: 'pending',
+            requesterUserId,
+            scopeType: input.scopeType,
+            scopeId: input.scopeId,
+            requestedUsd: input.requestedUsd,
+          },
+          opsSettings,
+        );
+
+        const createdReq = await services.repo.createTopUpRequest({
+          requesterUserId,
+          scopeType: input.scopeType,
+          scopeId: input.scopeId,
+          requestedUsd: input.requestedUsd,
+          durationDays: effectiveDurationDays,
+          targetPeriod,
+          justification: input.justification,
+          expiresAt: pendingExpiresAt,
+          escalationStage: initialRouting.stage,
+          lastEscalatedAt: nowIso,
+          createdAt: nowIso,
+          status: 'pending',
+        });
+        return { joined: false as const, request: createdReq, initialRouting };
+      }),
+    );
+
+    if (submitOutcome.joined) {
+      return reply
+        .code(200)
+        .send(
+          formatJoinedTopUpResponse(
+            submitOutcome.request,
+            requesterUserId,
+            authUser?.role === 'org_admin',
+          ),
+        );
+    }
+
+    const { request: created, initialRouting } = submitOutcome;
+
+    // Non-blocking approver notification via configured alert channels (nearest approver first)
     void dispatchTopUpWebhookNotification({
       services,
       log: req.log,
@@ -1657,6 +1836,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       durationDays: notificationDurationDays,
       actorLabel: `${requester.displayName} (${requester.email})`,
       requesterEmail: requester.email,
+      extraEmailRecipients: initialRouting.emails,
       request: created,
       note: created.justification,
       expiresAt: created.expiresAt,
@@ -1883,6 +2063,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
       let expiresAt: string | null = null;
       if (input.decision === 'approved') {
+        const isUserDaily =
+          existing.scopeType === 'user' && (existing.targetPeriod ?? 'daily') === 'daily';
         if (explicitExp.iso) {
           expiresAt = explicitExp.iso;
         } else if (existing.expiresAt) {
@@ -1891,11 +2073,15 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             expiresAt = new Date(existingExpMs).toISOString();
           } else if (existing.scopeType !== 'user') {
             expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+          } else if (isUserDaily) {
+            expiresAt = computeDailyTopUpExpiresAt(now, existing.durationDays, resetTz);
           } else {
             expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
           }
         } else if (existing.scopeType !== 'user' && existing.durationDays <= 0) {
           expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+        } else if (isUserDaily) {
+          expiresAt = computeDailyTopUpExpiresAt(now, existing.durationDays, resetTz);
         } else {
           expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
         }
@@ -2139,11 +2325,49 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const authUser = getAuthenticatedUser(req);
-    if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+    if (
+      authUser &&
+      authUser.role !== 'org_admin' &&
+      authUser.role !== 'bu_admin' &&
+      authUser.role !== 'team_manager'
+    ) {
       return reply.code(403).send({
-        error: 'Only organization or business unit administrators can apply emergency top-ups',
+        error: 'Only organization admins, business unit admins, or team managers can apply emergency top-ups',
         code: 'FORBIDDEN_ROLE',
       });
+    }
+    if (authUser && authUser.role === 'team_manager') {
+      if (input.scopeType !== 'user') {
+        return reply.code(403).send({
+          error: 'Team managers can only boost individual members of their own team.',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (input.scopeId === authUser.userId) {
+        return reply.code(403).send({
+          error: 'You cannot grant an emergency boost to your own account.',
+          code: 'SELF_CAP_EDIT_FORBIDDEN',
+        });
+      }
+      const targetUser = await services.repo.getUser(input.scopeId);
+      if (!targetUser || !(await isUserMemberOfTeam(services, targetUser, authUser.teamId))) {
+        return reply.code(403).send({
+          error: 'Team managers can only boost active members of their own team.',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (targetUser.status !== 'active') {
+        return reply.code(409).send({
+          error: 'You can only boost active team members.',
+          code: 'TARGET_USER_INACTIVE',
+        });
+      }
+      if (targetUser.role === 'org_admin' || targetUser.role === 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Team managers cannot apply emergency boosts to organization or business unit admins.',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
     }
     if (authUser && authUser.role === 'bu_admin') {
       if (input.scopeType === 'org') {
@@ -2198,13 +2422,6 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
     const opsSettings = await services.repo.getOpsSettings();
-    if (authUser) {
-      const limitError = findTopUpLimitError(authUser.role, input.amountUsd, opsSettings);
-      if (limitError) {
-        return reply.code(403).send(limitError);
-      }
-    }
-
     const now = new Date();
     const nowIso = now.toISOString();
     const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
@@ -2213,6 +2430,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (explicitExp.error) {
       return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
     }
+    const emergencyTargetPeriod =
+      input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
     let expiresAt: string;
     let effectiveDurationDays = input.durationDays;
     let notificationDurationDays = input.durationDays;
@@ -2226,8 +2445,30 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const expMs = Date.parse(expiresAt);
       effectiveDurationDays = clampTopUpDurationDays(now.getTime(), expMs);
       notificationDurationDays = Math.max(1, Math.ceil((expMs - now.getTime()) / DAY_MS));
+    } else if (input.scopeType === 'user' && emergencyTargetPeriod === 'daily') {
+      expiresAt = computeDailyTopUpExpiresAt(now, input.durationDays, resetTz);
     } else {
       expiresAt = new Date(now.getTime() + input.durationDays * DAY_MS).toISOString();
+    }
+    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+      const maxApproveUsd = getTopUpLimitUsd(authUser.role, opsSettings);
+      const ceilingDays = explicitExp.iso
+        ? Math.max(notificationDurationDays, countLocalCalendarDaysSpanned(now, expiresAt, resetTz))
+        : Math.max(1, effectiveDurationDays);
+      const totalUsd =
+        input.scopeType === 'user' && emergencyTargetPeriod === 'daily'
+          ? Number((input.amountUsd * ceilingDays).toFixed(4))
+          : Number(input.amountUsd.toFixed(4));
+      if (maxApproveUsd !== null && totalUsd > maxApproveUsd + 1e-9) {
+        const escalationRole =
+          authUser.role === 'team_manager'
+            ? 'business unit or organization admin'
+            : 'organization admin';
+        return reply.code(403).send({
+          error: `This boost totals $${totalUsd.toFixed(2)}, which is above your $${maxApproveUsd.toFixed(2)} limit. Ask a ${escalationRole} to grant it.`,
+          code: 'APPROVAL_LIMIT_EXCEEDED',
+        });
+      }
     }
     const operatorEmail = resolveActorEmail(req, 'ops-oncall@enterprise.local', input.operatorEmail);
 
@@ -2249,9 +2490,6 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         requesterUserId = users[0]?.userId;
       }
     }
-
-    const emergencyTargetPeriod =
-      input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
 
     // Create the audit topup_requests row FIRST inside withTransaction so the exact
     // `auditRecord.requestId` is stored as the policy grantId and revoking works reliably.

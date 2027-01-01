@@ -61,6 +61,7 @@ import type {
   DecideAccessReviewItemInput,
   DecideTopUpInput,
   DeleteScopeResponse,
+  DeveloperAllowanceDefaultsResponse,
   DiscoveredIdpGroup,
   DisplayCurrency,
   EmergencyTopUpInput,
@@ -198,6 +199,8 @@ import type {
   UnmappedUserPolicy,
   UpdateAuthPostureInput,
   UpdateBUInput,
+  UpdateDeveloperAllowanceDefaultsInput,
+  UpdateDeveloperAllowanceDefaultsResponse,
   UpdateIdpConfigInput,
   UpdateIdpGroupMappingInput,
   UpdateIdpSourceInput,
@@ -4042,4 +4045,80 @@ export async function rebalanceBudget(
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+export type DeveloperAllowanceEffectiveMode = 'immediate' | 'tomorrow';
+
+export interface PendingDeveloperAllowanceDefault {
+  dailyUsdLimit: number | null;
+  monthlyUsdLimit: number;
+  monthlyUncapped: boolean;
+  resetCustomOverrides: boolean;
+  effectiveDate: string;
+  updatedBy: string | null;
+  setAt: string;
+}
+
+export interface DeveloperAllowanceAlreadyOverUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  todaySpendUsd: number;
+}
+
+export type ExtendedDeveloperAllowanceDefaultsResponse = DeveloperAllowanceDefaultsResponse & {
+  pendingDefault?: PendingDeveloperAllowanceDefault | null;
+};
+
+export type ExtendedUpdateDeveloperAllowanceDefaultsInput =
+  UpdateDeveloperAllowanceDefaultsInput & {
+    effectiveMode?: DeveloperAllowanceEffectiveMode;
+  };
+
+export type ExtendedUpdateDeveloperAllowanceDefaultsResponse =
+  UpdateDeveloperAllowanceDefaultsResponse & {
+    alreadyOverNewLimitCount?: number;
+    sampleAlreadyOverUsers?: DeveloperAllowanceAlreadyOverUser[];
+    scheduledForDate?: string | null;
+    pendingDefault?: PendingDeveloperAllowanceDefault | null;
+    undoToken?: string | null;
+  };
+
+export interface UndoDeveloperAllowanceDefaultsResponse {
+  restoredCount: number;
+  skippedChangedCount: number;
+  dailyUsdLimit?: number | null;
+  monthlyUsdLimit?: number;
+  monthlyUncapped?: boolean;
+  summary?: ExtendedDeveloperAllowanceDefaultsResponse;
+  message?: string;
+}
+
+export interface CancelPendingDeveloperAllowanceDefaultsResponse {
+  canceled?: boolean;
+  cancelled?: boolean;
+  pendingDefault?: null;
+  summary?: ExtendedDeveloperAllowanceDefaultsResponse;
+  message?: string;
+}
+
+export async function undoDeveloperAllowanceDefaults(
+  undoToken: string,
+): Promise<UndoDeveloperAllowanceDefaultsResponse> {
+  return requestJson<UndoDeveloperAllowanceDefaultsResponse>(
+    '/api/v1/budgets/developer-defaults/undo',
+    {
+      method: 'POST',
+      body: JSON.stringify({ undoToken }),
+    },
+  );
+}
+
+export async function cancelPendingDeveloperAllowanceDefaults(): Promise<CancelPendingDeveloperAllowanceDefaultsResponse> {
+  return requestJson<CancelPendingDeveloperAllowanceDefaultsResponse>(
+    '/api/v1/budgets/developer-defaults/pending',
+    {
+      method: 'DELETE',
+    },
+  );
 }

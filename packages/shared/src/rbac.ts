@@ -190,7 +190,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageUsers: false,
     canEditMemberCaps: true,
     canApproveTopUps: true,
-    canIssueEmergencyTopUp: false,
+    canIssueEmergencyTopUp: true,
     canManageModelsAndVault: false,
     canViewModels: true,
     canViewModelEvaluations: true,

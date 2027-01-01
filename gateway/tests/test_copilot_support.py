@@ -1645,7 +1645,8 @@ class UsedUpBudgetTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(url=url):
                 blocked = await self._blocked("user_daily", url=url, call_type=call_type)
-                self.assertIn("Personal daily budget exhausted at scope 'user_daily'", blocked.detail)
+                self.assertIn("budget for today", blocked.detail)
+                self.assertIn("request_id=", blocked.detail)
                 self.assertIn("https://ai.corp.example/?mode=portal&action=topup", blocked.detail)
                 self.assertNotIn("X-AGY-Topup-Url", blocked.headers)
 

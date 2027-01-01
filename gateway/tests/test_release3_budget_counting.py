@@ -576,7 +576,7 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(cm_ex.exception.status_code, 429)
         self.assertEqual(cm_ex.exception.headers["X-AGY-Error-Code"], "BUDGET_EXCEEDED")
-        self.assertIn("$0.05 / $0.10", cm_ex.exception.detail)
+        self.assertIn("$0.05 of your $0.10 budget for today", cm_ex.exception.detail)
 
         # With limit=150k, spend=50k, active inflight=50k, 50k + ~61.5k <= 150k < 161.5k -> BUDGET_RESERVED_IN_FLIGHT
         bq.rows.clear()

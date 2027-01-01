@@ -171,21 +171,59 @@ type BrokerUsageLinks struct {
 	TopUpURL  string `json:"topUpUrl"`
 }
 
+type BrokerLatestTopUpRequest struct {
+	RequestID      string   `json:"requestId"`
+	ScopeType      string   `json:"scopeType"`
+	ScopeID        string   `json:"scopeId"`
+	ScopeName      *string  `json:"scopeName"`
+	Status         string   `json:"status"`
+	RequestedUsd   float64  `json:"requestedUsd"`
+	ApprovedUsd    *float64 `json:"approvedUsd"`
+	DurationDays   int      `json:"durationDays"`
+	TargetPeriod   string   `json:"targetPeriod"`
+	CreatedAt      string   `json:"createdAt"`
+	DecidedAt      *string  `json:"decidedAt"`
+	ExpiresAt      *string  `json:"expiresAt"`
+	ApproverName   *string  `json:"approverName"`
+	ApproverEmail  *string  `json:"approverEmail"`
+	DecisionNote   *string  `json:"decisionNote"`
+	RequesterCount int      `json:"requesterCount"`
+}
+
+func cloneLatestTopUpRequest(src *BrokerLatestTopUpRequest) *BrokerLatestTopUpRequest {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.ScopeName = cloneStringPtr(src.ScopeName)
+	cp.ApprovedUsd = cloneFloatPtr(src.ApprovedUsd)
+	cp.DecidedAt = cloneStringPtr(src.DecidedAt)
+	cp.ExpiresAt = cloneStringPtr(src.ExpiresAt)
+	cp.ApproverName = cloneStringPtr(src.ApproverName)
+	cp.ApproverEmail = cloneStringPtr(src.ApproverEmail)
+	cp.DecisionNote = cloneStringPtr(src.DecisionNote)
+	return &cp
+}
+
 type BrokerPersonalUsageResponse struct {
-	User             BrokerUsageUser         `json:"user"`
-	Currency         BrokerUsageCurrency     `json:"currency"`
-	Limits           BrokerUsageLimits       `json:"limits"`
-	SharedPoolNotice *BrokerSharedPoolNotice `json:"sharedPoolNotice,omitempty"`
-	Windows          BrokerUsageWindows      `json:"windows"`
-	DailyBurn14d     []BrokerDailyBurnPoint  `json:"dailyBurn14d"`
-	TopModels        []BrokerTopModel        `json:"topModels"`
-	TopTools         []BrokerTopTool         `json:"topTools"`
-	RecentRequests   []BrokerRecentRequest   `json:"recentRequests"`
-	Devices          []BrokerEnrolledDevice  `json:"devices"`
-	Links            BrokerUsageLinks        `json:"links"`
-	CopilotSettings  *CopilotSettings        `json:"copilotSettings,omitempty"`
-	SyncedAt         string                  `json:"syncedAt"`
-	DetailsLoaded    *bool                   `json:"detailsLoaded,omitempty"`
+	User               BrokerUsageUser           `json:"user"`
+	Currency           BrokerUsageCurrency       `json:"currency"`
+	Limits             BrokerUsageLimits         `json:"limits"`
+	SharedPoolNotice   *BrokerSharedPoolNotice   `json:"sharedPoolNotice,omitempty"`
+	LatestTopUpRequest *BrokerLatestTopUpRequest `json:"latestTopUpRequest,omitempty"`
+	LimitingScope      *string                   `json:"limitingScope,omitempty"`
+	LimitingTeamID     *string                   `json:"limitingTeamId,omitempty"`
+	LimitingTeamName   *string                   `json:"limitingTeamName,omitempty"`
+	Windows            BrokerUsageWindows        `json:"windows"`
+	DailyBurn14d       []BrokerDailyBurnPoint    `json:"dailyBurn14d"`
+	TopModels          []BrokerTopModel          `json:"topModels"`
+	TopTools           []BrokerTopTool           `json:"topTools"`
+	RecentRequests     []BrokerRecentRequest     `json:"recentRequests"`
+	Devices            []BrokerEnrolledDevice    `json:"devices"`
+	Links              BrokerUsageLinks          `json:"links"`
+	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
+	SyncedAt           string                    `json:"syncedAt"`
+	DetailsLoaded      *bool                     `json:"detailsLoaded,omitempty"`
 }
 
 // resolveSharedPoolNotice extracts an active non-dollar shared guardrail notice from
@@ -572,6 +610,9 @@ func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
 	}
 
 	if u.cloud != nil {
+		if u.cloud.LatestTopUpRequest != nil && strings.EqualFold(strings.TrimSpace(u.cloud.LatestTopUpRequest.Status), "pending") {
+			return 30 * time.Second
+		}
 		for _, scope := range []*BrokerUsageLimitScope{
 			u.cloud.Limits.Daily,
 			u.cloud.Limits.Monthly,
@@ -913,6 +954,10 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 			np := *u.cloud.SharedPoolNotice
 			cp.SharedPoolNotice = &np
 		}
+		cp.LatestTopUpRequest = cloneLatestTopUpRequest(u.cloud.LatestTopUpRequest)
+		cp.LimitingScope = cloneStringPtr(u.cloud.LimitingScope)
+		cp.LimitingTeamID = cloneStringPtr(u.cloud.LimitingTeamID)
+		cp.LimitingTeamName = cloneStringPtr(u.cloud.LimitingTeamName)
 		if u.cloud.CopilotSettings != nil {
 			cp.CopilotSettings = cloneCopilotSettings(u.cloud.CopilotSettings)
 		}
@@ -2271,16 +2316,132 @@ func readLocalProxyConfigFromGeminiConfig(homeDir string) (port int, localSecret
 	return port, localSecret
 }
 
+// cachedMonthlyResetAtISO returns the latest cached monthly reset timestamp for a shared scope, if known.
+func (u *UsageTracker) cachedMonthlyResetAtISO(scope string) string {
+	if u == nil {
+		return ""
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.cloud == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "team":
+		if u.cloud.Limits.TeamMonthly != nil && strings.TrimSpace(u.cloud.Limits.TeamMonthly.ResetAtIso) != "" {
+			return strings.TrimSpace(u.cloud.Limits.TeamMonthly.ResetAtIso)
+		}
+	case "bu":
+		if u.cloud.Limits.BUMonthly != nil && strings.TrimSpace(u.cloud.Limits.BUMonthly.ResetAtIso) != "" {
+			return strings.TrimSpace(u.cloud.Limits.BUMonthly.ResetAtIso)
+		}
+	}
+	if u.cloud.Limits.Monthly != nil {
+		return strings.TrimSpace(u.cloud.Limits.Monthly.ResetAtIso)
+	}
+	return ""
+}
+
+// defaultSharedTopUpDurationDays computes the default number of days (1..31) through the end
+// of the active budget month, using resetAtISO when present and falling back to UTC month end.
+func defaultSharedTopUpDurationDays(now time.Time, resetAtISO string) int {
+	if trimmed := strings.TrimSpace(resetAtISO); trimmed != "" {
+		if resetAt, err := time.Parse(time.RFC3339, trimmed); err == nil && resetAt.After(now) {
+			days := int(math.Ceil(resetAt.Sub(now).Hours() / 24.0))
+			return max(1, min(31, days))
+		}
+	}
+	ref := now.UTC()
+	y, m, d := ref.Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	nextMonth := time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
+	days := int(nextMonth.Sub(today) / (24 * time.Hour))
+	return max(1, min(31, days))
+}
+
+func validateTopUpScopeIdentifier(flagName, raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", nil
+	}
+	if len(cleaned) > 128 {
+		return "", &topUpValidationError{msg: fmt.Sprintf("%s must be 128 characters or fewer", flagName)}
+	}
+	if containsControlChars(cleaned) {
+		return "", &topUpValidationError{msg: fmt.Sprintf("%s contains invalid characters", flagName)}
+	}
+	return cleaned, nil
+}
+
+func parseBrokerTopUpResponse(bodyBytes []byte, source string) (*BrokerTopUpResponse, error) {
+	var wrapped struct {
+		TopUp          *BrokerTopUpResponse `json:"topup"`
+		Joined         bool                 `json:"joined,omitempty"`
+		RequesterCount int                  `json:"requesterCount,omitempty"`
+		Message        string               `json:"message,omitempty"`
+	}
+	if err := json.Unmarshal(bodyBytes, &wrapped); err == nil && wrapped.TopUp != nil && wrapped.TopUp.RequestID != "" {
+		if wrapped.Joined {
+			wrapped.TopUp.Joined = true
+		}
+		if wrapped.RequesterCount > 0 && wrapped.TopUp.RequesterCount == 0 {
+			wrapped.TopUp.RequesterCount = wrapped.RequesterCount
+		}
+		if strings.TrimSpace(wrapped.Message) != "" && strings.TrimSpace(wrapped.TopUp.Message) == "" {
+			wrapped.TopUp.Message = strings.TrimSpace(wrapped.Message)
+		}
+		return wrapped.TopUp, nil
+	}
+	var parsed BrokerTopUpResponse
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("parse %s response: %w", source, err)
+	}
+	if parsed.RequestID == "" {
+		return nil, fmt.Errorf("%s response missing requestId", source)
+	}
+	return &parsed, nil
+}
+
+func formatTopUpAmountDisplay(created *BrokerTopUpResponse, defaultedEndOfMonth bool) string {
+	if created == nil {
+		return ""
+	}
+	scope := strings.ToLower(strings.TrimSpace(created.ScopeType))
+	period := strings.ToLower(strings.TrimSpace(created.TargetPeriod))
+	isDaily := period == "daily" || (period == "" && scope == "user")
+	days := created.DurationDays
+	if isDaily {
+		if days <= 1 {
+			return fmt.Sprintf("$%.2f for today", created.RequestedUsd)
+		}
+		total := created.RequestedUsd * float64(days)
+		return fmt.Sprintf("$%.2f/day x %d = $%.2f", created.RequestedUsd, days, total)
+	}
+	dayWord := "days"
+	if days == 1 {
+		dayWord = "day"
+	}
+	if defaultedEndOfMonth && !created.Joined && days > 0 {
+		return fmt.Sprintf("$%.2f (until end of budget month, %d %s)", created.RequestedUsd, days, dayWord)
+	}
+	if days > 0 {
+		return fmt.Sprintf("$%.2f (%d %s)", created.RequestedUsd, days, dayWord)
+	}
+	return fmt.Sprintf("$%.2f", created.RequestedUsd)
+}
+
 // BrokerTopUpCreateRequest matches POST <brokerUrl>/me/topups (or <gateway>/agy-broker/me/topups).
 type BrokerTopUpCreateRequest struct {
 	ScopeType     string  `json:"scopeType"`
+	ScopeID       string  `json:"scopeId,omitempty"`
+	TeamID        string  `json:"teamId,omitempty"`
 	RequestedUsd  float64 `json:"requestedUsd"`
-	DurationDays  int     `json:"durationDays"`
+	DurationDays  int     `json:"durationDays,omitempty"`
 	TargetPeriod  string  `json:"targetPeriod,omitempty"`
 	Justification string  `json:"justification"`
 }
 
-// BrokerTopUpResponse matches the created TopUpRequest DTO returned by POST /me/topups.
+// BrokerTopUpResponse matches the created or joined TopUpRequest DTO returned by POST /me/topups.
 type BrokerTopUpResponse struct {
 	RequestID       string  `json:"requestId"`
 	RequesterUserID string  `json:"requesterUserId,omitempty"`
@@ -2290,10 +2451,14 @@ type BrokerTopUpResponse struct {
 	ScopeName       string  `json:"scopeName,omitempty"`
 	RequestedUsd    float64 `json:"requestedUsd"`
 	DurationDays    int     `json:"durationDays"`
+	TargetPeriod    string  `json:"targetPeriod,omitempty"`
 	Justification   string  `json:"justification"`
 	Status          string  `json:"status"`
 	CreatedAt       string  `json:"createdAt,omitempty"`
 	ExpiresAt       *string `json:"expiresAt,omitempty"`
+	Joined          bool    `json:"joined,omitempty"`
+	RequesterCount  int     `json:"requesterCount,omitempty"`
+	Message         string  `json:"message,omitempty"`
 }
 
 // TopUpCLIOptions provides optional dependency injection for deterministic testing of `agy-connect topup`.
@@ -2398,27 +2563,52 @@ func SubmitBrokerTopUp(
 	if err := validateTopUpAmount(payload.RequestedUsd); err != nil {
 		return nil, err
 	}
-	scope, err := validateTopUpScope(payload.ScopeType)
+	teamID, err := validateTopUpScopeIdentifier("--team", payload.TeamID)
 	if err != nil {
 		return nil, err
+	}
+	scopeID, err := validateTopUpScopeIdentifier("scopeId", payload.ScopeID)
+	if err != nil {
+		return nil, err
+	}
+	rawScope := strings.TrimSpace(payload.ScopeType)
+	if rawScope == "" && teamID != "" {
+		rawScope = "team"
+	}
+	scope, err := validateTopUpScope(rawScope)
+	if err != nil {
+		return nil, err
+	}
+	if teamID != "" {
+		if scope != "team" {
+			return nil, &topUpValidationError{msg: "--team can only be used with --scope team"}
+		}
+		if scopeID != "" && scopeID != teamID {
+			return nil, &topUpValidationError{msg: "scopeId and teamId must match when both are provided"}
+		}
+		scopeID = teamID
 	}
 	reason, err := validateTopUpReason(payload.Justification)
 	if err != nil {
 		return nil, err
 	}
-	days := payload.DurationDays
-	if days == 0 {
-		days = 7
-	}
-	if days < 1 || days > 31 {
-		return nil, &topUpValidationError{msg: fmt.Sprintf("--days must be between 1 and 31 (got %d)", days)}
-	}
-
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
 	if nowFn == nil {
 		nowFn = tokens.now
+	}
+
+	days := payload.DurationDays
+	if days == 0 {
+		if scope == "user" {
+			days = 1
+		} else {
+			days = defaultSharedTopUpDurationDays(nowFn(), "")
+		}
+	}
+	if days < 1 || days > 31 {
+		return nil, &topUpValidationError{msg: fmt.Sprintf("--days must be between 1 and 31 (got %d)", days)}
 	}
 
 	endpoint, err := resolveBrokerTopUpEndpoint(tokens)
@@ -2437,6 +2627,8 @@ func SubmitBrokerTopUp(
 
 	wirePayload := BrokerTopUpCreateRequest{
 		ScopeType:     scope,
+		ScopeID:       scopeID,
+		TeamID:        teamID,
 		RequestedUsd:  math.Round(payload.RequestedUsd*100) / 100,
 		DurationDays:  days,
 		TargetPeriod:  targetPeriod,
@@ -2488,21 +2680,7 @@ func SubmitBrokerTopUp(
 			return nil, formatBrokerHTTPError(resp.StatusCode, endpoint, bodyBytes)
 		}
 
-		var wrapped struct {
-			TopUp *BrokerTopUpResponse `json:"topup"`
-		}
-		if err := json.Unmarshal(bodyBytes, &wrapped); err == nil && wrapped.TopUp != nil && wrapped.TopUp.RequestID != "" {
-			return wrapped.TopUp, nil
-		}
-
-		var parsed BrokerTopUpResponse
-		if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-			return nil, fmt.Errorf("parse /me/topups response: %w", err)
-		}
-		if parsed.RequestID == "" {
-			return nil, errors.New("broker /me/topups response missing requestId")
-		}
-		return &parsed, nil
+		return parseBrokerTopUpResponse(bodyBytes, "broker /me/topups")
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -2591,20 +2769,8 @@ func submitTopUpViaLocalDaemon(
 		return nil, true, formatBrokerHTTPError(resp.StatusCode, base+"/_agy_connect/topup", bodyBytes)
 	}
 
-	var wrapped struct {
-		TopUp *BrokerTopUpResponse `json:"topup"`
-	}
-	if err := json.Unmarshal(bodyBytes, &wrapped); err == nil && wrapped.TopUp != nil && wrapped.TopUp.RequestID != "" {
-		return wrapped.TopUp, true, nil
-	}
-	var parsed BrokerTopUpResponse
-	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-		return nil, true, fmt.Errorf("parse local daemon /_agy_connect/topup response: %w", err)
-	}
-	if parsed.RequestID == "" {
-		return nil, true, errors.New("local daemon /_agy_connect/topup response missing requestId")
-	}
-	return &parsed, true, nil
+	parsed, err := parseBrokerTopUpResponse(bodyBytes, "local daemon /_agy_connect/topup")
+	return parsed, true, err
 }
 
 func cmdTopUp(args []string) error {
@@ -2630,7 +2796,8 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 	amountFlag := fs.Float64("amount", 0, "Requested temporary top-up amount in USD (e.g. 25)")
 	reasonFlag := fs.String("reason", "", "Justification reason for the top-up request (5-500 chars)")
 	scopeFlag := fs.String("scope", "user", "Target budget scope: user, team, or bu")
-	daysFlag := fs.Int("days", 7, "Temporary top-up duration in days (1-31)")
+	teamFlag := fs.String("team", "", "Target team ID for a secondary or project team request")
+	daysFlag := fs.Int("days", 0, "Temporary top-up duration in days (1-31; defaults to 1 for user, end of budget month for team/bu)")
 	asJSON := fs.Bool("json", false, "Output created top-up request as JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -2642,21 +2809,59 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 
 	amountProvided := false
 	reasonProvided := false
+	scopeProvided := false
+	teamProvided := false
+	daysProvided := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "amount":
 			amountProvided = true
 		case "reason":
 			reasonProvided = true
+		case "scope":
+			scopeProvided = true
+		case "team":
+			teamProvided = true
+		case "days":
+			daysProvided = true
 		}
 	})
 
-	scope, err := validateTopUpScope(*scopeFlag)
+	teamID, err := validateTopUpScopeIdentifier("--team", *teamFlag)
 	if err != nil {
 		return err
 	}
-	if *daysFlag < 1 || *daysFlag > 31 {
-		return fmt.Errorf("--days must be between 1 and 31 (got %d)", *daysFlag)
+	if teamProvided && teamID == "" {
+		return errors.New("--team must not be empty")
+	}
+
+	rawScope := *scopeFlag
+	if teamID != "" && !scopeProvided {
+		rawScope = "team"
+	}
+	scope, err := validateTopUpScope(rawScope)
+	if err != nil {
+		return err
+	}
+	if teamID != "" && scope != "team" {
+		return errors.New("--team can only be used with --scope team")
+	}
+
+	days := *daysFlag
+	defaultedEndOfMonth := false
+	if daysProvided {
+		if days < 1 || days > 31 {
+			return fmt.Errorf("--days must be between 1 and 31 (got %d)", days)
+		}
+	} else if scope == "user" {
+		days = 1
+	} else {
+		now := time.Now().UTC()
+		if opts.NowFn != nil {
+			now = opts.NowFn()
+		}
+		days = defaultSharedTopUpDurationDays(now, "")
+		defaultedEndOfMonth = true
 	}
 
 	isTTY := false
@@ -2746,8 +2951,10 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 
 	payload := BrokerTopUpCreateRequest{
 		ScopeType:     scope,
+		ScopeID:       teamID,
+		TeamID:        teamID,
 		RequestedUsd:  amount,
-		DurationDays:  *daysFlag,
+		DurationDays:  days,
 		Justification: reason,
 	}
 
@@ -2842,11 +3049,19 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 	if status == "" {
 		status = "pending"
 	}
-	fmt.Fprintf(stdout, "[OK] Top-up request submitted!\n")
+	if created.Joined {
+		if created.RequesterCount > 1 {
+			fmt.Fprintf(stdout, "[OK] Added your name to the open request (%d people asked).\n", created.RequesterCount)
+		} else {
+			fmt.Fprintf(stdout, "[OK] Added your name to the open request.\n")
+		}
+	} else {
+		fmt.Fprintf(stdout, "[OK] Top-up request submitted.\n")
+	}
 	fmt.Fprintf(stdout, "  Request ID:    %s\n", created.RequestID)
 	fmt.Fprintf(stdout, "  Status:        %s\n", status)
 	fmt.Fprintf(stdout, "  Scope:         %s\n", scopeLabel)
-	fmt.Fprintf(stdout, "  Amount:        $%.2f (%d days)\n", created.RequestedUsd, created.DurationDays)
+	fmt.Fprintf(stdout, "  Amount:        %s\n", formatTopUpAmountDisplay(created, defaultedEndOfMonth))
 	fmt.Fprintf(stdout, "  Justification: %s\n", created.Justification)
 	return nil
 }

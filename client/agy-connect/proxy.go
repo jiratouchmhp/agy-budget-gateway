@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,13 +29,18 @@ import (
 )
 
 const (
-	DefaultListenPort            = 8787
-	DefaultRefreshLeadTime       = 2 * time.Minute
-	DefaultTokenExpiryGrace      = 5 * time.Second
-	DefaultPermanentErrorBackoff = 60 * time.Second
-	MaxProxyRequestBodySize      = 64 * 1024 * 1024 // 64 MiB
-	maxRefusalBodySize           = 64 * 1024
-	MinClientVersionHeader       = "X-AGY-Min-Client-Version"
+	DefaultListenPort                = 8787
+	DefaultRefreshLeadTime           = 2 * time.Minute
+	DefaultTokenExpiryGrace          = 5 * time.Second
+	DefaultPermanentErrorBackoff     = 60 * time.Second
+	MaxProxyRequestBodySize          = 64 * 1024 * 1024 // 64 MiB
+	maxRefusalBodySize               = 64 * 1024
+	maxCopilotModelPeekBytes         = 2 * 1024 * 1024
+	maxCopilotJSONRewriteBytes       = 16 * 1024 * 1024
+	maxCopilotCLISSELineBytes        = 512 * 1024
+	maxDowngradeNoticedConversations = 500
+	copilotVSCodeSurface             = "copilot-vscode"
+	MinClientVersionHeader           = "X-AGY-Min-Client-Version"
 )
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
@@ -866,13 +872,16 @@ func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string
 
 // LoopbackProxy is the hardened 127.0.0.1 DPoP-signing proxy server.
 type LoopbackProxy struct {
-	tokens        *TokenManager
-	httpClient    *http.Client
-	maxBody       int64
-	usage         *UsageTracker
-	mu            sync.RWMutex
-	noAttribution bool
-	workDir       string
+	tokens           *TokenManager
+	httpClient       *http.Client
+	maxBody          int64
+	usage            *UsageTracker
+	mu               sync.RWMutex
+	noAttribution    bool
+	workDir          string
+	downgradeMu      sync.Mutex
+	downgradeNoticed map[string]struct{}
+	downgradeOrder   []string
 }
 
 func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackProxy {
@@ -1171,7 +1180,12 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var brokerErr *BrokerRefreshError
 		if errors.As(err, &brokerErr) && brokerErr.Permanent {
-			refusal := gatewayRefusal{status: brokerErr.HTTPStatus, code: brokerErr.Code, message: brokerErr.Message}
+			refusal := gatewayRefusal{
+				status:    brokerErr.HTTPStatus,
+				code:      brokerErr.Code,
+				message:   brokerErr.Message,
+				portalURL: firstText(brokerErr.ControlPlaneURL, p.portalURLForRefusal()),
+			}
 			if isCopilotCLI && writeCopilotCLIRefusal(w, refusal) {
 				return
 			}
@@ -1207,9 +1221,36 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isCopilotVSCode := !isCopilotCLI && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
+	isCopilotChat := (isCopilotCLI || isCopilotVSCode) && r.Method == http.MethodPost && cleanPath == "v1/chat/completions"
+
 	var reqBody io.Reader
+	var requestedModel string
+	contentLength := r.ContentLength
 	if r.Body != nil && r.Body != http.NoBody {
-		reqBody = http.MaxBytesReader(w, r.Body, p.maxBody)
+		limited := http.MaxBytesReader(w, r.Body, p.maxBody)
+		if isCopilotChat {
+			peek, readErr := io.ReadAll(io.LimitReader(limited, maxCopilotModelPeekBytes+1))
+			if readErr != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+					return
+				}
+				writeJSONError(w, http.StatusBadRequest, "Failed to read request body")
+				return
+			}
+			if int64(len(peek)) <= maxCopilotModelPeekBytes {
+				requestedModel = extractRequestedModelFromJSON(peek)
+				reqBody = bytes.NewReader(peek)
+				contentLength = int64(len(peek))
+			} else {
+				requestedModel = extractRequestedModelFromJSONPrefix(peek)
+				reqBody = io.MultiReader(bytes.NewReader(peek), limited)
+			}
+		} else {
+			reqBody = limited
+		}
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, reqBody)
@@ -1217,8 +1258,8 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid upstream request")
 		return
 	}
-	if r.ContentLength > 0 {
-		upReq.ContentLength = r.ContentLength
+	if contentLength > 0 {
+		upReq.ContentLength = contentLength
 	}
 
 	copySanitizedRequestHeaders(upReq.Header, r.Header)
@@ -1228,6 +1269,8 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isCopilotCLI {
 		upReq.Header.Set(AttributionClientSurfaceHeader, copilotCLISurface)
 		// We could not read the reason in a packed refusal.
+		upReq.Header.Del("Accept-Encoding")
+	} else if isCopilotChat {
 		upReq.Header.Del("Accept-Encoding")
 	}
 
@@ -1299,11 +1342,80 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// After a 401 the Copilot CLI tries again by itself, and then there is a new token.
 	if isCopilotCLI && upResp.StatusCode >= 400 && upResp.StatusCode != http.StatusUnauthorized {
 		start, _ := io.ReadAll(io.LimitReader(upResp.Body, maxRefusalBodySize))
-		if writeCopilotCLIRefusal(w, readGatewayRefusal(upResp.StatusCode, upResp.Header, start)) {
+		refusal := readGatewayRefusal(upResp.StatusCode, upResp.Header, start)
+		refusal.portalURL = p.portalURLForRefusal()
+		if writeCopilotCLIRefusal(w, refusal) {
 			obs.Finish()
 			return
 		}
 		upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
+	}
+
+	if isCopilotChat && upResp.StatusCode == http.StatusOK {
+		conversationID := strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader))
+		if requestedModel == "" {
+			requestedModel = strings.TrimSpace(upResp.Header.Get("X-AGY-Requested-Model"))
+		}
+		servedModel := sanitizeInlineLabel(upResp.Header.Get("X-AGY-Served-Model"), maxTeamNameRunes)
+		downgradeNotice := ""
+		if conversationID != "" &&
+			isDowngradeBudgetAction(upResp.Header.Get("X-AGY-Budget-Action")) &&
+			servedModel != "" && requestedModel != "" && !strings.EqualFold(requestedModel, servedModel) {
+			downgradeNotice = formatDowngradeNotice(servedModel)
+		}
+		mediaType, _, _ := mime.ParseMediaType(upResp.Header.Get("Content-Type"))
+		contentEncoding := strings.TrimSpace(upResp.Header.Get("Content-Encoding"))
+		uncompressed := contentEncoding == "" || strings.EqualFold(contentEncoding, "identity")
+
+		if uncompressed && strings.EqualFold(mediaType, "text/event-stream") && (isCopilotCLI || downgradeNotice != "") {
+			copySanitizedResponseHeaders(w.Header(), upResp.Header)
+			w.Header().Del("Content-Length")
+			w.WriteHeader(upResp.StatusCode)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			var onFirstText func()
+			if downgradeNotice != "" {
+				onFirstText = func() {
+					if p.markDowngradeNoticedIfNew(conversationID) {
+						now := p.tokens.now()
+						writeCopilotChatChunkSSE(w, fmt.Sprintf("chatcmpl-downgrade-%d", now.UnixMilli()), now.Unix(), servedModel, downgradeNotice, nil)
+					}
+				}
+			}
+			streamCopilotSSE(w, upBody, obs, firstText(servedModel, requestedModel, "company-gateway"), p.tokens.now, isCopilotCLI, onFirstText)
+			if obs != nil {
+				obs.Finish()
+			}
+			return
+		}
+
+		if uncompressed && strings.EqualFold(mediaType, "application/json") && downgradeNotice != "" && !p.isDowngradeNoticed(conversationID) {
+			raw, readErr := io.ReadAll(io.LimitReader(upBody, maxCopilotJSONRewriteBytes+1))
+			if readErr != nil {
+				writeJSONError(w, http.StatusBadGateway, "Upstream gateway response interrupted")
+				if obs != nil {
+					obs.Finish()
+				}
+				return
+			}
+			if int64(len(raw)) <= maxCopilotJSONRewriteBytes {
+				out := raw
+				if rewritten, ok := prependDowngradeNoticeToChatJSON(raw, downgradeNotice); ok && p.markDowngradeNoticedIfNew(conversationID) {
+					out = rewritten
+				}
+				copySanitizedResponseHeaders(w.Header(), upResp.Header)
+				w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+				w.WriteHeader(upResp.StatusCode)
+				_, _ = w.Write(out)
+				if obs != nil {
+					obs.ObserveChunk(raw)
+					obs.Finish()
+				}
+				return
+			}
+			upBody = io.MultiReader(bytes.NewReader(raw), upResp.Body)
+		}
 	}
 
 	copySanitizedResponseHeaders(w.Header(), upResp.Header)
@@ -1389,6 +1501,375 @@ func writeCopilotCLIRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool 
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": reason, "type": kind}})
 	return true
+}
+
+func (p *LoopbackProxy) portalURLForRefusal() string {
+	if p == nil {
+		return ""
+	}
+	if p.usage != nil {
+		p.usage.mu.Lock()
+		var link string
+		if p.usage.cloud != nil {
+			link = strings.TrimRight(strings.TrimSpace(p.usage.cloud.Links.PortalURL), "/")
+		}
+		p.usage.mu.Unlock()
+		if link != "" {
+			return link
+		}
+	}
+	if p.tokens != nil {
+		p.tokens.mu.Lock()
+		var cp string
+		if p.tokens.creds != nil {
+			cp = strings.TrimRight(strings.TrimSpace(p.tokens.creds.ControlPlaneURL), "/")
+		}
+		p.tokens.mu.Unlock()
+		if cp != "" {
+			return cp
+		}
+	}
+	return ""
+}
+
+func (p *LoopbackProxy) isDowngradeNoticed(conversationID string) bool {
+	if p == nil || conversationID == "" {
+		return false
+	}
+	p.downgradeMu.Lock()
+	defer p.downgradeMu.Unlock()
+	_, seen := p.downgradeNoticed[conversationID]
+	return seen
+}
+
+func (p *LoopbackProxy) markDowngradeNoticedIfNew(conversationID string) bool {
+	if p == nil || conversationID == "" {
+		return false
+	}
+	p.downgradeMu.Lock()
+	defer p.downgradeMu.Unlock()
+	if _, seen := p.downgradeNoticed[conversationID]; seen {
+		return false
+	}
+	if p.downgradeNoticed == nil {
+		p.downgradeNoticed = make(map[string]struct{}, maxDowngradeNoticedConversations)
+	}
+	if len(p.downgradeOrder) >= maxDowngradeNoticedConversations {
+		evict := p.downgradeOrder[0]
+		delete(p.downgradeNoticed, evict)
+		copy(p.downgradeOrder, p.downgradeOrder[1:])
+		p.downgradeOrder[len(p.downgradeOrder)-1] = conversationID
+	} else {
+		p.downgradeOrder = append(p.downgradeOrder, conversationID)
+	}
+	p.downgradeNoticed[conversationID] = struct{}{}
+	return true
+}
+
+func isDowngradeBudgetAction(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "downgrade", "downgraded":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatDowngradeNotice(servedModel string) string {
+	return fmt.Sprintf("Your budget is nearly used up, so %s answers.\n\n", servedModel)
+}
+
+func extractRequestedModelFromJSON(data []byte) string {
+	var envelope struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(data), &envelope); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(envelope.Model)
+}
+
+func extractRequestedModelFromJSONPrefix(prefix []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil {
+		return ""
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key == "model" {
+			valTok, err := dec.Token()
+			if err != nil {
+				return ""
+			}
+			if model, ok := valTok.(string); ok {
+				return strings.TrimSpace(model)
+			}
+			return ""
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
+		}
+	}
+	return ""
+}
+
+func prependDowngradeNoticeToChatJSON(raw []byte, notice string) ([]byte, bool) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &root); err != nil || root == nil {
+		return nil, false
+	}
+	choicesRaw, ok := root["choices"]
+	if !ok {
+		return nil, false
+	}
+	var choices []json.RawMessage
+	if err := json.Unmarshal(choicesRaw, &choices); err != nil || len(choices) == 0 {
+		return nil, false
+	}
+	var firstChoice map[string]json.RawMessage
+	if err := json.Unmarshal(choices[0], &firstChoice); err != nil || firstChoice == nil {
+		return nil, false
+	}
+	msgRaw, ok := firstChoice["message"]
+	if !ok {
+		return nil, false
+	}
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(msgRaw, &msg); err != nil || msg == nil {
+		return nil, false
+	}
+	contentRaw := bytes.TrimSpace(msg["content"])
+	if len(contentRaw) == 0 || contentRaw[0] != '"' {
+		return nil, false
+	}
+	var content string
+	if err := json.Unmarshal(contentRaw, &content); err != nil || content == "" {
+		return nil, false
+	}
+	updatedContent, err := json.Marshal(notice + content)
+	if err != nil {
+		return nil, false
+	}
+	msg["content"] = updatedContent
+	updatedMsg, err := json.Marshal(msg)
+	if err != nil {
+		return nil, false
+	}
+	firstChoice["message"] = updatedMsg
+	updatedChoice, err := json.Marshal(firstChoice)
+	if err != nil {
+		return nil, false
+	}
+	choices[0] = updatedChoice
+	updatedChoices, err := json.Marshal(choices)
+	if err != nil {
+		return nil, false
+	}
+	root["choices"] = updatedChoices
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func writeCopilotChatChunkSSE(w http.ResponseWriter, id string, created int64, model, content string, finishReason any) bool {
+	delta := map[string]any{}
+	if content != "" {
+		delta["role"] = "assistant"
+		delta["content"] = content
+	}
+	chunk := map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{
+			{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finishReason,
+			},
+		},
+	}
+	encoded, err := json.Marshal(chunk)
+	if err != nil {
+		return false
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", encoded); err != nil {
+		return false
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return true
+}
+
+func isModelArmorBlockedSSELine(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) || !bytes.Contains(trimmed, []byte("MODEL_ARMOR_RESPONSE_BLOCKED")) {
+		return false
+	}
+	data := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return false
+	}
+	var parsed struct {
+		Code  string `json:"code"`
+		Error any    `json:"error"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(parsed.Code), "MODEL_ARMOR_RESPONSE_BLOCKED") {
+		return true
+	}
+	if errObj, ok := parsed.Error.(map[string]any); ok {
+		if code, ok := errObj["code"].(string); ok && strings.EqualFold(strings.TrimSpace(code), "MODEL_ARMOR_RESPONSE_BLOCKED") {
+			return true
+		}
+		if msg, ok := errObj["message"].(string); ok && strings.Contains(msg, "MODEL_ARMOR_RESPONSE_BLOCKED") {
+			return true
+		}
+	}
+	return false
+}
+
+func sseLineHasAssistantText(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return false
+	}
+	data := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return false
+	}
+	var parsed struct {
+		Choices []struct {
+			Delta struct {
+				Content string `json:"content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return false
+	}
+	return len(parsed.Choices[0].Delta.Content) > 0
+}
+
+// streamCopilotSSE forwards SSE lines immediately on every newline (preserving incremental streaming),
+// optionally rewriting mid-stream MODEL_ARMOR_RESPONSE_BLOCKED error frames into a clean assistant stop
+// chunk and invoking onFirstText right before the first non-blocked chunk containing assistant text.
+func streamCopilotSSE(w http.ResponseWriter, body io.Reader, obs *StreamUsageObserver, model string, nowFn func() time.Time, rewriteBlocked bool, onFirstText func()) {
+	flusher, canFlush := w.(http.Flusher)
+	emitBlocked := func() {
+		now := time.Now().UTC()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		chunkID := fmt.Sprintf("chatcmpl-blocked-%d", now.UnixMilli())
+		if !writeCopilotChatChunkSSE(w, chunkID, now.Unix(), model, problemAnswerStopped, nil) {
+			return
+		}
+		if !writeCopilotChatChunkSSE(w, chunkID, now.Unix(), model, "", "stop") {
+			return
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if canFlush {
+			flusher.Flush()
+		}
+	}
+	writeRaw := func(chunk []byte) bool {
+		if len(chunk) == 0 {
+			return true
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return false
+		}
+		if canFlush {
+			flusher.Flush()
+		}
+		if obs != nil {
+			obs.ObserveChunk(chunk)
+		}
+		return true
+	}
+
+	buf := make([]byte, 4096)
+	var carry []byte
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			data := buf[:n]
+			if len(carry) > 0 {
+				carry = append(carry, data...)
+				data = carry
+			}
+			for {
+				idx := bytes.IndexByte(data, '\n')
+				if idx < 0 {
+					break
+				}
+				line := data[:idx+1]
+				data = data[idx+1:]
+				if rewriteBlocked && isModelArmorBlockedSSELine(line) {
+					if obs != nil {
+						obs.ObserveChunk(line)
+					}
+					emitBlocked()
+					return
+				}
+				if onFirstText != nil && !isModelArmorBlockedSSELine(line) && sseLineHasAssistantText(line) {
+					cb := onFirstText
+					onFirstText = nil
+					cb()
+				}
+				if !writeRaw(line) {
+					return
+				}
+			}
+			if len(data) > maxCopilotCLISSELineBytes {
+				if !writeRaw(data) {
+					return
+				}
+				carry = carry[:0]
+			} else if len(data) > 0 {
+				carry = append(carry[:0], data...)
+			} else {
+				carry = carry[:0]
+			}
+		}
+		if err != nil {
+			if len(carry) > 0 {
+				if rewriteBlocked && isModelArmorBlockedSSELine(carry) {
+					if obs != nil {
+						obs.ObserveChunk(carry)
+					}
+					emitBlocked()
+					return
+				}
+				if onFirstText != nil && !isModelArmorBlockedSSELine(carry) && sseLineHasAssistantText(carry) {
+					cb := onFirstText
+					onFirstText = nil
+					cb()
+				}
+				_ = writeRaw(carry)
+			}
+			return
+		}
+	}
 }
 
 func streamWithFlush(w http.ResponseWriter, body io.Reader, obs *StreamUsageObserver) {
@@ -1649,6 +2130,16 @@ func (p *LoopbackProxy) handleLocalTopUpEndpoint(w http.ResponseWriter, r *http.
 		return
 	}
 
+	if payload.DurationDays == 0 {
+		rawScope := strings.ToLower(strings.TrimSpace(payload.ScopeType))
+		if rawScope == "" && strings.TrimSpace(payload.TeamID) != "" {
+			rawScope = "team"
+		}
+		if rawScope == "team" || rawScope == "bu" {
+			payload.DurationDays = defaultSharedTopUpDurationDays(p.tokens.now(), p.usage.cachedMonthlyResetAtISO(rawScope))
+		}
+	}
+
 	created, err := SubmitBrokerTopUp(r.Context(), p.tokens, p.httpClient, payload, p.tokens.now)
 	if err != nil {
 		var brokerErr *BrokerRefreshError
@@ -1689,7 +2180,11 @@ func (p *LoopbackProxy) handleLocalTopUpEndpoint(w http.ResponseWriter, r *http.
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusCreated)
+	statusCode := http.StatusCreated
+	if created.Joined {
+		statusCode = http.StatusOK
+	}
+	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(created)
 }
 

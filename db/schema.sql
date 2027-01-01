@@ -361,6 +361,14 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     copilot_enabled                 BOOLEAN NOT NULL DEFAULT TRUE,
     copilot_default_model_id        TEXT,
     copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
+    pending_default_daily_usd_limit   NUMERIC(14, 4),
+    pending_default_monthly_usd_limit NUMERIC(14, 4),
+    pending_default_monthly_uncapped  BOOLEAN,
+    pending_default_reset_custom      BOOLEAN,
+    pending_default_effective_date    TEXT,
+    pending_default_updated_by        TEXT,
+    pending_default_set_at            TIMESTAMPTZ,
+    last_default_change_undo_json     TEXT,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -494,6 +502,10 @@ CREATE TABLE IF NOT EXISTS topup_requests (
     decided_at          TIMESTAMPTZ,
     expires_at          TIMESTAMPTZ,
     expiry_warning_sent_at TIMESTAMPTZ,
+    requester_count     INT NOT NULL DEFAULT 1,
+    supporter_user_ids_json TEXT NOT NULL DEFAULT '[]',
+    escalation_stage    INT NOT NULL DEFAULT 0,
+    last_escalated_at   TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -834,12 +846,24 @@ BEGIN
 END $$;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_default_model_id TEXT;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_reset_custom BOOLEAN;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_effective_date TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_updated_by TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_set_at TIMESTAMPTZ;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS last_default_change_undo_json TEXT;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_usd_per_1m NUMERIC(12, 6);
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS cache_write_effective_at TIMESTAMPTZ;
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS requester_count INT NOT NULL DEFAULT 1;
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS supporter_user_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS escalation_stage INT NOT NULL DEFAULT 0;
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS last_escalated_at TIMESTAMPTZ;
 ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
@@ -856,6 +880,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_soc_real_ts ON soc_audit_events (event_ts DESC
 CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_topups_pending_scope ON topup_requests (scope_type, scope_id, created_at ASC) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_scope_ts ON budget_alerts (acknowledged, scope_type, event_ts DESC);

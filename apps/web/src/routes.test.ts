@@ -105,6 +105,7 @@ describe('parseRoute and routeHref round-trips', () => {
       source: 'litellm',
       scopeType: 'team',
       scopeId: 'team-platform',
+      teamId: 'team-proj-1',
       status: 'blocked',
       kind: 'security',
       item: 'req-42',

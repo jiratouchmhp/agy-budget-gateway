@@ -264,12 +264,16 @@ describe('Emergency budget', () => {
         );
       expect(await give(301, o.unitAdmin.email)).toMatchObject({
         status: 403,
-        body: { code: 'TOPUP_THRESHOLD_REQUIRES_ORG_ADMIN' },
+        body: { code: 'APPROVAL_LIMIT_EXCEEDED' },
       });
       expect(await o.grantsOf(o.ana.userId)).toEqual([]);
       expect((await give(300, o.unitAdmin.email)).status).toBe(201);
       expect((await give(5_000)).status).toBe(201);
-      expect((await give(10, o.manager.email)).status).toBe(403);
+      expect((await give(10, o.manager.email)).status).toBe(201);
+      expect(await give(101, o.manager.email)).toMatchObject({
+        status: 403,
+        body: { code: 'APPROVAL_LIMIT_EXCEEDED' },
+      });
     } finally {
       await o.app.close();
     }

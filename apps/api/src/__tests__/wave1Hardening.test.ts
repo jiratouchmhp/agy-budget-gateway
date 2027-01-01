@@ -516,7 +516,7 @@ describe('Wave 1 Hardening API Integration Suite', () => {
     expect(buOtherUserDenied.statusCode).toBe(403);
     expect(buOtherUserDenied.json().code).toBe('FORBIDDEN_BU_SCOPE');
 
-    // bu_admin valid in-scope submission (team inside bu-platform) succeeds (201)
+    // bu_admin valid in-scope submission (team inside bu-platform) joins the existing open request (200) or creates (201)
     const buValidOk = await built.app.inject({
       method: 'POST',
       url: '/api/v1/topups',
@@ -529,7 +529,8 @@ describe('Wave 1 Hardening API Integration Suite', () => {
         justification: 'Valid in-scope BU admin team top-up',
       },
     });
-    expect(buValidOk.statusCode).toBe(201);
+    expect(buValidOk.statusCode).toBe(200);
+    expect(buValidOk.json().joined).toBe(true);
     expect(buValidOk.json().scopeType).toBe('team');
     expect(buValidOk.json().scopeId).toBe(SEED_TEAM_IDS.paymentsCore);
   });

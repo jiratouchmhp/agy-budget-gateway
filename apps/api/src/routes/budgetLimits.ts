@@ -1,18 +1,23 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
+  DEFAULT_DOWNGRADE_MAP,
   UpdateBudgetLimitsSchema,
   UpdateDeveloperAllowanceDefaultsSchema,
+  addDaysToDateKey,
   formatBlockReason,
   microUsdToUsd,
   isEvalClientSurface,
   resolveEffectiveMemberAllowance,
   resolvePersonBudgetStatus,
+  type AllowanceSource,
   type BudgetLimitCounts,
   type BudgetLimitRule,
   type BudgetLimitsResponse,
   type BudgetPolicy,
   type BudgetStatus,
+  type DeveloperAllowanceAlreadyOverUser,
   type DeveloperAllowanceDefaultsResponse,
   type DeveloperAllowanceOverrideScope,
   type EnforcementScope,
@@ -21,6 +26,7 @@ import {
   type LiveCapStatusCounts,
   type LiveCapStatusResponse,
   type LiveCapUserEntry,
+  type PendingDeveloperAllowanceDefault,
   type ScopeBudgetMetrics,
   type TopUpRequest,
   type UpdateBudgetLimitsResponse,
@@ -29,11 +35,13 @@ import {
 } from '@agy/shared';
 import type { ScopeAggregate } from '../db/repository.js';
 import {
+  getDateKeyInTz,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import {
+  allowanceValuesMatch,
   getDeveloperAllowanceDefaultsSummary,
   hasScopeMemberDefaultOverride,
   syncInheritedMemberAllowances,
@@ -399,11 +407,185 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
   };
 }
 
+const UNDO_WINDOW_MS = 24 * 60 * 60 * 1000;
+const UndoDeveloperDefaultsBodySchema = z.object({
+  undoToken: z.string().trim().min(1).max(256),
+});
+
+interface DeveloperDefaultUserUndoSnapshot {
+  userId: string;
+  prevDaily: number | null;
+  prevMonthly: number;
+  prevUncapped: boolean;
+  prevSource: AllowanceSource;
+  appliedDaily: number | null;
+  appliedMonthly: number;
+  appliedUncapped: boolean;
+}
+
+interface DeveloperDefaultUndoSnapshot {
+  token: string;
+  createdAt: string;
+  orgId: string;
+  applied: {
+    dailyUsdLimit: number | null;
+    monthlyUsdLimit: number;
+    monthlyUncapped: boolean;
+  };
+  previous: {
+    dailyUsdLimit: number | null;
+    monthlyUsdLimit: number;
+    monthlyUncapped: boolean;
+  };
+  userSnapshots: DeveloperDefaultUserUndoSnapshot[];
+}
+
+async function computeAffectedOrgDefaultUsers(
+  services: AppServices,
+  opts: {
+    orgId: string;
+    nextDailyUsdLimit: number | null;
+    nextMonthlyUsdLimit: number;
+    nextMonthlyUncapped: boolean;
+    resetCustomOverrides: boolean;
+    updatedBy: string;
+  },
+): Promise<
+  Array<{
+    user: User;
+    existingPolicy: BudgetPolicy | null;
+    prevDailyUsdLimit: number | null;
+    prevMonthlyUsdLimit: number;
+    prevMonthlyUncapped: boolean;
+    nextDailyUsdLimit: number | null;
+    nextMonthlyUsdLimit: number;
+    nextMonthlyUncapped: boolean;
+  }>
+> {
+  const [orgs, units, teams, activeUsers, policies, opsSettings] = await Promise.all([
+    services.repo.listOrganizations(),
+    services.repo.listBusinessUnits(),
+    services.repo.listTeams(),
+    services.repo.listUsers({ status: 'active' }),
+    services.repo.listBudgetPolicies(),
+    services.repo.getOpsSettings(),
+  ]);
+  const orgUsers = activeUsers.filter((u) => u.orgId === opts.orgId);
+  const policyByKey = new Map<string, BudgetPolicy>(
+    policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
+  );
+  const existingOrg = policyByKey.get(`org:${opts.orgId}`);
+  const previewOrgPolicy: BudgetPolicy = existingOrg
+    ? {
+        ...existingOrg,
+        defaultMemberDailyUsdLimit: opts.nextDailyUsdLimit,
+        defaultMemberMonthlyUsdLimit: opts.nextMonthlyUsdLimit,
+        defaultMemberMonthlyUncapped: opts.nextMonthlyUncapped,
+      }
+    : {
+        policyId: `preview-org-${opts.orgId}`,
+        scopeType: 'org',
+        scopeId: opts.orgId,
+        monthlyUsdLimit: 0,
+        dailyUsdLimit: null,
+        alertPct1: 70,
+        alertPct2: 85,
+        downgradePct: 90,
+        hardStopPct: 100,
+        downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+        tempTopupUsd: 0,
+        tempTopupExpiresAt: null,
+        resetTimezone: opsSettings.defaultResetTimezone || 'UTC',
+        defaultMemberDailyUsdLimit: opts.nextDailyUsdLimit,
+        defaultMemberMonthlyUsdLimit: opts.nextMonthlyUsdLimit,
+        defaultMemberMonthlyUncapped: opts.nextMonthlyUncapped,
+        allowanceSource: 'inherited',
+        updatedBy: opts.updatedBy,
+        updatedAt: new Date().toISOString(),
+      };
+  policyByKey.set(`org:${opts.orgId}`, previewOrgPolicy);
+  const effectiveOps = {
+    ...opsSettings,
+    defaultUserDailyUsdLimit: opts.nextDailyUsdLimit,
+    ...(opts.nextMonthlyUncapped ? {} : { defaultUserMonthlyUsdLimit: opts.nextMonthlyUsdLimit }),
+  };
+  const orgById = new Map(orgs.map((o) => [o.orgId, o]));
+  const buById = new Map(units.map((u) => [u.buId, u]));
+  const teamById = new Map(teams.map((t) => [t.teamId, t]));
+
+  const affected: Array<{
+    user: User;
+    existingPolicy: BudgetPolicy | null;
+    prevDailyUsdLimit: number | null;
+    prevMonthlyUsdLimit: number;
+    prevMonthlyUncapped: boolean;
+    nextDailyUsdLimit: number | null;
+    nextMonthlyUsdLimit: number;
+    nextMonthlyUncapped: boolean;
+  }> = [];
+
+  for (const user of orgUsers) {
+    const userPolicy = policyByKey.get(`user:${user.userId}`) ?? null;
+    const isCustom = userPolicy?.allowanceSource === 'custom';
+    if (isCustom && !opts.resetCustomOverrides) continue;
+    const scopeNames = {
+      orgId: user.orgId,
+      orgName: orgById.get(user.orgId)?.name,
+      buId: user.buId,
+      buName: buById.get(user.buId)?.name,
+      teamId: user.teamId,
+      teamName: teamById.get(user.teamId)?.name,
+    };
+    const prevResolved = resolveEffectiveMemberAllowance({
+      userPolicy: null,
+      teamPolicy: policyByKey.get(`team:${user.teamId}`) ?? null,
+      buPolicy: policyByKey.get(`bu:${user.buId}`) ?? null,
+      orgPolicy: existingOrg ?? null,
+      opsSettings,
+      scopeNames,
+    });
+    const resolved = resolveEffectiveMemberAllowance({
+      userPolicy: null,
+      teamPolicy: policyByKey.get(`team:${user.teamId}`) ?? null,
+      buPolicy: policyByKey.get(`bu:${user.buId}`) ?? null,
+      orgPolicy: previewOrgPolicy,
+      opsSettings: effectiveOps,
+      scopeNames,
+    });
+    const nextDaily = resolved.dailyUsdLimit;
+    const nextUncapped = resolved.monthlyUncapped;
+    const nextMonthly = nextUncapped ? 0 : resolved.monthlyUsdLimit;
+    const limitsDiffer =
+      userPolicy === null ||
+      !allowanceValuesMatch(userPolicy, {
+        dailyUsdLimit: nextDaily,
+        monthlyUsdLimit: nextMonthly,
+        monthlyUncapped: nextUncapped,
+      });
+    const sourceChanges = isCustom && opts.resetCustomOverrides;
+    if (!limitsDiffer && !sourceChanges) continue;
+    affected.push({
+      user,
+      existingPolicy: userPolicy,
+      prevDailyUsdLimit: prevResolved.dailyUsdLimit,
+      prevMonthlyUsdLimit: prevResolved.monthlyUncapped ? 0 : prevResolved.monthlyUsdLimit,
+      prevMonthlyUncapped: prevResolved.monthlyUncapped,
+      nextDailyUsdLimit: nextDaily,
+      nextMonthlyUsdLimit: nextMonthly,
+      nextMonthlyUncapped: nextUncapped,
+    });
+  }
+  return affected;
+}
+
   app.get('/api/v1/budgets/developer-defaults', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
-    const summary = await getScopedDeveloperAllowanceDefaultsSummary(services, authUser);
+    const [summary, pendingDefault] = await Promise.all([
+      getScopedDeveloperAllowanceDefaultsSummary(services, authUser),
+      services.repo.getPendingDeveloperDefault(),
+    ]);
     if (!summary) return reply.code(404).send(NO_ORG);
-    return summary;
+    return { ...summary, pendingDefault };
   });
 
   app.put('/api/v1/budgets/developer-defaults', async (req, reply) => {
@@ -422,7 +604,115 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
     const actorEmail = resolveActorEmail(req, 'ops-admin');
 
     if (input.dryRun === true) {
-      const [summary, syncPreview] = await Promise.all([
+      const [summary, syncPreview, pendingDefault, affected] = await Promise.all([
+        getDeveloperAllowanceDefaultsSummary(services),
+        syncInheritedMemberAllowances(services, {
+          scopeType: 'org',
+          scopeId: org.orgId,
+          dryRun: true,
+          resetCustomOverrides: Boolean(input.resetCustomOverrides),
+          updatedBy: actorEmail,
+          overrideScopeDefaults: {
+            defaultMemberDailyUsdLimit: nextDailyUsdLimit,
+            defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
+            defaultMemberMonthlyUncapped: nextMonthlyUncapped,
+          },
+        }),
+        services.repo.getPendingDeveloperDefault(),
+        nextDailyUsdLimit !== null && nextDailyUsdLimit >= 0
+          ? computeAffectedOrgDefaultUsers(services, {
+              orgId: org.orgId,
+              nextDailyUsdLimit,
+              nextMonthlyUsdLimit,
+              nextMonthlyUncapped,
+              resetCustomOverrides: Boolean(input.resetCustomOverrides),
+              updatedBy: actorEmail,
+            })
+          : Promise.resolve([]),
+      ]);
+      if (!summary) return reply.code(404).send(NO_ORG);
+
+      let alreadyOverNewLimitCount = 0;
+      const sampleAlreadyOverUsers: DeveloperAllowanceAlreadyOverUser[] = [];
+      if (nextDailyUsdLimit !== null && nextDailyUsdLimit >= 0 && affected.length > 0) {
+        const now = new Date();
+        const settings = await services.repo.getOpsSettings();
+        const timeZone = normalizeTimeZone(settings.defaultResetTimezone);
+        const cycleStart = normalizeBillingCycleStartDay(settings.billingCycleStartDay);
+        const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, cycleStart);
+        const affectedUserIds = affected.map((a) => a.user.userId);
+        const [stored, exported, redisSnap] = await Promise.all([
+          services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+          services.bqTelemetry.isFinOpsEnabled
+            ? services.bqTelemetry
+                .getScopeSpendSummary({ monthStartIso, dayStartIso })
+                .catch(() => null)
+            : Promise.resolve(null),
+          services.budgetEngine.getLiveRedisSpendSnapshot(
+            { orgIds: [], buIds: [], teamIds: [], userIds: affectedUserIds },
+            now,
+          ),
+        ]);
+        const overUsers: DeveloperAllowanceAlreadyOverUser[] = [];
+        for (const item of affected) {
+          if (item.nextDailyUsdLimit === null || item.nextDailyUsdLimit < 0) continue;
+          const uid = item.user.userId;
+          const dailyMicro = Math.max(
+            stored.dailyByUser.get(uid) ?? 0,
+            exported?.dailyByUser.get(uid) ?? 0,
+            redisSnap.dailyByUser.get(uid) ?? 0,
+          );
+          const todaySpendUsd = Number(microUsdToUsd(dailyMicro).toFixed(4));
+          if (todaySpendUsd >= item.nextDailyUsdLimit) {
+            overUsers.push({
+              userId: uid,
+              email: item.user.email,
+              displayName: item.user.displayName,
+              todaySpendUsd,
+            });
+          }
+        }
+        overUsers.sort((a, b) => b.todaySpendUsd - a.todaySpendUsd);
+        alreadyOverNewLimitCount = overUsers.length;
+        sampleAlreadyOverUsers.push(...overUsers.slice(0, 5));
+      }
+
+      const response: UpdateDeveloperAllowanceDefaultsResponse = {
+        ...summary,
+        pendingDefault,
+        dailyUsdLimit: nextDailyUsdLimit,
+        monthlyUsdLimit: nextMonthlyUsdLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+        dryRun: true,
+        affectedCount: syncPreview.affectedCount,
+        preservedCustomCount: syncPreview.preservedCustomCount,
+        preservedLowerOverrideCount: syncPreview.preservedLowerOverrideCount,
+        sampleUsers: syncPreview.sampleUsers,
+        alreadyOverNewLimitCount,
+        sampleAlreadyOverUsers,
+      };
+      return response;
+    }
+
+    const beforeOps = await services.repo.getOpsSettings();
+    const effectiveMode = input.effectiveMode ?? 'immediate';
+
+    if (effectiveMode === 'tomorrow') {
+      const now = new Date();
+      const tz = normalizeTimeZone(beforeOps.defaultResetTimezone);
+      const todayKey = getDateKeyInTz(now, tz);
+      const scheduledForDate = addDaysToDateKey(todayKey, 1);
+      const pendingDefault: PendingDeveloperAllowanceDefault = {
+        dailyUsdLimit: nextDailyUsdLimit,
+        monthlyUsdLimit: nextMonthlyUsdLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+        resetCustomOverrides: Boolean(input.resetCustomOverrides),
+        effectiveDate: scheduledForDate,
+        updatedBy: actorEmail,
+        setAt: now.toISOString(),
+      };
+      await services.repo.setPendingDeveloperDefault(pendingDefault);
+      const [summary, preview] = await Promise.all([
         getDeveloperAllowanceDefaultsSummary(services),
         syncInheritedMemberAllowances(services, {
           scopeType: 'org',
@@ -437,28 +727,57 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
           },
         }),
       ]);
-      if (!summary) return reply.code(404).send(NO_ORG);
+      await recordAdminAudit(services, req, {
+        action: 'budget.developer_defaults_scheduled',
+        targetType: 'org',
+        targetId: org.orgId,
+        summary: `Scheduled company developer allowance default (${nextDailyUsdLimit !== null ? `$${nextDailyUsdLimit}/day` : 'no daily cap'}, ${nextMonthlyUncapped ? 'uncapped monthly' : `$${nextMonthlyUsdLimit}/mo`}) to start on ${scheduledForDate}`,
+        after: { ...pendingDefault, affectedCount: preview.affectedCount },
+      });
       const response: UpdateDeveloperAllowanceDefaultsResponse = {
-        ...summary,
-        dailyUsdLimit: nextDailyUsdLimit,
-        monthlyUsdLimit: nextMonthlyUsdLimit,
-        monthlyUncapped: nextMonthlyUncapped,
-        dryRun: true,
-        affectedCount: syncPreview.affectedCount,
-        preservedCustomCount: syncPreview.preservedCustomCount,
-        preservedLowerOverrideCount: syncPreview.preservedLowerOverrideCount,
-        sampleUsers: syncPreview.sampleUsers,
+        ...(summary ?? (await getDeveloperAllowanceDefaultsSummary(services))!),
+        pendingDefault,
+        scheduledForDate,
+        dryRun: false,
+        affectedCount: preview.affectedCount,
+        preservedCustomCount: preview.preservedCustomCount,
+        preservedLowerOverrideCount: preview.preservedLowerOverrideCount,
+        sampleUsers: preview.sampleUsers,
       };
       return response;
     }
 
-    const beforeOps = await services.repo.getOpsSettings();
     const before = {
       dailyUsdLimit: orgPolicy.defaultMemberDailyUsdLimit ?? beforeOps.defaultUserDailyUsdLimit ?? null,
       monthlyUsdLimit:
         orgPolicy.defaultMemberMonthlyUsdLimit ?? beforeOps.defaultUserMonthlyUsdLimit ?? 200,
       monthlyUncapped: Boolean(orgPolicy.defaultMemberMonthlyUncapped),
     };
+
+    const affectedBefore = await computeAffectedOrgDefaultUsers(services, {
+      orgId: org.orgId,
+      nextDailyUsdLimit,
+      nextMonthlyUsdLimit,
+      nextMonthlyUncapped,
+      resetCustomOverrides: Boolean(input.resetCustomOverrides),
+      updatedBy: actorEmail,
+    });
+    const userSnapshots: DeveloperDefaultUserUndoSnapshot[] = affectedBefore.map((item) => ({
+      userId: item.user.userId,
+      prevDaily: item.existingPolicy ? item.existingPolicy.dailyUsdLimit : item.prevDailyUsdLimit,
+      prevMonthly: item.existingPolicy
+        ? item.existingPolicy.monthlyUncapped
+          ? 0
+          : item.existingPolicy.monthlyUsdLimit
+        : item.prevMonthlyUsdLimit,
+      prevUncapped: item.existingPolicy
+        ? Boolean(item.existingPolicy.monthlyUncapped)
+        : item.prevMonthlyUncapped,
+      prevSource: item.existingPolicy?.allowanceSource ?? 'inherited',
+      appliedDaily: item.nextDailyUsdLimit,
+      appliedMonthly: item.nextMonthlyUsdLimit,
+      appliedUncapped: item.nextMonthlyUncapped,
+    }));
 
     const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
       monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
@@ -485,6 +804,23 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
       resetCustomOverrides: Boolean(input.resetCustomOverrides),
       updatedBy: actorEmail,
     });
+    await services.repo.clearPendingDeveloperDefault();
+
+    const undoToken = crypto.randomUUID();
+    const undoSnapshot: DeveloperDefaultUndoSnapshot = {
+      token: undoToken,
+      createdAt: new Date().toISOString(),
+      orgId: org.orgId,
+      applied: {
+        dailyUsdLimit: nextDailyUsdLimit,
+        monthlyUsdLimit: nextMonthlyUsdLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+      },
+      previous: before,
+      userSnapshots,
+    };
+    await services.repo.setLastDeveloperDefaultUndo(JSON.stringify(undoSnapshot));
+
     await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     await recordAdminAudit(services, req, {
@@ -507,6 +843,8 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
     const summary = (await getDeveloperAllowanceDefaultsSummary(services))!;
     const response: UpdateDeveloperAllowanceDefaultsResponse = {
       ...summary,
+      pendingDefault: null,
+      undoToken,
       dryRun: false,
       affectedCount: syncResult.affectedCount,
       preservedCustomCount: syncResult.preservedCustomCount,
@@ -514,6 +852,203 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
       sampleUsers: syncResult.sampleUsers,
     };
     return response;
+  });
+
+  app.post('/api/v1/budgets/developer-defaults/undo', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization admins can undo a default allowance change.',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const input = parseOrReply(UndoDeveloperDefaultsBodySchema, req.body, reply);
+    if (!input) return;
+
+    const rawUndo = await services.repo.getLastDeveloperDefaultUndo();
+    if (!rawUndo) {
+      return reply.code(404).send({
+        error: 'No recent default change is available to undo.',
+        code: 'NOT_FOUND',
+      });
+    }
+    let snapshot: DeveloperDefaultUndoSnapshot;
+    try {
+      snapshot = JSON.parse(rawUndo) as DeveloperDefaultUndoSnapshot;
+    } catch {
+      await services.repo.setLastDeveloperDefaultUndo(null);
+      return reply.code(404).send({
+        error: 'No recent default change is available to undo.',
+        code: 'NOT_FOUND',
+      });
+    }
+    const expectedBuf = Buffer.from(snapshot.token ?? '');
+    const actualBuf = Buffer.from(input.undoToken);
+    if (
+      expectedBuf.length === 0 ||
+      expectedBuf.length !== actualBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, actualBuf)
+    ) {
+      return reply.code(409).send({
+        error: 'This undo token does not match the latest default change.',
+        code: 'UNDO_TOKEN_MISMATCH',
+      });
+    }
+    const createdMs = Date.parse(snapshot.createdAt);
+    if (!Number.isFinite(createdMs) || Date.now() - createdMs > UNDO_WINDOW_MS) {
+      await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
+      return reply.code(409).send({
+        error: 'This undo window expired after 24 hours.',
+        code: 'UNDO_EXPIRED',
+      });
+    }
+
+    const claimed = await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
+    if (!claimed) {
+      return reply.code(409).send({
+        error: 'This default change was already undone or superseded.',
+        code: 'UNDO_ALREADY_CONSUMED',
+      });
+    }
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    let orgDefaultRestored = false;
+    const orgPolicy = await services.repo.getBudgetPolicy('org', snapshot.orgId);
+    if (orgPolicy) {
+      const orgDailyMatches =
+        snapshot.applied.dailyUsdLimit === null
+          ? (orgPolicy.defaultMemberDailyUsdLimit ?? null) === null
+          : orgPolicy.defaultMemberDailyUsdLimit !== null &&
+            orgPolicy.defaultMemberDailyUsdLimit !== undefined &&
+            Math.abs(orgPolicy.defaultMemberDailyUsdLimit - snapshot.applied.dailyUsdLimit) < 1e-6;
+      const orgUncappedMatches =
+        Boolean(orgPolicy.defaultMemberMonthlyUncapped) === Boolean(snapshot.applied.monthlyUncapped);
+      const orgMonthlyMatches = snapshot.applied.monthlyUncapped
+        ? orgUncappedMatches
+        : orgUncappedMatches &&
+          Math.abs((orgPolicy.defaultMemberMonthlyUsdLimit ?? 0) - snapshot.applied.monthlyUsdLimit) < 1e-6;
+      if (orgDailyMatches && orgMonthlyMatches) {
+        const restoredOrg = await services.repo.upsertBudgetPolicy('org', snapshot.orgId, {
+          monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+          monthlyUncapped: orgPolicy.monthlyUncapped,
+          dailyUsdLimit: orgPolicy.dailyUsdLimit,
+          defaultMemberDailyUsdLimit: snapshot.previous.dailyUsdLimit,
+          defaultMemberMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit,
+          defaultMemberMonthlyUncapped: snapshot.previous.monthlyUncapped,
+          updatedBy: actorEmail,
+        });
+        await services.budgetEngine.syncPolicyToRedis(restoredOrg);
+        const restoredOps = await services.repo.upsertOpsSettings({
+          defaultUserDailyUsdLimit: snapshot.previous.dailyUsdLimit,
+          ...(snapshot.previous.monthlyUncapped
+            ? {}
+            : { defaultUserMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit }),
+          updatedBy: actorEmail,
+        });
+        await services.budgetEngine.syncOpsSettingsToRedis(restoredOps);
+        orgDefaultRestored = true;
+      }
+    }
+
+    const userIds = snapshot.userSnapshots.map((s) => s.userId);
+    const currentPolicies =
+      userIds.length > 0 ? await services.repo.listBudgetPoliciesByScopeIds('user', userIds) : [];
+    const currentById = new Map(currentPolicies.map((p) => [p.scopeId, p]));
+
+    let restoredCount = 0;
+    let skippedChangedCount = 0;
+    const restoredPolicies: BudgetPolicy[] = [];
+    for (const snap of snapshot.userSnapshots) {
+      const cur = currentById.get(snap.userId);
+      if (
+        !cur ||
+        !allowanceValuesMatch(cur, {
+          dailyUsdLimit: snap.appliedDaily,
+          monthlyUsdLimit: snap.appliedMonthly,
+          monthlyUncapped: snap.appliedUncapped,
+        })
+      ) {
+        skippedChangedCount += 1;
+        continue;
+      }
+      const restored = await services.repo.upsertBudgetPolicy('user', snap.userId, {
+        monthlyUsdLimit: snap.prevUncapped ? 0 : snap.prevMonthly,
+        monthlyUncapped: snap.prevUncapped,
+        dailyUsdLimit: snap.prevDaily,
+        allowanceSource: snap.prevSource,
+        alertPct1: cur.alertPct1,
+        alertPct2: cur.alertPct2,
+        downgradePct: cur.downgradePct,
+        hardStopPct: cur.hardStopPct,
+        downgradeMap: cur.downgradeMap,
+        tempTopupUsd: cur.tempTopupUsd,
+        tempTopupExpiresAt: cur.tempTopupExpiresAt,
+        activeTopupGrants: cur.activeTopupGrants,
+        resetTimezone: cur.resetTimezone,
+        tpmLimit: cur.tpmLimit ?? null,
+        rpmLimit: cur.rpmLimit ?? null,
+        maxParallelRequests: cur.maxParallelRequests ?? null,
+        allowedModelIds: cur.allowedModelIds ?? null,
+        updatedBy: actorEmail,
+      });
+      restoredPolicies.push(restored);
+      restoredCount += 1;
+    }
+
+    const REDIS_BATCH = 25;
+    for (let i = 0; i < restoredPolicies.length; i += REDIS_BATCH) {
+      await Promise.all(
+        restoredPolicies.slice(i, i + REDIS_BATCH).map((p) => services.budgetEngine.syncPolicyToRedis(p)),
+      );
+    }
+
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+
+    await recordAdminAudit(services, req, {
+      action: 'budget.developer_defaults_undo',
+      targetType: 'org',
+      targetId: snapshot.orgId,
+      summary: `Undid the latest developer allowance default change (restored ${restoredCount}, skipped ${skippedChangedCount} changed since then)`,
+      before: snapshot.applied,
+      after: {
+        ...snapshot.previous,
+        orgDefaultRestored,
+        restoredCount,
+        skippedChangedCount,
+      },
+    });
+
+    const summary = await getDeveloperAllowanceDefaultsSummary(services);
+    return {
+      ok: true,
+      orgDefaultRestored,
+      restoredCount,
+      skippedChangedCount,
+      summary,
+    };
+  });
+
+  app.delete('/api/v1/budgets/developer-defaults/pending', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization admins can cancel a scheduled default allowance change.',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const existing = await services.repo.getPendingDeveloperDefault();
+    await services.repo.clearPendingDeveloperDefault();
+    if (existing) {
+      const orgs = await services.repo.listOrganizations();
+      await recordAdminAudit(services, req, {
+        action: 'budget.developer_defaults_pending_canceled',
+        targetType: 'org',
+        targetId: orgs[0]?.orgId ?? 'default',
+        summary: `Canceled the developer allowance default scheduled for ${existing.effectiveDate}`,
+        before: existing,
+      });
+    }
+    return { ok: true, canceled: Boolean(existing), pendingDefault: null };
   });
 
   const CapStatusQuerySchema = z.object({

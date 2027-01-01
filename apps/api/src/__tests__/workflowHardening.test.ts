@@ -1849,6 +1849,16 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         expect(spoofTopupPut.json().tempTopupExpiresAt).toBeNull();
 
         // 3. team_manager requesting a team top-up gets requesterUserId locked to self & CANNOT self-approve (403 SELF_APPROVAL_FORBIDDEN)
+        const existingPendingPayments = await services.repo.findPendingTopUpRequest(
+          'team',
+          SEED_TEAM_IDS.paymentsCore,
+        );
+        if (existingPendingPayments) {
+          await services.repo.cancelOrRevokeTopUpRequest(
+            existingPendingPayments.requestId,
+            'test-cleanup@enterprise.local',
+          );
+        }
         const tmTopupReq = await app.inject({
           method: 'POST',
           url: '/api/v1/topups',

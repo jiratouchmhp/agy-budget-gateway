@@ -995,7 +995,7 @@ export function BudgetUserCapsView({
                             <button
                               type="button"
                               data-testid={`btn-boost-user-${person.userId}`}
-                              aria-label={`Boost today for ${person.displayName}`}
+                              aria-label={`${boostMode === 'emergency' ? 'Boost today' : 'Request boost'} for ${person.displayName}`}
                               onClick={() => onTopUp(person, boostMode)}
                               className={cn(
                                 'ledger-btn-sm',
@@ -1005,7 +1005,7 @@ export function BudgetUserCapsView({
                               )}
                             >
                               <Zap className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                              Boost today
+                              {boostMode === 'emergency' ? 'Boost today' : 'Request boost'}
                             </button>
                           ) : null}
                           {editable ? (

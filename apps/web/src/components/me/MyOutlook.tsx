@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { Briefcase, CalendarClock, CircleSlash, Clock3, Gauge, Hourglass, Plus, TriangleAlert, UserX, type LucideIcon } from 'lucide-react';
-import { describeMyLimits, type MyLimitId, type PersonalUsageTeamOption, type SharedPoolNotice } from '@agy/shared';
+import { describeMyLimits, type MyLimitId, type PersonalUsageTeamOption } from '@agy/shared';
 import type { PortalMeResponse } from '../../api/client';
 import { fill, type PortalCopy } from '../../i18n/portalCopy';
 import { cn } from '../../utils/cn';
@@ -10,7 +10,13 @@ import { Chip } from '../ui/Chip';
 import { Face } from '../ui/Face';
 import type { Tone } from '../ui/tones';
 import type { MyFormat } from './format';
-import { readSharedPoolNotice, type MyGauge } from './myLimits';
+import {
+  formatSharedPoolNoticeText,
+  readPortalTeams,
+  readSharedPoolNotice,
+  type ExtendedSharedPoolNotice,
+  type MyGauge,
+} from './myLimits';
 
 /** Below this a month-end forecast says nothing. */
 const FORECAST_FROM_USD = 1;
@@ -140,22 +146,6 @@ export function resolvePersonalMonthRequests(me: PortalMeResponse): number {
   return Math.round(topModelRequests);
 }
 
-function sharedPoolBannerText(notice: SharedPoolNotice, tp: PortalCopy['portal']): string {
-  const scopeLabel =
-    notice.scope === 'team'
-      ? tp.sharedPoolTeamName
-      : notice.scope === 'bu'
-        ? tp.sharedPoolBuName
-        : tp.sharedPoolOrgName;
-  if (notice.state === 'blocked') {
-    return fill(tp.sharedPoolBlocked, { scope: scopeLabel });
-  }
-  if (notice.downgradeModelName) {
-    return fill(tp.sharedPoolDowngradedWithModel, { scope: scopeLabel, model: notice.downgradeModelName });
-  }
-  return fill(tp.sharedPoolDowngradedGeneric, { scope: scopeLabel });
-}
-
 /** Personal allowance headline, reset chips, and optional non-dollar shared-pool notice when constrained. */
 export function MyOutlook({
   me,
@@ -167,14 +157,15 @@ export function MyOutlook({
 }: {
   me: PortalMeResponse;
   limits: readonly MyGauge[];
-  sharedPoolNotice?: SharedPoolNotice | null;
+  sharedPoolNotice?: ExtendedSharedPoolNotice | null;
   reset: { dateLabel: string; timeZone: string };
   copy: PortalCopy;
   format: MyFormat;
 }) {
   const tp = copy.portal;
   const { user, team, bu, coaching } = me;
-  const notice = sharedPoolNotice !== undefined ? sharedPoolNotice : readSharedPoolNotice(me);
+  const notice: ExtendedSharedPoolNotice | null =
+    sharedPoolNotice !== undefined ? sharedPoolNotice : readSharedPoolNotice(me);
   const day = limits.find((l) => l.id === 'day');
   const month = limits.find((l) => l.id === 'month');
   const hasDailyCap = day?.capUsd != null;
@@ -212,6 +203,33 @@ export function MyOutlook({
   const name = fullest ? limitName(fullest.id, tp) : '';
   if (user.userStatus !== 'active') {
     view = { icon: UserX, tone: 'bad', title: tp.outlookInactiveTitle, detail: tp.outlookInactiveDetail };
+  } else if (notice?.state === 'blocked') {
+    if (notice.scope === 'org') {
+      view = {
+        icon: CircleSlash,
+        tone: 'bad',
+        title: tp.outlookStoppedOrgTitle,
+        detail: fill(tp.outlookStoppedOrgDetail, { date: reset.dateLabel }),
+      };
+    } else if (notice.scope === 'bu') {
+      view = {
+        icon: CircleSlash,
+        tone: 'bad',
+        title: tp.outlookStoppedBuTitle,
+        detail: fill(tp.outlookStoppedPoolDetail, { date: reset.dateLabel }),
+      };
+    } else {
+      const noticeTeamId = (notice.teamId ?? notice.scopeId ?? '').trim();
+      const matchedTeam = noticeTeamId ? readPortalTeams(me).find((t) => t.teamId === noticeTeamId) : undefined;
+      const blockedTeamName =
+        notice.teamName?.trim() || notice.scopeName?.trim() || matchedTeam?.teamName || team.name;
+      view = {
+        icon: CircleSlash,
+        tone: 'bad',
+        title: fill(tp.outlookStoppedTeamTitle, { team: blockedTeamName }),
+        detail: fill(tp.outlookStoppedPoolDetail, { date: reset.dateLabel }),
+      };
+    }
   } else if (fullest?.state === 'stopped') {
     const date = fullest.id === 'day' ? tp.untilTomorrow : reset.dateLabel;
     view = { icon: CircleSlash, tone: 'bad', title: fill(tp.outlookStoppedTitle, { limit: name }), detail: fill(tp.outlookStoppedDetail, { date }) };
@@ -289,7 +307,7 @@ export function MyOutlook({
           ) : (
             <TriangleAlert className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
           )}
-          <span className="min-w-0">{sharedPoolBannerText(notice, tp)}</span>
+          <span className="min-w-0">{formatSharedPoolNoticeText(notice, tp)}</span>
         </div>
       ) : null}
 

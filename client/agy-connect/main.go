@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.6.0"
+var Version = "1.7.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -251,7 +251,7 @@ Commands:
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
   status      Show local proxy health, live spend/cap summary, active profile, and agy CLI path.
   usage       Open the live individual usage monitor TUI (aliases: monitor, top; flags: --once, --json, --prompt).
-  topup       Request a temporary budget top-up via DPoP (--amount, --reason, --scope user|team|bu, --json).
+  topup       Request a temporary budget top-up (--amount, --reason, --scope user|team|bu, --team, --days, --json).
   wrap        Execute the real 'agy' CLI and print a concise dim 1-line usage footer to stderr.
   shell-init  Print opt-in zsh, bash, or powershell hook snippets for 'agy' wrapping and prompt segment.
   doctor      Run end-to-end diagnostics (credentials, local proxy, gateway TLS, config, agy CLI).

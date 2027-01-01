@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
+import type { RequestInboxItem } from '../../api/inbox';
+import { Link } from '../../router';
 import { BarList } from '../ui/Bars';
-import { Callout } from '../ui/Callout';
-import { FactList, LoadError, Skeleton } from '../ui/Page';
+import { Callout, type CalloutTone } from '../ui/Callout';
+import { Chip } from '../ui/Chip';
+import { FactList, LoadError, Skeleton, linkClass } from '../ui/Page';
 import { formatMoney } from '../viz';
 import {
   computeMonthlyCeilingProjection,
@@ -26,6 +29,12 @@ function shortTime(iso: string): string {
     minute: '2-digit',
     hour12: false,
   }).format(d);
+}
+
+/** True when a fetched Inbox request detail has already been approved, declined, expired, or withdrawn. */
+export function isDecidedInboxDetail(detail: RequestInboxItemDetailWithCeiling | null): boolean {
+  if (!detail) return false;
+  return Boolean(detail.decided || (detail.status && detail.status !== 'pending'));
 }
 
 function BackButton({ onClick }: { onClick: () => void }) {
@@ -86,8 +95,105 @@ export function InboxDetailPane({
     );
   }
 
+  if (isDecidedInboxDetail(detail)) {
+    const status = (detail.status ?? '').trim().toLowerCase();
+    const tone: CalloutTone =
+      status === 'approved'
+        ? 'good'
+        : status === 'rejected' || status === 'declined'
+          ? 'bad'
+          : 'info';
+    const who = detail.approverName?.trim() || detail.approverEmail?.trim() || 'an administrator';
+    const when = detail.decidedAt ? shortTime(detail.decidedAt) : null;
+    const summaryLine =
+      status === 'approved'
+        ? when
+          ? `Approved by ${who} at ${when}`
+          : `Approved by ${who}`
+        : status === 'rejected' || status === 'declined'
+          ? when
+            ? `Declined by ${who} at ${when}`
+            : `Declined by ${who}`
+          : status === 'expired'
+            ? when
+              ? `Expired at ${when}`
+              : 'Expired'
+            : status === 'canceled' || status === 'cancelled'
+              ? when
+                ? `Withdrawn at ${when}`
+                : 'Withdrawn'
+              : when
+                ? `Decided by ${who} at ${when}`
+                : `Decided by ${who}`;
+    const scopeName = detail.scopeName ?? detail.item?.scopeName ?? null;
+    const headingText = scopeName
+      ? `Budget request for ${scopeName}`
+      : detail.headline || 'Budget request';
+    const requesterCount =
+      detail.requesterCount ?? (detail.item as RequestInboxItem | undefined)?.requesterCount ?? 1;
+    const approvedUsd =
+      typeof detail.approvedUsd === 'number' && Number.isFinite(detail.approvedUsd)
+        ? detail.approvedUsd
+        : null;
+    const requestedUsd =
+      typeof detail.requestedUsd === 'number' && Number.isFinite(detail.requestedUsd)
+        ? detail.requestedUsd
+        : (detail.item?.amountUsd ?? null);
+    const amountLine =
+      status === 'approved' && approvedUsd !== null
+        ? requestedUsd !== null && approvedUsd !== requestedUsd
+          ? `Approved ${formatMoney(approvedUsd)} (requested ${formatMoney(requestedUsd)}).`
+          : `Approved ${formatMoney(approvedUsd)}.`
+        : requestedUsd !== null
+          ? `Requested ${formatMoney(requestedUsd)}.`
+          : null;
+
+    return (
+      <article
+        key={detail.id ?? detail.item?.id ?? 'decided-request'}
+        aria-labelledby="inbox-detail-headline"
+        className="anim-fade flex min-h-full flex-1 flex-col gap-5 [--d:0ms]"
+        data-testid="inbox-detail-pane"
+      >
+        {onBackMobile ? <BackButton onClick={onBackMobile} /> : null}
+        <header className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 id="inbox-detail-headline" className="text-lead font-semibold text-balance text-secondary-ink">
+              {headingText}
+            </h2>
+            {requesterCount > 1 ? (
+              <Chip tone="blue">
+                <span data-testid="inbox-requester-count">{requesterCount} people asked</span>
+              </Chip>
+            ) : null}
+          </div>
+          {scopeName && !headingText.includes(scopeName) ? (
+            <p className="text-small text-mid">{scopeName}</p>
+          ) : null}
+        </header>
+
+        <Callout tone={tone} title={summaryLine} testId="inbox-request-decided">
+          {amountLine ? <p className="text-small text-ink">{amountLine}</p> : null}
+          {detail.decisionNote ? (
+            <p className="text-small text-mid">{detail.decisionNote}</p>
+          ) : (
+            <p className="text-small text-mid">No further action is needed on this request.</p>
+          )}
+          <div className="pt-1.5">
+            <Link to={{ page: 'inbox' }} className={`${linkClass} text-small`}>
+              View open inbox
+            </Link>
+          </div>
+        </Callout>
+      </article>
+    );
+  }
+
   const { item, picture } = detail;
   const isRequest = item.kind === 'request';
+  const requesterCount = isRequest
+    ? (detail.requesterCount ?? (item as RequestInboxItem).requesterCount ?? 1)
+    : 1;
   const isDaily = isDailyBudgetDetail(detail);
   const ceilingInput = ceilingDraft.itemId === item.id ? ceilingDraft.value : '';
   const setCeilingInput = (value: string) => setCeilingDraft({ itemId: item.id, value });
@@ -155,9 +261,16 @@ export function InboxDetailPane({
       <header className="flex items-start gap-3.5">
         <ItemMark item={item} size={34} />
         <div className="min-w-0">
-          <h2 id="inbox-detail-headline" className="text-lead font-semibold text-balance text-secondary-ink">
-            {detail.headline}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 id="inbox-detail-headline" className="text-lead font-semibold text-balance text-secondary-ink">
+              {detail.headline}
+            </h2>
+            {requesterCount > 1 ? (
+              <Chip tone="blue">
+                <span data-testid="inbox-requester-count">{requesterCount} people asked</span>
+              </Chip>
+            ) : null}
+          </div>
           <p className="mt-0.5 max-w-[66ch] text-small text-mid">
             {item.detail}
             {detail.quote ? `${item.detail.trim().endsWith('.') ? ' ' : '. '}“${detail.quote}”` : ''}

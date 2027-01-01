@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.6.0',
+            '1.7.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -856,7 +856,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.6.0');
+      assert.equal(result.version, '1.7.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -947,7 +947,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.6.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.7.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -956,7 +956,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.6.0');
+      assert.equal(inspected.pkg.version, '1.7.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -3561,6 +3561,14 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         }),
         'https://gw.example.go.th/?mode=portal&action=topup&scope=team',
       );
+      assert.equal(
+        ext.buildTopUpPortalUrl({
+          cloudLinks: { portalUrl: 'https://portal.example.go.th' },
+          scope: 'team_monthly',
+          teamId: 'team-proj-9',
+        }),
+        'https://portal.example.go.th/?mode=portal&action=topup&scope=team_monthly&scopeType=team&scopeId=team-proj-9&teamId=team-proj-9',
+      );
       assert.throws(() =>
         ext.buildTopUpPortalUrl({
           cloudLinks: { portalUrl: 'http://insecure.example.com' },
@@ -4513,7 +4521,8 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
         { statusCode: 429, clientSurface: 'copilot-vscode', triggeredScope: 'user_daily', requestedModel: 'gemini-4-neon' },
         107_000,
       );
-      assert.ok(copilot429 && copilot429.message.startsWith('Copilot request '));
+      assert.ok(copilot429 && copilot429.message === 'Your daily budget is used up.');
+      assert.equal(copilot429.message.includes('Antigravity'), false);
       assert.equal(warnToasts.length, 3);
 
       // Upgrade Required status bar presentation check
@@ -5226,7 +5235,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.6.0');
+    assert.equal(pkg.version, '1.7.0');
     assert.equal(pkg.displayName, 'AI Enterprise Gateway');
     assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
     assert.equal(
@@ -10602,9 +10611,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.6.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.7.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.6.0');
+    assert.equal(pkg.version, '1.7.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -14385,7 +14394,7 @@ describe('Release 2: connections that hold', () => {
       const buf = createZipBuffer([
         {
           name: 'extension/package.json',
-          data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.7.0' }), 'utf8'),
+          data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.8.0' }), 'utf8'),
         },
         { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify(defaultsObj), 'utf8') },
       ]);
@@ -14411,7 +14420,7 @@ describe('Release 2: connections that hold', () => {
       allowTrustedHostRotation: true,
       downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
     });
-    assert.equal(ok1.version, '1.7.0');
+    assert.equal(ok1.version, '1.8.0');
     assert.equal(
       autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
         expectedSha256: rotated.sha256,
@@ -14420,7 +14429,7 @@ describe('Release 2: connections that hold', () => {
         sourceHostTrusted: true,
         downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
       }).version,
-      '1.7.0',
+      '1.8.0',
     );
     // Rejected when sourceHostTrusted/allowTrustedHostRotation is passed without downloadUrl (fail closed)
     assert.throws(
@@ -14471,13 +14480,13 @@ describe('Release 2: connections that hold', () => {
     // createAutoUpdater passes allowTrustedHostRotation=true when downloading from trusted HTTPS host
     let installedVer = null;
     const updater = autoUpdater.createAutoUpdater({
-      currentVersion: '1.6.0',
+      currentVersion: '1.7.0',
       manifestUrl: 'https://ai.oldco.test/api/v1/setup/manifest',
       trustedBrokerHosts: ['ai.oldco.test'],
       requirePinnedHost: true,
       autoUpdateMode: 'auto',
       fetchManifest: async () => ({
-        extensionVersion: '1.7.0',
+        extensionVersion: '1.8.0',
         vsixSha256: rotated.sha256,
         vsixDownloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
       }),
@@ -14488,14 +14497,14 @@ describe('Release 2: connections that hold', () => {
     });
     const res = await updater.checkForUpdates({ installIfAuto: true });
     assert.equal(res.ok, true);
-    assert.equal(installedVer, '1.7.0');
+    assert.equal(installedVer, '1.8.0');
     updater.dispose();
   });
 
   it('A3: flags serverBehindMinVersion without looping install when server version is below minClientVersion', async () => {
     const decision = autoUpdater.shouldOfferUpdate({
-      currentVersion: '1.6.0',
-      remoteVersion: '1.6.0',
+      currentVersion: '1.7.0',
+      remoteVersion: '1.7.0',
       minClientVersion: '1.60.0',
     });
     assert.equal(decision.available, false);
@@ -14515,7 +14524,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.6.0',
+          extensionVersion: '1.7.0',
           minClientVersion: '1.60.0',
           vsixSha256: 'a'.repeat(64),
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
@@ -14528,7 +14537,7 @@ describe('Release 2: connections that hold', () => {
       assert.equal(installs, 0);
       assert.ok(
         h.warningModals.some(
-          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.6.0. Tell your admin.',
+          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.7.0. Tell your admin.',
         ),
       );
     } finally {
@@ -14900,13 +14909,13 @@ describe('Release 2: connections that hold', () => {
     const pres = h.ext.formatStatusBarPresentation({
       state: 'connected',
       creds: { userEmail: 'dev@acme.test' },
-      updateReadyVersion: '1.7.0',
+      updateReadyVersion: '1.8.0',
     });
     assert.ok(pres.text.includes('Update ready, reload'));
     assert.ok(pres.tooltipText.includes('stops any running agent'));
 
     const vsixBuf = createZipBuffer([
-      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.7.0' }), 'utf8') },
+      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.8.0' }), 'utf8') },
       { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify({ requirePinnedHost: true, trustedBrokerHosts: ['ai.acme.test'] }), 'utf8') },
     ]);
     const sha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
@@ -14916,7 +14925,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.7.0',
+          extensionVersion: '1.8.0',
           vsixSha256: sha256,
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
         }),
@@ -14930,24 +14939,24 @@ describe('Release 2: connections that hold', () => {
       await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true });
       assert.ok(
         h.infoModals.some(
-          (m) => m.msg === 'v1.7.0 is installed. Reload the window to use it (this stops any running agent).',
+          (m) => m.msg === 'v1.8.0 is installed. Reload the window to use it (this stops any running agent).',
         ),
       );
 
       // Re-prompt blocked within 24h and when a model call ran <3m ago
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
-      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.7.0' }, { nowMs }), false);
+      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.8.0' }, { nowMs }), false);
       nowMs = Date.now() + 25 * 60 * 60 * 1000;
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.7.0' },
+          { version: '1.8.0' },
           { nowMs, lastModelCallAtMs: nowMs - 60_000 },
         ),
         false,
       );
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.7.0' },
+          { version: '1.8.0' },
           { nowMs, lastModelCallAtMs: nowMs - 4 * 60_000 },
         ),
         true,
@@ -15060,6 +15069,648 @@ describe('Release 2: connections that hold', () => {
       assert.ok(html.includes('body.vscode-light .mv-badge'));
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Release 3: Asking for more budget (v1.7.0: B1, B2, B6, B7, B8, B11, M7)
+// ---------------------------------------------------------------------------
+describe('Release 3: asking for more budget (v1.7.0)', () => {
+  it('B6: updates live daily limit from X-AGY-User-Daily-Limit-Usd, clears stale 101%, and polls every 30s while a top-up request is pending (even when panel is closed)', async () => {
+    assert.equal(usageTracker.PENDING_TOPUP_POLL_MS, 30_000);
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let fakeNowMs = Date.parse('2027-01-10T08:00:00.000Z');
+    const tok = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'r3-b6');
+    let latestReq = {
+      requestId: 'req-b6-1',
+      scopeType: 'user',
+      scopeId: 'usr-01',
+      scopeName: null,
+      status: 'pending',
+      requestedUsd: 25,
+      approvedUsd: null,
+      durationDays: 1,
+      targetPeriod: 'daily',
+      createdAt: '2027-01-10T07:58:00.000Z',
+      decidedAt: null,
+      expiresAt: null,
+      approverName: null,
+      approverEmail: null,
+      decisionNote: null,
+      requesterCount: 1,
+    };
+    const fetchedUrls = [];
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => tok,
+      getAuthContext: () => ({
+        brokerUrl: 'https://broker.example.com/api/v1/broker',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+      }),
+      nowFn: () => fakeNowMs,
+      fetchJson: async (url) => {
+        fetchedUrls.push(url);
+        const sample = makeSampleCloudUsage();
+        sample.syncedAt = new Date(fakeNowMs).toISOString();
+        sample.limits.daily.spendUsd = 25.2;
+        sample.limits.daily.limitUsd = 25;
+        sample.limits.daily.utilizationPct = 100.8;
+        sample.limits.daily.remainingPct = 0;
+        sample.limits.daily.status = 'blocked';
+        sample.latestTopUpRequest = latestReq;
+        return { statusCode: 200, bodyText: '', json: sample };
+      },
+    });
+
+    const recordedDelays = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+      tracker.setPanelVisible(false);
+      await tracker.refreshCloud({ force: true });
+      assert.equal(fetchedUrls.length, 1);
+      assert.equal(tracker.getSnapshot().cloud.latestTopUpRequest.status, 'pending');
+
+      // While pending and panel hidden, 30s poll interval is used (not 300s)
+      globalThis.setTimeout = (fn, delay) => {
+        recordedDelays.push(delay);
+        return { fn, delay, unref() {} };
+      };
+      globalThis.clearTimeout = () => {};
+      tracker.startPolling({ initialDelayMs: 600_000 });
+      tracker.setOverrideIntervalMs(null);
+      assert.equal(recordedDelays[recordedDelays.length - 1], 30_000);
+
+      // Non-forced refreshCloud respects 30s throttle while pending (fires at 30s, not 300s)
+      fakeNowMs += 29_000;
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 1);
+      fakeNowMs += 1_000;
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 2);
+
+      // Transition to approved returns hidden polling delay to 300s
+      latestReq = { ...latestReq, status: 'approved', approvedUsd: 25, decidedAt: new Date(fakeNowMs).toISOString() };
+      fakeNowMs += 30_000;
+      await tracker.refreshCloud({ force: false });
+      assert.equal(recordedDelays[recordedDelays.length - 1], 300_000);
+
+      // Live X-AGY-User-Daily-Limit-Usd: 50.0000 (without pct header) immediately clears stale 101%
+      fakeNowMs += 2_000;
+      const tap = tracker.createStreamTap({
+        requestedModel: 'gemini-4-neon',
+        startedAtMs: fakeNowMs,
+        statusCode: 200,
+        responseHeaders: {
+          'x-agy-served-model': 'gemini-4-neon',
+          'x-agy-budget-action': 'allowed',
+          'x-agy-user-daily-spend-usd': '25.2000',
+          'x-agy-user-daily-limit-usd': '50.0000',
+        },
+      });
+      tap.onEnd();
+
+      const snap = tracker.getSnapshot();
+      assert.equal(snap.cloud.limits.daily.limitUsd, 50);
+      assert.equal(snap.cloud.limits.daily.utilizationPct, 50.4);
+      assert.equal(snap.cloud.limits.daily.status, 'healthy');
+      assert.equal(snap.localSession.lastHeaderDailyLimitUsd, 50);
+      assert.equal(snap.localSession.lastHeaderDailyPct, 50.4);
+
+      const h = loadExtensionWithMockVscode();
+      try {
+        const pres = h.ext.formatStatusBarPresentation({
+          state: 'connected',
+          creds: { deviceId: 'dev-b6', userEmail: 'dev@example.com' },
+          port: 8787,
+          snapshot: snap,
+          nowMs: fakeNowMs,
+        });
+        assert.equal(pres.backgroundColorId, null);
+        assert.ok(pres.text.includes('$25.20/$50 (50%)'), `Expected updated daily limit, got: ${pres.text}`);
+
+        // Pending request shows "Waiting for approval" in status bar
+        const pendingSnap = {
+          ...snap,
+          cloud: { ...snap.cloud, latestTopUpRequest: { ...latestReq, status: 'pending', approvedUsd: null } },
+        };
+        const pendingPres = h.ext.formatStatusBarPresentation({
+          state: 'connected',
+          creds: { deviceId: 'dev-b6', userEmail: 'dev@example.com' },
+          port: 8787,
+          snapshot: pendingSnap,
+          nowMs: fakeNowMs,
+        });
+        assert.ok(pendingPres.text.includes('Waiting for approval'), `Got: ${pendingPres.text}`);
+      } finally {
+        await h.cleanup();
+      }
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      tracker.stop();
+    }
+  });
+
+  it('B6: notifies once on pending -> approved/rejected and deduplicates across reloads via globalState', async () => {
+    const store = new Map();
+    const globalState = {
+      get: (k) => store.get(k),
+      update: async (k, v) => {
+        store.set(k, v);
+      },
+    };
+    const makeReqSnap = (req) => ({ cloud: { latestTopUpRequest: req }, localSession: {} });
+
+    const h1 = loadExtensionWithMockVscode();
+    try {
+      const ctx = { ...h1.mockContext, globalState };
+      // Already-approved request never seen as pending -> no toast
+      assert.equal(
+        h1.ext.maybeNotifyTopUpDecision(
+          ctx,
+          makeReqSnap({ requestId: 'old-1', status: 'approved', requestedUsd: 25, approvedUsd: 25, durationDays: 1, targetPeriod: 'daily' }),
+        ),
+        null,
+      );
+
+      // Seen as pending -> approved -> 1 toast
+      h1.ext.maybeNotifyTopUpDecision(
+        ctx,
+        makeReqSnap({ requestId: 'req-1', status: 'pending', requestedUsd: 25, durationDays: 1, targetPeriod: 'daily' }),
+      );
+      const approved = h1.ext.maybeNotifyTopUpDecision(
+        ctx,
+        makeReqSnap({ requestId: 'req-1', status: 'approved', requestedUsd: 25, approvedUsd: 25, durationDays: 1, targetPeriod: 'daily' }),
+      );
+      assert.equal(approved.message, 'You got $25 more for today.');
+      assert.equal(
+        h1.ext.maybeNotifyTopUpDecision(
+          ctx,
+          makeReqSnap({ requestId: 'req-1', status: 'approved', requestedUsd: 25, approvedUsd: 25, durationDays: 1, targetPeriod: 'daily' }),
+        ),
+        null,
+      );
+
+      // Pending -> rejected with note
+      h1.ext.recordPendingTopUpRequestId(ctx, 'req-2');
+      const rejected = h1.ext.maybeNotifyTopUpDecision(
+        ctx,
+        makeReqSnap({ requestId: 'req-2', status: 'rejected', requestedUsd: 50, decisionNote: 'Try again tomorrow.' }),
+      );
+      assert.equal(rejected.message, 'Declined: Try again tomorrow.');
+
+      // Pending -> rejected without note
+      h1.ext.recordPendingTopUpRequestId(ctx, 'req-3');
+      const rejectedDefault = h1.ext.maybeNotifyTopUpDecision(
+        ctx,
+        makeReqSnap({ requestId: 'req-3', status: 'rejected', requestedUsd: 50, decisionNote: null }),
+      );
+      assert.equal(rejectedDefault.message, 'Declined: Check the portal for details.');
+      // Re-seed pending ID to simulate stale pending list after reload; dedup key in globalState still blocks re-toast
+      store.set(h1.ext.TOPUP_PENDING_IDS_STATE_KEY, ['req-1']);
+    } finally {
+      await h1.cleanup();
+    }
+
+    // Fresh module reload sharing the same globalState must not re-toast req-1
+    const h2 = loadExtensionWithMockVscode();
+    try {
+      const ctx2 = { ...h2.mockContext, globalState };
+      assert.equal(
+        h2.ext.maybeNotifyTopUpDecision(
+          ctx2,
+          makeReqSnap({ requestId: 'req-1', status: 'approved', requestedUsd: 25, approvedUsd: 25, durationDays: 1, targetPeriod: 'daily' }),
+        ),
+        null,
+      );
+    } finally {
+      await h2.cleanup();
+    }
+  });
+
+  it('B1, B2, M7, B8, B7: handles org_monthly, project team routing, midnight/month-end defaults, and joined top-up feedback', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const receivedPayloads = [];
+    let brokerResponse = { status: 201, body: { requestId: 'req-team-1', status: 'pending' } };
+    const brokerStub = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.url === '/api/v1/broker/token') {
+          const tok = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'r3');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ accessToken: tok }));
+          return;
+        }
+        receivedPayloads.push(parsed);
+        res.writeHead(brokerResponse.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(brokerResponse.body));
+      });
+    });
+    await new Promise((resolve) => brokerStub.listen(0, '127.0.0.1', resolve));
+    const brokerPort = brokerStub.address().port;
+
+    const quickPicks = [];
+    const inputTitles = [];
+    const infoToasts = [];
+    const openedUrls = [];
+    const secretMap = new Map();
+    let pickScopeMode = 'default';
+    let infoReply = undefined;
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (k, d) => (k === 'defaultPortalUrl' ? 'https://portal.example.test' : d),
+        }),
+      },
+      window: {
+        createStatusBarItem: () => ({ show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async (msg, ...items) => {
+          infoToasts.push({ msg, items });
+          return infoReply;
+        },
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error toast: ${msg}`);
+        },
+        showQuickPick: async (items, opts) => {
+          quickPicks.push({ items, opts });
+          if (items.some((i) => i.scopeType) && pickScopeMode === 'user') {
+            return items.find((i) => i.scopeType === 'user');
+          }
+          return items[0];
+        },
+        showInputBox: async (opts) => {
+          inputTitles.push(opts.title);
+          return opts.title.includes('Amount') ? '25' : 'Unblocking release testing';
+        },
+      },
+      commands: { registerCommand: () => ({ dispose() {} }), executeCommand: async () => {} },
+      env: {
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    const extPath = require.resolve('../src/extension.js');
+    delete require.cache[extPath];
+    const ext = require('../src/extension.js');
+    try {
+      const mockContext = {
+        subscriptions: [],
+        globalState: { get: () => undefined, update: async () => {} },
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+      };
+      secretMap.set(
+        ext.CREDENTIALS_SECRET_KEY,
+        JSON.stringify({
+          deviceId: 'dev-r3',
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          refreshToken: 'rt_r3',
+          brokerUrl: `http://127.0.0.1:${brokerPort}/api/v1/broker`,
+          gatewayUrl: `http://127.0.0.1:${brokerPort}`,
+        }),
+      );
+
+      // B1: org_monthly -> no form, "Your admins have been told.", "Open portal" only
+      infoReply = 'Open portal';
+      const orgRes = await ext.handleRequestTopUp(mockContext, {
+        forceNativePrompt: true,
+        scope: 'org_monthly',
+      });
+      assert.deepEqual(orgRes, { ok: false, blockedByOrg: true });
+      assert.equal(quickPicks.length, 0);
+      assert.equal(receivedPayloads.length, 0);
+      assert.ok(infoToasts[0].msg.includes('Your admins have been told.'));
+      assert.deepEqual(infoToasts[0].items, ['Open portal']);
+      assert.equal(openedUrls.length, 1);
+
+      const orgAlert = ext.handleUpstreamAlert(
+        mockContext,
+        { statusCode: 429, triggeredScope: 'org_monthly' },
+        500_000,
+      );
+      assert.ok(orgAlert.message.includes('Your admins have been told.'));
+      assert.deepEqual(orgAlert.buttons, ['Open portal']);
+
+      // B2 & B8 & B7: team_monthly project team stop pre-selects team, prompts with team name,
+      // defaults duration to end of budget month, sends scopeId + teamId, and displays joined count
+      infoReply = undefined;
+      quickPicks.length = 0;
+      inputTitles.length = 0;
+      infoToasts.length = 0;
+      brokerResponse = {
+        status: 200,
+        body: {
+          requestId: 'req-open-9',
+          status: 'pending',
+          joined: true,
+          requesterCount: 4,
+          message: 'Added your name to the open request.',
+        },
+      };
+      const fixedNow = Date.parse('2027-01-20T10:00:00.000Z');
+      const teamSnap = {
+        cloud: {
+          ...makeSampleCloudUsage(),
+          limitingScope: 'team_monthly',
+          limitingTeamId: 'team-rewrite',
+          limitingTeamName: 'Payments Rewrite',
+          sharedPoolNotice: { scope: 'team', scopeName: 'Payments Rewrite', state: 'blocked' },
+        },
+        localSession: {},
+      };
+      teamSnap.cloud.limits.teamMonthly.resetAtIso = '2027-02-01T00:00:00.000Z';
+      const teamRes = await ext.handleRequestTopUp(mockContext, {
+        forceNativePrompt: true,
+        snapshot: teamSnap,
+        nowMs: fixedNow,
+      });
+      assert.equal(teamRes.ok, true);
+      assert.equal(quickPicks[1].items[0].scopeType, 'team');
+      assert.ok(quickPicks[1].items[0].label.includes('Payments Rewrite'));
+      assert.ok(inputTitles[0].includes('Ask for more budget for Payments Rewrite'));
+      assert.ok(quickPicks[2].items[0].label.includes('End of budget month'));
+      assert.equal(quickPicks[2].items[0].durationDays, 12);
+      assert.equal(receivedPayloads[0].scopeType, 'team');
+      assert.equal(receivedPayloads[0].scopeId, 'team-rewrite');
+      assert.equal(receivedPayloads[0].teamId, 'team-rewrite');
+      assert.equal(receivedPayloads[0].durationDays, 12);
+      assert.equal(infoToasts[0].msg, 'Added your name to the open request (4 people asked).');
+
+      // M7 & B8: personal daily defaults to 1 day (Today, until midnight) with after-18:00 note
+      quickPicks.length = 0;
+      pickScopeMode = 'user';
+      brokerResponse = { status: 201, body: { requestId: 'req-day-1', status: 'pending' } };
+      await ext.handleRequestTopUp(mockContext, {
+        forceNativePrompt: true,
+        scope: 'user_daily',
+        nowMs: fixedNow,
+      });
+      const firstDailyDuration = quickPicks[2].items[0];
+      assert.equal(firstDailyDuration.durationDays, 1);
+      assert.ok(firstDailyDuration.label.includes('1 day (Today, until midnight)'));
+      assert.ok(firstDailyDuration.description.includes('If approved after 18:00, covers tomorrow too'));
+    } finally {
+      await ext.deactivate();
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      await new Promise((resolve) => brokerStub.close(resolve));
+    }
+
+    // parseBudgetHeaders & streamTap capture X-AGY-Team-Id / X-AGY-Team-Name and sanitizeCloudUsageResponse keeps limiting fields
+    const parsedHdr = usageTracker.parseBudgetHeaders({
+      'x-agy-budget-action': 'BLOCK',
+      'x-agy-triggered-scope': 'team_monthly',
+      'x-agy-team-id': 'team-rewrite',
+      'x-agy-team-name': 'Payments Rewrite',
+    });
+    assert.equal(parsedHdr.teamId, 'team-rewrite');
+    assert.equal(parsedHdr.teamName, 'Payments Rewrite');
+    const sanitized = usageTracker.sanitizeCloudUsageResponse({
+      ...makeSampleCloudUsage(),
+      limitingScope: 'team_monthly',
+      limitingTeamId: 'team-rewrite',
+      limitingTeamName: 'Payments Rewrite',
+    });
+    assert.equal(sanitized.limitingScope, 'team_monthly');
+    assert.equal(sanitized.limitingTeamId, 'team-rewrite');
+    assert.equal(sanitized.limitingTeamName, 'Payments Rewrite');
+
+    // _handleLocalTopUp forwards scopeId + teamId and preserves joined/requesterCount
+    const proxyKeys = dpopCrypto.generateDeviceKeypair();
+    const proxySecret = 'r3-local-topup-secret-123456';
+    const proxySaw = [];
+    const upstreamBroker = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url === '/api/v1/broker/me/topups') {
+          proxySaw.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ requestId: 'req-j-2', status: 'pending', joined: true, requesterCount: 3 }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => upstreamBroker.listen(0, '127.0.0.1', resolve));
+    const upBase = `http://127.0.0.1:${upstreamBroker.address().port}`;
+    const lp = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret: proxySecret,
+      deviceId: 'dev-lp-r3',
+      privateJwk: proxyKeys.privateJwk,
+      publicJwk: proxyKeys.publicJwk,
+      brokerUrl: `${upBase}/api/v1/broker`,
+      gatewayUrl: upBase,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+    });
+    const { port: lpPort } = await lp.start();
+    try {
+      const r = await fetch(`http://127.0.0.1:${lpPort}/_agy_connect/topup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-agy-local-secret': proxySecret },
+        body: JSON.stringify({
+          scopeType: 'team',
+          scopeId: 'team-rewrite',
+          teamId: 'team-rewrite',
+          requestedUsd: 100,
+          durationDays: 10,
+          justification: 'Need more project budget',
+        }),
+      });
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.equal(body.joined, true);
+      assert.equal(body.requesterCount, 3);
+      assert.equal(proxySaw[0].scopeId, 'team-rewrite');
+      assert.equal(proxySaw[0].teamId, 'team-rewrite');
+    } finally {
+      await lp.stop();
+      await new Promise((resolve) => upstreamBroker.close(resolve));
+    }
+  });
+
+  it('B11: uses tool-agnostic wording, deduplicates 429 vs 100% threshold toast within 30s, renders top status card & 100% ring & red Stopped pill, and shows limiting scope in status bar', async () => {
+    const h = loadExtensionWithMockVscode();
+    try {
+      const creds = { deviceId: 'dev-b11', userEmail: 'dev@example.com' };
+      const nowMs = Date.parse('2027-01-15T10:00:00.000Z');
+
+      // ThresholdAlertEvaluator must never mention "Antigravity"
+      const evaluator = new usageTracker.ThresholdAlertEvaluator({ nowFn: () => nowMs });
+      const dailyOverCloud = makeSampleCloudUsage();
+      dailyOverCloud.limits.daily.spendUsd = 25.1;
+      dailyOverCloud.limits.daily.limitUsd = 25;
+      dailyOverCloud.limits.daily.utilizationPct = 100.4;
+      dailyOverCloud.limits.daily.remainingPct = 0;
+      dailyOverCloud.limits.daily.status = 'blocked';
+      const snapOver = { ok: true, source: 'cloud+local', cloud: dailyOverCloud, localSession: {} };
+
+      const rawAlert = evaluator.evaluate(snapOver);
+      assert.ok(rawAlert && rawAlert.message.startsWith('Your daily budget reached'));
+      assert.equal(rawAlert.message.includes('Antigravity'), false);
+
+      // 429 budget refusal suppresses duplicate 100% threshold toast for same scope within 30s
+      const evaluator2 = new usageTracker.ThresholdAlertEvaluator({ nowFn: () => nowMs });
+      const fired429 = h.ext.handleUpstreamAlert(
+        h.mockContext,
+        { statusCode: 429, triggeredScope: 'user_daily' },
+        nowMs,
+      );
+      assert.equal(fired429.message, 'Your daily budget is used up.');
+      assert.equal(
+        h.ext.maybeNotifyThresholdAlert(h.mockContext, snapOver, evaluator2, nowMs + 10_000),
+        null,
+      );
+      // Different scope (user_monthly) is still notified
+      const evaluator3 = new usageTracker.ThresholdAlertEvaluator({ nowFn: () => nowMs });
+      const monthlyOverCloud = makeSampleCloudUsage();
+      monthlyOverCloud.limits.daily.spendUsd = 20.3;
+      monthlyOverCloud.limits.daily.limitUsd = 25;
+      monthlyOverCloud.limits.daily.utilizationPct = 81.2;
+      monthlyOverCloud.limits.monthly.spendUsd = 200;
+      monthlyOverCloud.limits.monthly.limitUsd = 200;
+      monthlyOverCloud.limits.monthly.utilizationPct = 100;
+      monthlyOverCloud.limits.monthly.status = 'blocked';
+      const monthAlert = h.ext.maybeNotifyThresholdAlert(
+        h.mockContext,
+        { cloud: monthlyOverCloud, localSession: {} },
+        evaluator3,
+        nowMs + 10_000,
+      );
+      assert.ok(monthAlert && monthAlert.scope === 'user_monthly');
+      assert.equal(monthAlert.message.includes('Antigravity'), false);
+
+      // Webview: stopped daily -> red Stopped pill, top status card above .switcher-row, 100% ring, zero inline style=
+      const stoppedHtml = usageWebview.renderUsageWebviewHtml(snapOver, {
+        nonce: 'R3StoppedNonce12',
+        state: { connected: true, nowMs },
+      });
+      assert.equal(/\sstyle\s*=/i.test(stoppedHtml), false);
+      assert.equal(/\son[a-z]+\s*=/i.test(stoppedHtml), false);
+      assert.ok(stoppedHtml.includes('class="health-pill pill-err"'));
+      assert.ok(stoppedHtml.includes('<span>Stopped</span>'));
+      assert.ok(stoppedHtml.includes('Stopped for today'));
+      assert.ok(stoppedHtml.includes('$25.10'));
+      assert.ok(stoppedHtml.includes('Ask for more'));
+      assert.ok(stoppedHtml.includes('Open portal'));
+      assert.ok(stoppedHtml.includes('class="budget-stop-bar-fill"'));
+      assert.ok(stoppedHtml.includes('<span class="gauge-pct mono text-danger">100%</span>'));
+      assert.equal(stoppedHtml.includes('>0%</span>'), false);
+      assert.ok(
+        stoppedHtml.indexOf('data-testid="budget-status-card"') <
+          stoppedHtml.indexOf('<div class="switcher-row">'),
+      );
+
+      // Webview: pending request -> cobalt card titled "Waiting for approval" + 3 steps
+      const pendingCloud = makeSampleCloudUsage();
+      pendingCloud.limits.daily = { ...dailyOverCloud.limits.daily };
+      pendingCloud.latestTopUpRequest = {
+        requestId: 'req-pend-1',
+        scopeType: 'user',
+        scopeId: 'usr-01',
+        scopeName: null,
+        status: 'pending',
+        requestedUsd: 25,
+        approvedUsd: null,
+        durationDays: 1,
+        targetPeriod: 'daily',
+        createdAt: '2027-01-15T09:55:00.000Z',
+        decidedAt: null,
+        expiresAt: null,
+        approverName: null,
+        approverEmail: null,
+        decisionNote: null,
+        requesterCount: 1,
+      };
+      const pendingHtml = usageWebview.renderUsageWebviewHtml(
+        { cloud: pendingCloud, localSession: {} },
+        { nonce: 'R3PendingNonce12', state: { connected: true, nowMs } },
+      );
+      assert.equal(/\sstyle\s*=/i.test(pendingHtml), false);
+      assert.ok(pendingHtml.includes('banner-info'));
+      assert.ok(pendingHtml.includes('Waiting for approval'));
+      assert.match(pendingHtml, /You asked for \$25 more at \d{2}:\d{2}\. You will see the answer here\./);
+      assert.ok(pendingHtml.includes('Asked'));
+      assert.ok(pendingHtml.includes('Approved'));
+      assert.ok(pendingHtml.includes('Back to work'));
+
+      // Webview: org_monthly -> "Company budget used up", "Your admins have been told.", no "Ask for more" or "Request budget"
+      const orgCloud = makeSampleCloudUsage();
+      orgCloud.sharedPoolNotice = { scope: 'org', state: 'blocked' };
+      orgCloud.limitingScope = 'org_monthly';
+      const orgHtml = usageWebview.renderUsageWebviewHtml(
+        { cloud: orgCloud, localSession: {} },
+        { nonce: 'R3OrgNonce123456', state: { connected: true, nowMs } },
+      );
+      assert.ok(orgHtml.includes('Company budget used up'));
+      assert.ok(orgHtml.includes('Your admins have been told.'));
+      assert.ok(orgHtml.includes('Open portal'));
+      assert.equal(orgHtml.includes('Ask for more'), false);
+      assert.equal(orgHtml.includes('Request budget'), false);
+
+      // Status bar displays limiting scope when a scope other than daily is blocking
+      const monthBar = h.ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        snapshot: { cloud: monthlyOverCloud, localSession: {} },
+        nowMs,
+      });
+      assert.equal(monthBar.text, '$(error) AI Stopped (month)');
+      assert.equal(monthBar.text.includes('81%'), false);
+
+      const orgBar = h.ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        snapshot: { cloud: orgCloud, localSession: {} },
+        nowMs,
+      });
+      assert.equal(orgBar.text, '$(error) AI Stopped (company)');
+
+      const teamCloud = makeSampleCloudUsage();
+      teamCloud.sharedPoolNotice = { scope: 'team', scopeName: 'Payments Rewrite', state: 'blocked' };
+      teamCloud.limitingScope = 'team_monthly';
+      teamCloud.limitingTeamId = 'team-rewrite';
+      teamCloud.limitingTeamName = 'Payments Rewrite';
+      const teamBar = h.ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        snapshot: { cloud: teamCloud, localSession: {} },
+        nowMs,
+      });
+      assert.equal(teamBar.text, '$(error) AI Stopped (Payments Rewrite)');
+    } finally {
+      await h.cleanup();
     }
   });
 });

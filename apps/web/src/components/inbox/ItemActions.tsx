@@ -125,6 +125,16 @@ export function ItemActions({
           description: 'Another administrator already acted on this item. The list has been refreshed.',
         });
         onCompleted({ reloadTree: false });
+      } else if (err instanceof ApiError && err.code === 'APPROVAL_LIMIT_EXCEEDED') {
+        const msg = err.message.trim();
+        pushToast({
+          variant: 'error',
+          title: FAILED[kind],
+          description:
+            msg && !msg.includes('APPROVAL_LIMIT_EXCEEDED') && /admin/i.test(msg)
+              ? msg
+              : 'This amount is above your approval limit. Ask a business unit or organization admin instead.',
+        });
       } else {
         pushToast({
           variant: 'error',

@@ -4,18 +4,28 @@ import {
   type DeveloperAllowanceDefaultsResponse,
   type DeveloperAllowanceOverrideScope,
   type MemberAllowancePreset,
+  type UpdateDeveloperAllowanceDefaultsInput,
   type UpdateDeveloperAllowanceDefaultsResponse,
 } from '@agy/shared';
-import { ArrowRight, Layers, SlidersHorizontal, Users } from 'lucide-react';
+import { ArrowRight, Layers, SlidersHorizontal, TriangleAlert, Undo2, Users } from 'lucide-react';
 import {
   getDeveloperAllowanceDefaults,
   updateDeveloperAllowanceDefaults,
 } from '../../api/budgetLimits';
+import {
+  cancelPendingDeveloperAllowanceDefaults,
+  undoDeveloperAllowanceDefaults,
+  type DeveloperAllowanceEffectiveMode,
+  type ExtendedDeveloperAllowanceDefaultsResponse,
+  type ExtendedUpdateDeveloperAllowanceDefaultsInput,
+  type ExtendedUpdateDeveloperAllowanceDefaultsResponse,
+} from '../../api/client';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Legend, SplitBar, type SplitPart } from '../ui/Bars';
+import { Callout } from '../ui/Callout';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
@@ -28,7 +38,7 @@ export interface DeveloperDefaultsCardProps {
   /** Increment to refresh live counts after cap changes elsewhere on the page. */
   version?: number;
   /** Optional pre-loaded defaults (useful in tests or SSR previews). */
-  initialData?: DeveloperAllowanceDefaultsResponse | null;
+  initialData?: ExtendedDeveloperAllowanceDefaultsResponse | null;
   /** Called after saving so the page refreshes tree metrics and forecasts. */
   onUpdated?: () => void;
   /** Optional handler to open the policy drawer for a BU/Team override pill. */
@@ -100,6 +110,15 @@ export function describeImpactPreview(
   return `${updated} · ${customNote}${scopeNote}`;
 }
 
+/** Formats the amber warning when lowering the daily default affects people already over it today. */
+export function describeAlreadyOverWarning(count: number, dailyUsdLimit: number | null): string {
+  const limitLabel = formatCapMoney(dailyUsdLimit ?? 0);
+  if (count === 1) {
+    return `1 person has already used more than ${limitLabel} today and would stop at once.`;
+  }
+  return `${count.toLocaleString('en-US')} people have already used more than ${limitLabel} today and would stop at once.`;
+}
+
 /** Company-wide cascading per-developer daily and monthly allowance summary + live rollout editor. */
 export function DeveloperDefaultsCard({
   canEdit,
@@ -109,7 +128,7 @@ export function DeveloperDefaultsCard({
   onSelectScopeOverride,
 }: DeveloperDefaultsCardProps) {
   const { pushToast } = useToast();
-  const [data, setData] = useState<DeveloperAllowanceDefaultsResponse | null>(initialData);
+  const [data, setData] = useState<ExtendedDeveloperAllowanceDefaultsResponse | null>(initialData);
   const [loading, setLoading] = useState(initialData === null);
   const [error, setError] = useState<string | null>(null);
 
@@ -119,18 +138,26 @@ export function DeveloperDefaultsCard({
   const [monthlyInput, setMonthlyInput] = useState('');
   const [monthlyUncapped, setMonthlyUncapped] = useState(true);
   const [resetCustomOverrides, setResetCustomOverrides] = useState(false);
-  const [preview, setPreview] = useState<UpdateDeveloperAllowanceDefaultsResponse | null>(null);
+  const [effectiveMode, setEffectiveMode] = useState<DeveloperAllowanceEffectiveMode>('immediate');
+  const [preview, setPreview] = useState<ExtendedUpdateDeveloperAllowanceDefaultsResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [undoState, setUndoState] = useState<{ token: string; summaryText: string } | null>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [cancelingPending, setCancelingPending] = useState(false);
+  const [bannerInfo, setBannerInfo] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
   const previewSeq = useRef(0);
 
   const loadDefaults = useCallback(
     async (signal?: AbortSignal) => {
       setError(null);
       try {
-        const res = await getDeveloperAllowanceDefaults(signal);
+        const res = (await getDeveloperAllowanceDefaults(
+          signal,
+        )) as ExtendedDeveloperAllowanceDefaultsResponse;
         if (!signal?.aborted) setData(res);
       } catch (err) {
         if (!signal?.aborted) {
@@ -186,7 +213,7 @@ export function DeveloperDefaultsCard({
       updateDeveloperAllowanceDefaults({ ...parsedPayload.payload, dryRun: true })
         .then((res) => {
           if (previewSeq.current === seq) {
-            setPreview(res);
+            setPreview(res as ExtendedUpdateDeveloperAllowanceDefaultsResponse);
           }
         })
         .catch((err) => {
@@ -210,6 +237,7 @@ export function DeveloperDefaultsCard({
     setPreview(null);
     setPreviewError(null);
     setResetCustomOverrides(false);
+    setEffectiveMode('immediate');
     if (preset) {
       setDailyInput(String(preset.dailyUsdLimit));
       setMonthlyInput('');
@@ -230,23 +258,129 @@ export function DeveloperDefaultsCard({
     }
     setSaving(true);
     setSaveError(null);
+    setBannerError(null);
     try {
-      const updated = await updateDeveloperAllowanceDefaults({
+      const requestBody: ExtendedUpdateDeveloperAllowanceDefaultsInput = {
         ...parsedPayload.payload,
         dryRun: false,
-      });
-      setData(updated);
-      setDialogOpen(false);
-      pushToast({
-        variant: 'success',
-        title: 'Company default allowance updated',
-        description: describeImpactPreview(updated, parsedPayload.payload.resetCustomOverrides),
-      });
+        effectiveMode,
+      };
+      const updated = (await updateDeveloperAllowanceDefaults(
+        requestBody as UpdateDeveloperAllowanceDefaultsInput,
+      )) as ExtendedUpdateDeveloperAllowanceDefaultsResponse;
+      if (effectiveMode === 'tomorrow' || updated.scheduledForDate) {
+        const scheduledDate =
+          updated.scheduledForDate ?? updated.pendingDefault?.effectiveDate ?? 'tomorrow';
+        const nextDaily =
+          updated.pendingDefault !== undefined
+            ? updated.pendingDefault?.dailyUsdLimit ?? null
+            : parsedPayload.payload.dailyUsdLimit;
+        const dailyLabel = nextDaily !== null ? `${formatCapMoney(nextDaily)}/day` : 'no daily cap';
+        setData((prev) => ({
+          ...(prev ?? updated),
+          ...updated,
+          pendingDefault:
+            updated.pendingDefault ??
+            prev?.pendingDefault ?? {
+              dailyUsdLimit: parsedPayload.payload.dailyUsdLimit,
+              monthlyUsdLimit: parsedPayload.payload.monthlyUsdLimit,
+              monthlyUncapped: parsedPayload.payload.monthlyUncapped,
+              resetCustomOverrides: parsedPayload.payload.resetCustomOverrides,
+              effectiveDate: scheduledDate,
+              updatedBy: '',
+              setAt: new Date().toISOString(),
+            },
+        }));
+        setUndoState(null);
+        setBannerInfo(null);
+        setDialogOpen(false);
+        pushToast({
+          variant: 'success',
+          title: 'Default change scheduled',
+          description: `Default changes to ${dailyLabel} on ${scheduledDate}.`,
+        });
+      } else {
+        const impactText = describeImpactPreview(updated, parsedPayload.payload.resetCustomOverrides);
+        setData({ ...updated, pendingDefault: updated.pendingDefault ?? null });
+        setBannerInfo(null);
+        setUndoState(
+          updated.undoToken ? { token: updated.undoToken, summaryText: impactText } : null,
+        );
+        setDialogOpen(false);
+        pushToast({
+          variant: 'success',
+          title: 'Company default allowance updated',
+          description: impactText,
+        });
+      }
       onUpdated?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Could not update developer defaults.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleUndo() {
+    if (!undoState || undoing) return;
+    setUndoing(true);
+    setBannerError(null);
+    try {
+      const res = await undoDeveloperAllowanceDefaults(undoState.token);
+      const restored = `Restored prior limits for ${pluralize(res.restoredCount, 'person', 'people')}.`;
+      const skipped =
+        res.skippedChangedCount > 0
+          ? ` ${pluralize(res.skippedChangedCount, 'person', 'people')} changed in between and kept the newer limit.`
+          : '';
+      const message = `${restored}${skipped}`;
+      setUndoState(null);
+      setBannerInfo(message);
+      if (res.summary) {
+        setData(res.summary);
+      } else {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(res.dailyUsdLimit !== undefined ? { dailyUsdLimit: res.dailyUsdLimit } : {}),
+                ...(res.monthlyUsdLimit !== undefined ? { monthlyUsdLimit: res.monthlyUsdLimit } : {}),
+                ...(res.monthlyUncapped !== undefined ? { monthlyUncapped: res.monthlyUncapped } : {}),
+              }
+            : prev,
+        );
+        void loadDefaults();
+      }
+      pushToast({
+        variant: 'success',
+        title: 'Default change undone',
+        description: message,
+      });
+      onUpdated?.();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not undo the default change.');
+    } finally {
+      setUndoing(false);
+    }
+  }
+
+  async function handleCancelPending() {
+    if (!data?.pendingDefault || cancelingPending) return;
+    setCancelingPending(true);
+    setBannerError(null);
+    try {
+      const res = await cancelPendingDeveloperAllowanceDefaults();
+      setData((prev) => (res.summary ? res.summary : prev ? { ...prev, pendingDefault: null } : prev));
+      pushToast({
+        variant: 'success',
+        title: 'Scheduled default change canceled',
+      });
+      onUpdated?.();
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Could not cancel the scheduled default change.',
+      );
+    } finally {
+      setCancelingPending(false);
     }
   }
 
@@ -306,6 +440,69 @@ export function DeveloperDefaultsCard({
           <LoadError what="Developer allowance defaults" detail={error} onRetry={() => void loadDefaults()} />
         ) : data ? (
           <div className="space-y-4">
+            {bannerError ? (
+              <Callout tone="bad" alert testId="defaults-banner-error">
+                <p className="text-small text-bad">{bannerError}</p>
+              </Callout>
+            ) : null}
+
+            {undoState ? (
+              <Callout
+                tone="good"
+                title="Company default allowance updated"
+                testId="defaults-undo-banner"
+                action={
+                  canEdit ? (
+                    <button
+                      type="button"
+                      data-testid="defaults-undo-btn"
+                      disabled={undoing}
+                      aria-busy={undoing || undefined}
+                      onClick={() => void handleUndo()}
+                      className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                    >
+                      <Undo2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      {undoing ? 'Undoing…' : 'Undo'}
+                    </button>
+                  ) : null
+                }
+              >
+                <p className="text-small text-mid">{undoState.summaryText}</p>
+              </Callout>
+            ) : bannerInfo ? (
+              <Callout tone="good" testId="defaults-restored-banner">
+                <p className="text-small text-ink">{bannerInfo}</p>
+              </Callout>
+            ) : null}
+
+            {data.pendingDefault ? (
+              <Callout
+                tone="info"
+                testId="defaults-pending-banner"
+                action={
+                  canEdit ? (
+                    <button
+                      type="button"
+                      data-testid="defaults-cancel-pending-btn"
+                      disabled={cancelingPending}
+                      aria-busy={cancelingPending || undefined}
+                      onClick={() => void handleCancelPending()}
+                      className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                    >
+                      {cancelingPending ? 'Canceling…' : 'Cancel'}
+                    </button>
+                  ) : null
+                }
+              >
+                <p className="text-small font-medium text-ink">
+                  Default changes to{' '}
+                  {data.pendingDefault.dailyUsdLimit !== null
+                    ? `${formatCapMoney(data.pendingDefault.dailyUsdLimit)}/day`
+                    : 'no daily cap'}{' '}
+                  on {data.pendingDefault.effectiveDate}.
+                </p>
+              </Callout>
+            ) : null}
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <p className="text-caption font-medium text-muted">
@@ -450,12 +647,18 @@ export function DeveloperDefaultsCard({
                 onClick={() => void handleCommit()}
                 className="ledger-btn-primary"
               >
-                {saving ? 'Updating…' : 'Update default'}
+                {saving
+                  ? effectiveMode === 'tomorrow'
+                    ? 'Scheduling…'
+                    : 'Updating…'
+                  : effectiveMode === 'tomorrow'
+                    ? 'Schedule default'
+                    : 'Update default'}
               </button>
             </>
           }
         >
-          <div className="space-y-4">
+          <div className="space-y-3">
             <p className="text-small text-mid">
               Applies to every developer who inherits the company default and all future hires.
             </p>
@@ -578,6 +781,48 @@ export function DeveloperDefaultsCard({
               </span>
             </label>
 
+            <div>
+              <span className="ledger-label">When to apply</span>
+              <div
+                role="radiogroup"
+                aria-label="When to apply"
+                data-testid="defaults-effective-mode"
+                className="grid grid-cols-2 gap-1 rounded-lg bg-well p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveMode === 'immediate'}
+                  data-testid="defaults-effective-mode-immediate"
+                  onClick={() => setEffectiveMode('immediate')}
+                  className={cn(
+                    'rounded-md py-1.5 text-small font-medium transition-colors',
+                    effectiveMode === 'immediate' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Apply now
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveMode === 'tomorrow'}
+                  data-testid="defaults-effective-mode-tomorrow"
+                  onClick={() => setEffectiveMode('tomorrow')}
+                  className={cn(
+                    'rounded-md py-1.5 text-small font-medium transition-colors',
+                    effectiveMode === 'tomorrow' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Start tomorrow
+                </button>
+              </div>
+              <p className="ledger-hint">
+                {effectiveMode === 'tomorrow'
+                  ? 'Current limits stay in place today. The new default starts at the next daily reset.'
+                  : 'Takes effect right away for everyone who follows this default.'}
+              </p>
+            </div>
+
             <div
               data-testid="dev-default-impact-preview"
               className="rounded-xl border border-accent-border bg-accent-subtle px-3.5 py-2.5 text-small text-ink"
@@ -593,6 +838,33 @@ export function DeveloperDefaultsCard({
                   <p className="font-medium text-ink">
                     {describeImpactPreview(preview, resetCustomOverrides)}
                   </p>
+                  {(preview.alreadyOverNewLimitCount ?? 0) > 0 ? (
+                    <div
+                      role="status"
+                      data-testid="defaults-already-over-warning"
+                      className="flex items-start gap-2 rounded-lg border border-status-alert-border bg-warn-soft px-3 py-2 text-small text-warn"
+                    >
+                      <TriangleAlert className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-medium">
+                          {describeAlreadyOverWarning(
+                            preview.alreadyOverNewLimitCount ?? 0,
+                            parsedPayload.payload.dailyUsdLimit,
+                          )}
+                        </p>
+                        {preview.sampleAlreadyOverUsers && preview.sampleAlreadyOverUsers.length > 0 ? (
+                          <p className="text-caption text-mid">
+                            Includes{' '}
+                            {preview.sampleAlreadyOverUsers
+                              .slice(0, 5)
+                              .map((u) => `${u.displayName || u.email} (${formatCapMoney(u.todaySpendUsd)})`)
+                              .join(', ')}
+                            .
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                   {preview.sampleUsers && preview.sampleUsers.length > 0 ? (
                     <ul className="space-y-1 border-t border-accent-border/70 pt-2 text-caption text-mid">
                       {preview.sampleUsers.slice(0, 4).map((su) => (

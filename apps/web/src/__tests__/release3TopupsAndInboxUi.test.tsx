@@ -566,29 +566,59 @@ describe('Release 3 #60 (bu2): TopUpDrawer shows whole requested amount', () => 
       }),
     );
 
-    expect(html).toContain('data-testid="topup-total-summary"');
-    expect(html).toContain('Total: $175 ($25 x 7 days)');
-    expect(html).toContain('Auto-approve checks the total amount across all 7 days.');
+    expect(html).not.toContain('data-testid="topup-total-summary"');
+    expect(html).toContain('<option value="1" selected="">1 day (Today)</option>');
 
-    const cappedHtml = renderWrapped(
-      createElement(TopUpDrawer, {
-        target: {
-          mode: 'request',
-          scopeType: 'user',
-          scopeId: 'u-dev',
-          scopeName: 'Dev One',
-          dailySpendUsd: 10,
-          dailyLimitUsd: 25,
-          monthlyUncapped: false,
-        },
-        userRole: 'developer',
-        currentUserId: 'u-dev',
-        onClose: () => {},
-        onCompleted: () => {},
-      }),
-    );
-    expect(cappedHtml).toContain('Total: $175 ($25 x 7 days)');
-    expect(cappedHtml).toContain('Auto-approve checks the $25 added to your monthly cap.');
+    const mountedUncapped = mountComponent(TopUpDrawer, {
+      target: {
+        mode: 'request',
+        scopeType: 'user',
+        scopeId: 'u-dev',
+        scopeName: 'Dev One',
+        dailySpendUsd: 10,
+        dailyLimitUsd: 25,
+        monthlyUncapped: true,
+      },
+      userRole: 'developer',
+      currentUserId: 'u-dev',
+      onClose: () => {},
+      onCompleted: () => {},
+    });
+    expect(byTestId(mountedUncapped.result(), 'topup-duration-select').props.value).toBe('1');
+    expect(findElements(mountedUncapped.result(), (el) => el.props['data-testid'] === 'topup-total-summary')).toHaveLength(0);
+
+    (byTestId(mountedUncapped.result(), 'topup-duration-select').props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: '7' },
+    });
+    mountedUncapped.flush();
+    const uncappedSummary = textOf(byTestId(mountedUncapped.result(), 'topup-total-summary'));
+    expect(uncappedSummary).toContain('Total: $175 ($25 x 7 days)');
+    expect(uncappedSummary).toContain('Auto-approve checks the total amount across all 7 days.');
+    mountedUncapped.unmount();
+
+    const mountedCapped = mountComponent(TopUpDrawer, {
+      target: {
+        mode: 'request',
+        scopeType: 'user',
+        scopeId: 'u-dev',
+        scopeName: 'Dev One',
+        dailySpendUsd: 10,
+        dailyLimitUsd: 25,
+        monthlyUncapped: false,
+      },
+      userRole: 'developer',
+      currentUserId: 'u-dev',
+      onClose: () => {},
+      onCompleted: () => {},
+    });
+    (byTestId(mountedCapped.result(), 'topup-duration-select').props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: '7' },
+    });
+    mountedCapped.flush();
+    const cappedSummary = textOf(byTestId(mountedCapped.result(), 'topup-total-summary'));
+    expect(cappedSummary).toContain('Total: $175 ($25 x 7 days)');
+    expect(cappedSummary).toContain('Auto-approve checks the $25 added to your monthly cap.');
+    mountedCapped.unmount();
 
     const mounted = mountComponent(TopUpDrawer, {
       target: {
@@ -626,7 +656,7 @@ describe('Release 3 #60 (bu2): TopUpDrawer shows whole requested amount', () => 
 
 describe('Release 3 #62 (bu4): TopUpDrawer shared-pool default duration & BudgetTable expiry badge', () => {
   it('defaults team, bu, and org scopes to End of budget month and omits durationDays/expiresAt on submit', async () => {
-    expect(defaultDurationForScope('user')).toBe('7');
+    expect(defaultDurationForScope('user')).toBe('1');
     expect(defaultDurationForScope('team')).toBe(TOPUP_DURATION_END_OF_MONTH);
     expect(defaultDurationForScope('bu')).toBe(TOPUP_DURATION_END_OF_MONTH);
     expect(defaultDurationForScope('org')).toBe(TOPUP_DURATION_END_OF_MONTH);
@@ -723,10 +753,10 @@ describe('Release 3 #62 (bu4): TopUpDrawer shared-pool default duration & Budget
     expect(customPayload.expiresAt).toBe('2027-01-15');
     expect('durationDays' in customPayload).toBe(false);
 
-    // Switching to user resets to 7 days; switching back to team resets to end_of_month.
+    // Switching to user resets to 1 day (today); switching back to team resets to end_of_month.
     (byTestId(mounted.result(), 'topup-scope-user').props.onClick as () => void)();
     mounted.flush();
-    expect(byTestId(mounted.result(), 'topup-duration-select').props.value).toBe('7');
+    expect(byTestId(mounted.result(), 'topup-duration-select').props.value).toBe('1');
 
     (byTestId(mounted.result(), 'topup-scope-team').props.onClick as () => void)();
     mounted.flush();

@@ -11,6 +11,7 @@ const {
 } = require('./brand');
 const {
   formatBlockReason,
+  isRateLimitBlock,
 } = require('./usageTracker');
 const {
   escapeHtml,
@@ -57,7 +58,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.6.0';
+let DEFAULT_EXTENSION_VERSION = '1.7.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -336,12 +337,365 @@ function formatSharedPoolNoticeText(notice) {
         ? 'Organization'
         : 'Team';
   if (notice.state === 'blocked') {
+    if (notice.scope === 'org') {
+      return 'The company budget for this month is used up. Your admins have been told.';
+    }
     return `${scopeLabel} shared budget reached its limit — ask your manager for a top-up.`;
   }
   if (notice.downgradeModelName) {
     return `${scopeLabel} shared budget is in Economy mode — frontier calls route to ${notice.downgradeModelName} until reset.`;
   }
   return `${scopeLabel} shared budget is in Economy mode — frontier models are using a lower-cost model.`;
+}
+
+const KNOWN_BUDGET_STOP_SCOPES = new Set([
+  'user_daily',
+  'user_monthly',
+  'team_monthly',
+  'bu_monthly',
+  'org_monthly',
+]);
+
+function formatCompactUsd(amount) {
+  const n = Math.max(0, toSafeNumber(amount, 0));
+  return Math.abs(n - Math.round(n)) < 0.005 ? String(Math.round(n)) : n.toFixed(2);
+}
+
+function formatBudgetResetPhrase(resetAtIso, scope) {
+  if (scope === 'user_daily') {
+    return 'at midnight';
+  }
+  if (resetAtIso && typeof resetAtIso === 'string') {
+    const label = formatShortMonthDay(resetAtIso);
+    if (label) return `on ${label}`;
+  }
+  return 'next month';
+}
+
+/**
+ * Resolves the active blocking budget scope (if any) from a usage snapshot, ignoring transient
+ * rate limits and non-budget policy rejections and respecting fresher cloud sync vs live headers.
+ * Never returns dollar amounts for shared team, business unit, or company pools.
+ *
+ * @param {any} snapshot
+ * @returns {{
+ *   scope: 'user_daily' | 'user_monthly' | 'team_monthly' | 'bu_monthly' | 'org_monthly',
+ *   teamId: string | null,
+ *   teamName: string | null,
+ *   scopeName: string | null,
+ *   spendUsd: number | null,
+ *   limitUsd: number | null,
+ *   resetAtIso: string | null
+ * } | null}
+ */
+function resolveBudgetStopState(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  const cloud = snapshot.cloud && typeof snapshot.cloud === 'object' ? snapshot.cloud : null;
+  const local =
+    snapshot.localSession && typeof snapshot.localSession === 'object'
+      ? snapshot.localSession
+      : null;
+  const cloudDaily = cloud && cloud.limits ? cloud.limits.daily : null;
+  const cloudMonthly = cloud && cloud.limits ? cloud.limits.monthly : null;
+  const sharedPoolNotice = resolveSharedPoolNotice(cloud);
+
+  const cloudSyncedMs = (() => {
+    const a = snapshot.lastCloudSyncAt ? Date.parse(snapshot.lastCloudSyncAt) : NaN;
+    if (Number.isFinite(a)) return a;
+    const b = cloud && cloud.syncedAt ? Date.parse(cloud.syncedAt) : NaN;
+    return Number.isFinite(b) ? b : null;
+  })();
+  const localCallMs =
+    local && local.lastCallAt && Number.isFinite(Date.parse(local.lastCallAt))
+      ? Date.parse(local.lastCallAt)
+      : null;
+  const localHeaderMs = (() => {
+    const rawTs = local ? local.lastHeaderAt || local.lastCallAt : null;
+    const parsed = rawTs ? Date.parse(rawTs) : NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  })();
+  const cloudIsFresherThanHeaders = Boolean(
+    cloud &&
+      cloudSyncedMs !== null &&
+      ((localHeaderMs !== null && cloudSyncedMs > localHeaderMs) ||
+        (localHeaderMs === null && Boolean(snapshot.lastCloudSyncAt))),
+  );
+
+  const hdrDailySpend =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailySpendUsd === 'number'
+      ? local.lastHeaderDailySpendUsd
+      : null;
+  const hdrDailyLimit =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailyLimitUsd === 'number'
+      ? local.lastHeaderDailyLimitUsd
+      : null;
+  const hdrDailyPct =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailyPct === 'number'
+      ? local.lastHeaderDailyPct
+      : null;
+  const hasNewerDailyHeader = Boolean(
+    !cloudIsFresherThanHeaders &&
+      (hdrDailyLimit !== null ||
+        hdrDailyPct !== null ||
+        hdrDailySpend !== null ||
+        Boolean(local && local.lastHeaderDailyUncapped)),
+  );
+  const dailyUncapped =
+    !cloudIsFresherThanHeaders && local && local.lastHeaderDailyUncapped
+      ? true
+      : hdrDailyLimit !== null
+        ? false
+        : cloudDaily
+          ? Boolean(cloudDaily.uncapped)
+          : true;
+  const dailySpendUsd =
+    hdrDailySpend !== null
+      ? hdrDailySpend
+      : cloudDaily && typeof cloudDaily.spendUsd === 'number'
+        ? cloudDaily.spendUsd
+        : null;
+  const dailyLimitUsd = dailyUncapped
+    ? null
+    : hdrDailyLimit !== null
+      ? hdrDailyLimit
+      : cloudDaily && typeof cloudDaily.limitUsd === 'number'
+        ? cloudDaily.limitUsd
+        : null;
+  let dailyPct = null;
+  if (!dailyUncapped) {
+    if (hdrDailyPct !== null) {
+      dailyPct = hdrDailyPct;
+    } else if (dailyLimitUsd !== null && dailyLimitUsd > 0 && dailySpendUsd !== null) {
+      dailyPct = (dailySpendUsd / dailyLimitUsd) * 100;
+    } else if (dailyLimitUsd === 0) {
+      dailyPct = 100;
+    } else if (cloudDaily && typeof cloudDaily.utilizationPct === 'number') {
+      dailyPct = cloudDaily.utilizationPct;
+    }
+  }
+  const dailyBlocked = Boolean(
+    (!dailyUncapped && dailyPct !== null && dailyPct >= 100) ||
+      (!dailyUncapped && dailyLimitUsd === 0) ||
+      (!dailyUncapped &&
+        dailyLimitUsd !== null &&
+        dailyLimitUsd > 0 &&
+        dailySpendUsd !== null &&
+        dailySpendUsd >= dailyLimitUsd) ||
+      (!hasNewerDailyHeader &&
+        cloudDaily &&
+        !cloudDaily.uncapped &&
+        (cloudDaily.status === 'blocked' || cloudDaily.limitUsd === 0)),
+  );
+
+  const hdrMonthlySpend =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderSpendUsd === 'number'
+      ? local.lastHeaderSpendUsd
+      : null;
+  const hdrMonthlyLimit =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderLimitUsd === 'number'
+      ? local.lastHeaderLimitUsd
+      : null;
+  const hdrMonthlyPct =
+    !cloudIsFresherThanHeaders && local && typeof local.lastHeaderPct === 'number'
+      ? local.lastHeaderPct
+      : null;
+  const hasNewerMonthlyHeader = Boolean(
+    !cloudIsFresherThanHeaders &&
+      (hdrMonthlyLimit !== null || hdrMonthlyPct !== null || hdrMonthlySpend !== null),
+  );
+  const monthlyUncapped =
+    hdrMonthlyLimit !== null ? false : cloudMonthly ? Boolean(cloudMonthly.uncapped) : true;
+  const monthlySpendUsd =
+    hdrMonthlySpend !== null
+      ? hdrMonthlySpend
+      : cloudMonthly && typeof cloudMonthly.spendUsd === 'number'
+        ? cloudMonthly.spendUsd
+        : null;
+  const monthlyLimitUsd = monthlyUncapped
+    ? null
+    : hdrMonthlyLimit !== null
+      ? hdrMonthlyLimit
+      : cloudMonthly && typeof cloudMonthly.limitUsd === 'number'
+        ? cloudMonthly.limitUsd
+        : null;
+  let monthlyPct = null;
+  if (!monthlyUncapped) {
+    if (hdrMonthlyPct !== null) {
+      monthlyPct = hdrMonthlyPct;
+    } else if (monthlyLimitUsd !== null && monthlyLimitUsd > 0 && monthlySpendUsd !== null) {
+      monthlyPct = (monthlySpendUsd / monthlyLimitUsd) * 100;
+    } else if (monthlyLimitUsd === 0) {
+      monthlyPct = 100;
+    } else if (cloudMonthly && typeof cloudMonthly.utilizationPct === 'number') {
+      monthlyPct = cloudMonthly.utilizationPct;
+    }
+  }
+  const monthlyBlocked = Boolean(
+    (!monthlyUncapped && monthlyPct !== null && monthlyPct >= 100) ||
+      (!monthlyUncapped &&
+        monthlyLimitUsd !== null &&
+        monthlyLimitUsd > 0 &&
+        monthlySpendUsd !== null &&
+        monthlySpendUsd >= monthlyLimitUsd) ||
+      (!hasNewerMonthlyHeader &&
+        cloudMonthly &&
+        !cloudMonthly.uncapped &&
+        cloudMonthly.status === 'blocked'),
+  );
+
+  const cloudLimitingScope =
+    cloud && typeof cloud.limitingScope === 'string'
+      ? cloud.limitingScope.trim().toLowerCase()
+      : '';
+  const orgBlocked = Boolean(
+    (sharedPoolNotice && sharedPoolNotice.scope === 'org' && sharedPoolNotice.state === 'blocked') ||
+      (cloudLimitingScope === 'org_monthly' &&
+        (!sharedPoolNotice || sharedPoolNotice.state === 'blocked')),
+  );
+  const teamBlocked = Boolean(
+    (sharedPoolNotice && sharedPoolNotice.scope === 'team' && sharedPoolNotice.state === 'blocked') ||
+      (cloud &&
+        cloud.limits &&
+        cloud.limits.teamMonthly &&
+        cloud.limits.teamMonthly.status === 'blocked'),
+  );
+  const buBlocked = Boolean(
+    (sharedPoolNotice && sharedPoolNotice.scope === 'bu' && sharedPoolNotice.state === 'blocked') ||
+      (cloud &&
+        cloud.limits &&
+        cloud.limits.buMonthly &&
+        cloud.limits.buMonthly.status === 'blocked'),
+  );
+
+  const localAction =
+    local && typeof local.lastBudgetAction === 'string'
+      ? local.lastBudgetAction.trim().toLowerCase()
+      : '';
+  const localIsRateLimit = Boolean(
+    local &&
+      isRateLimitBlock({
+        errorCode: local.lastErrorCode,
+        blockCategory: local.lastBlockCategory,
+        budgetAction: localAction,
+      }),
+  );
+  const localIsNonBudgetPolicy = Boolean(
+    local &&
+      !localIsRateLimit &&
+      (localAction === 'policy_blocked' ||
+        (local.lastBlockCategory && local.lastBlockCategory !== 'budget') ||
+        (local.lastErrorCode &&
+          formatBlockReason({
+            errorCode: local.lastErrorCode,
+            blockCategory: local.lastBlockCategory,
+            triggeredScope: local.lastTriggeredScope,
+            budgetAction: localAction,
+          }).category !== 'budget')),
+  );
+  const cloudConfirmsNotBlocked = Boolean(
+    cloud &&
+      !dailyBlocked &&
+      !monthlyBlocked &&
+      !orgBlocked &&
+      !teamBlocked &&
+      !buBlocked &&
+      cloudSyncedMs !== null &&
+      (localCallMs === null ? Boolean(snapshot.lastCloudSyncAt) : cloudSyncedMs > localCallMs),
+  );
+  const localBudgetBlocked = Boolean(
+    localAction === 'blocked' &&
+      !localIsRateLimit &&
+      !localIsNonBudgetPolicy &&
+      !cloudConfirmsNotBlocked,
+  );
+
+  if (!dailyBlocked && !monthlyBlocked && !orgBlocked && !teamBlocked && !buBlocked && !localBudgetBlocked) {
+    return null;
+  }
+
+  const localScope =
+    localBudgetBlocked && local && typeof local.lastTriggeredScope === 'string'
+      ? local.lastTriggeredScope.trim().toLowerCase()
+      : '';
+  const isScopeBlocked = (s) =>
+    (s === 'org_monthly' && orgBlocked) ||
+    (s === 'user_daily' && dailyBlocked) ||
+    (s === 'user_monthly' && monthlyBlocked) ||
+    (s === 'team_monthly' && teamBlocked) ||
+    (s === 'bu_monthly' && buBlocked);
+
+  let scope = 'user_daily';
+  if (orgBlocked || localScope === 'org_monthly') {
+    scope = 'org_monthly';
+  } else if (localScope && KNOWN_BUDGET_STOP_SCOPES.has(localScope)) {
+    scope = localScope;
+  } else if (cloudLimitingScope && isScopeBlocked(cloudLimitingScope)) {
+    scope = cloudLimitingScope;
+  } else if (dailyBlocked) {
+    scope = 'user_daily';
+  } else if (monthlyBlocked) {
+    scope = 'user_monthly';
+  } else if (teamBlocked) {
+    scope = 'team_monthly';
+  } else if (buBlocked) {
+    scope = 'bu_monthly';
+  }
+
+  const teamId =
+    scope === 'team_monthly'
+      ? (localBudgetBlocked && local && local.lastTriggeredTeamId) ||
+        (cloud && cloud.limitingTeamId) ||
+        null
+      : null;
+  const teamName =
+    scope === 'team_monthly'
+      ? (localBudgetBlocked && local && local.lastTriggeredTeamName) ||
+        (cloud && cloud.limitingTeamName) ||
+        (sharedPoolNotice && sharedPoolNotice.scope === 'team' ? sharedPoolNotice.scopeName : null) ||
+        null
+      : null;
+  const scopeName =
+    scope === 'team_monthly'
+      ? teamName
+      : scope === 'bu_monthly'
+        ? (sharedPoolNotice && sharedPoolNotice.scope === 'bu' ? sharedPoolNotice.scopeName : null) ||
+          (cloud && cloud.user && cloud.user.buName ? cloud.user.buName : null)
+        : null;
+
+  let spendUsd = null;
+  let limitUsd = null;
+  let resetAtIso = null;
+  if (scope === 'user_daily') {
+    spendUsd = dailySpendUsd;
+    limitUsd = dailyLimitUsd;
+    resetAtIso = cloudDaily && cloudDaily.resetAtIso ? cloudDaily.resetAtIso : null;
+  } else if (scope === 'user_monthly') {
+    spendUsd = monthlySpendUsd;
+    limitUsd = monthlyLimitUsd;
+    resetAtIso = cloudMonthly && cloudMonthly.resetAtIso ? cloudMonthly.resetAtIso : null;
+  } else if (scope === 'team_monthly') {
+    resetAtIso =
+      (cloud && cloud.limits && cloud.limits.teamMonthly && cloud.limits.teamMonthly.resetAtIso) ||
+      (cloudMonthly && cloudMonthly.resetAtIso) ||
+      null;
+  } else if (scope === 'bu_monthly') {
+    resetAtIso =
+      (cloud && cloud.limits && cloud.limits.buMonthly && cloud.limits.buMonthly.resetAtIso) ||
+      (cloudMonthly && cloudMonthly.resetAtIso) ||
+      null;
+  } else if (scope === 'org_monthly') {
+    resetAtIso = (cloudMonthly && cloudMonthly.resetAtIso) || null;
+  }
+
+  return {
+    scope,
+    teamId,
+    teamName,
+    scopeName,
+    spendUsd,
+    limitUsd,
+    resetAtIso,
+  };
 }
 
 /**
@@ -1027,20 +1381,25 @@ function renderBudgetGaugeTile(limit, currency, nowMs, addGaugeRingClass, index)
   const remPct = uncapped
     ? 100
     : Math.max(0, Math.min(100, toSafeNumber(limit.remainingPct, Math.max(0, 100 - rawPct))));
+  const isExhausted = Boolean(
+    !uncapped &&
+      limitUsd !== null &&
+      ((limitUsd > 0 && spendUsd >= limitUsd) || limitUsd === 0),
+  );
   const resetFull = formatResetCountdown(limit.resetAtIso, nowMs);
   const resetShort = formatResetShort(limit.resetAtIso, nowMs);
   const topupUsd = toSafeNumber(limit.activeTopupUsd, 0);
 
   let tone = 'ok';
   if (!uncapped) {
-    if (rawPct >= 90 || limit.status === 'blocked' || limit.status === 'downgraded') {
+    if (isExhausted || rawPct >= 90 || limit.status === 'blocked' || limit.status === 'downgraded') {
       tone = 'danger';
     } else if (rawPct >= 70 || limit.status === 'warning') {
       tone = 'warn';
     }
   }
 
-  const centerText = uncapped ? '∞' : `${Math.round(remPct)}%`;
+  const centerText = uncapped ? '∞' : isExhausted ? '100%' : `${Math.round(remPct)}%`;
   const spendMeta = uncapped
     ? `${formatMoney(spendUsd, currency)} used`
     : `${formatMoney(spendUsd, currency)} / ${formatMoney(limitUsd, currency, { compact: true })}`;
@@ -1049,21 +1408,23 @@ function renderBudgetGaugeTile(limit, currency, nowMs, addGaugeRingClass, index)
   if (uncapped) {
     arcSvg = `<circle class="gauge-arc gauge-arc-uncapped" cx="19" cy="19" r="${GAUGE_RADIUS}" fill="none" stroke-width="3.2" stroke-dasharray="3.2 3.2" transform="rotate(-90 19 19)" />`;
   } else {
-    const filledLen = remPct > 0 ? Math.max(2.5, (remPct / 100) * GAUGE_CIRCUMFERENCE) : 0;
+    const displayPct = isExhausted ? 100 : remPct;
+    const filledLen = displayPct > 0 ? Math.max(2.5, (displayPct / 100) * GAUGE_CIRCUMFERENCE) : 0;
     const dashOffset = Math.max(0, GAUGE_CIRCUMFERENCE - filledLen);
     const ringCls = addGaugeRingClass(GAUGE_CIRCUMFERENCE, dashOffset, index * 55);
     arcSvg = `<circle class="gauge-arc gauge-arc-${tone} ${ringCls}" cx="19" cy="19" r="${GAUGE_RADIUS}" fill="none" stroke-width="3.5" stroke-linecap="round" transform="rotate(-90 19 19)" />`;
   }
 
+  const ariaPct = isExhausted ? Math.max(rawPct, 100) : rawPct;
   const tooltipParts = [title, spendMeta];
-  if (!uncapped) tooltipParts.push(`${rawPct.toFixed(0)}% used`);
+  if (!uncapped) tooltipParts.push(`${ariaPct.toFixed(0)}% used`);
   if (topupUsd > 0) tooltipParts.push(`+${formatMoney(topupUsd, currency, { compact: true })} top-up`);
   if (resetFull) tooltipParts.push(resetFull);
 
   const delayCls = `d-${Math.min(7, index)}`;
 
   return `
-    <div class="gauge-tile gauge-tone-${tone} anim-rise ${delayCls}" role="progressbar" aria-label="${escapeHtml(title)} budget" aria-valuenow="${escapeHtml(rawPct.toFixed(1))}" aria-valuemin="0" aria-valuemax="100" title="${escapeHtml(tooltipParts.join(' · '))}">
+    <div class="gauge-tile gauge-tone-${tone} anim-rise ${delayCls}" role="progressbar" aria-label="${escapeHtml(title)} budget" aria-valuenow="${escapeHtml(ariaPct.toFixed(1))}" aria-valuemin="0" aria-valuemax="100" title="${escapeHtml(tooltipParts.join(' · '))}">
       <div class="gauge-ring-wrap">
         <svg class="gauge-svg" width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
           <circle class="gauge-track" cx="19" cy="19" r="${GAUGE_RADIUS}" fill="none" stroke-width="3.5" />
@@ -1866,6 +2227,75 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
+    }
+    .status-card.banner[data-status-card="budget_stopped"],
+    .status-card.banner[data-status-card="budget_pending"] {
+      border-radius: 10px;
+      padding: 12px;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .status-card.banner[data-status-card="budget_stopped"] .banner-head,
+    .status-card.banner[data-status-card="budget_pending"] .banner-head {
+      font-size: 13.5px;
+    }
+    .status-card.banner[data-status-card="budget_stopped"] .muted,
+    .status-card.banner[data-status-card="budget_pending"] .muted {
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .budget-stop-bar {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--agy-bar-track);
+      overflow: hidden;
+    }
+    .budget-stop-bar-fill {
+      display: block;
+      height: 100%;
+      width: 100%;
+      background: var(--agy-red);
+      border-radius: 99px;
+    }
+    .budget-card-btn {
+      flex: 1 1 0;
+      justify-content: center;
+      text-align: center;
+    }
+    .budget-steps {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--agy-muted);
+    }
+    .budget-step {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .budget-step.is-done {
+      color: var(--agy-fg);
+      font-weight: 500;
+    }
+    .budget-step-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 99px;
+      border: 1.5px solid var(--agy-muted);
+      background: transparent;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .budget-step-dot.is-filled {
+      border-color: var(--agy-accent-2);
+      background: var(--agy-accent-2);
+    }
+    .budget-step-line {
+      flex: 1;
+      height: 1px;
+      background: var(--agy-border-strong);
     }
 
     /* Period Switcher + Pace Strip */
@@ -3164,7 +3594,18 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           if (action === 'refresh') {
             target.classList.add('is-spinning');
           }
-          if (vscode) vscode.postMessage({ type: action });
+          if (vscode) {
+            const payload = { type: action };
+            if (action === 'requestTopUp') {
+              const scopeAttr = target.getAttribute('data-scope');
+              const teamIdAttr = target.getAttribute('data-team-id');
+              const teamNameAttr = target.getAttribute('data-team-name');
+              if (scopeAttr) payload.scope = scopeAttr;
+              if (teamIdAttr) payload.teamId = teamIdAttr;
+              if (teamNameAttr) payload.teamName = teamNameAttr;
+            }
+            vscode.postMessage(payload);
+          }
         }
       });
 
@@ -3409,6 +3850,18 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const syncClockHm = formatSyncClockHm(
       (snapshot && snapshot.lastCloudSyncAt) || (cloud && cloud.syncedAt),
     );
+    const budgetStopState = resolveBudgetStopState(snapshot);
+    const latestTopUpReq =
+      cloud && cloud.latestTopUpRequest && typeof cloud.latestTopUpRequest === 'object'
+        ? cloud.latestTopUpRequest
+        : null;
+    const budgetStopTitle = budgetStopState
+      ? budgetStopState.scope === 'user_daily'
+        ? 'Stopped for today'
+        : budgetStopState.scope === 'org_monthly'
+          ? 'Company budget used up'
+          : 'Stopped for this month'
+      : '';
 
     let healthPillTone = 'pill-ok';
     let healthDotClass = 'dot-live';
@@ -3440,6 +3893,11 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       healthDotClass = 'dot-err';
       healthPillLabel = 'Error';
       healthPillTitle = routingLastError || 'Gateway route check failed';
+    } else if (budgetStopState) {
+      healthPillTone = 'pill-err';
+      healthDotClass = 'dot-err';
+      healthPillLabel = 'Stopped';
+      healthPillTitle = budgetStopTitle || 'Budget limit reached';
     } else if (routingReloadRecommended) {
       healthPillTone = 'pill-warn';
       healthDotClass = 'dot-warn';
@@ -3602,12 +4060,103 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       }
     }
 
+    let budgetStatusCardHtml = '';
+    if (!authError && !renewalFailed && !externalDaemonStopped) {
+      if (latestTopUpReq && latestTopUpReq.status === 'pending') {
+        const amtText = formatCompactUsd(latestTopUpReq.requestedUsd);
+        const askedTime = formatSyncClockHm(latestTopUpReq.createdAt);
+        const pendingMsg = askedTime
+          ? `You asked for $${amtText} more at ${askedTime}. You will see the answer here.`
+          : `You asked for $${amtText} more. You will see the answer here.`;
+        budgetStatusCardHtml = renderTopStatusCard({
+          kind: 'budget_pending',
+          tone: 'info',
+          title: 'Waiting for approval',
+          message: pendingMsg,
+          testId: 'budget-status-card',
+          role: 'status',
+          dataAttrs: {
+            'budget-state': 'pending',
+            'request-id': latestTopUpReq.requestId || '',
+          },
+          extraHtml:
+            '<div class="budget-steps" aria-label="Request progress">' +
+            '<span class="budget-step is-done"><span class="budget-step-dot is-filled" aria-hidden="true"></span>Asked</span>' +
+            '<span class="budget-step-line" aria-hidden="true"></span>' +
+            '<span class="budget-step"><span class="budget-step-dot" aria-hidden="true"></span>Approved</span>' +
+            '<span class="budget-step-line" aria-hidden="true"></span>' +
+            '<span class="budget-step"><span class="budget-step-dot" aria-hidden="true"></span>Back to work</span>' +
+            '</div>',
+        });
+      } else if (budgetStopState) {
+        const resetPhrase = formatBudgetResetPhrase(budgetStopState.resetAtIso, budgetStopState.scope);
+        let stopMessage = '';
+        if (budgetStopState.scope === 'user_daily') {
+          stopMessage =
+            budgetStopState.spendUsd !== null &&
+            budgetStopState.limitUsd !== null &&
+            budgetStopState.limitUsd > 0
+              ? `You used ${formatMoney(budgetStopState.spendUsd, currency)} of ${formatMoney(budgetStopState.limitUsd, currency, { compact: true })}, and your budget starts again ${resetPhrase}.`
+              : `Your daily budget is used up, and it starts again ${resetPhrase}.`;
+        } else if (budgetStopState.scope === 'user_monthly') {
+          stopMessage =
+            budgetStopState.spendUsd !== null &&
+            budgetStopState.limitUsd !== null &&
+            budgetStopState.limitUsd > 0
+              ? `You used ${formatMoney(budgetStopState.spendUsd, currency)} of ${formatMoney(budgetStopState.limitUsd, currency, { compact: true })} this month, and your budget resets ${resetPhrase}.`
+              : `Your monthly budget is used up, and it resets ${resetPhrase}.`;
+        } else if (budgetStopState.scope === 'team_monthly') {
+          const teamLabel = budgetStopState.teamName
+            ? `The ${budgetStopState.teamName} budget`
+            : 'Your team budget';
+          stopMessage = `${teamLabel} for this month is used up, and it resets ${resetPhrase}.`;
+        } else if (budgetStopState.scope === 'bu_monthly') {
+          const buLabel = budgetStopState.scopeName
+            ? `The ${budgetStopState.scopeName} budget`
+            : 'Your business unit budget';
+          stopMessage = `${buLabel} for this month is used up, and it resets ${resetPhrase}.`;
+        } else {
+          stopMessage = budgetStopState.resetAtIso
+            ? `The company budget for this month is used up, and it resets ${resetPhrase}. Your admins have been told.`
+            : 'The company budget for this month is used up. Your admins have been told.';
+        }
+        const scopeAttr = ` data-scope="${escapeHtml(budgetStopState.scope)}"`;
+        const teamIdAttr = budgetStopState.teamId
+          ? ` data-team-id="${escapeHtml(budgetStopState.teamId)}"`
+          : '';
+        const teamNameAttr = budgetStopState.teamName
+          ? ` data-team-name="${escapeHtml(budgetStopState.teamName)}"`
+          : '';
+        const stopActionsHtml =
+          budgetStopState.scope === 'org_monthly'
+            ? '<button type="button" class="btn budget-card-btn" data-action="openPortal">Open portal</button>'
+            : `<button type="button" class="btn btn-primary budget-card-btn" data-action="requestTopUp"${scopeAttr}${teamIdAttr}${teamNameAttr}>Ask for more</button>` +
+              '<button type="button" class="btn budget-card-btn" data-action="openPortal">Open portal</button>';
+        budgetStatusCardHtml = renderTopStatusCard({
+          kind: 'budget_stopped',
+          tone: 'error',
+          title: budgetStopTitle,
+          message: stopMessage,
+          testId: 'budget-status-card',
+          role: 'alert',
+          dataAttrs: {
+            'budget-state': 'stopped',
+            'budget-scope': budgetStopState.scope,
+          },
+          extraHtml:
+            '<div class="budget-stop-bar" aria-hidden="true"><span class="budget-stop-bar-fill"></span></div>',
+          actionsHtml: stopActionsHtml,
+        });
+      }
+    }
+
     const topStatusCardHtml =
       authBannerHtml ||
       renewalBannerHtml ||
       serviceStoppedBannerHtml ||
       updateBannerHtml ||
       routingAttentionBannerHtml ||
+      budgetStatusCardHtml ||
       cloudErrorBannerHtml;
 
     // Zero-request Ready-to-Code card
@@ -3640,6 +4189,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       !routingReloadRecommended &&
       !routingRestarting &&
       !noModels &&
+      !budgetStatusCardHtml &&
       totalObservedRequests === 0
         ? `
           <section class="card ready-card anim-rise d-0" aria-label="Ready to code">
@@ -4394,7 +4944,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         </div>
 
         <footer class="footer-bar">
-          <button type="button" class="btn btn-primary" data-action="requestTopUp">Request budget</button>
+          ${budgetStopState && budgetStopState.scope === 'org_monthly' ? '' : '<button type="button" class="btn btn-primary" data-action="requestTopUp">Request budget</button>'}
           <button type="button" class="btn" data-action="openPortal">Open portal</button>
           <button type="button" class="btn footer-cli" data-action="copyCliCmd">CLI</button>
         </footer>
@@ -4642,6 +5192,7 @@ module.exports = {
   formatResetShort,
   formatRelativeTime,
   formatBudgetTileTitle,
+  resolveBudgetStopState,
   resolveSharedPoolNotice,
   formatSharedPoolNoticeText,
   renderUpdateBanner,

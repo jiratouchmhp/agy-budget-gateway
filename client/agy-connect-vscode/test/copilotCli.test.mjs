@@ -813,4 +813,142 @@ describe('Release 2 Copilot CLI fixes (C1 CWD attribution, C9 defaultModelId, C1
       assert.equal(h['x-agy-project'], undefined);
     }
   });
+
+  it('C12 & B10: injects downgrade notice once per Copilot CLI session (SSE & JSON, safe with C14d block) and maps stopped project team errors', async () => {
+    let scenario = 'sse';
+    const gateway = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (scenario === 'team_err') {
+          res.writeHead(403, {
+            'content-type': 'application/json',
+            'x-agy-error-code': 'COHORT_EXPIRED',
+          });
+          res.end(JSON.stringify({ error: { message: 'COHORT_EXPIRED: ended' } }));
+          return;
+        }
+        const dgHeaders = {
+          'x-agy-budget-action': 'DOWNGRADE',
+          'x-agy-requested-model': 'gemini-4-neon',
+          'x-agy-served-model': 'gemini-4-hydrogen',
+        };
+        if (scenario === 'sse_blocked') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', ...dgHeaders });
+          res.end(
+            `data: ${JSON.stringify({ error: { code: 'MODEL_ARMOR_RESPONSE_BLOCKED', message: 'blocked' } })}\n\n`,
+          );
+          return;
+        }
+        if (scenario === 'sse_toolcall') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', ...dgHeaders });
+          res.write(
+            `data: ${JSON.stringify({ id: 'cli-tc', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`,
+          );
+          res.end('data: [DONE]\n\n');
+          return;
+        }
+        if (scenario === 'json_empty') {
+          const payload = JSON.stringify({
+            id: 'cli-je',
+            choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'tool_calls' }],
+          });
+          res.writeHead(200, { 'content-type': 'application/json', ...dgHeaders });
+          res.end(payload);
+          return;
+        }
+        if (scenario === 'json') {
+          const payload = JSON.stringify({
+            id: 'cli-j1',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }],
+          });
+          res.writeHead(200, { 'content-type': 'application/json', ...dgHeaders });
+          res.end(payload);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream', ...dgHeaders });
+        res.write(
+          `data: ${JSON.stringify({ id: 'cli-s1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: 'Hello CLI' }, finish_reason: null }] })}\n\n`,
+        );
+        res.end('data: [DONE]\n\n');
+      });
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.address().port}`;
+    const keys = generateDeviceKeypair();
+    const proxy = createLoopbackProxy({
+      port: 0,
+      localSecret: SECRET,
+      deviceId: 'dev-cli-r3',
+      privateJwk: keys.privateJwk,
+      publicJwk: keys.publicJwk,
+      brokerUrl: `${base}/api/v1/broker`,
+      gatewayUrl: base,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+    });
+    const { port } = await proxy.start();
+    opened.push(() => proxy.stop(), () => new Promise((resolve) => gateway.close(resolve)));
+
+    const call = (sessionId) =>
+      fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          'content-type': 'application/json',
+          ...(sessionId ? { 'x-client-session-id': sessionId } : {}),
+        },
+        body: '{}',
+      });
+
+    // SSE: injected once for sess-1, emitted before first real frame
+    const s1 = await (await call('sess-1')).text();
+    const noticeIdx = s1.indexOf('Your budget is nearly used up, so Gemini 4 Hydrogen answers.');
+    const realIdx = s1.indexOf('Hello CLI');
+    assert.ok(noticeIdx >= 0 && realIdx > noticeIdx);
+
+    const s2 = await (await call('sess-1')).text();
+    assert.equal(s2.includes('Your budget is nearly used up'), false);
+
+    // No session ID -> never inject
+    const sNoId = await (await call()).text();
+    assert.equal(sNoId.includes('Your budget is nearly used up'), false);
+
+    // C14d block as first event -> blocked message returned without prepending downgrade notice
+    scenario = 'sse_blocked';
+    const sb = await (await call('sess-blocked')).text();
+    assert.match(sb, /A safety check stopped this answer\. Try asking in a different way\./);
+    assert.equal(sb.includes('Your budget is nearly used up'), false);
+
+    // Non-streaming JSON
+    scenario = 'json';
+    const j1 = await (await call('sess-json')).json();
+    assert.equal(
+      j1.choices[0].message.content,
+      'Your budget is nearly used up, so Gemini 4 Hydrogen answers.\n\nDone.',
+    );
+
+    // Tool-call-only SSE does not inject downgrade text or consume the once-per-conversation slot
+    scenario = 'sse_toolcall';
+    const stc = await (await call('sess-tc')).text();
+    assert.equal(stc.includes('Your budget is nearly used up'), false);
+    scenario = 'sse';
+    const stcFollow = await (await call('sess-tc')).text();
+    assert.ok(stcFollow.includes('Your budget is nearly used up, so Gemini 4 Hydrogen answers.'));
+
+    // Empty-string non-stream JSON content (common alongside tool_calls) is not rewritten
+    scenario = 'json_empty';
+    const je = await (await call('sess-je')).json();
+    assert.equal(je.choices[0].message.content, '');
+
+    // B10: stopped project team mapped to HTTP 400 with plain text
+    scenario = 'team_err';
+    const te = await call('sess-team');
+    assert.equal(te.status, 400);
+    const teJson = await te.json();
+    assert.equal(
+      teJson.error.message,
+      'This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project.',
+    );
+  });
 });

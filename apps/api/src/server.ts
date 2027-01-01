@@ -785,6 +785,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     return m === 'GET' || m === 'HEAD' ? ['org_admin', 'bu_admin'] : ['org_admin'];
   }
   // Cascading company-wide per-developer allowance defaults
+  if (
+    pathname === '/api/v1/budgets/developer-defaults/undo' ||
+    pathname === '/api/v1/budgets/developer-defaults/pending'
+  ) {
+    return ['org_admin'];
+  }
   if (pathname === '/api/v1/budgets/developer-defaults') {
     return m === 'GET' || m === 'HEAD'
       ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer']
@@ -900,7 +906,6 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname.startsWith('/api/v1/hierarchy') ||
     pathname.startsWith('/api/v1/ops') ||
     pathname.startsWith('/api/v1/identity') ||
-    pathname === '/api/v1/topups/emergency' ||
     pathname === '/api/v1/analytics/digest/send'
   ) {
     return ['org_admin', 'bu_admin'];
@@ -910,6 +915,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   if (
     pathname.startsWith('/api/v1/budgets/') ||
+    pathname === '/api/v1/topups/emergency' ||
     /^\/api\/v1\/topups\/[^/]+\/decide$/.test(pathname)
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];

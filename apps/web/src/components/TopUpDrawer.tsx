@@ -4,11 +4,12 @@ import type {
   HierarchyTreeResponse,
   PaginatedUsersResponse,
   ScopeType,
+  TopUpRequest,
   TopUpScopeType,
   TopUpTargetPeriod,
   UserRole,
 } from '@agy/shared';
-import { getPaginatedUsers, getPortalMe } from '../api/client';
+import { ApiError, getPaginatedUsers, getPortalMe } from '../api/client';
 import { applyInstantTopUp, createTopUpRequest } from '../api/topups';
 import { PORTAL_COPY, fill, formatNextMonthlyResetDate, type PortalLocale } from '../i18n/portalCopy';
 import { SessionContext } from '../session';
@@ -36,9 +37,9 @@ export const TOPUP_DURATION_CUSTOM_DATE = 'custom_date';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 
-/** Shared pools default to the end of the active budget month; personal daily boosts default to 7 days. */
+/** Shared pools default to the end of the active budget month; personal daily boosts default to 1 day (today). */
 export function defaultDurationForScope(scope: ScopeType | undefined): string {
-  return scope && scope !== 'user' ? TOPUP_DURATION_END_OF_MONTH : '7';
+  return scope && scope !== 'user' ? TOPUP_DURATION_END_OF_MONTH : '1';
 }
 
 function formatDateKeyInTz(date: Date, timeZone: string): string {
@@ -160,8 +161,14 @@ export function TopUpDrawer({
     return fill(t.dayMany, { n });
   };
 
-  const [scopeType, setScopeType] = useState<TopUpScopeType>(() =>
-    target ? requestScope(target.scopeType) : 'user',
+  const initialScope: ScopeType =
+    target?.allowScopePicker && target.mode === 'emergency' && userRole === 'team_manager'
+      ? 'user'
+      : (target?.scopeType ?? 'user');
+
+  const [scopeType, setScopeType] = useState<TopUpScopeType>(() => requestScope(initialScope));
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(() =>
+    initialScope === 'team' ? (target?.scopeId ?? '') : '',
   );
   const [fetched, setFetched] = useState<TopUpScopeOption[]>([]);
   const [hydratedUserBudget, setHydratedUserBudget] = useState<TopUpBudget | null>(null);
@@ -171,9 +178,9 @@ export function TopUpDrawer({
   const [buEmergencyUsers, setBuEmergencyUsers] = useState<PaginatedUsersResponse['items']>([]);
   const [buEmergencyLoadingUsers, setBuEmergencyLoadingUsers] = useState(false);
 
-  const [amount, setAmount] = useState(() => (target ? FIRST_AMOUNT[target.scopeType] : '25'));
+  const [amount, setAmount] = useState(() => FIRST_AMOUNT[initialScope]);
   const [amountTouched, setAmountTouched] = useState(false);
-  const [days, setDays] = useState(() => defaultDurationForScope(target?.scopeType));
+  const [days, setDays] = useState(() => defaultDurationForScope(initialScope));
   const [customExpiresDate, setCustomExpiresDate] = useState('');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -187,8 +194,11 @@ export function TopUpDrawer({
   // Reset form whenever the drawer opens on a new target.
   useEffect(() => {
     if (!target) return;
-    const firstScope = target.scopeType;
+    const isTmEmergencyPicker =
+      Boolean(target.allowScopePicker) && target.mode === 'emergency' && isTeamManager;
+    const firstScope: ScopeType = isTmEmergencyPicker ? 'user' : target.scopeType;
     setScopeType(requestScope(firstScope));
+    setSelectedTeamId(firstScope === 'team' ? target.scopeId : '');
     setAmount(FIRST_AMOUNT[firstScope]);
     setAmountTouched(false);
     setDays(defaultDurationForScope(firstScope));
@@ -200,15 +210,19 @@ export function TopUpDrawer({
     setBuEmergencyTab(firstScope === 'user' ? 'user' : 'team');
     setBuEmergencyQuery('');
     if (target.allowScopePicker) {
-      setPickerSelection({
-        scopeType: target.scopeType,
-        scopeId: target.scopeId,
-        label: target.scopeName || 'Select target…',
-      });
+      if (isTmEmergencyPicker && target.scopeType !== 'user') {
+        setPickerSelection({ scopeType: 'user', scopeId: '', label: 'Select person…' });
+      } else {
+        setPickerSelection({
+          scopeType: target.scopeType,
+          scopeId: target.scopeId,
+          label: target.scopeName || 'Select target…',
+        });
+      }
     } else {
       setPickerSelection(null);
     }
-  }, [target]);
+  }, [target, isTeamManager]);
 
   // Hydrate personal scopes & live daily allowance stats when opening from My usage or without daily metrics.
   useEffect(() => {
@@ -227,7 +241,9 @@ export function TopUpDrawer({
       getPortalMe(target.requesterUserId)
         .then((me) => {
           if (!active) return;
-          const baseScopes = myTopUpScopes(me).map((s) =>
+          const baseScopes = myTopUpScopes(me, {
+            preferredTeamId: target.scopeType === 'team' ? target.scopeId : undefined,
+          }).map((s) =>
             s.scopeType === 'user'
               ? {
                   ...s,
@@ -336,8 +352,8 @@ export function TopUpDrawer({
     };
   }, [useBuEmergencyPicker, buEmergencyTab, buEmergencyQuery, currentBuId, currentUserId, currentEmail]);
 
-  // Build scope options when opened from `/me` (not using full scope picker).
-  const options = useMemo<TopUpScopeOption[]>(() => {
+  // Build scope options when opened from `/me` (not using full scope picker), keeping secondary project teams.
+  const allOptions = useMemo<TopUpScopeOption[]>(() => {
     if (!target || target.mode !== 'request' || target.allowScopePicker) return [];
     const base = target.availableScopes?.length ? target.availableScopes : fetched;
     const enriched = base.map((o) => {
@@ -356,7 +372,10 @@ export function TopUpDrawer({
       };
     });
     const own = requestScope(target.scopeType);
-    const all = enriched.some((o) => o.scopeType === own)
+    const hasOwn = enriched.some(
+      (o) => o.scopeType === own && (own !== 'team' || !target.scopeId || o.scopeId === target.scopeId),
+    );
+    const all = hasOwn
       ? enriched
       : [
           ...enriched,
@@ -366,8 +385,33 @@ export function TopUpDrawer({
             scopeType: own,
           },
         ];
-    return SCOPES.flatMap(({ id }) => all.find((o) => o.scopeType === id) ?? []);
+    const seen = new Set<string>();
+    const deduped: TopUpScopeOption[] = [];
+    for (const o of all) {
+      const key = `${o.scopeType}:${o.scopeId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(o);
+    }
+    return deduped;
   }, [target, fetched, hydratedUserBudget]);
+
+  const teamOptions = useMemo(
+    () => allOptions.filter((o) => o.scopeType === 'team'),
+    [allOptions],
+  );
+  const activeTeamOption =
+    teamOptions.find((o) => o.scopeId === selectedTeamId) ?? teamOptions[0] ?? null;
+
+  const options = useMemo<TopUpScopeOption[]>(
+    () =>
+      SCOPES.flatMap(({ id }) => {
+        if (id === 'team') return activeTeamOption ? [activeTeamOption] : [];
+        const match = allOptions.find((o) => o.scopeType === id);
+        return match ? [match] : [];
+      }),
+    [allOptions, activeTeamOption],
+  );
 
   const isRequest = target?.mode === 'request';
   const chosenOption =
@@ -497,7 +541,7 @@ export function TopUpDrawer({
       setDays(defaultDurationForScope(nextScope));
       setCustomExpiresDate('');
     } else if (nextScope === 'user' && !USER_DAILY_DAYS.includes(days)) {
-      setDays('7');
+      setDays('1');
     }
   }
 
@@ -600,7 +644,7 @@ export function TopUpDrawer({
         });
       } else {
         const reqScopeType: TopUpScopeType = requestScope(activeScopeType);
-        await createTopUpRequest({
+        const created = (await createTopUpRequest({
           requesterUserId: target.requesterUserId,
           scopeType: reqScopeType,
           scopeId: activeScopeId,
@@ -608,26 +652,47 @@ export function TopUpDrawer({
           ...durationFields,
           targetPeriod: effectiveTargetPeriod,
           justification: trimmedReason,
-        });
-        const sentDescription = isEndOfMonth
-          ? isTh
-            ? `ส่งคำขอ ${amountLabel} จนสิ้นสุดรอบงบประมาณเดือนนี้แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
-            : `Requested ${amountLabel} until the end of the budget month. Pending approver review.`
-          : isCustomDate
+        })) as TopUpRequest & { joined?: boolean; requesterCount?: number; message?: string };
+        if (created?.joined) {
+          const count =
+            typeof created.requesterCount === 'number' && Number.isFinite(created.requesterCount)
+              ? created.requesterCount
+              : 1;
+          pushToast({
+            variant: 'success',
+            title: t.joinedTitle,
+            description: count === 1 ? t.joinedDetailOne : fill(t.joinedDetail, { n: count }),
+          });
+        } else {
+          const sentDescription = isEndOfMonth
             ? isTh
-              ? `ส่งคำขอ ${amountLabel} ถึง ${trimmedDate} แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
-              : `Requested ${amountLabel} until ${trimmedDate}. Pending approver review.`
-            : fill(t.sentDetail, said);
-        pushToast({
-          variant: 'success',
-          title: t.sentTitle,
-          description: sentDescription,
-        });
+              ? `ส่งคำขอ ${amountLabel} จนสิ้นสุดรอบงบประมาณเดือนนี้แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
+              : `Requested ${amountLabel} until the end of the budget month. Pending approver review.`
+            : isCustomDate
+              ? isTh
+                ? `ส่งคำขอ ${amountLabel} ถึง ${trimmedDate} แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
+                : `Requested ${amountLabel} until ${trimmedDate}. Pending approver review.`
+              : fill(t.sentDetail, said);
+          pushToast({
+            variant: 'success',
+            title: t.sentTitle,
+            description: sentDescription,
+          });
+        }
       }
       onCompleted();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.errSave);
+      if (err instanceof ApiError && err.code === 'APPROVAL_LIMIT_EXCEEDED') {
+        const msg = err.message.trim();
+        setError(
+          !isTh && msg && !msg.includes('APPROVAL_LIMIT_EXCEEDED') && /admin/i.test(msg)
+            ? msg
+            : t.errApprovalLimit,
+        );
+      } else {
+        setError(err instanceof Error ? err.message : t.errSave);
+      }
     } finally {
       setSaving(false);
     }
@@ -889,7 +954,9 @@ export function TopUpDrawer({
                   }
                   allowedScopeTypes={
                     !isRequest
-                      ? (['user', 'team', 'bu', 'org'] as ScopeType[])
+                      ? isTeamManager
+                        ? (['user'] as ScopeType[])
+                        : (['user', 'team', 'bu', 'org'] as ScopeType[])
                       : isTeamManager
                         ? (['user', 'team'] as ScopeType[])
                         : (['user', 'team', 'bu'] as ScopeType[])
@@ -934,6 +1001,26 @@ export function TopUpDrawer({
                   );
                 })}
               </div>
+              {scopeType === 'team' && teamOptions.length > 1 ? (
+                <div className="mt-2.5">
+                  <label htmlFor="topup-team-select" className="ledger-label">
+                    {t.whichTeam}
+                  </label>
+                  <select
+                    id="topup-team-select"
+                    data-testid="topup-team-select"
+                    value={activeTeamOption?.scopeId ?? ''}
+                    onChange={(e) => setSelectedTeamId(e.target.value)}
+                    className="ledger-input"
+                  >
+                    {teamOptions.map((tm) => (
+                      <option key={tm.scopeId} value={tm.scopeId}>
+                        {tm.scopeName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
             </section>
           ) : null}
 
@@ -1032,7 +1119,7 @@ export function TopUpDrawer({
                 />
               </div>
             ) : null}
-            <p className="ledger-hint">
+            <p className="ledger-hint" data-testid={isDaily ? 'topup-midnight-hint' : undefined}>
               {isEndOfMonth
                 ? isTh
                   ? nextResetLabel
@@ -1049,9 +1136,13 @@ export function TopUpDrawer({
                     : isTh
                       ? 'เลือกวันสุดท้ายที่ต้องการให้วงเงินเสริมมีผล'
                       : 'Pick the last day this top-up should apply.'
-                  : `${fill(t.endsNote, { days: daysText(parsedDays, isDaily) })}${
-                      !isDaily && !isTh ? ' After it ends, the cap returns to the monthly limit.' : ''
-                    }`}
+                  : isDaily
+                    ? parsedDays > 1
+                      ? `${fill(t.endsNote, { days: daysText(parsedDays, isDaily) })} ${fill(t.midnightHint, { tz: orgTimeZone })}`
+                      : fill(t.midnightHint, { tz: orgTimeZone })
+                    : `${fill(t.endsNote, { days: daysText(parsedDays, isDaily) })}${
+                        !isTh ? ' After it ends, the cap returns to the monthly limit.' : ''
+                      }`}
             </p>
             {showMultiDayTotal ? (
               <div

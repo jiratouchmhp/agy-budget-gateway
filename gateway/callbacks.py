@@ -3427,11 +3427,23 @@ def _describe_used_up_budget(
     spend_usd: Optional[float],
     limit_usd: Optional[float],
     next_reset: dt.datetime,
+    team_name: Optional[str] = None,
 ) -> str:
     """Tell a developer in plain words which budget stopped the request and when it starts over."""
     who_has, its, whose, period = BUDGET_SCOPE_WORDS.get(
         triggered_scope, BUDGET_SCOPE_WORDS["user_monthly"]
     )
+    clean_team = str(team_name or "").strip()
+    if triggered_scope == "team_monthly" and clean_team:
+        if limit_usd is not None and limit_usd <= 0:
+            return f"The {clean_team} budget for {period} is $0."
+        if limit_usd is not None:
+            used = f"The {clean_team} budget of ${limit_usd:,.2f} for {period} is used up."
+        else:
+            used = f"The {clean_team} budget for {period} is used up."
+        zone = str(next_reset.tzinfo).replace("_", " ")
+        zone_label = zone if zone == "UTC" else f"{zone} time"
+        return f"{used} It resets on {next_reset:%B} {next_reset.day} at 00:00 ({zone_label})."
     if limit_usd is not None and limit_usd <= 0:
         return f"{whose} budget for {period} is $0."
     if spend_usd is None or limit_usd is None:
@@ -12592,6 +12604,62 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception:
             return None, None
 
+    async def _resolve_team_name(
+        self,
+        hierarchy: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Best-effort lookup of a human-readable team name for refusal headers and copy."""
+        def _clean(raw: Any) -> Optional[str]:
+            if raw is None:
+                return None
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8", errors="replace")
+            cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw)).strip()
+            return cleaned[:160] if cleaned else None
+
+        from_hierarchy = _clean(hierarchy.get("team_name"))
+        if from_hierarchy:
+            return from_hierarchy
+
+        team_id = str(hierarchy.get("team_id") or "").strip()
+        if not team_id:
+            return None
+
+        policy_key = f"agy:policy:team:{team_id}"
+        pol = await self._get_scope_policy_hash(policy_key)
+        if isinstance(pol, dict):
+            found = _clean(pol.get("team_name") or pol.get("name"))
+            if found:
+                return found
+
+        if self._is_redis_circuit_open():
+            return None
+        try:
+            r = await self._get_redis()
+            hgetall_fn = getattr(r, "hgetall", None)
+            hget_fn = getattr(r, "hget", None)
+            for key, fields in (
+                (policy_key, ("team_name", "name")),
+                (f"agy:budget:team:{team_id}", ("team_name", "name")),
+                (f"agy:team:{team_id}", ("name", "team_name")),
+            ):
+                if callable(hget_fn):
+                    for field in fields:
+                        val = await hget_fn(key, field)
+                        found = _clean(val)
+                        if found:
+                            return found
+                elif callable(hgetall_fn) and key != policy_key:
+                    raw_hash = await hgetall_fn(key)
+                    if isinstance(raw_hash, dict):
+                        for field in fields:
+                            found = _clean(raw_hash.get(field) or raw_hash.get(field.encode("utf-8")))
+                            if found:
+                                return found
+        except Exception:
+            return None
+        return None
+
     async def _emit_policy_rejection_telemetry(
         self,
         *,
@@ -12797,6 +12865,15 @@ class HierarchicalBudgetCallback(CustomLogger):
             and math.isfinite(float(daily_spend))
         ):
             headers["X-AGY-User-Daily-Spend-Usd"] = f"{float(daily_spend):.4f}"
+
+        daily_limit = ctx.get("user_daily_limit_usd")
+        if (
+            isinstance(daily_limit, (int, float))
+            and not isinstance(daily_limit, bool)
+            and math.isfinite(float(daily_limit))
+            and float(daily_limit) >= 0
+        ):
+            headers["X-AGY-User-Daily-Limit-Usd"] = f"{float(daily_limit):.4f}"
 
         daily_pct = ctx.get("user_daily_pct")
         if (
@@ -14412,17 +14489,37 @@ class HierarchicalBudgetCallback(CustomLogger):
                     triggered_scope, now_utc, org_tz, billing_cycle_start_day
                 )
                 topup_url = self._portal_topup_url(triggered_scope)
+                checked_team_id = re.sub(
+                    r"[^\x20-\x7e]+",
+                    "",
+                    re.sub(r"[\x00-\x1f\x7f]+", "", str(hierarchy.get("team_id") or "")),
+                ).strip()[:64]
+                checked_team_name = (
+                    await self._resolve_team_name(hierarchy) if checked_team_id else None
+                )
+                checked_team_name_header = (
+                    re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", checked_team_name)).strip()[
+                        :128
+                    ]
+                    if checked_team_name
+                    else ""
+                )
+                extra_block_headers: Dict[str, str] = {
+                    "Retry-After": str(retry_after_sec),
+                    "X-AGY-Requested-Model": requested_model,
+                    "X-AGY-Served-Model": requested_model,
+                    "X-AGY-Budget-Action": "blocked",
+                }
+                if checked_team_id:
+                    extra_block_headers["X-AGY-Team-Id"] = checked_team_id
+                if checked_team_name_header:
+                    extra_block_headers["X-AGY-Team-Name"] = checked_team_name_header
                 block_headers: Dict[str, str] = _build_rejection_headers(
                     "BUDGET_EXCEEDED",
                     triggered_scope,
                     request_id=request_id,
                     trace_id=trace_id,
-                    extra={
-                        "Retry-After": str(retry_after_sec),
-                        "X-AGY-Requested-Model": requested_model,
-                        "X-AGY-Served-Model": requested_model,
-                        "X-AGY-Budget-Action": "blocked",
-                    },
+                    extra=extra_block_headers,
                 )
                 block_ctx: Dict[str, Any] = dict(user_snapshot)
                 if (
@@ -14446,12 +14543,29 @@ class HierarchicalBudgetCallback(CustomLogger):
                     and limit_usd_opt is not None
                 ):
                     block_ctx["user_daily_spend_usd"] = spend_usd_opt
+                    block_ctx["user_daily_limit_usd"] = limit_usd_opt
                     block_ctx["user_daily_pct"] = (
                         round((spend_usd_opt * 100.0) / limit_usd_opt, 1)
                         if limit_usd_opt > 0
                         else 100.0
                     )
+                if (
+                    triggered_scope == "user_daily"
+                    and block_ctx.get("user_daily_limit_usd") is None
+                    and limit_usd_opt is not None
+                ):
+                    block_ctx["user_daily_limit_usd"] = limit_usd_opt
                 self._append_user_budget_headers(block_headers, block_ctx)
+                next_reset = _next_budget_reset(
+                    triggered_scope, now_utc, org_tz, billing_cycle_start_day
+                )
+                plain_reason = _describe_used_up_budget(
+                    triggered_scope,
+                    spend_usd_opt,
+                    limit_usd_opt,
+                    next_reset,
+                    team_name=checked_team_name,
+                )
                 if _is_chat_completions_request(data, call_type):
                     # Chat tools show this text to the developer as it is, so the link for a top-up
                     # goes into a header.
@@ -14459,29 +14573,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                         block_headers["X-AGY-Topup-Url"] = topup_url
                     raise HTTPException(
                         status_code=429,
-                        detail=_describe_used_up_budget(
-                            triggered_scope,
-                            spend_usd_opt,
-                            limit_usd_opt,
-                            _next_budget_reset(
-                                triggered_scope, now_utc, org_tz, billing_cycle_start_day
-                            ),
-                        ),
+                        detail=plain_reason,
                         headers=block_headers,
                     )
-                topup_hint = (
-                    f"Request a temporary top-up at {topup_url} "
-                    if topup_url
-                    else "Contact your administrator to request a temporary top-up "
-                )
+                if triggered_scope == "org_monthly":
+                    refusal_detail = (
+                        f"{plain_reason} Your admins have been told. (request_id={request_id})"
+                    )
+                else:
+                    topup_hint = (
+                        f"Request a temporary top-up at {topup_url} "
+                        if topup_url
+                        else "Contact your administrator to request a temporary top-up "
+                    )
+                    refusal_detail = f"{plain_reason} {topup_hint}(request_id={request_id})"
                 raise HTTPException(
                     status_code=429,
-                    detail=(
-                        f"{scope_label_human} exhausted at scope '{triggered_scope}' "
-                        f"({usage_summary}; resets {reset_cadence} in {org_tz_name}). "
-                        f"{topup_hint}"
-                        f"(request_id={request_id})"
-                    ),
+                    detail=refusal_detail,
                     headers=block_headers,
                 )
             else:
@@ -14821,6 +14929,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_monthly_uncapped": bool(user_snapshot.get("user_monthly_uncapped", False)),
             "user_monthly_pct": user_snapshot.get("user_monthly_pct"),
             "user_daily_spend_usd": user_snapshot.get("user_daily_spend_usd"),
+            "user_daily_limit_usd": user_snapshot.get("user_daily_limit_usd"),
             "user_daily_pct": user_snapshot.get("user_daily_pct"),
             "client_surface": client_surface,
             "client_version": client_version,

@@ -63,6 +63,7 @@ import {
   type CreateIdpGroupMappingInput,
   type CreateIdpSourceInput,
   type CreateModelCatalogInput,
+  type PendingDeveloperAllowanceDefault,
   type CreateModelPricingHistoryInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
@@ -347,6 +348,8 @@ export interface CreateTopUpRecordInput {
   decisionNote?: string | null;
   decidedAt?: string | null;
   expiresAt?: string | null;
+  escalationStage?: number;
+  lastEscalatedAt?: string | null;
   createdAt?: string;
 }
 
@@ -1746,6 +1749,12 @@ export interface ControlPlaneRepository {
   getOpsSettings(): Promise<OpsSettings>;
   getRawLaptopSafetyPolicyJson?(): Promise<string | null>;
   upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings>;
+  getPendingDeveloperDefault(): Promise<PendingDeveloperAllowanceDefault | null>;
+  setPendingDeveloperDefault(pending: PendingDeveloperAllowanceDefault): Promise<void>;
+  clearPendingDeveloperDefault(): Promise<void>;
+  getLastDeveloperDefaultUndo(): Promise<string | null>;
+  setLastDeveloperDefaultUndo(undoJson: string | null): Promise<void>;
+  claimLastDeveloperDefaultUndo(expectedUndoJson: string): Promise<boolean>;
 
   // Onboarding Wizard State
   hasOnboardingState(): Promise<boolean>;
@@ -1759,6 +1768,10 @@ export interface ControlPlaneRepository {
   countTopUpRequests(filter?: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'>): Promise<number>;
   hasAutoApprovedTopUpInPeriod(params: HasAutoApprovedTopUpInPeriodParams): Promise<boolean>;
   getTopUpRequest(requestId: string): Promise<TopUpRequest | null>;
+  findPendingTopUpRequest(scopeType: TopUpScopeType, scopeId: string): Promise<TopUpRequest | null>;
+  addTopUpRequestSupporter(requestId: string, userId: string): Promise<TopUpRequest | null>;
+  updateTopUpEscalation(requestId: string, stage: number, escalatedAtIso: string): Promise<boolean>;
+  listTopUpRequestsForUserOrSupporter(userId: string, limit?: number): Promise<TopUpRequest[]>;
   createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest>;
   updateTopUpDecision(
     requestId: string,
@@ -5036,6 +5049,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         copilot_enabled                 INTEGER NOT NULL DEFAULT 1,
         copilot_default_model_id        TEXT,
         copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
+        pending_default_daily_usd_limit   REAL,
+        pending_default_monthly_usd_limit REAL,
+        pending_default_monthly_uncapped  INTEGER,
+        pending_default_reset_custom      INTEGER,
+        pending_default_effective_date    TEXT,
+        pending_default_updated_by        TEXT,
+        pending_default_set_at            TEXT,
+        last_default_change_undo_json     TEXT,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -5161,6 +5182,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         decided_at              TEXT,
         expires_at              TEXT,
         expiry_warning_sent_at  TEXT,
+        requester_count         INTEGER NOT NULL DEFAULT 1,
+        supporter_user_ids_json TEXT NOT NULL DEFAULT '[]',
+        escalation_stage        INTEGER NOT NULL DEFAULT 0,
+        last_escalated_at       TEXT,
         created_at              TEXT NOT NULL,
         approved_usd            REAL
       );
@@ -5989,6 +6014,46 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         "ALTER TABLE ops_settings ADD COLUMN copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';",
       );
     }
+    const opsColNames = new Set(opsCols.map((c) => toStr(c.name)));
+    const r3OpsMigrations: Array<[string, string]> = [
+      [
+        'pending_default_daily_usd_limit',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_daily_usd_limit REAL;',
+      ],
+      [
+        'pending_default_monthly_usd_limit',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_monthly_usd_limit REAL;',
+      ],
+      [
+        'pending_default_monthly_uncapped',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_monthly_uncapped INTEGER;',
+      ],
+      [
+        'pending_default_reset_custom',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_reset_custom INTEGER;',
+      ],
+      [
+        'pending_default_effective_date',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_effective_date TEXT;',
+      ],
+      [
+        'pending_default_updated_by',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_updated_by TEXT;',
+      ],
+      [
+        'pending_default_set_at',
+        'ALTER TABLE ops_settings ADD COLUMN pending_default_set_at TEXT;',
+      ],
+      [
+        'last_default_change_undo_json',
+        'ALTER TABLE ops_settings ADD COLUMN last_default_change_undo_json TEXT;',
+      ],
+    ];
+    for (const [colName, alterSql] of r3OpsMigrations) {
+      if (!opsColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
     const evalCaseCols = this.db.prepare('PRAGMA table_info(eval_cases)').all() as SqlRow[];
     if (!evalCaseCols.some((c) => toStr(c.name) === 'schema_columns_json')) {
       this.db.exec('ALTER TABLE eval_cases ADD COLUMN schema_columns_json TEXT;');
@@ -6168,8 +6233,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!topupCols.some((c) => toStr(c.name) === 'expiry_warning_sent_at')) {
       this.db.exec('ALTER TABLE topup_requests ADD COLUMN expiry_warning_sent_at TEXT;');
     }
+    if (!topupCols.some((c) => toStr(c.name) === 'requester_count')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN requester_count INTEGER NOT NULL DEFAULT 1;');
+    }
+    if (!topupCols.some((c) => toStr(c.name) === 'supporter_user_ids_json')) {
+      this.db.exec(
+        "ALTER TABLE topup_requests ADD COLUMN supporter_user_ids_json TEXT NOT NULL DEFAULT '[]';",
+      );
+    }
+    if (!topupCols.some((c) => toStr(c.name) === 'escalation_stage')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN escalation_stage INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!topupCols.some((c) => toStr(c.name) === 'last_escalated_at')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN last_escalated_at TEXT;');
+    }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;',
+    );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_topups_pending_scope ON topup_requests (scope_type, scope_id, created_at ASC) WHERE status = 'pending';",
     );
     const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
     const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
@@ -9740,6 +9822,107 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return String(row.laptop_safety_policy_json);
   }
 
+  public async getPendingDeveloperDefault(): Promise<PendingDeveloperAllowanceDefault | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT pending_default_daily_usd_limit,
+                pending_default_monthly_usd_limit,
+                pending_default_monthly_uncapped,
+                pending_default_reset_custom,
+                pending_default_effective_date,
+                pending_default_updated_by,
+                pending_default_set_at
+         FROM ops_settings
+         WHERE id = 'default'`,
+      )
+      .get() as SqlRow | undefined;
+    const effectiveDate = toNullStr(row?.pending_default_effective_date);
+    if (!row || !effectiveDate) return null;
+    return {
+      dailyUsdLimit:
+        row.pending_default_daily_usd_limit === null ||
+        row.pending_default_daily_usd_limit === undefined
+          ? null
+          : toNum(row.pending_default_daily_usd_limit),
+      monthlyUsdLimit: toNum(row.pending_default_monthly_usd_limit, 0),
+      monthlyUncapped: Boolean(row.pending_default_monthly_uncapped),
+      resetCustomOverrides: Boolean(row.pending_default_reset_custom),
+      effectiveDate,
+      updatedBy: toNullStr(row.pending_default_updated_by),
+      setAt: toNullStr(row.pending_default_set_at) ?? new Date().toISOString(),
+    };
+  }
+
+  public async setPendingDeveloperDefault(pending: PendingDeveloperAllowanceDefault): Promise<void> {
+    if (!(await this.hasOpsSettings())) {
+      await this.upsertOpsSettings({});
+    }
+    this.conn()
+      .prepare(
+        `UPDATE ops_settings
+         SET pending_default_daily_usd_limit = ?,
+             pending_default_monthly_usd_limit = ?,
+             pending_default_monthly_uncapped = ?,
+             pending_default_reset_custom = ?,
+             pending_default_effective_date = ?,
+             pending_default_updated_by = ?,
+             pending_default_set_at = ?
+         WHERE id = 'default'`,
+      )
+      .run(
+        pending.dailyUsdLimit,
+        pending.monthlyUsdLimit,
+        pending.monthlyUncapped ? 1 : 0,
+        pending.resetCustomOverrides ? 1 : 0,
+        pending.effectiveDate,
+        pending.updatedBy,
+        pending.setAt,
+      );
+  }
+
+  public async clearPendingDeveloperDefault(): Promise<void> {
+    if (!(await this.hasOpsSettings())) return;
+    this.conn()
+      .prepare(
+        `UPDATE ops_settings
+         SET pending_default_daily_usd_limit = NULL,
+             pending_default_monthly_usd_limit = NULL,
+             pending_default_monthly_uncapped = NULL,
+             pending_default_reset_custom = NULL,
+             pending_default_effective_date = NULL,
+             pending_default_updated_by = NULL,
+             pending_default_set_at = NULL
+         WHERE id = 'default'`,
+      )
+      .run();
+  }
+
+  public async getLastDeveloperDefaultUndo(): Promise<string | null> {
+    const row = this.conn()
+      .prepare("SELECT last_default_change_undo_json FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    return toNullStr(row?.last_default_change_undo_json);
+  }
+
+  public async setLastDeveloperDefaultUndo(undoJson: string | null): Promise<void> {
+    if (!(await this.hasOpsSettings())) {
+      if (undoJson === null) return;
+      await this.upsertOpsSettings({});
+    }
+    this.conn()
+      .prepare("UPDATE ops_settings SET last_default_change_undo_json = ? WHERE id = 'default'")
+      .run(undoJson);
+  }
+
+  public async claimLastDeveloperDefaultUndo(expectedUndoJson: string): Promise<boolean> {
+    const info = this.conn()
+      .prepare(
+        "UPDATE ops_settings SET last_default_change_undo_json = NULL WHERE id = 'default' AND last_default_change_undo_json = ?",
+      )
+      .run(expectedUndoJson);
+    return Number(info.changes ?? 0) > 0;
+  }
+
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
     const row = this.conn()
       .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
@@ -10265,6 +10448,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       decidedAt: toNullStr(r.decided_at),
       expiresAt: toNullStr(r.expires_at),
       expiryWarningSentAt: toNullStr(r.expiry_warning_sent_at),
+      requesterCount: Math.max(1, Math.round(toNum(r.requester_count, 1))),
+      supporterUserIds: (() => {
+        const raw = toNullStr(r.supporter_user_ids_json);
+        if (!raw) return [];
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+        } catch {
+          return [];
+        }
+      })(),
+      escalationStage: Math.max(0, Math.round(toNum(r.escalation_stage, 0))),
+      lastEscalatedAt: toNullStr(r.last_escalated_at),
       createdAt: toStr(r.created_at),
     };
   }
@@ -10356,6 +10552,108 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? this.mapTopUpRow(row) : null;
   }
 
+  public async findPendingTopUpRequest(
+    scopeType: TopUpScopeType,
+    scopeId: string,
+  ): Promise<TopUpRequest | null> {
+    const row = this.conn()
+      .prepare(
+        `${SqliteControlPlaneRepository.TOPUP_SELECT_SQL}
+         WHERE t.scope_type = ? AND t.scope_id = ? AND t.status = 'pending'
+         ORDER BY t.created_at ASC, t.request_id ASC
+         LIMIT 1`,
+      )
+      .get(scopeType, scopeId) as SqlRow | undefined;
+    return row ? this.mapTopUpRow(row) : null;
+  }
+
+  public async addTopUpRequestSupporter(
+    requestId: string,
+    userId: string,
+  ): Promise<TopUpRequest | null> {
+    const cleanUserId = userId.trim();
+    if (!cleanUserId) return this.getTopUpRequest(requestId);
+    return this.withTransaction(async () => {
+      const row = this.conn()
+        .prepare(
+          `SELECT requester_user_id, supporter_user_ids_json, requester_count
+           FROM topup_requests
+           WHERE request_id = ? AND status = 'pending'`,
+        )
+        .get(requestId) as SqlRow | undefined;
+      if (!row) return null;
+      const requesterId = toStr(row.requester_user_id);
+      let supporters: string[] = [];
+      const rawJson = toNullStr(row.supporter_user_ids_json);
+      if (rawJson) {
+        try {
+          const parsed: unknown = JSON.parse(rawJson);
+          if (Array.isArray(parsed)) {
+            supporters = parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+          }
+        } catch {
+          supporters = [];
+        }
+      }
+      if (cleanUserId !== requesterId && !supporters.includes(cleanUserId)) {
+        supporters.push(cleanUserId);
+        const nextCount = 1 + supporters.length;
+        this.conn()
+          .prepare(
+            `UPDATE topup_requests
+             SET supporter_user_ids_json = ?, requester_count = ?
+             WHERE request_id = ? AND status = 'pending'`,
+          )
+          .run(JSON.stringify(supporters), nextCount, requestId);
+      }
+      return this.getTopUpRequest(requestId);
+    });
+  }
+
+  public async updateTopUpEscalation(
+    requestId: string,
+    stage: number,
+    escalatedAtIso: string,
+  ): Promise<boolean> {
+    const result = this.conn()
+      .prepare(
+        `UPDATE topup_requests
+         SET escalation_stage = ?, last_escalated_at = ?
+         WHERE request_id = ? AND status = 'pending'`,
+      )
+      .run(Math.max(0, Math.trunc(stage)), escalatedAtIso, requestId);
+    return Number(result.changes) > 0;
+  }
+
+  public async listTopUpRequestsForUserOrSupporter(
+    userId: string,
+    limit = 20,
+  ): Promise<TopUpRequest[]> {
+    const cleanUserId = userId.trim();
+    if (!cleanUserId) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const escaped = cleanUserId.replace(/[\\%_]/g, '\\$&');
+    const likePattern = `%"${escaped}"%`;
+    const nowMs = Date.now();
+    const rows = this.conn()
+      .prepare(
+        `${SqliteControlPlaneRepository.TOPUP_SELECT_SQL}
+         WHERE t.requester_user_id = ?
+            OR t.supporter_user_ids_json LIKE ? ESCAPE '\\'
+         ORDER BY COALESCE(t.decided_at, t.created_at) DESC, t.created_at DESC
+         LIMIT ?`,
+      )
+      .all(cleanUserId, likePattern, safeLimit * 2) as SqlRow[];
+    return rows
+      .map((r) => this.mapTopUpRow(r, nowMs))
+      .filter(
+        (r) =>
+          r.requesterUserId === cleanUserId ||
+          (r.supporterUserIds ?? []).includes(cleanUserId),
+      )
+      .slice(0, safeLimit);
+  }
+
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
     const requestId = input.requestId ?? crypto.randomUUID();
     const createdAt = input.createdAt ?? new Date().toISOString();
@@ -10366,8 +10664,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `INSERT INTO topup_requests (
            request_id, requester_user_id, scope_type, scope_id, requested_usd,
            duration_days, target_period, justification, status, approver_email, decision_note,
-           decided_at, expires_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           decided_at, expires_at, escalation_stage, last_escalated_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         requestId,
@@ -10383,6 +10681,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.decisionNote ?? null,
         input.decidedAt ?? null,
         input.expiresAt ?? null,
+        Math.max(0, Math.trunc(input.escalationStage ?? 0)),
+        input.lastEscalatedAt ?? null,
         createdAt,
       );
     return (await this.getTopUpRequest(requestId))!;

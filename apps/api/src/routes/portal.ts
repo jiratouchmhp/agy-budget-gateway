@@ -10,11 +10,13 @@ import {
   addDaysToDateKey,
   buildDeveloperCoachingSummary,
   computeBudgetStatus,
+  computeEffectiveLimitUsd,
   computeUtilizationPct,
   forecastMonthEnd,
   getBillingMonthBounds,
   getDefaultModelPricing,
   isModelVisibleToUser,
+  microUsdToUsd,
   pickCheapestEconomyModel,
   resolveModelAlias,
   type DeveloperCoachingSummary,
@@ -960,18 +962,6 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         lastRepoSlug: null,
       };
 
-      const sharedPoolNotice = computeSharedPoolNotice({
-        teamStatus: teamNode.status,
-        teamName: teamNode.name,
-        buStatus: buNode.status,
-        buName: buNode.name,
-        orgStatus: orgNode.status,
-        orgName: orgNode.name,
-        defaultDowngradeModelId: opsSettings.defaultDowngradeModelId,
-        catalogById,
-        models,
-      });
-
       const allowanceMeta = computePersonalAllowanceMeta({
         userPolicy,
         teamPolicy: teamNode.policy,
@@ -1000,9 +990,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         headerValue: req.headers[PROJECT_TEAM_ID_HEADER.toLowerCase()],
         queryValue: req.query.teamId,
       });
-      // Keep `response.team`, `response.bu`, and `sharedPoolNotice` pinned to the user's primary
-      // org placement (used as `primaryTeamId` in MyOutlook) while `availableTeams` carries
-      // viewer-scoped per-team snapshots and reuses the already-loaded primary scope/spend.
+      // Keep `response.team` and `response.bu` pinned to the user's primary org placement while
+      // `availableTeams` carries viewer-scoped per-team snapshots and reuses preloaded primary data.
+      // When a secondary project team is selected, compute `sharedPoolNotice` against it so
+      // project-team stops and downgrades are visible.
       const personalTeams = await resolvePersonalUsageTeams(services, targetUser, {
         viewer,
         now,
@@ -1014,11 +1005,101 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         redactSharedPoolDollars,
         requestedTeamId: requestedProjectTeamId,
       });
+      const extraSecondaryIds = personalTeams.availableTeams
+        .filter(
+          (t) =>
+            t.teamId !== teamNode.teamId &&
+            !(personalTeams.isSecondarySelected && t.teamId === personalTeams.selectedTeamId) &&
+            t.redacted,
+        )
+        .map((t) => t.teamId);
+      const extraSecondaryRedisSnap =
+        extraSecondaryIds.length > 0 &&
+        typeof services.budgetEngine.getLiveRedisSpendSnapshot === 'function'
+          ? await services.budgetEngine
+              .getLiveRedisSpendSnapshot(
+                { orgIds: [], buIds: [], teamIds: extraSecondaryIds, userIds: [] },
+                now,
+              )
+              .catch(() => null)
+          : null;
+      const teams: NonNullable<PortalMeResponse['teams']> = await Promise.all(
+        personalTeams.availableTeams.map(async (t) => {
+          if (t.teamId === teamNode.teamId) {
+            return { teamId: t.teamId, name: t.teamName, status: teamNode.status, isPrimary: t.isPrimary };
+          }
+          if (personalTeams.isSecondarySelected && t.teamId === personalTeams.selectedTeamId) {
+            const pol = personalTeams.selectedTeamPolicy;
+            if (!pol || pol.monthlyUncapped) {
+              return { teamId: t.teamId, name: t.teamName, status: 'healthy', isPrimary: t.isPrimary };
+            }
+            const lim = computeEffectiveLimitUsd(pol, now);
+            const pct = computeUtilizationPct(
+              personalTeams.selectedTeamMonthlySpendUsd,
+              lim,
+              false,
+            );
+            return {
+              teamId: t.teamId,
+              name: t.teamName,
+              status: computeBudgetStatus(pct, pol, null),
+              isPrimary: t.isPrimary,
+            };
+          }
+          const pol = await services.repo.getBudgetPolicy('team', t.teamId).catch(() => null);
+          if (!pol || pol.monthlyUncapped) {
+            return { teamId: t.teamId, name: t.teamName, status: 'healthy', isPrimary: t.isPrimary };
+          }
+          const lim = computeEffectiveLimitUsd(pol, now);
+          let spendUsd = t.monthlySpentUsd ?? 0;
+          if (t.redacted) {
+            const sqlMicro = await services.repo
+              .getSingleScopeSpendMicroUsd('team_monthly', t.teamId, monthStartIso)
+              .catch(() => 0);
+            const redisMicro = extraSecondaryRedisSnap?.monthlyByTeam.get(t.teamId) ?? 0;
+            spendUsd = Math.max(microUsdToUsd(sqlMicro), microUsdToUsd(redisMicro));
+          }
+          const pct = computeUtilizationPct(spendUsd, lim, false);
+          return {
+            teamId: t.teamId,
+            name: t.teamName,
+            status: computeBudgetStatus(pct, pol, null),
+            isPrimary: t.isPrimary,
+          };
+        }),
+      );
+      const selectedTeamEntry =
+        personalTeams.isSecondarySelected && personalTeams.selectedTeam
+          ? teams.find((t) => t.teamId === personalTeams.selectedTeam!.teamId)
+          : undefined;
+      const noticeTeamId = selectedTeamEntry?.teamId ?? teamNode.teamId;
+      const noticeTeamName = selectedTeamEntry?.name ?? teamNode.name;
+      const noticeTeamStatus = selectedTeamEntry?.status ?? teamNode.status;
+      const effectiveSharedPoolNotice = computeSharedPoolNotice({
+        teamStatus: noticeTeamStatus,
+        teamName: noticeTeamName,
+        buStatus: buNode.status,
+        buName: buNode.name,
+        orgStatus: orgNode.status,
+        orgName: orgNode.name,
+        defaultDowngradeModelId: opsSettings.defaultDowngradeModelId,
+        catalogById,
+        models,
+      });
+      const resolvedSharedPoolNotice =
+        effectiveSharedPoolNotice?.scope === 'team'
+          ? {
+              ...effectiveSharedPoolNotice,
+              teamId: noticeTeamId,
+              teamName: noticeTeamName,
+            }
+          : effectiveSharedPoolNotice;
       const response: PortalMeResponse = {
         user: userNode,
         selectedTeamId: personalTeams.selectedTeamId,
         selectedTeamName: personalTeams.selectedTeamName,
         availableTeams: personalTeams.availableTeams,
+        teams,
         team: {
           teamId: teamNode.teamId,
           name: teamNode.name,
@@ -1060,7 +1141,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         byRepo,
         byWorkflow,
         telemetryHealth,
-        sharedPoolNotice,
+        sharedPoolNotice: resolvedSharedPoolNotice,
         allowanceMeta,
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,

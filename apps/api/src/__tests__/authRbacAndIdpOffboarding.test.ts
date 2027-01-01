@@ -1741,8 +1741,9 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
     // -------------------------------------------------------------------------
     // 5. POST /api/v1/topups/emergency — RBAC & Segregation of Duties
     // -------------------------------------------------------------------------
-    // team_manager, finops_viewer, developer -> 403
-    for (const role of ['team_manager', 'finops_viewer', 'developer'] as const) {
+    // finops_viewer, developer -> 403 (team_manager may boost own active members up to their ceiling,
+    // verified in r3BudgetRequests.test.ts, but cannot boost self or a team envelope)
+    for (const role of ['finops_viewer', 'developer'] as const) {
       const denyRes = await built.app.inject({
         method: 'POST',
         url: '/api/v1/topups/emergency',
@@ -1757,6 +1758,18 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       });
       expect(denyRes.statusCode).toBe(403);
     }
+    const tmTeamDeny = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/topups/emergency',
+      headers: { cookie: cookies.team_manager },
+      payload: {
+        scopeType: 'team',
+        scopeId: developer.teamId,
+        amountUsd: 25,
+        reason: 'Team manager cannot boost team envelope',
+      },
+    });
+    expect(tmTeamDeny.statusCode).toBe(403);
 
     // bu_admin on own BU -> 403 SELF_CAP_EDIT_FORBIDDEN
     const buOwnBuTopup = await built.app.inject({

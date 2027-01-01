@@ -16,7 +16,9 @@ const {
   restoreSmallTasksModel,
   useChosenModelForSmallTasks,
 } = require('../src/copilotProvider.js');
+const { generateDeviceKeypair } = require('../src/dpopCrypto.js');
 const { describeProblem } = require('../src/gatewayProblems.js');
+const { createLoopbackProxy } = require('../src/loopbackProxy.js');
 const { mergeRecentCalls, renderUsageWebviewHtml } = require('../src/usageWebview.js');
 
 class LanguageModelTextPart {
@@ -1119,5 +1121,158 @@ describe('Release 2 Copilot fixes (C3 pricing, C4 usedModels, C5 encrypted_conte
     assert.equal(html.includes('Check route'), false);
     assert.equal(html.includes('aria-label="Gateway routing action required"'), false);
     assert.ok(html.includes('Install Google Antigravity'));
+  });
+
+  it('B10 & B1: maps stopped project team error codes and org_monthly budget refusal without ask-for-more prompt', () => {
+    const expectedTeam =
+      'This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project.';
+    for (const code of ['TEAM_MEMBERSHIP_REQUIRED', 'COHORT_EXPIRED', 'TEAM_INACTIVE']) {
+      const byHeader = describeProblem({
+        statusCode: 403,
+        headers: { 'x-agy-error-code': code },
+        body: JSON.stringify({ error: { message: 'denied' } }),
+      });
+      assert.equal(byHeader.isFinal, true);
+      assert.equal(byHeader.text, expectedTeam);
+
+      const byPrefix = describeProblem({
+        statusCode: 403,
+        body: JSON.stringify({ error: { message: `${code}: expired or removed` } }),
+      });
+      assert.equal(byPrefix.isFinal, true);
+      assert.equal(byPrefix.text, expectedTeam);
+    }
+
+    const orgStop = describeProblem({
+      statusCode: 429,
+      headers: {
+        'x-agy-block-category': 'budget',
+        'x-agy-triggered-scope': 'org_monthly',
+      },
+      body: JSON.stringify({
+        error: { message: 'The company budget for this month is used up.' },
+      }),
+    });
+    assert.equal(orgStop.isFinal, true);
+    assert.ok(orgStop.text.includes('Your admins have been told.'));
+    assert.equal(orgStop.text.includes('You can ask for more'), false);
+  });
+
+  it('C12: prepends Copilot downgrade notice at most once per conversation ID for SSE and JSON, bounded to 500 entries', async () => {
+    let mode = 'sse';
+    let responseHeaders = {
+      'x-agy-budget-action': 'DOWNGRADE',
+      'x-agy-requested-model': 'gemini-4-neon',
+      'x-agy-served-model': 'gemini-4-hydrogen',
+    };
+    const gateway = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (mode === 'sse') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', ...responseHeaders });
+          res.write(': keep-alive\n\n');
+          res.write(
+            `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: 'Here is the fix.' }, finish_reason: null }] })}\n\n`,
+          );
+          res.end('data: [DONE]\n\n');
+          return;
+        }
+        const payload = JSON.stringify({
+          id: 'c2',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Non-stream reply.' }, finish_reason: 'stop' }],
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)), ...responseHeaders });
+        res.end(payload);
+      });
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.address().port}`;
+    const keys = generateDeviceKeypair();
+    const secret = 'copilot-c12-local-secret-123456';
+    const proxy = createLoopbackProxy({
+      port: 0,
+      localSecret: secret,
+      deviceId: 'dev-c12-vscode',
+      privateJwk: keys.privateJwk,
+      publicJwk: keys.publicJwk,
+      brokerUrl: `${base}/api/v1/broker`,
+      gatewayUrl: base,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+    });
+    const { port } = await proxy.start();
+    const expectedNotice = 'Your budget is nearly used up, so Gemini 4 Hydrogen answers.\n\n';
+    const send = (extraHeaders = {}) =>
+      fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-agy-local-secret': secret,
+          'x-agy-client-surface': 'copilot-vscode',
+          ...extraHeaders,
+        },
+        body: '{}',
+      });
+    try {
+      // 1. SSE: injected once for conv-1, parsed cleanly by createEventParser + createAnswerReader
+      const r1 = await send({ 'x-agy-conversation-id': 'conv-1' });
+      assert.equal(r1.status, 200);
+      const t1 = await r1.text();
+      const parser = createEventParser();
+      const reader = createAnswerReader('gemini-4-hydrogen');
+      const parts = [...parser.push(Buffer.from(t1)), ...parser.end()].flatMap((ev) => reader.read(ev));
+      assert.equal(parts.filter((p) => p.type === 'text').map((p) => p.text).join(''), `${expectedNotice}Here is the fix.`);
+
+      // 2. Second request in same conversation does NOT repeat the notice
+      const r2 = await (await send({ 'x-agy-conversation-id': 'conv-1' })).text();
+      assert.equal(r2.includes('Your budget is nearly used up'), false);
+
+      // 3. Missing conversation ID -> never inject
+      const rNoConv = await (await send()).text();
+      assert.equal(rNoConv.includes('Your budget is nearly used up'), false);
+
+      // 4. Same requested and served model -> never inject
+      responseHeaders = {
+        'x-agy-budget-action': 'DOWNGRADE',
+        'x-agy-requested-model': 'gemini-4-hydrogen',
+        'x-agy-served-model': 'gemini-4-hydrogen',
+      };
+      const rSame = await (await send({ 'x-agy-conversation-id': 'conv-same' })).text();
+      assert.equal(rSame.includes('Your budget is nearly used up'), false);
+
+      // 5. Non-Copilot surface -> never inject
+      responseHeaders = {
+        'x-agy-budget-action': 'DOWNGRADE',
+        'x-agy-requested-model': 'gemini-4-neon',
+        'x-agy-served-model': 'gemini-4-hydrogen',
+      };
+      const rAgy = await (
+        await send({ 'x-agy-client-surface': 'antigravity-ide', 'x-agy-conversation-id': 'conv-agy' })
+      ).text();
+      assert.equal(rAgy.includes('Your budget is nearly used up'), false);
+
+      // 6. Non-streaming JSON: prepends once per conversation ID
+      mode = 'json';
+      const j1 = await (await send({ 'x-agy-conversation-id': 'conv-json' })).json();
+      assert.equal(j1.choices[0].message.content, `${expectedNotice}Non-stream reply.`);
+      const j2 = await (await send({ 'x-agy-conversation-id': 'conv-json' })).json();
+      assert.equal(j2.choices[0].message.content, 'Non-stream reply.');
+
+      // 7. Bounded 500-entry Set evicts oldest entry ('conv-1') when full
+      proxy._downgradeNotifiedConversations.clear();
+      for (let i = 0; i < 500; i += 1) {
+        proxy._downgradeNotifiedConversations.add(`seed-${i}`);
+      }
+      assert.equal(proxy._downgradeNotifiedConversations.size, 500);
+      const jOverflow = await (await send({ 'x-agy-conversation-id': 'seed-500' })).json();
+      assert.equal(jOverflow.choices[0].message.content, `${expectedNotice}Non-stream reply.`);
+      assert.equal(proxy._downgradeNotifiedConversations.size, 500);
+      assert.equal(proxy._downgradeNotifiedConversations.has('seed-0'), false);
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => gateway.close(resolve));
+    }
   });
 });

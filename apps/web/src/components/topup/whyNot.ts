@@ -11,7 +11,21 @@ export function whyNoTopUp(
   if (!target) return null;
   if (actor.role === 'finops_viewer' || actor.role === 'security_auditor') return t.blockViewer;
   if (target.mode !== 'emergency' || !actor.role) return null;
-  if (!getRoleCapabilities(actor.role).canIssueEmergencyTopUp) return t.blockRole;
+  const caps = getRoleCapabilities(actor.role);
+  const canEmergency =
+    caps.canIssueEmergencyTopUp || (actor.role === 'team_manager' && caps.canApproveTopUps);
+  if (!canEmergency) return t.blockRole;
+  if (actor.role === 'team_manager') {
+    if (target.scopeType !== 'user') return t.blockTeamManagerPool;
+    if (
+      (actor.userId && target.scopeId === actor.userId) ||
+      target.targetUserRole === 'org_admin' ||
+      target.targetUserRole === 'bu_admin'
+    ) {
+      return t.blockTeamManagerSelf;
+    }
+    return null;
+  }
   if (actor.role !== 'bu_admin') return null;
   if (target.scopeType === 'bu' && actor.buId && target.scopeId === actor.buId) return t.blockOwnUnit;
   if (target.scopeType === 'org' || target.scopeType === 'bu') return t.blockHigher;

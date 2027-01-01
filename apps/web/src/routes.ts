@@ -156,6 +156,7 @@ export const ROUTE_PARAMS = [
   'source',
   'scopeType',
   'scopeId',
+  'teamId',
   'status',
   'kind',
   'item',

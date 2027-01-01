@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, HandCoins, LaptopMinimal } from 'lucide-react';
+import { ArrowRight, HandCoins, Info, LaptopMinimal } from 'lucide-react';
 import { AdminPreviewPicker } from '../components/me/AdminPreviewPicker';
 import { BudgetRequestsCard } from '../components/me/BudgetRequestsCard';
 import { EnrollCard } from '../components/me/EnrollCard';
@@ -19,6 +19,7 @@ import {
 } from '../components/me/portalPeriod';
 import { RecentRequestsCard, modelNames } from '../components/me/RecentRequestsCard';
 import {
+  isOrgBudgetExhausted,
   limitingBudget,
   myTopUpTarget,
   topUpFromAddress,
@@ -186,17 +187,36 @@ export function DeveloperPortalPage() {
   const isOrgAdmin = role === 'org_admin';
 
   // Links from the command line, the editor extension and "over budget" answers open the request form.
-  const { action, scope } = route.params;
+  const { action, scope, scopeType, scopeId, teamId } = route.params;
+  const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const rawTeamId = teamId ?? searchParams?.get('teamId') ?? undefined;
+  const rawScopeType = scopeType ?? searchParams?.get('scopeType') ?? undefined;
+  const rawScopeId = scopeId ?? rawTeamId ?? searchParams?.get('scopeId') ?? undefined;
+  const scopeLower = scope?.toLowerCase();
+  const preferredTeamId =
+    rawScopeType?.toLowerCase() === 'team' ||
+    Boolean(rawTeamId && (!rawScopeType || rawScopeType.toLowerCase() === 'team')) ||
+    (!rawScopeType && rawScopeId && (scopeLower === 'team' || scopeLower === 'team_monthly'))
+      ? rawScopeId
+      : undefined;
+  const orgExhausted = me ? isOrgBudgetExhausted(me) : false;
+
   useEffect(() => {
     if (!me) return;
-    const asked = topUpFromAddress({ action, scope }, window.location.hash);
+    const asked = topUpFromAddress(
+      { action, scope, scopeType: rawScopeType, scopeId: rawScopeId },
+      window.location.hash,
+    );
     if (!asked) return;
-    if (canRequestTopUp) setTopUp(myTopUpTarget(me, asked.kind, { isOrgAdmin }));
+    const blockedByOrg = (asked.kind === 'org' || orgExhausted) && !isOrgAdmin;
+    if (canRequestTopUp && !blockedByOrg) {
+      setTopUp(myTopUpTarget(me, asked.kind, { isOrgAdmin, scopeId: asked.scopeId ?? preferredTeamId }));
+    }
     if (action || scope) setParams({ action: undefined, scope: undefined });
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
-  }, [me, canRequestTopUp, isOrgAdmin, action, scope, setParams]);
+  }, [me, canRequestTopUp, isOrgAdmin, orgExhausted, action, scope, rawScopeType, rawScopeId, preferredTeamId, setParams]);
 
-  const budget = me ? limitingBudget(me) : 'user';
+  const budget = me ? limitingBudget(me, preferredTeamId) : 'user';
 
   let body;
   if (redirectIntent) {
@@ -231,7 +251,7 @@ export function DeveloperPortalPage() {
   function renderPage(me: NonNullable<typeof data.portalMe>) {
     const { user, coaching } = me;
     const limits = readMyLimits(me);
-    const sharedPoolNotice = readSharedPoolNotice(me);
+    const sharedPoolNotice = readSharedPoolNotice(me, preferredTeamId);
     const reset = formatNextMonthlyResetDate(timeZone, locale, capabilities.billingCycleStartDay);
     const allowanceMeta = resolvePersonalAllowanceMeta(me, timeZone, capabilities.billingCycleStartDay);
     const devices = me.enrolledDevices ?? [];
@@ -362,16 +382,34 @@ export function DeveloperPortalPage() {
               ) : null}
               <PortalLocaleToggle locale={locale} onChange={setLocale} />
               {me && canRequestTopUp ? (
-                <button
-                  type="button"
-                  id="portal-request-topup-btn"
-                  data-testid="portal-request-topup-btn"
-                  onClick={() => setTopUp(myTopUpTarget(me, budget, { isOrgAdmin }))}
-                  className="ledger-btn-primary"
-                >
-                  <HandCoins className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                  {budget === 'team' ? tp.askTeamBudgetBtn : budget === 'bu' ? tp.askUnitBudgetBtn : tp.askMoreBudgetBtn}
-                </button>
+                orgExhausted && !isOrgAdmin ? (
+                  <span
+                    role="status"
+                    data-testid="portal-org-exhausted-badge"
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-status-blocked-border bg-bad-soft px-3 text-small font-medium text-bad"
+                  >
+                    <Info className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    {tp.adminsToldBadge}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    id="portal-request-topup-btn"
+                    data-testid="portal-request-topup-btn"
+                    onClick={() =>
+                      setTopUp(
+                        myTopUpTarget(me, budget === 'org' ? 'user' : budget, {
+                          isOrgAdmin,
+                          scopeId: budget === 'team' ? preferredTeamId : undefined,
+                        }),
+                      )
+                    }
+                    className="ledger-btn-primary"
+                  >
+                    <HandCoins className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                    {budget === 'team' ? tp.askTeamBudgetBtn : budget === 'bu' ? tp.askUnitBudgetBtn : tp.askMoreBudgetBtn}
+                  </button>
+                )
               ) : null}
             </>
           }

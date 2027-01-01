@@ -839,7 +839,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(cm.exception.status_code, 429)
         self.assertIn("team_monthly", str(cm.exception.detail))
-        self.assertIn("101%", str(cm.exception.detail))
+        self.assertIn("Your team has used its budget for this month.", str(cm.exception.detail))
         self.assertIn("https://ai-portal.corp.internal/?mode=portal&action=topup", str(cm.exception.detail))
 
         # FinOps plane records blocked request with HTTP 429
@@ -3776,12 +3776,11 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         exc = cm.exception
         self.assertEqual(exc.status_code, 429)
         detail = str(exc.detail)
-        self.assertIn("Team monthly budget", detail)
+        self.assertIn("Your team has used its $10.00 budget for this month.", detail)
         self.assertIn("team_monthly", detail)
         self.assertIn("&scope=team_monthly", detail)
         self.assertIn("Asia/Bangkok", detail)
         self.assertIn("request_id=", detail)
-        self.assertIn("$10.39 / $10.00", detail)
         self.assertIsNotNone(exc.headers)
         self.assertGreaterEqual(int(exc.headers["Retry-After"]), 60)
         self.assertEqual(exc.headers["X-AGY-Triggered-Scope"], "team_monthly")

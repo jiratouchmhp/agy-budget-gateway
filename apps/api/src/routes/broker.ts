@@ -24,7 +24,9 @@ import {
   resolveModelEffortLevels,
   type BrokerAllowedModelEntry,
   type BrokerCopilotSettings,
+  type BrokerLatestTopUpRequest,
   type BrokerModelPricingEntry,
+  type EnforcementScope,
   type IdpConfig,
   type IdpSourceConfig,
   type ModelCatalogEntry,
@@ -92,6 +94,9 @@ import {
   computeAutoApproveExpiresAt,
   computeAutoApproveTotalUsd,
   dispatchTopUpWebhookNotification,
+  formatJoinedTopUpResponse,
+  isUserMemberOfTeam,
+  resolveNearestTopUpApproverStage,
   withAutoApproveTargetLock,
 } from './topups.js';
 
@@ -2335,11 +2340,109 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           .catch(() => ({ ...EMPTY_PORTAL_TELEMETRY_HEALTH }));
       }
 
-      const [usage, telemetryHealth, catalogModels] = await Promise.all([
+      const [usage, telemetryHealth, catalogModels, recentUserTopUps] = await Promise.all([
         usagePromise,
         telemetryHealthPromise,
         services.repo.listModels(),
+        services.repo.listTopUpRequestsForUserOrSupporter(authCtx.user.userId, 20).catch(() => []),
       ]);
+
+      const nowMs = Date.now();
+      const cutoff24hMs = nowMs - 24 * 60 * 60 * 1000;
+      const activityMsOf = (r: (typeof recentUserTopUps)[number]): number => {
+        const decidedMs = r.decidedAt ? Date.parse(r.decidedAt) : Number.NaN;
+        const createdMs = Date.parse(r.createdAt);
+        return Math.max(
+          Number.isFinite(decidedMs) ? decidedMs : 0,
+          Number.isFinite(createdMs) ? createdMs : 0,
+        );
+      };
+      const eligibleTopUps = recentUserTopUps
+        .filter((r) => r.status === 'pending' || activityMsOf(r) >= cutoff24hMs)
+        .sort((a, b) => {
+          const diff = activityMsOf(b) - activityMsOf(a);
+          if (diff !== 0) return diff;
+          if (a.status === 'pending' && b.status !== 'pending') return -1;
+          if (b.status === 'pending' && a.status !== 'pending') return 1;
+          return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        });
+      const latestRaw = eligibleTopUps[0] ?? null;
+      const isOwnLatestTopUp = latestRaw?.requesterUserId === authCtx.user.userId;
+      const latestTopUpRequest: BrokerLatestTopUpRequest | null = latestRaw
+        ? {
+            requestId: latestRaw.requestId,
+            scopeType: latestRaw.scopeType,
+            scopeId: latestRaw.scopeId,
+            scopeName: latestRaw.scopeName || null,
+            status: latestRaw.status,
+            requestedUsd: latestRaw.requestedUsd,
+            approvedUsd: latestRaw.approvedUsd ?? null,
+            durationDays: latestRaw.durationDays,
+            targetPeriod:
+              latestRaw.targetPeriod ?? (latestRaw.scopeType === 'user' ? 'daily' : 'monthly'),
+            createdAt: latestRaw.createdAt,
+            decidedAt: latestRaw.decidedAt ?? null,
+            expiresAt: latestRaw.expiresAt ?? null,
+            approverName: latestRaw.approverName ?? null,
+            approverEmail: isOwnLatestTopUp ? (latestRaw.approverEmail ?? null) : null,
+            decisionNote: isOwnLatestTopUp ? (latestRaw.decisionNote ?? null) : null,
+            requesterCount: Math.max(1, latestRaw.requesterCount ?? 1),
+          }
+        : null;
+
+      let limitingScope: EnforcementScope | null = null;
+      let limitingTeamId: string | null = null;
+      let limitingTeamName: string | null = null;
+      const activeTeamId = usage.selectedTeamId ?? authCtx.user.teamId;
+      const activeTeamName =
+        usage.sharedPoolNotice?.scope === 'team' && usage.sharedPoolNotice.scopeName
+          ? usage.sharedPoolNotice.scopeName
+          : (usage.selectedTeamName ?? usage.user.teamName);
+      const pickLimitingForState = (state: 'blocked' | 'downgraded'): boolean => {
+        if (usage.limits.daily.status === state) {
+          limitingScope = 'user_daily';
+          return true;
+        }
+        if (usage.limits.monthly.status === state) {
+          limitingScope = 'user_monthly';
+          return true;
+        }
+        if (usage.sharedPoolNotice?.state === state) {
+          if (usage.sharedPoolNotice.scope === 'team') {
+            limitingScope = 'team_monthly';
+            limitingTeamId = activeTeamId;
+            limitingTeamName = activeTeamName;
+          } else if (usage.sharedPoolNotice.scope === 'bu') {
+            limitingScope = 'bu_monthly';
+          } else {
+            limitingScope = 'org_monthly';
+          }
+          return true;
+        }
+        if (usage.limits.teamMonthly.status === state) {
+          limitingScope = 'team_monthly';
+          limitingTeamId = activeTeamId;
+          limitingTeamName = activeTeamName;
+          return true;
+        }
+        if (usage.limits.buMonthly.status === state) {
+          limitingScope = 'bu_monthly';
+          return true;
+        }
+        return false;
+      };
+      if (!pickLimitingForState('blocked')) {
+        pickLimitingForState('downgraded');
+      }
+
+      const sharedPoolNotice =
+        usage.sharedPoolNotice?.scope === 'team'
+          ? {
+              ...usage.sharedPoolNotice,
+              teamId: activeTeamId,
+              teamName: activeTeamName,
+            }
+          : usage.sharedPoolNotice;
 
       const modelPricing: Record<string, BrokerModelPricingEntry> = {};
       for (const m of catalogModels) {
@@ -2359,6 +2462,11 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       reply.header('Cache-Control', 'no-store');
       return {
         ...usage,
+        sharedPoolNotice,
+        latestTopUpRequest,
+        limitingScope,
+        limitingTeamId,
+        limitingTeamName,
         telemetryHealth,
         copilotSettings: buildBrokerCopilotSettings(authCtx.opsSettings),
         modelPricing,
@@ -2392,6 +2500,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const scopeType = input.scopeType;
     const scopeId =
       input.scopeId?.trim() ||
+      (scopeType === 'team' && input.teamId?.trim() ? input.teamId.trim() : '') ||
       (scopeType === 'user' ? user.userId : scopeType === 'team' ? user.teamId : user.buId);
 
     if (user.role === 'developer') {
@@ -2401,9 +2510,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }
-      if (scopeType === 'team' && scopeId !== user.teamId) {
+      if (scopeType === 'team' && !(await isUserMemberOfTeam(services, user, scopeId))) {
         return reply.code(403).send({
-          error: 'Developers can only request team top-ups for their own team',
+          error: 'Developers can only request team top-ups for teams they belong to',
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }
@@ -2420,9 +2529,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           code: 'FORBIDDEN_TEAM_SCOPE',
         });
       }
-      if (scopeType === 'team' && scopeId !== user.teamId) {
+      if (scopeType === 'team' && !(await isUserMemberOfTeam(services, user, scopeId))) {
         return reply.code(403).send({
-          error: 'Team managers can only request team top-ups for their own team',
+          error: 'Team managers can only request team top-ups for teams they belong to',
           code: 'FORBIDDEN_TEAM_SCOPE',
         });
       }
@@ -2586,16 +2695,62 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
-    const created = await services.repo.createTopUpRequest({
-      requesterUserId: user.userId,
-      scopeType,
-      scopeId,
-      requestedUsd: input.requestedUsd,
-      durationDays: input.durationDays,
-      targetPeriod,
-      justification: input.justification,
-      status: 'pending',
-    });
+    const nowIso = new Date().toISOString();
+    const pendingLockKey = `${scopeType}:${scopeId}`;
+    const submitOutcome = await withAutoApproveTargetLock(pendingLockKey, async () =>
+      services.repo.withTransaction(async () => {
+        await services.repo.lockBudgetPolicyScope(scopeType, scopeId);
+        const existingPending = await services.repo.findPendingTopUpRequest(scopeType, scopeId);
+        if (
+          existingPending &&
+          (scopeType !== 'user' || existingPending.requesterUserId === user.userId)
+        ) {
+          const joinedReq = await services.repo.addTopUpRequestSupporter(
+            existingPending.requestId,
+            user.userId,
+          );
+          if (joinedReq) {
+            return { joined: true as const, request: joinedReq };
+          }
+        }
+
+        const initialRouting = await resolveNearestTopUpApproverStage(
+          services,
+          {
+            status: 'pending',
+            requesterUserId: user.userId,
+            scopeType,
+            scopeId,
+            requestedUsd: input.requestedUsd,
+          },
+          opsSettings,
+        );
+
+        const createdReq = await services.repo.createTopUpRequest({
+          requesterUserId: user.userId,
+          scopeType,
+          scopeId,
+          requestedUsd: input.requestedUsd,
+          durationDays: input.durationDays,
+          targetPeriod,
+          justification: input.justification,
+          escalationStage: initialRouting.stage,
+          lastEscalatedAt: nowIso,
+          createdAt: nowIso,
+          status: 'pending',
+        });
+        return { joined: false as const, request: createdReq, initialRouting };
+      }),
+    );
+
+    if (submitOutcome.joined) {
+      reply.header('Cache-Control', 'no-store');
+      return reply
+        .code(200)
+        .send(formatJoinedTopUpResponse(submitOutcome.request, user.userId, false));
+    }
+
+    const { request: created, initialRouting } = submitOutcome;
 
     setAuthenticatedUser(req, user, 'oidc');
     await recordAdminAudit(services, req, {
@@ -2622,6 +2777,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       amountUsd: created.requestedUsd,
       durationDays: created.durationDays,
       actorLabel: `${user.displayName} (${user.email})`,
+      extraEmailRecipients: initialRouting.emails,
+      request: created,
       note: created.justification,
       requestId: created.requestId,
     });

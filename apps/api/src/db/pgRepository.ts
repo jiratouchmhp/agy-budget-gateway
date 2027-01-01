@@ -53,6 +53,7 @@ import {
   type CreateIdpGroupMappingInput,
   type CreateIdpSourceInput,
   type CreateModelCatalogInput,
+  type PendingDeveloperAllowanceDefault,
   type CreateModelPricingHistoryInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
@@ -2971,6 +2972,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       END $$;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_default_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_reset_custom BOOLEAN;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_effective_date TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_updated_by TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_set_at TIMESTAMPTZ;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS last_default_change_undo_json TEXT;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -3121,6 +3130,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS approved_usd NUMERIC(14, 4);
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS target_period TEXT NOT NULL DEFAULT 'daily';
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS requester_count INT NOT NULL DEFAULT 1;
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS supporter_user_ids_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS escalation_stage INT NOT NULL DEFAULT 0;
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS last_escalated_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS finops_events (
         event_id             TEXT PRIMARY KEY,
@@ -3524,6 +3537,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_pending_scope ON topup_requests (scope_type, scope_id, created_at ASC) WHERE status = 'pending';
       CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_teams_bu_id ON teams (bu_id);
@@ -6960,6 +6974,103 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return typeof raw === 'string' ? raw : JSON.stringify(raw);
   }
 
+  public async getPendingDeveloperDefault(): Promise<PendingDeveloperAllowanceDefault | null> {
+    const res = await this.query(
+      `SELECT pending_default_daily_usd_limit,
+              pending_default_monthly_usd_limit,
+              pending_default_monthly_uncapped,
+              pending_default_reset_custom,
+              pending_default_effective_date,
+              pending_default_updated_by,
+              pending_default_set_at
+       FROM ops_settings
+       WHERE id = 'default'`,
+    );
+    const row = res.rows[0];
+    const effectiveDate = toNullStr(row?.pending_default_effective_date);
+    if (!row || !effectiveDate) return null;
+    return {
+      dailyUsdLimit:
+        row.pending_default_daily_usd_limit === null ||
+        row.pending_default_daily_usd_limit === undefined
+          ? null
+          : toNum(row.pending_default_daily_usd_limit),
+      monthlyUsdLimit: toNum(row.pending_default_monthly_usd_limit, 0),
+      monthlyUncapped: Boolean(row.pending_default_monthly_uncapped),
+      resetCustomOverrides: Boolean(row.pending_default_reset_custom),
+      effectiveDate,
+      updatedBy: toNullStr(row.pending_default_updated_by),
+      setAt: toNullIso(row.pending_default_set_at) ?? new Date().toISOString(),
+    };
+  }
+
+  public async setPendingDeveloperDefault(pending: PendingDeveloperAllowanceDefault): Promise<void> {
+    if (!(await this.hasOpsSettings())) {
+      await this.upsertOpsSettings({});
+    }
+    await this.query(
+      `UPDATE ops_settings
+       SET pending_default_daily_usd_limit = $1,
+           pending_default_monthly_usd_limit = $2,
+           pending_default_monthly_uncapped = $3,
+           pending_default_reset_custom = $4,
+           pending_default_effective_date = $5,
+           pending_default_updated_by = $6,
+           pending_default_set_at = $7::timestamptz
+       WHERE id = 'default'`,
+      [
+        pending.dailyUsdLimit,
+        pending.monthlyUsdLimit,
+        pending.monthlyUncapped,
+        pending.resetCustomOverrides,
+        pending.effectiveDate,
+        pending.updatedBy,
+        pending.setAt,
+      ],
+    );
+  }
+
+  public async clearPendingDeveloperDefault(): Promise<void> {
+    if (!(await this.hasOpsSettings())) return;
+    await this.query(
+      `UPDATE ops_settings
+       SET pending_default_daily_usd_limit = NULL,
+           pending_default_monthly_usd_limit = NULL,
+           pending_default_monthly_uncapped = NULL,
+           pending_default_reset_custom = NULL,
+           pending_default_effective_date = NULL,
+           pending_default_updated_by = NULL,
+           pending_default_set_at = NULL
+       WHERE id = 'default'`,
+    );
+  }
+
+  public async getLastDeveloperDefaultUndo(): Promise<string | null> {
+    const res = await this.query(
+      "SELECT last_default_change_undo_json FROM ops_settings WHERE id = 'default'",
+    );
+    return toNullStr(res.rows[0]?.last_default_change_undo_json);
+  }
+
+  public async setLastDeveloperDefaultUndo(undoJson: string | null): Promise<void> {
+    if (!(await this.hasOpsSettings())) {
+      if (undoJson === null) return;
+      await this.upsertOpsSettings({});
+    }
+    await this.query(
+      "UPDATE ops_settings SET last_default_change_undo_json = $1 WHERE id = 'default'",
+      [undoJson],
+    );
+  }
+
+  public async claimLastDeveloperDefaultUndo(expectedUndoJson: string): Promise<boolean> {
+    const res = await this.query(
+      "UPDATE ops_settings SET last_default_change_undo_json = NULL WHERE id = 'default' AND last_default_change_undo_json = $1",
+      [expectedUndoJson],
+    );
+    return Number(res.rowCount ?? 0) > 0;
+  }
+
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
     const resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
     const now = new Date().toISOString();
@@ -7470,6 +7581,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       decidedAt: toNullIso(r.decided_at),
       expiresAt: toNullIso(r.expires_at),
       expiryWarningSentAt: toNullIso(r.expiry_warning_sent_at),
+      requesterCount: Math.max(1, Math.round(toNum(r.requester_count, 1))),
+      supporterUserIds: (() => {
+        const raw = toNullStr(r.supporter_user_ids_json);
+        if (!raw) return [];
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+        } catch {
+          return [];
+        }
+      })(),
+      escalationStage: Math.max(0, Math.round(toNum(r.escalation_stage, 0))),
+      lastEscalatedAt: toNullIso(r.last_escalated_at),
       createdAt: toIso(r.created_at),
     };
   }
@@ -7574,6 +7698,115 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? this.mapTopUpRow(res.rows[0]) : null;
   }
 
+  public async findPendingTopUpRequest(
+    scopeType: TopUpScopeType,
+    scopeId: string,
+  ): Promise<TopUpRequest | null> {
+    const res = await this.query(
+      `${PgControlPlaneRepository.TOPUP_SELECT_SQL}
+       WHERE t.scope_type = $1 AND t.scope_id = $2 AND t.status = 'pending'
+       ORDER BY t.created_at ASC, t.request_id ASC
+       LIMIT 1`,
+      [scopeType, scopeId],
+    );
+    return res.rows[0] ? this.mapTopUpRow(res.rows[0]) : null;
+  }
+
+  public async addTopUpRequestSupporter(
+    requestId: string,
+    userId: string,
+  ): Promise<TopUpRequest | null> {
+    if (!isUuid(requestId)) return null;
+    const cleanUserId = userId.trim();
+    if (!cleanUserId) return this.getTopUpRequest(requestId);
+    return this.withTransaction(async () => {
+      const res = await this.query(
+        `SELECT requester_user_id, supporter_user_ids_json
+         FROM topup_requests
+         WHERE request_id = $1::uuid AND status = 'pending'
+         FOR UPDATE`,
+        [requestId],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      const requesterId = String(row.requester_user_id);
+      let supporters: string[] = [];
+      const rawJson = toNullStr(row.supporter_user_ids_json);
+      if (rawJson) {
+        try {
+          const parsed: unknown = JSON.parse(rawJson);
+          if (Array.isArray(parsed)) {
+            supporters = parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+          }
+        } catch {
+          supporters = [];
+        }
+      }
+      if (cleanUserId !== requesterId && !supporters.includes(cleanUserId)) {
+        supporters.push(cleanUserId);
+        const nextCount = 1 + supporters.length;
+        await this.query(
+          `UPDATE topup_requests
+           SET supporter_user_ids_json = $1, requester_count = $2
+           WHERE request_id = $3::uuid AND status = 'pending'`,
+          [JSON.stringify(supporters), nextCount, requestId],
+        );
+      }
+      return this.getTopUpRequest(requestId);
+    });
+  }
+
+  public async updateTopUpEscalation(
+    requestId: string,
+    stage: number,
+    escalatedAtIso: string,
+  ): Promise<boolean> {
+    if (!isUuid(requestId)) return false;
+    const res = await this.query(
+      `UPDATE topup_requests
+       SET escalation_stage = $1, last_escalated_at = $2::timestamptz
+       WHERE request_id = $3::uuid AND status = 'pending'`,
+      [Math.max(0, Math.trunc(stage)), escalatedAtIso, requestId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async listTopUpRequestsForUserOrSupporter(
+    userId: string,
+    limit = 20,
+  ): Promise<TopUpRequest[]> {
+    const cleanUserId = userId.trim();
+    if (!cleanUserId) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const escaped = cleanUserId.replace(/[\\%_]/g, '\\$&');
+    const likePattern = `%"${escaped}"%`;
+    const nowMs = Date.now();
+    const res = isUuid(cleanUserId)
+      ? await this.query(
+          `${PgControlPlaneRepository.TOPUP_SELECT_SQL}
+           WHERE t.requester_user_id = $1::uuid
+              OR t.supporter_user_ids_json LIKE $2 ESCAPE '\\'
+           ORDER BY COALESCE(t.decided_at, t.created_at) DESC, t.created_at DESC
+           LIMIT $3`,
+          [cleanUserId, likePattern, safeLimit * 2],
+        )
+      : await this.query(
+          `${PgControlPlaneRepository.TOPUP_SELECT_SQL}
+           WHERE t.supporter_user_ids_json LIKE $1 ESCAPE '\\'
+           ORDER BY COALESCE(t.decided_at, t.created_at) DESC, t.created_at DESC
+           LIMIT $2`,
+          [likePattern, safeLimit * 2],
+        );
+    return res.rows
+      .map((r) => this.mapTopUpRow(r, nowMs))
+      .filter(
+        (r) =>
+          r.requesterUserId === cleanUserId ||
+          (r.supporterUserIds ?? []).includes(cleanUserId),
+      )
+      .slice(0, safeLimit);
+  }
+
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
     const requestId = input.requestId ?? crypto.randomUUID();
     const targetPeriod: TopUpTargetPeriod =
@@ -7582,10 +7815,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `INSERT INTO topup_requests (
          request_id, requester_user_id, scope_type, scope_id, requested_usd,
          duration_days, target_period, justification, status, approver_email, decision_note,
-         decided_at, expires_at, created_at
+         decided_at, expires_at, escalation_stage, last_escalated_at, created_at
        ) VALUES (
          $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-         $12::timestamptz, $13::timestamptz, COALESCE($14::timestamptz, NOW())
+         $12::timestamptz, $13::timestamptz, $14, $15::timestamptz, COALESCE($16::timestamptz, NOW())
        )`,
       [
         requestId,
@@ -7601,6 +7834,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.decisionNote ?? null,
         input.decidedAt ?? null,
         input.expiresAt ?? null,
+        Math.max(0, Math.trunc(input.escalationStage ?? 0)),
+        input.lastEscalatedAt ?? null,
         input.createdAt ?? null,
       ],
     );

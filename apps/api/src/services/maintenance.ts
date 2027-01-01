@@ -2,13 +2,21 @@ import crypto from 'node:crypto';
 import { Redis } from 'ioredis';
 import { resolveModelAlias, type ComponentHealthCheck, type ModelCatalogEntry } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
+import { resolveTopUpApproverEmailsForStage } from '../routes/topups.js';
 import {
+  dispatchAlert,
   dispatchPersonalBudgetDigest,
   dispatchTopUpExpiryWarning,
   getEmailTransport,
 } from './alertDispatcher.js';
 import { evaluateAndPersistSeasonalAnomalies } from './anomalyDetector.js';
-import { buildRedisOptions, resolveEffectiveBillingCycleStartDay } from './budgetEngine.js';
+import {
+  buildRedisOptions,
+  getDateKeyInTz,
+  normalizeTimeZone,
+  resolveEffectiveBillingCycleStartDay,
+} from './budgetEngine.js';
+import { syncInheritedMemberAllowances } from './memberAllowanceSync.js';
 import {
   buildLiteLlmModelPayload,
   resolveDefaultGcpRegion,
@@ -28,6 +36,7 @@ const MAINTENANCE_OVERDUE_MS = 3 * 60 * MINUTE_MS;
 const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
 const BUDGET_SNAPSHOT_RETENTION_DAYS = 45;
 const TOPUP_EXPIRY_WARNING_WINDOW_MS = 48 * 60 * MINUTE_MS;
+export const TOPUP_ESCALATION_INTERVAL_MS = 2 * 60 * MINUTE_MS;
 
 const LAST_RUN_REDIS_KEY = 'agy:maintenance:last_run';
 const LAST_RUN_AUDIT_ACTION = 'maintenance.run';
@@ -510,6 +519,190 @@ async function promoteDueBillingCycleRollover(
 }
 
 /**
+ * Escalates pending top-up requests that have waited at least 2 hours without a decision:
+ * stage 0 (team manager) -> stage 1 (unit admin) -> stage 2 (org admin).
+ */
+export async function escalatePendingTopUpRequests(
+  services: MaintenanceServices,
+  now: Date = new Date(),
+): Promise<number> {
+  if (
+    typeof services.repo.listTopUpRequests !== 'function' ||
+    typeof services.repo.updateTopUpEscalation !== 'function'
+  ) {
+    return 0;
+  }
+  const pending = await services.repo.listTopUpRequests({ status: 'pending', limit: 500 });
+  if (pending.length === 0) return 0;
+
+  const opsSettings = await services.repo.getOpsSettings();
+  const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  let escalated = 0;
+
+  for (const req of pending) {
+    try {
+      const currentStage = req.escalationStage ?? 0;
+      if (currentStage >= 2) continue;
+      const lastMs = Date.parse(req.lastEscalatedAt || req.createdAt);
+      if (!Number.isFinite(lastMs) || nowMs - lastMs < TOPUP_ESCALATION_INTERVAL_MS) continue;
+
+      let targetStage: 1 | 2 = currentStage === 0 ? 1 : 2;
+      let recipients = await resolveTopUpApproverEmailsForStage(
+        services,
+        req,
+        opsSettings,
+        targetStage,
+      );
+      if (targetStage === 1 && recipients.length === 0) {
+        targetStage = 2;
+        recipients = await resolveTopUpApproverEmailsForStage(services, req, opsSettings, 2);
+      }
+
+      if (recipients.length > 0) {
+        const inboxPath = `/inbox?item=${encodeURIComponent(`request:${req.requestId}`).replace(/%3A/g, ':')}`;
+        const approvalLink = baseHost ? `${baseHost}${inboxPath}` : inboxPath;
+        const isPerDay = req.scopeType === 'user' && (req.targetPeriod ?? 'daily') === 'daily';
+        const amountLabel = isPerDay
+          ? `+$${req.requestedUsd.toFixed(2)}/day`
+          : `+$${req.requestedUsd.toFixed(2)}`;
+        const requesterCount = Math.max(1, req.requesterCount ?? 1);
+        const askLabel =
+          requesterCount > 1
+            ? `${requesterCount} people asked`
+            : `${req.requesterName} (${req.requesterEmail}) asked`;
+        const scopeName = req.scopeName || req.scopeId;
+        const title = `Reminder: budget request waiting for approval (${amountLabel})`;
+        const text = `${askLabel} for ${amountLabel} on ${scopeName}. This request has been waiting for over 2 hours and is now routed to you. Review: ${approvalLink}`;
+        await dispatchAlert(
+          services,
+          {
+            category: 'topup',
+            severity: 'warning',
+            title,
+            summary: title,
+            text,
+            markdownBody: `${askLabel} for **${amountLabel}** on **${scopeName}**.\n\nThis request has been waiting for over 2 hours and is now routed to you.\n\n[Review request](${approvalLink})`,
+            dedupKey: `topup:escalated:${req.requestId}:stage${targetStage}`,
+            emailRecipients: recipients,
+            metadata: {
+              event: 'escalated',
+              requestId: req.requestId,
+              escalationStage: targetStage,
+              scopeType: req.scopeType,
+              scopeId: req.scopeId,
+              requestedUsd: req.requestedUsd,
+              requesterCount,
+            },
+          },
+          { opsSettings },
+        );
+      }
+
+      const updated = await services.repo.updateTopUpEscalation(req.requestId, targetStage, nowIso);
+      if (updated) escalated += 1;
+    } catch {
+      // Continue escalating other pending requests if one notification fails.
+    }
+  }
+
+  return escalated;
+}
+
+/**
+ * Applies a scheduled "Start tomorrow" developer allowance default once the effective date arrives
+ * in the organization's reset timezone.
+ */
+export async function applyPendingDeveloperDefaults(
+  services: MaintenanceServices,
+  now: Date = new Date(),
+): Promise<boolean> {
+  if (typeof services.repo.getPendingDeveloperDefault !== 'function') return false;
+  const pending = await services.repo.getPendingDeveloperDefault();
+  if (!pending) return false;
+
+  const opsSettings = await services.repo.getOpsSettings();
+  const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const todayKey = getDateKeyInTz(now, tz);
+  if (todayKey < pending.effectiveDate) return false;
+
+  const orgs = await services.repo.listOrganizations();
+  const org = orgs[0];
+  if (!org) {
+    await services.repo.clearPendingDeveloperDefault();
+    return false;
+  }
+
+  const actor = pending.updatedBy || 'system:scheduled-default';
+  const existingOrgPolicy = await services.repo.getBudgetPolicy('org', org.orgId);
+  const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
+    monthlyUsdLimit: existingOrgPolicy?.monthlyUsdLimit ?? 0,
+    monthlyUncapped: existingOrgPolicy?.monthlyUncapped ?? false,
+    dailyUsdLimit: existingOrgPolicy?.dailyUsdLimit ?? null,
+    defaultMemberDailyUsdLimit: pending.dailyUsdLimit,
+    defaultMemberMonthlyUsdLimit: pending.monthlyUncapped ? 0 : pending.monthlyUsdLimit,
+    defaultMemberMonthlyUncapped: pending.monthlyUncapped,
+    updatedBy: actor,
+  });
+  if (services.budgetEngine) {
+    await services.budgetEngine.syncPolicyToRedis(savedOrgPolicy);
+  }
+
+  const updatedOps = await services.repo.upsertOpsSettings({
+    defaultUserDailyUsdLimit: pending.dailyUsdLimit,
+    ...(pending.monthlyUncapped ? {} : { defaultUserMonthlyUsdLimit: pending.monthlyUsdLimit }),
+    updatedBy: actor,
+  });
+  if (services.budgetEngine) {
+    await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
+  }
+
+  const syncServices = (
+    services.budgetEngine
+      ? services
+      : {
+          ...services,
+          budgetEngine: {
+            syncPolicyToRedis: async () => {},
+          },
+        }
+  ) as AppServices;
+  const syncResult = await syncInheritedMemberAllowances(syncServices, {
+    scopeType: 'org',
+    scopeId: org.orgId,
+    dryRun: false,
+    resetCustomOverrides: pending.resetCustomOverrides,
+    updatedBy: actor,
+  });
+
+  await services.repo.clearPendingDeveloperDefault();
+  if (services.litellmClient) {
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+  }
+
+  await services.repo.recordAdminAuditEvent({
+    eventTs: now.toISOString(),
+    actorEmail: actor,
+    actorRole: 'system',
+    action: 'budget.developer_defaults_scheduled_applied',
+    targetType: 'org',
+    targetId: org.orgId,
+    summary: `Applied scheduled developer allowance default for ${pending.effectiveDate} (updated ${syncResult.affectedCount} developer(s), preserved ${syncResult.preservedCustomCount} custom override(s))`,
+    afterJson: JSON.stringify({
+      ...pending,
+      affectedCount: syncResult.affectedCount,
+      preservedCustomCount: syncResult.preservedCustomCount,
+      preservedLowerOverrideCount: syncResult.preservedLowerOverrideCount,
+    }),
+  });
+
+  return true;
+}
+
+/**
  * Runs every check once and records the outcome for System Health. A check that fails is reported in
  * the result and never stops the others.
  */
@@ -521,6 +714,16 @@ export async function runMaintenance(
   const clockStart = Date.now();
 
   await promoteDueBillingCycleRollover(services, now);
+  await applyPendingDeveloperDefaults(services, now).catch((err) => {
+    console.error(
+      JSON.stringify({
+        severity: 'ERROR',
+        event: 'maintenance_task_failed',
+        task: 'pending_developer_defaults',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  });
 
   const tasks = [
     await runTask('spend_check', async () => {
@@ -596,6 +799,16 @@ export async function runMaintenance(
           await services.budgetEngine.syncAllPoliciesToRedis().catch(() => {});
         }
         const warnedCount = await warnExpiringTeamTopUps(services, now);
+        await escalatePendingTopUpRequests(services, now).catch((err) => {
+          console.error(
+            JSON.stringify({
+              severity: 'ERROR',
+              event: 'maintenance_task_failed',
+              task: 'topup_escalation',
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        });
         return {
           id: 'topup_expiry',
           ok: true,

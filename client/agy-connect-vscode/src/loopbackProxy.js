@@ -13,6 +13,7 @@ const {
   timingSafeEqualStrings,
 } = require('./dpopCrypto');
 const { describeProblem } = require('./gatewayProblems');
+const { formatModelDisplay } = require('./modelVisuals');
 const {
   createUsageTracker,
   extractRequestedModelFromPath,
@@ -29,7 +30,7 @@ const {
   findProjectConfigUpward,
 } = require('./workspaceAttribution');
 
-let PACKAGE_VERSION = '1.6.0';
+let PACKAGE_VERSION = '1.7.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -955,6 +956,8 @@ const BASE64URL_NO_PAD_RE = /^[A-Za-z0-9_-]+$/;
 const COPILOT_CLI_BLOCKED_TEXT = 'A safety check stopped this answer. Try asking in a different way.';
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const MAX_COPILOT_CLI_SSE_BUFFER_CHARS = 512 * 1024;
+const MAX_DOWNGRADE_NOTICE_CONVERSATIONS = 500;
+const MAX_NON_STREAM_DOWNGRADE_BYTES = 16 * 1024 * 1024;
 
 function decodeCopilotCliCwd(encoded) {
   if (
@@ -1198,6 +1201,8 @@ class LoopbackProxy {
     this._lastVerifiedRoute = null;
     this._refreshInFlight = null;
     this._refreshBackgroundHandled = false;
+    /** @type {Set<string>} */
+    this._downgradeNotifiedConversations = new Set();
     this._stopped = false;
     this._server = null;
 
@@ -2317,6 +2322,19 @@ class LoopbackProxy {
     const isIdempotentRead = method === 'GET' || method === 'HEAD';
     const requestStartedAtMs = this._nowFn();
     const requestedModelHint = extractRequestedModelFromPath(upstreamCleanPath);
+    const rawClientSurface = String(
+      (isCopilotCli ? COPILOT_CLI_SURFACE : req.headers[CLIENT_SURFACE_HEADER]) || '',
+    )
+      .trim()
+      .toLowerCase();
+    const isCopilotSurface =
+      rawClientSurface === 'copilot-vscode' || rawClientSurface === 'copilot-cli';
+    const isCopilotChatRequest =
+      isCopilotSurface && method === 'POST' && /(?:^|\/)chat\/completions$/i.test(upstreamCleanPath);
+    const rawConvId = req.headers['x-agy-conversation-id'] || req.headers['x-client-session-id'];
+    const requestConversationId = String(
+      Array.isArray(rawConvId) ? rawConvId[0] : rawConvId || '',
+    ).trim();
 
     let resolvedAttributionHeaders = null;
     if (isCopilotCli) {
@@ -2375,6 +2393,12 @@ class LoopbackProxy {
           }
         }
         upstreamHeaders['X-AGY-Client-Surface'] = COPILOT_CLI_SURFACE;
+      } else if (isCopilotChatRequest) {
+        for (const key of Object.keys(upstreamHeaders)) {
+          if (key.toLowerCase() === 'accept-encoding') {
+            delete upstreamHeaders[key];
+          }
+        }
       }
 
       return new Promise((resolve) => {
@@ -2433,12 +2457,13 @@ class LoopbackProxy {
               this._usageTracker.recordOtlpExport({ timestampMs: this._nowFn() });
             }
 
+            const hdrGet = (name) => {
+              const v = upRes.headers[name];
+              const raw = Array.isArray(v) ? v[0] : v;
+              return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+            };
+
             if ((statusCode === 429 || statusCode === 403) && this._onUpstreamAlert) {
-              const hdrGet = (name) => {
-                const v = upRes.headers[name];
-                const raw = Array.isArray(v) ? v[0] : v;
-                return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-              };
               try {
                 this._onUpstreamAlert({
                   statusCode,
@@ -2448,6 +2473,8 @@ class LoopbackProxy {
                   budgetAction:
                     hdrGet('x-agy-budget-action') || (statusCode === 429 ? 'blocked' : 'denied'),
                   triggeredScope: hdrGet('x-agy-triggered-scope'),
+                  teamId: hdrGet('x-agy-team-id'),
+                  teamName: hdrGet('x-agy-team-name'),
                   errorCode: hdrGet('x-agy-error-code') || hdrGet('x-agy-rate-limit-reason'),
                   blockCategory: hdrGet('x-agy-block-category'),
                   retryAfter: hdrGet('retry-after'),
@@ -2557,11 +2584,48 @@ class LoopbackProxy {
 
             const contentType = String(upRes.headers['content-type'] || '');
             const contentEncoding = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
+            const isIdentityEncoding = !contentEncoding || contentEncoding === 'identity';
+
+            const respBudgetAction = (hdrGet('x-agy-budget-action') || '').toUpperCase();
+            const respServedModel = hdrGet('x-agy-served-model') || '';
+            const respRequestedModel = hdrGet('x-agy-requested-model') || requestedModelHint || '';
+            const shouldInjectDowngrade = Boolean(
+              statusCode === 200 &&
+                isCopilotChatRequest &&
+                isIdentityEncoding &&
+                (respBudgetAction === 'DOWNGRADE' || respBudgetAction === 'DOWNGRADED') &&
+                respServedModel &&
+                (!respRequestedModel ||
+                  respServedModel.toLowerCase() !== respRequestedModel.toLowerCase()) &&
+                requestConversationId &&
+                !this._downgradeNotifiedConversations.has(requestConversationId),
+            );
+            const downgradeNoticeText = shouldInjectDowngrade
+              ? (() => {
+                  const disp = formatModelDisplay(respServedModel);
+                  const servedLabel = disp.effortLabel
+                    ? `${disp.baseName} (${disp.effortLabel})`
+                    : disp.baseName;
+                  return `Your budget is nearly used up, so ${servedLabel} answers.\n\n`;
+                })()
+              : '';
+            const markDowngradeNotified = () => {
+              if (!requestConversationId) return;
+              if (this._downgradeNotifiedConversations.has(requestConversationId)) return;
+              if (this._downgradeNotifiedConversations.size >= MAX_DOWNGRADE_NOTICE_CONVERSATIONS) {
+                const oldest = this._downgradeNotifiedConversations.values().next().value;
+                if (oldest !== undefined) {
+                  this._downgradeNotifiedConversations.delete(oldest);
+                }
+              }
+              this._downgradeNotifiedConversations.add(requestConversationId);
+            };
+
             if (
-              isCopilotCli &&
+              (isCopilotCli || shouldInjectDowngrade) &&
               statusCode === 200 &&
               /\btext\/event-stream\b/i.test(contentType) &&
-              (!contentEncoding || contentEncoding === 'identity')
+              isIdentityEncoding
             ) {
               const outHeaders = sanitizeResponseHeaders(upRes.headers);
               for (const k of Object.keys(outHeaders)) {
@@ -2576,6 +2640,53 @@ class LoopbackProxy {
               const decoder = new StringDecoder('utf8');
               let sseBuffer = '';
               let finishedStream = false;
+              let downgradeInjected = false;
+              const emitDowngradeNotice = () => {
+                if (!downgradeNoticeText || downgradeInjected) return;
+                downgradeInjected = true;
+                markDowngradeNotified();
+                const noticeChunk = {
+                  id: `chatcmpl-downgrade-${this._nowFn()}`,
+                  object: 'chat.completion.chunk',
+                  created: Math.floor(this._nowFn() / 1000),
+                  model: respServedModel,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { role: 'assistant', content: downgradeNoticeText },
+                      finish_reason: null,
+                    },
+                  ],
+                };
+                if (!res.writableEnded) {
+                  res.write(`data: ${JSON.stringify(noticeChunk)}\n\n`);
+                }
+              };
+              const sseEventHasAssistantText = (rawEvent) => {
+                const lines = String(rawEvent || '').split(/\r?\n/);
+                for (const line of lines) {
+                  const m = /^data:\s*(.+)$/.exec(line);
+                  if (!m) continue;
+                  const payload = m[1].trim();
+                  if (!payload || payload === '[DONE]') continue;
+                  try {
+                    const parsed = JSON.parse(payload);
+                    const content =
+                      parsed &&
+                      Array.isArray(parsed.choices) &&
+                      parsed.choices[0] &&
+                      parsed.choices[0].delta
+                        ? parsed.choices[0].delta.content
+                        : null;
+                    if (typeof content === 'string' && content.length > 0) {
+                      return true;
+                    }
+                  } catch {
+                    // Ignore unparseable SSE frames
+                  }
+                }
+                return false;
+              };
               const emitBlockedAndClose = () => {
                 if (finishedStream) return;
                 finishedStream = true;
@@ -2619,9 +2730,12 @@ class LoopbackProxy {
                   const rawEvent = sseBuffer.slice(0, sep.index);
                   const fullFrame = sseBuffer.slice(0, sep.index + sep[0].length);
                   sseBuffer = sseBuffer.slice(sep.index + sep[0].length);
-                  if (isModelArmorBlockedSseEvent(rawEvent)) {
+                  if (isCopilotCli && isModelArmorBlockedSseEvent(rawEvent)) {
                     emitBlockedAndClose();
                     return;
+                  }
+                  if (sseEventHasAssistantText(rawEvent)) {
+                    emitDowngradeNotice();
                   }
                   if (!res.writableEnded) {
                     res.write(fullFrame);
@@ -2636,9 +2750,12 @@ class LoopbackProxy {
                 if (flushTail && !finishedStream && sseBuffer.length > 0) {
                   const tail = sseBuffer;
                   sseBuffer = '';
-                  if (isModelArmorBlockedSseEvent(tail)) {
+                  if (isCopilotCli && isModelArmorBlockedSseEvent(tail)) {
                     emitBlockedAndClose();
                     return;
+                  }
+                  if (sseEventHasAssistantText(tail)) {
+                    emitDowngradeNotice();
                   }
                   if (!res.writableEnded) {
                     res.write(tail);
@@ -2667,6 +2784,80 @@ class LoopbackProxy {
                 if (!res.writableEnded) res.end();
                 done({ retry401: false });
               });
+              return;
+            }
+
+            if (shouldInjectDowngrade && /\bapplication\/json\b/i.test(contentType)) {
+              const buffered = [];
+              let totalBytes = 0;
+              let decided = false;
+              const onData = (chunk) => {
+                if (decided) return;
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                buffered.push(buf);
+                totalBytes += buf.length;
+                if (totalBytes > MAX_NON_STREAM_DOWNGRADE_BYTES) {
+                  decided = true;
+                  upRes.removeListener('data', onData);
+                  upRes.removeListener('end', onEnd);
+                  upRes.removeListener('error', onError);
+                  streamUpstream(buffered, false);
+                }
+              };
+              const onEnd = () => {
+                if (decided) return;
+                decided = true;
+                const rawBuf = Buffer.concat(buffered);
+                let rewrittenBuf = null;
+                try {
+                  const parsed = JSON.parse(rawBuf.toString('utf8'));
+                  if (
+                    parsed &&
+                    typeof parsed === 'object' &&
+                    Array.isArray(parsed.choices) &&
+                    parsed.choices[0] &&
+                    parsed.choices[0].message &&
+                    typeof parsed.choices[0].message.content === 'string' &&
+                    parsed.choices[0].message.content.length > 0
+                  ) {
+                    parsed.choices[0].message.content = `${downgradeNoticeText}${parsed.choices[0].message.content}`;
+                    rewrittenBuf = Buffer.from(JSON.stringify(parsed), 'utf8');
+                    markDowngradeNotified();
+                  }
+                } catch {
+                  rewrittenBuf = null;
+                }
+                if (rewrittenBuf && !res.headersSent) {
+                  const outHeaders = sanitizeResponseHeaders(upRes.headers);
+                  for (const k of Object.keys(outHeaders)) {
+                    if (k.toLowerCase() === 'content-length') delete outHeaders[k];
+                  }
+                  outHeaders['content-length'] = String(rewrittenBuf.length);
+                  res.writeHead(statusCode, outHeaders);
+                  res.on('finish', () => done({ retry401: false }));
+                  res.end(rewrittenBuf);
+                  return;
+                }
+                if (!res.headersSent) {
+                  streamUpstream([rawBuf], true);
+                } else {
+                  done({ retry401: false });
+                }
+              };
+              const onError = () => {
+                if (decided) return;
+                decided = true;
+                if (streamTap) streamTap.onError();
+                if (!res.headersSent) {
+                  writeJson(res, 502, { error: 'Upstream gateway response interrupted' });
+                } else if (!res.writableEnded) {
+                  res.end();
+                }
+                done({ retry401: false });
+              };
+              upRes.on('data', onData);
+              upRes.on('end', onEnd);
+              upRes.on('error', onError);
               return;
             }
 
@@ -2812,7 +3003,17 @@ class LoopbackProxy {
 
     const amount = Number(payload && payload.requestedUsd);
     const scopeType = String((payload && payload.scopeType) || 'user').trim().toLowerCase();
-    const durationDays = Math.floor(Number((payload && payload.durationDays) || 7));
+    const scopeId =
+      typeof (payload && payload.scopeId) === 'string' && payload.scopeId.trim()
+        ? payload.scopeId.trim().slice(0, 128)
+        : null;
+    const teamId =
+      typeof (payload && payload.teamId) === 'string' && payload.teamId.trim()
+        ? payload.teamId.trim().slice(0, 128)
+        : null;
+    const durationDays = Math.floor(
+      Number((payload && payload.durationDays) || (scopeType === 'user' ? 1 : 7)),
+    );
     const rawTargetPeriod = String((payload && payload.targetPeriod) || '').trim().toLowerCase();
     const targetPeriod =
       rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
@@ -2842,6 +3043,8 @@ class LoopbackProxy {
     const endpoint = `${this._brokerUrl}/me/topups`;
     const wirePayload = {
       scopeType,
+      ...(scopeId ? { scopeId } : {}),
+      ...(teamId ? { teamId } : {}),
       requestedUsd: Math.round(amount * 100) / 100,
       durationDays,
       targetPeriod,
@@ -2912,12 +3115,20 @@ class LoopbackProxy {
         return;
       }
 
-      const created =
+      const baseCreated =
         resp.json.topup && typeof resp.json.topup === 'object' ? resp.json.topup : resp.json;
+      const created = {
+        ...baseCreated,
+        ...(resp.json.joined !== undefined ? { joined: Boolean(resp.json.joined) } : {}),
+        ...(resp.json.requesterCount !== undefined
+          ? { requesterCount: resp.json.requesterCount }
+          : {}),
+        ...(typeof resp.json.message === 'string' ? { message: resp.json.message } : {}),
+      };
       if (this._usageTracker && typeof this._usageTracker.refreshCloud === 'function') {
         this._usageTracker.refreshCloud({ force: true }).catch(() => {});
       }
-      writeJson(res, 201, created, { 'Cache-Control': 'no-store' });
+      writeJson(res, resp.statusCode === 200 ? 200 : 201, created, { 'Cache-Control': 'no-store' });
       return;
     }
   }

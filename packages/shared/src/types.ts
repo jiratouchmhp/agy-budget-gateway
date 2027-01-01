@@ -809,6 +809,23 @@ export interface DeveloperAllowanceOverrideScope {
   inheritingUserCount: number;
 }
 
+export interface PendingDeveloperAllowanceDefault {
+  dailyUsdLimit: number | null;
+  monthlyUsdLimit: number;
+  monthlyUncapped: boolean;
+  resetCustomOverrides: boolean;
+  effectiveDate: string;
+  updatedBy: string | null;
+  setAt: string;
+}
+
+export interface DeveloperAllowanceAlreadyOverUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  todaySpendUsd: number;
+}
+
 export interface DeveloperAllowanceDefaultsResponse {
   orgId: string;
   orgName: string;
@@ -820,6 +837,7 @@ export interface DeveloperAllowanceDefaultsResponse {
   inheritingScopeOverrideCount: number;
   customOverrideCount: number;
   scopeOverrides: DeveloperAllowanceOverrideScope[];
+  pendingDefault?: PendingDeveloperAllowanceDefault | null;
 }
 
 export interface UpdateDeveloperAllowanceDefaultsInput {
@@ -828,6 +846,7 @@ export interface UpdateDeveloperAllowanceDefaultsInput {
   monthlyUncapped?: boolean;
   dryRun?: boolean;
   resetCustomOverrides?: boolean;
+  effectiveMode?: 'immediate' | 'tomorrow';
 }
 
 export interface DeveloperAllowanceSampleUser {
@@ -848,6 +867,10 @@ export interface UpdateDeveloperAllowanceDefaultsResponse
   preservedCustomCount: number;
   preservedLowerOverrideCount: number;
   sampleUsers?: DeveloperAllowanceSampleUser[];
+  alreadyOverNewLimitCount?: number;
+  sampleAlreadyOverUsers?: DeveloperAllowanceAlreadyOverUser[];
+  scheduledForDate?: string | null;
+  undoToken?: string | null;
 }
 
 /** Live spend and enforcement state attached to every Org/BU/Team/User tree node. */
@@ -1796,6 +1819,14 @@ export interface TopUpRequest {
   expiresAt: string | null;
   /** ISO-8601 timestamp when the upcoming-expiry warning was sent for this top-up, or null. */
   expiryWarningSentAt?: string | null;
+  /** Number of unique people attached to this open request (original requester plus supporters). */
+  requesterCount?: number;
+  /** Additional user IDs who joined this request after it was opened. */
+  supporterUserIds?: string[];
+  /** Nearest-approver escalation tier (0 = team manager, 1 = unit admin, 2 = org admin). */
+  escalationStage?: number;
+  /** ISO-8601 timestamp of the most recent escalation or initial approver notification. */
+  lastEscalatedAt?: string | null;
   /** Server-evaluated authorization flag indicating whether the signed-in actor can decide this request. */
   canDecide?: boolean;
   /** True when the signed-in requester may withdraw this pending request directly. */
@@ -5010,6 +5041,8 @@ export type BrokerBudgetAction = 'allowed' | 'downgraded' | 'blocked';
 export interface SharedPoolNotice {
   scope: 'team' | 'bu' | 'org';
   scopeName?: string;
+  teamId?: string | null;
+  teamName?: string | null;
   state: 'downgraded' | 'blocked';
   downgradeModelName?: string | null;
 }
@@ -5107,10 +5140,30 @@ export type PersonalRecentRequestItem = BrokerRecentRequestItem;
 export interface BrokerTopUpRequestInput {
   scopeType?: TopUpScopeType;
   scopeId?: string;
+  teamId?: string;
   requestedUsd: number;
   durationDays?: number;
   targetPeriod?: TopUpTargetPeriod;
   justification: string;
+}
+
+export interface BrokerLatestTopUpRequest {
+  requestId: string;
+  scopeType: TopUpScopeType;
+  scopeId: string;
+  scopeName: string | null;
+  status: TopUpStatus;
+  requestedUsd: number;
+  approvedUsd: number | null;
+  durationDays: number;
+  targetPeriod: TopUpTargetPeriod;
+  createdAt: string;
+  decidedAt: string | null;
+  expiresAt: string | null;
+  approverName: string | null;
+  approverEmail: string | null;
+  decisionNote: string | null;
+  requesterCount: number;
 }
 
 export interface BrokerUsageDeviceItem {
@@ -5202,6 +5255,14 @@ export interface BrokerPersonalUsageResponse {
   selectedTeamName?: string | null;
   /** Active primary and secondary team memberships available to charge work to. */
   availableTeams?: PersonalUsageTeamOption[];
+  /** Most recent top-up request the user opened or joined (still pending or active in the last 24h). */
+  latestTopUpRequest?: BrokerLatestTopUpRequest | null;
+  /** Most restrictive budget scope currently blocking or downgrading the user, if any. */
+  limitingScope?: EnforcementScope | null;
+  /** Team ID when `limitingScope` is `team_monthly`. */
+  limitingTeamId?: string | null;
+  /** Team display name when `limitingScope` is `team_monthly`. */
+  limitingTeamName?: string | null;
   /** Organization-level GitHub Copilot settings for client configuration. */
   copilotSettings?: BrokerCopilotSettings;
   /** Per-model catalog pricing (enabled models) for client-side call cost calculation. */
@@ -5343,6 +5404,13 @@ export interface PortalMeResponse {
   selectedTeamName?: string | null;
   /** Active primary and secondary team memberships available to charge work to. */
   availableTeams?: PersonalUsageTeamOption[];
+  /** Compact status list for every active team the user belongs to (no dollar totals). */
+  teams?: Array<{
+    teamId: string;
+    name: string;
+    status: UserNode['status'];
+    isPrimary: boolean;
+  }>;
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
   brokerPublicUrl?: string;

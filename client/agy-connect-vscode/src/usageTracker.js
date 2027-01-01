@@ -8,6 +8,7 @@ const { createOutboundRequest } = require('./netTransport');
 const DEFAULT_IDLE_POLL_MS = 300 * 1000; // 5 minutes
 const BACKGROUND_POLL_MS = DEFAULT_IDLE_POLL_MS; // 5 minutes when usage panel is hidden
 const DETAILS_REFRESH_THROTTLE_MS = 60 * 1000; // 60 seconds throttle for /me/usage?details=1
+const PENDING_TOPUP_POLL_MS = 30 * 1000; // 30 seconds while a top-up request is pending
 const MIN_POLL_MS = 30 * 1000; // 30 seconds
 const MAX_POLL_MS = 300 * 1000; // 5 minutes
 const MIN_OVERRIDE_POLL_MS = 15 * 1000; // 15 seconds floor for user setting override
@@ -545,6 +546,8 @@ function parseBudgetHeaders(headers) {
   const rawAction = getHeaderValue(headers, 'x-agy-budget-action');
   const budgetAction = rawAction ? rawAction.toLowerCase() : null;
   const triggeredScope = getHeaderValue(headers, 'x-agy-triggered-scope');
+  const teamId = getHeaderValue(headers, 'x-agy-team-id');
+  const teamName = getHeaderValue(headers, 'x-agy-team-name');
   const requestId = getHeaderValue(headers, 'x-agy-request-id');
   const traceId = getHeaderValue(headers, 'x-agy-trace-id');
   const errorCode =
@@ -574,6 +577,8 @@ function parseBudgetHeaders(headers) {
     servedModel,
     budgetAction,
     triggeredScope,
+    teamId,
+    teamName,
     requestId,
     traceId,
     errorCode,
@@ -1225,6 +1230,17 @@ function estimateLocalCostUsd(modelId, tokens, pricingMap = null, nowMs = Date.n
  * }} [params={}]
  * @returns {number}
  */
+function hasPendingTopUpRequest(snapshot) {
+  const req =
+    snapshot &&
+    snapshot.cloud &&
+    snapshot.cloud.latestTopUpRequest &&
+    typeof snapshot.cloud.latestTopUpRequest === 'object'
+      ? snapshot.cloud.latestTopUpRequest
+      : null;
+  return Boolean(req && req.status === 'pending');
+}
+
 function computeAdaptivePollIntervalMs({
   snapshot = null,
   nowMs = Date.now(),
@@ -1240,6 +1256,10 @@ function computeAdaptivePollIntervalMs({
 
   if (!snapshot || typeof snapshot !== 'object') {
     return DEFAULT_IDLE_POLL_MS;
+  }
+
+  if (hasPendingTopUpRequest(snapshot)) {
+    return PENDING_TOPUP_POLL_MS;
   }
 
   let intervalMs = DEFAULT_IDLE_POLL_MS;
@@ -1549,6 +1569,86 @@ function sanitizeCloudUsageResponse(raw) {
           : null,
     };
   }
+  if (raw.latestTopUpRequest === null) {
+    out.latestTopUpRequest = null;
+  } else if (
+    raw.latestTopUpRequest &&
+    typeof raw.latestTopUpRequest === 'object' &&
+    !Array.isArray(raw.latestTopUpRequest)
+  ) {
+    const r = raw.latestTopUpRequest;
+    const reqId = typeof r.requestId === 'string' && r.requestId.trim() ? r.requestId.trim() : '';
+    const rawScopeType = String(r.scopeType || '').trim().toLowerCase();
+    const rawStatus = String(r.status || '').trim().toLowerCase();
+    if (
+      reqId &&
+      (rawScopeType === 'user' || rawScopeType === 'team' || rawScopeType === 'bu') &&
+      (rawStatus === 'pending' ||
+        rawStatus === 'approved' ||
+        rawStatus === 'rejected' ||
+        rawStatus === 'expired')
+    ) {
+      const rawPeriod = String(r.targetPeriod || '').trim().toLowerCase();
+      out.latestTopUpRequest = {
+        requestId: reqId,
+        scopeType: rawScopeType,
+        scopeId: typeof r.scopeId === 'string' ? r.scopeId.trim().slice(0, 128) : '',
+        scopeName:
+          typeof r.scopeName === 'string' && r.scopeName.trim()
+            ? r.scopeName.trim().slice(0, 120)
+            : null,
+        status: rawStatus,
+        requestedUsd: toFiniteNonNegativeNumber(r.requestedUsd) || 0,
+        approvedUsd:
+          r.approvedUsd === null || r.approvedUsd === undefined
+            ? null
+            : toFiniteNonNegativeNumber(r.approvedUsd),
+        durationDays: Math.max(1, toFiniteInt(r.durationDays) || 1),
+        targetPeriod:
+          rawPeriod === 'daily' || rawPeriod === 'monthly'
+            ? rawPeriod
+            : rawScopeType === 'user'
+              ? 'daily'
+              : 'monthly',
+        createdAt: typeof r.createdAt === 'string' ? r.createdAt : '',
+        decidedAt:
+          typeof r.decidedAt === 'string' && r.decidedAt.trim() ? r.decidedAt.trim() : null,
+        expiresAt:
+          typeof r.expiresAt === 'string' && r.expiresAt.trim() ? r.expiresAt.trim() : null,
+        approverName:
+          typeof r.approverName === 'string' && r.approverName.trim()
+            ? r.approverName.trim().slice(0, 120)
+            : null,
+        approverEmail:
+          typeof r.approverEmail === 'string' && r.approverEmail.trim()
+            ? r.approverEmail.trim().slice(0, 160)
+            : null,
+        decisionNote:
+          typeof r.decisionNote === 'string' && r.decisionNote.trim()
+            ? r.decisionNote.trim().slice(0, 500)
+            : null,
+        requesterCount: Math.max(1, toFiniteInt(r.requesterCount) || 1),
+      };
+    }
+  }
+  if (raw.limitingScope === null) {
+    out.limitingScope = null;
+  } else if (typeof raw.limitingScope === 'string') {
+    const ls = raw.limitingScope.trim().toLowerCase();
+    if (KNOWN_BUDGET_SCOPES.has(ls)) {
+      out.limitingScope = ls;
+    }
+  }
+  if (raw.limitingTeamId === null) {
+    out.limitingTeamId = null;
+  } else if (typeof raw.limitingTeamId === 'string' && raw.limitingTeamId.trim()) {
+    out.limitingTeamId = raw.limitingTeamId.trim().slice(0, 128);
+  }
+  if (raw.limitingTeamName === null) {
+    out.limitingTeamName = null;
+  } else if (typeof raw.limitingTeamName === 'string' && raw.limitingTeamName.trim()) {
+    out.limitingTeamName = raw.limitingTeamName.trim().slice(0, 120);
+  }
   out.syncedAt = raw.syncedAt ? String(raw.syncedAt) : new Date().toISOString();
   return out;
 }
@@ -1789,12 +1889,18 @@ class ThresholdAlertEvaluator {
           crossedTier >= 100 ? 'error' : crossedTier >= 85 ? 'warning' : 'info';
         const actionHint =
           crossedTier >= 100
-            ? 'Requests are currently blocked until top-up or budget reset.'
+            ? 'Requests are stopped until more budget is added or it resets.'
             : crossedTier >= 90
-              ? 'Frontier models are auto-downgraded to preserve headroom.'
+              ? 'Requests may use a lower-cost model until it resets.'
               : crossedTier >= 85
-                ? 'Approaching 90% auto-downgrade threshold.'
-                : 'Budget pacing heads-up.';
+                ? 'You are close to the 90% model switch limit.'
+                : 'Heads-up on your budget pace.';
+        const budgetSubject =
+          item.scope === 'user_daily'
+            ? 'Your daily budget'
+            : item.scope === 'user_monthly'
+              ? 'Your monthly budget'
+              : 'Your budget';
         const candidateAlert = {
           tier: crossedTier,
           severity,
@@ -1806,7 +1912,7 @@ class ThresholdAlertEvaluator {
           utilizationPct: roundNumber(item.utilizationPct, 1),
           remainingPct: item.remainingPct,
           priority: item.priority,
-          message: `Antigravity ${item.label} reached ${roundNumber(item.utilizationPct, 1)}% ($${item.spendUsd.toFixed(2)} / $${item.limitUsd.toFixed(2)}). ${actionHint}`,
+          message: `${budgetSubject} reached ${roundNumber(item.utilizationPct, 1)}% ($${item.spendUsd.toFixed(2)} / $${item.limitUsd.toFixed(2)}). ${actionHint}`,
         };
 
         if (
@@ -1889,6 +1995,8 @@ function createUsageTracker(options) {
     lastErrorCode: null,
     lastBlockCategory: null,
     lastTriggeredScope: null,
+    lastTriggeredTeamId: null,
+    lastTriggeredTeamName: null,
     lastBlockReasonLabel: null,
     lastRetryAfterSec: null,
     lastRateLimitedAt: null,
@@ -1937,6 +2045,8 @@ function createUsageTracker(options) {
     localSession.lastErrorCode = null;
     localSession.lastBlockCategory = null;
     localSession.lastTriggeredScope = null;
+    localSession.lastTriggeredTeamId = null;
+    localSession.lastTriggeredTeamName = null;
     localSession.lastBlockReasonLabel = null;
     localSession.lastRetryAfterSec = null;
     localSession.lastRateLimitedAt = null;
@@ -1990,6 +2100,8 @@ function createUsageTracker(options) {
         lastErrorCode: localSession.lastErrorCode,
         lastBlockCategory: localSession.lastBlockCategory,
         lastTriggeredScope: localSession.lastTriggeredScope,
+        lastTriggeredTeamId: localSession.lastTriggeredTeamId,
+        lastTriggeredTeamName: localSession.lastTriggeredTeamName,
         lastBlockReasonLabel: localSession.lastBlockReasonLabel,
         lastRetryAfterSec: localSession.lastRetryAfterSec,
         lastRateLimitedAt: localSession.lastRateLimitedAt,
@@ -2060,8 +2172,12 @@ function createUsageTracker(options) {
     ) {
       return delayOverrideMs;
     }
+    const snap = getSnapshot();
+    if (hasPendingTopUpRequest(snap)) {
+      return PENDING_TOPUP_POLL_MS;
+    }
     const adaptive = computeAdaptivePollIntervalMs({
-      snapshot: getSnapshot(),
+      snapshot: snap,
       nowMs: nowFn(),
       overrideIntervalMs,
     });
@@ -2134,6 +2250,8 @@ function createUsageTracker(options) {
         daily.utilizationPct = parsedHeaders.userDailyPct;
       } else if (!daily.uncapped && typeof daily.limitUsd === 'number' && daily.limitUsd > 0) {
         daily.utilizationPct = roundNumber((daily.spendUsd / daily.limitUsd) * 100, 1);
+      } else if (!daily.uncapped && daily.limitUsd === 0) {
+        daily.utilizationPct = 100;
       }
       daily.remainingPct = daily.uncapped
         ? 100
@@ -2236,8 +2354,17 @@ function createUsageTracker(options) {
       }
     }
     const nowMs = nowFn();
+    const pendingTopUp = Boolean(
+      cloudData &&
+        cloudData.latestTopUpRequest &&
+        cloudData.latestTopUpRequest.status === 'pending',
+    );
     if (!force) {
-      if (wantDetails) {
+      if (pendingTopUp) {
+        if (lastCloudSyncAtMs !== null && nowMs - lastCloudSyncAtMs < PENDING_TOPUP_POLL_MS - 250) {
+          return getSnapshot();
+        }
+      } else if (wantDetails) {
         if (
           lastDetailsSyncAtMs !== null &&
           nowMs - lastDetailsSyncAtMs < DETAILS_REFRESH_THROTTLE_MS
@@ -2248,8 +2375,15 @@ function createUsageTracker(options) {
         return getSnapshot();
       }
     }
+    const fetchDetails = Boolean(
+      wantDetails &&
+        (!pendingTopUp ||
+          force ||
+          lastDetailsSyncAtMs === null ||
+          nowMs - lastDetailsSyncAtMs >= DETAILS_REFRESH_THROTTLE_MS),
+    );
 
-    refreshInFlightDetails = wantDetails;
+    refreshInFlightDetails = fetchDetails;
     refreshInFlight = (async () => {
       try {
         const authCtx = getAuthContext();
@@ -2258,12 +2392,12 @@ function createUsageTracker(options) {
         }
 
         let accessToken = await getAccessToken();
-        let resp = await executeSingleCloudFetch(accessToken, authCtx, { details: wantDetails });
+        let resp = await executeSingleCloudFetch(accessToken, authCtx, { details: fetchDetails });
 
         if (resp && resp.statusCode === 401 && onUnauthorizedAccessToken) {
           onUnauthorizedAccessToken(accessToken);
           accessToken = await getAccessToken();
-          resp = await executeSingleCloudFetch(accessToken, authCtx, { details: wantDetails });
+          resp = await executeSingleCloudFetch(accessToken, authCtx, { details: fetchDetails });
         }
 
         if (!resp || resp.statusCode !== 200 || !resp.json || typeof resp.json !== 'object') {
@@ -2281,7 +2415,7 @@ function createUsageTracker(options) {
           throw new Error('Usage sync returned invalid JSON payload');
         }
         const detailsOmitted =
-          !wantDetails || (resp.json && resp.json.detailsLoaded === false);
+          !fetchDetails || (resp.json && resp.json.detailsLoaded === false);
 
         if (detailsOmitted && cloudData) {
           const prevUid = cloudData.user && cloudData.user.userId ? cloudData.user.userId : '';
@@ -2337,7 +2471,7 @@ function createUsageTracker(options) {
         }
         cloudData = sanitized;
         lastCloudSyncAtMs = syncedAtMs;
-        if (wantDetails) {
+        if (fetchDetails) {
           lastDetailsSyncAtMs = syncedAtMs;
         }
         lastCloudError = null;
@@ -2357,6 +2491,8 @@ function createUsageTracker(options) {
         );
         const sharedBlocked = Boolean(
           (sanitized.sharedPoolNotice && sanitized.sharedPoolNotice.state === 'blocked') ||
+            (sanitized.limitingScope === 'org_monthly' &&
+              (!sanitized.sharedPoolNotice || sanitized.sharedPoolNotice.state === 'blocked')) ||
             (sanitized.limits &&
               sanitized.limits.teamMonthly &&
               sanitized.limits.teamMonthly.status === 'blocked') ||
@@ -2607,9 +2743,40 @@ function createUsageTracker(options) {
       }
       if (parsedHeaders.userDailyPct !== null) {
         localSession.lastHeaderDailyPct = parsedHeaders.userDailyPct;
+      } else if (parsedHeaders.userDailyUncapped) {
+        localSession.lastHeaderDailyPct = null;
+      } else if (
+        (parsedHeaders.userDailyLimitUsd !== null || parsedHeaders.userDailySpendUsd !== null) &&
+        !localSession.lastHeaderDailyUncapped &&
+        typeof localSession.lastHeaderDailyLimitUsd === 'number'
+      ) {
+        const effectiveDailySpend =
+          localSession.lastHeaderDailySpendUsd !== null
+            ? localSession.lastHeaderDailySpendUsd
+            : cloudData && cloudData.limits && cloudData.limits.daily
+              ? toFiniteNonNegativeNumber(cloudData.limits.daily.spendUsd)
+              : null;
+        if (localSession.lastHeaderDailyLimitUsd === 0) {
+          localSession.lastHeaderDailyPct = 100;
+        } else if (effectiveDailySpend !== null && localSession.lastHeaderDailyLimitUsd > 0) {
+          localSession.lastHeaderDailyPct = roundNumber(
+            (effectiveDailySpend / localSession.lastHeaderDailyLimitUsd) * 100,
+            1,
+          );
+        }
       }
       if (hasAnyUserHeader) {
         applyHeaderBudgetToCloud(parsedHeaders);
+        if (
+          sessionBudgetAction !== 'blocked' &&
+          cloudData &&
+          cloudData.limitingScope === 'user_daily' &&
+          cloudData.limits &&
+          cloudData.limits.daily &&
+          cloudData.limits.daily.status !== 'blocked'
+        ) {
+          cloudData = { ...cloudData, limitingScope: null };
+        }
       }
 
       localSession.requestCount += 1;
@@ -2640,6 +2807,8 @@ function createUsageTracker(options) {
         localSession.lastErrorCode = parsedHeaders.errorCode || null;
         localSession.lastBlockCategory = 'budget';
         localSession.lastTriggeredScope = parsedHeaders.triggeredScope || null;
+        localSession.lastTriggeredTeamId = parsedHeaders.teamId || null;
+        localSession.lastTriggeredTeamName = parsedHeaders.teamName || null;
         localSession.lastBlockReasonLabel = blockReason.label;
         localSession.lastRetryAfterSec = parsedHeaders.retryAfterSec;
         localSession.lastRateLimitedAt = null;
@@ -2649,6 +2818,8 @@ function createUsageTracker(options) {
         localSession.lastErrorCode = parsedHeaders.errorCode || null;
         localSession.lastBlockCategory = blockReason.category;
         localSession.lastTriggeredScope = parsedHeaders.triggeredScope || null;
+        localSession.lastTriggeredTeamId = parsedHeaders.teamId || null;
+        localSession.lastTriggeredTeamName = parsedHeaders.teamName || null;
         localSession.lastBlockReasonLabel = blockReason.label;
         localSession.lastRetryAfterSec = parsedHeaders.retryAfterSec;
         localSession.lastRateLimitedAt = null;
@@ -2810,6 +2981,7 @@ module.exports = {
   DEFAULT_IDLE_POLL_MS,
   BACKGROUND_POLL_MS,
   DETAILS_REFRESH_THROTTLE_MS,
+  PENDING_TOPUP_POLL_MS,
   MIN_POLL_MS,
   MAX_POLL_MS,
   MAX_RECENT_CALLS,
@@ -2832,6 +3004,7 @@ module.exports = {
   computeCallCostUsd,
   estimateLocalCostUsd,
   computeAdaptivePollIntervalMs,
+  hasPendingTopUpRequest,
   sanitizeCloudUsageResponse,
   ThresholdAlertEvaluator,
   createUsageTracker,

@@ -1,5 +1,6 @@
 import { useRef, type KeyboardEvent } from 'react';
 import type { InboxItem } from '@agy/shared';
+import type { RequestInboxItem } from '../../api/inbox';
 import { cn } from '../../utils/cn';
 import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
@@ -152,6 +153,8 @@ export function InboxList({
               const rowTitle = getRowTitle(item);
               const amountPill = getAmountPill(item);
               const statusChip = getStatusChip(item);
+              const requesterCount =
+                item.kind === 'request' ? ((item as RequestInboxItem).requesterCount ?? 1) : 1;
               return (
                 <li key={item.id} className="py-1">
                   <button
@@ -190,15 +193,22 @@ export function InboxList({
                         </span>
                       </span>
                       <span className="mt-0.5 block truncate text-small text-mid">{item.detail}</span>
-                      {amountPill || statusChip || item.count > 1 ? (
+                      {amountPill || statusChip || requesterCount > 1 || item.count > 1 ? (
                         <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
                           {amountPill ? (
                             <span className="inline-flex h-[22px] items-center rounded-md border border-line bg-card px-1.5 font-mono-tabular text-caption font-semibold text-ink">
                               {amountPill}
                             </span>
                           ) : null}
+                          {requesterCount > 1 ? (
+                            <Chip tone="blue">
+                              <span data-testid="inbox-requester-count">
+                                {requesterCount} people asked
+                              </span>
+                            </Chip>
+                          ) : null}
                           {statusChip ? <Chip tone={statusChip.tone}>{statusChip.label}</Chip> : null}
-                          {item.count > 1 ? (
+                          {item.count > 1 && !(item.kind === 'request' && requesterCount > 1) ? (
                             <span className="font-mono-tabular text-caption text-muted">
                               {item.count.toLocaleString('en-US')} events
                             </span>

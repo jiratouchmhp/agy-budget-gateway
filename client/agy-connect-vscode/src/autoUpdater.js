@@ -956,7 +956,7 @@ function createAutoUpdater(options = {}) {
         : options.allowInsecureLocalhost,
     );
     const currentVersion = String(
-      dyn.currentVersion || options.currentVersion || '1.6.0',
+      dyn.currentVersion || options.currentVersion || '1.7.0',
     ).trim();
     const currentBuildHash =
       typeof (dyn.currentBuildHash !== undefined ? dyn.currentBuildHash : options.currentBuildHash) ===

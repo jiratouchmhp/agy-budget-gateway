@@ -80,6 +80,7 @@ export interface ActiveCapsMonitorCardProps {
   isBuAdmin: boolean;
   isTeamManager: boolean;
   currentUserId: string | null;
+  currentTeamId?: string | null;
   onBoostUser: (user: LiveCapUserEntry, mode: 'emergency' | 'request') => void;
   onEditUserCap: (user: LiveCapUserEntry) => void;
   onBoostPool: (pool: LiveCapPoolEntry, mode: 'emergency' | 'request') => void;
@@ -533,6 +534,7 @@ export function ActiveCapsMonitorCard({
   isBuAdmin,
   isTeamManager,
   currentUserId,
+  currentTeamId = null,
   onBoostUser,
   onEditUserCap,
   onBoostPool,
@@ -712,6 +714,8 @@ export function ActiveCapsMonitorCard({
     const isSelfNonOrgAdmin = Boolean(!isOrgAdmin && currentUserId && user.userId === currentUserId);
     if (isBuAdmin && user.role === 'org_admin') return null;
     if (isTeamManager && (user.role === 'org_admin' || user.role === 'bu_admin')) return null;
+    const managerTeamId = isTeamManager ? (currentTeamId ?? (scopeType === 'team' ? scopeId : null)) : null;
+    if (isTeamManager && managerTeamId && user.teamId && user.teamId !== managerTeamId) return null;
     if (canIssueEmergencyTopUp && !isSelfNonOrgAdmin) return 'emergency';
     if (isTeamManager || (isBuAdmin && isSelfNonOrgAdmin)) return 'request';
     return null;
