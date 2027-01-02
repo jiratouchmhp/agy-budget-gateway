@@ -1,12 +1,64 @@
 // Runs inside the sandbox as the unprivileged user. Confirms the lock-in, opens the loopback
-// bridge when asked, then starts the program. Reads its orders from stdin; holds no secrets.
+// bridge when asked, applies per-process rlimits, then starts the program. Reads its orders
+// from stdin; holds no secrets.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 
 const BRIDGE_PORT = 8787;
+const RLIMIT_FLAGS = {
+  nproc: '--nproc',
+  as: '--as',
+  fsize: '--fsize',
+  nofile: '--nofile',
+  cpu: '--cpu',
+};
+const PROC_LIMIT_LABELS = {
+  'Max processes': 'nproc',
+  'Max address space': 'as',
+  'Max file size': 'fsize',
+  'Max open files': 'nofile',
+  'Max cpu time': 'cpu',
+};
 const config = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function readHardLimits() {
+  const hard = {};
+  let text = '';
+  try {
+    text = fs.readFileSync('/proc/self/limits', 'utf8');
+  } catch {
+    return hard;
+  }
+  for (const line of text.split('\n')) {
+    for (const [label, key] of Object.entries(PROC_LIMIT_LABELS)) {
+      if (!line.startsWith(label)) continue;
+      const parts = line.slice(label.length).trim().split(/\s+/);
+      const rawHard = parts[1];
+      if (rawHard === 'unlimited') hard[key] = Infinity;
+      else if (rawHard && /^\d+$/.test(rawHard)) hard[key] = Number(rawHard);
+    }
+  }
+  return hard;
+}
+
+function buildPrlimitArgs(rlimits) {
+  if (!rlimits || typeof rlimits !== 'object') return [];
+  const hard = readHardLimits();
+  const args = [];
+  for (const [key, flag] of Object.entries(RLIMIT_FLAGS)) {
+    const raw = rlimits[key];
+    if (raw === null || raw === undefined) continue;
+    let value = Math.floor(Number(raw));
+    if (!Number.isFinite(value) || value <= 0) continue;
+    if (typeof hard[key] === 'number' && Number.isFinite(hard[key]) && hard[key] > 0) {
+      value = Math.min(value, hard[key]);
+    }
+    args.push(`${flag}=${value}:${value}`);
+  }
+  return args;
+}
 
 function problems() {
   const found = [];
@@ -17,14 +69,29 @@ function problems() {
     if (!/^0+$/.test(field(name) ?? '')) found.push(`${name} is not empty`);
   }
   if (process.pid !== 1) found.push('sees other processes');
-  if (config.hostIpcNs) {
+  // Fail closed whenever the host or child IPC namespace cannot be verified.
+  if (typeof config.hostIpcNs !== 'string' || !/^ipc:\[\d+\]$/.test(config.hostIpcNs.trim())) {
+    found.push('missing host IPC namespace');
+  } else {
     let ownIpcNs = null;
     try {
-      ownIpcNs = fs.readlinkSync('/proc/self/ns/ipc');
+      ownIpcNs = fs.readlinkSync(config.ipcNsPath ?? '/proc/self/ns/ipc');
     } catch {
       ownIpcNs = null;
     }
-    if (ownIpcNs === config.hostIpcNs) found.push('shares IPC');
+    if (typeof ownIpcNs !== 'string' || !/^ipc:\[\d+\]$/.test(ownIpcNs.trim())) {
+      found.push('cannot verify IPC namespace');
+    } else if (ownIpcNs.trim() === config.hostIpcNs.trim()) {
+      found.push('shares IPC');
+    }
+  }
+  if (config.hostMqueueDev !== null && config.hostMqueueDev !== undefined) {
+    try {
+      const ownDev = String(fs.statSync(config.mqueuePath ?? '/dev/mqueue', { bigint: true }).dev);
+      if (ownDev === String(config.hostMqueueDev)) found.push('shares /dev/mqueue');
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') found.push('cannot verify /dev/mqueue');
+    }
   }
   if (field('NoNewPrivs') !== '1') found.push('privileges can grow');
   const outside = Object.keys(os.networkInterfaces()).filter((name) => name !== 'lo');
@@ -43,11 +110,36 @@ if (found.length) {
 function start() {
   fs.writeSync(3, 'isolated\n');
   fs.closeSync(3);
-  const child = spawn(config.command, config.args, {
+
+  const stdio = ['ignore', 'inherit', 'inherit'];
+  const inputFd = config.inputFd;
+  if (inputFd && Number.isInteger(inputFd.from) && inputFd.from >= 4 && Number.isInteger(inputFd.to) && inputFd.to >= 0 && inputFd.to !== 1 && inputFd.to !== 2) {
+    while (stdio.length <= inputFd.to) stdio.push('ignore');
+    stdio[inputFd.to] = inputFd.from;
+  }
+
+  let command = config.command;
+  let args = config.args;
+  if (config.prlimitPath && config.rlimits) {
+    const limitArgs = buildPrlimitArgs(config.rlimits);
+    if (limitArgs.length > 0) {
+      command = config.prlimitPath;
+      args = [...limitArgs, '--', config.command, ...config.args];
+    }
+  }
+
+  const child = spawn(command, args, {
     cwd: config.cwd,
     env: config.env,
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio,
   });
+  if (inputFd && Number.isInteger(inputFd.from) && inputFd.from >= 4) {
+    try {
+      fs.closeSync(inputFd.from);
+    } catch {
+      // Already closed.
+    }
+  }
   child.on('error', (err) => {
     console.error(`could not start: ${err.message}`);
     process.exit(127);

@@ -40,10 +40,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -148,6 +153,7 @@ jobs:
     name: macOS Universal .pkg (Optional Developer ID & Notarization)
     needs: prepare
     runs-on: macos-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -315,6 +321,7 @@ jobs:
     name: Windows Per-User WiX v4 .msi (Optional Authenticode)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -484,6 +491,7 @@ jobs:
     name: Linux .deb/.rpm (nfpm), VSIX, Cosign OIDC & Manifests
     needs: [prepare, build_macos, build_windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
@@ -851,7 +859,7 @@ jobs:
             echo "[INFO] OVSX_PAT secret not set; skipping Open VSX Registry publish."
             exit 0
           fi
-          npx --yes ovsx publish "${RUNNER_TEMP}/release-dist/agy-connect.vsix" -p "${OVSX_PAT}"
+          npx --yes ovsx@1.5.1 publish "${RUNNER_TEMP}/release-dist/agy-connect.vsix" -p "${OVSX_PAT}"
 
       - name: Upload signed release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -872,6 +880,10 @@ jobs:
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          SIGNING_STATUS='Ed25519 signature (`SHA256SUMS.sig`) included'
+          if [ ! -f "${DIST_DIR}/SHA256SUMS.sig" ]; then
+            SIGNING_STATUS='**WARNING: Unsigned Ed25519 manifest** (`SHA256SUMS.sig` absent; clients keep autoUpdate=notify and reject unsigned auto-installs)'
+          fi
           cat > "${NOTES_FILE}" <<EOF
           ## AI Enterprise Gateway ${RELEASE_TAG}
 
@@ -884,6 +896,7 @@ jobs:
           - **Standalone CLI Binaries:** \`agy-connect-{darwin,linux,windows}-*\`
           - **Package Manager Manifests:** \`${WINGET_PACKAGE_ID}.yaml\` (Winget), \`agy-connect.rb\` (Homebrew)
           - **Verification:** \`SHA256SUMS\` + optional detached Ed25519 signature (\`SHA256SUMS.sig\`) + Sigstore keyless OIDC bundle (\`SHA256SUMS.sigstore.json\`, \`SHA256SUMS.cosign.sig\`, \`SHA256SUMS.pem\`)
+          - **Signing Status:** ${SIGNING_STATUS}
           - **Compile-time PinnedBrokerHosts:** \`${PINNED_BROKER_HOSTS:-unpinned}\`
           EOF
 
@@ -892,5 +905,6 @@ jobs:
           else
             gh release create "${RELEASE_TAG}" "${DIST_DIR}"/* \
               --title "AI Enterprise Gateway ${RELEASE_TAG}" \
-              --notes-file "${NOTES_FILE}"
+              --notes-file "${NOTES_FILE}" || \
+              gh release upload "${RELEASE_TAG}" "${DIST_DIR}"/* --clobber
           fi

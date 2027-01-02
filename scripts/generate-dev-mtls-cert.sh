@@ -80,7 +80,7 @@ fi
 
 command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl is required." >&2; exit 1; }
 
-mkdir -p -m 0700 "${OUT_DIR}"
+mkdir -p "${OUT_DIR}"
 chmod 0700 "${OUT_DIR}"
 
 CA_KEY="${OUT_DIR}/ca.key"

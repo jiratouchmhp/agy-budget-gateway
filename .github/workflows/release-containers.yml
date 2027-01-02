@@ -1,0 +1,244 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push_images:
+        description: "Push built container images to ghcr.io (Cosign keyless signing runs on v* tag pushes; default false = build, scan, and generate SBOMs only)"
+        required: false
+        type: boolean
+        default: false
+      agy_version:
+        description: "Optional pinned agy CLI version for agy-eval-runner (enables AGY_REQUIRE_PINNED_VERSION=true when set)"
+        required: false
+        type: string
+        default: ""
+      agy_install_sha256:
+        description: "Optional 64-hex SHA-256 of https://antigravity.google/cli/install.sh for agy-eval-runner"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build_and_scan:
+    name: Build, Scan & Sign (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agy-control-plane
+            context: .
+            dockerfile: apps/api/Dockerfile
+          - name: agy-litellm-gateway
+            context: ./gateway
+            dockerfile: gateway/Dockerfile
+          - name: agy-eval-runner
+            context: ./eval-runner
+            dockerfile: eval-runner/Dockerfile
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Resolve image coordinates and build arguments
+        id: resolve
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          REPO: ${{ github.repository }}
+          IMAGE_SHORT: ${{ matrix.name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUSH: ${{ inputs.push_images }}
+          INPUT_AGY_VERSION: ${{ inputs.agy_version }}
+          INPUT_AGY_SHA256: ${{ inputs.agy_install_sha256 }}
+          VAR_AGY_VERSION: ${{ vars.AGY_EVAL_CLI_VERSION }}
+          VAR_AGY_SHA256: ${{ vars.AGY_EVAL_INSTALL_SHA256 }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="${REGISTRY}/${REPO_LOWER}/${IMAGE_SHORT}"
+          LOCAL_TAG="local/${IMAGE_SHORT}:ci-scan"
+          SHOULD_PUSH="false"
+          if [ "${REF_TYPE}" = "tag" ] || [ "${INPUT_PUSH}" = "true" ]; then
+            SHOULD_PUSH="true"
+          fi
+          CLIENT_VERSION="$(python3 -c 'import json; print(json.load(open("client/agy-connect-vscode/package.json"))["version"])')"
+          if [ "${REF_TYPE}" = "tag" ]; then
+            CLIENT_VERSION="${REF_NAME#v}"
+          fi
+          AGY_VER="${INPUT_AGY_VERSION:-${VAR_AGY_VERSION}}"
+          AGY_SHA="${INPUT_AGY_SHA256:-${VAR_AGY_SHA256}}"
+          REQUIRE_PINNED="false"
+          if [ -n "${AGY_VER}" ]; then
+            REQUIRE_PINNED="true"
+          fi
+          mkdir -p "${RUNNER_TEMP}/container-release"
+          {
+            echo "image_name=${IMAGE_NAME}"
+            echo "local_tag=${LOCAL_TAG}"
+            echo "should_push=${SHOULD_PUSH}"
+            echo "client_version=${CLIENT_VERSION}"
+            echo "agy_version=${AGY_VER}"
+            echo "agy_install_sha256=${AGY_SHA}"
+            echo "agy_require_pinned=${REQUIRE_PINNED}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Extract container metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ steps.resolve.outputs.image_name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build local image for Trivy scan and SBOM generation
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.resolve.outputs.local_tag }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            AGY_CONNECT_VERSION=${{ steps.resolve.outputs.client_version }}
+            AGY_VERSION=${{ steps.resolve.outputs.agy_version }}
+            AGY_REQUIRE_PINNED_VERSION=${{ steps.resolve.outputs.agy_require_pinned }}
+            AGY_INSTALL_SHA256=${{ steps.resolve.outputs.agy_install_sha256 }}
+
+      - name: Scan built image with Trivy (advisory report uploaded)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        continue-on-error: true
+        with:
+          scan-type: image
+          image-ref: ${{ steps.resolve.outputs.local_tag }}
+          format: json
+          output: ${{ runner.temp }}/container-release/${{ matrix.name }}.trivy.json
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate SPDX SBOM with Syft
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.resolve.outputs.local_tag }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/container-release/${{ matrix.name }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Log in to GitHub Container Registry
+        if: steps.resolve.outputs.should_push == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image to GitHub Container Registry
+        id: push
+        if: steps.resolve.outputs.should_push == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            AGY_CONNECT_VERSION=${{ steps.resolve.outputs.client_version }}
+            AGY_VERSION=${{ steps.resolve.outputs.agy_version }}
+            AGY_REQUIRE_PINNED_VERSION=${{ steps.resolve.outputs.agy_require_pinned }}
+            AGY_INSTALL_SHA256=${{ steps.resolve.outputs.agy_install_sha256 }}
+
+      - name: Install Cosign
+        if: steps.resolve.outputs.should_push == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign pushed image digest with Cosign keyless OIDC and record digest
+        if: steps.resolve.outputs.should_push == 'true'
+        env:
+          IMAGE_NAME: ${{ steps.resolve.outputs.image_name }}
+          IMAGE_SHORT: ${{ matrix.name }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          if [ "${REF_TYPE}" = "tag" ]; then
+            cosign sign --yes "${IMAGE_REF}"
+          else
+            echo "[INFO] Non-tag push; skipping Cosign tag signature for ${IMAGE_REF}."
+          fi
+          printf '%s\n' "${IMAGE_REF}" > "${RUNNER_TEMP}/container-release/${IMAGE_SHORT}.digest.txt"
+          echo "[OK] Recorded ${IMAGE_REF}"
+
+      - name: Upload scan report, SBOM, and digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-release-${{ matrix.name }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/container-release/*
+
+  publish_digests:
+    name: Publish Container Digests & SBOMs to GitHub Release
+    needs: build_and_scan
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download container release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: container-release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/all-container-release
+
+      - name: Assemble CONTAINER_DIGESTS.txt and attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/all-container-release"
+          DIGEST_FILE="${OUT_DIR}/CONTAINER_DIGESTS.txt"
+          sort "${OUT_DIR}"/*.digest.txt > "${DIGEST_FILE}"
+          cat "${DIGEST_FILE}"
+          if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --repo "${REPO}" "${OUT_DIR}"/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" --repo "${REPO}" "${OUT_DIR}"/* \
+              --title "AI Enterprise Gateway ${RELEASE_TAG}" \
+              --notes-file "${DIGEST_FILE}" || \
+              gh release upload "${RELEASE_TAG}" --repo "${REPO}" "${OUT_DIR}"/* --clobber
+          fi

@@ -1,16 +1,14 @@
 terraform {
+  required_version = ">= 1.11.0"
+
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 6.0.0"
-    }
-    tls = {
-      source  = "hashicorp/tls"
-      version = ">= 4.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
   }
 }
@@ -24,50 +22,20 @@ locals {
   # Route 15-minute IdP sync through a Cloud Run v2 Job (invoked via Cloud Scheduler
   # oauth_token against run.googleapis.com) in multi_device mode (gcp_identity IAP,
   # oidc_sso, and local_pilot/self_serve cookie auth) or whenever Control Plane IAP is enabled.
-  use_idp_sync_job         = var.access_mode == "multi_device" || var.enable_control_plane_iap
-  use_finops_digest_job    = var.enable_weekly_finops_digest && local.use_idp_sync_job
-  mount_oidc_client_secret = var.auth_mode == "oidc_sso" || trimspace(var.oidc_client_id) != ""
+  use_idp_sync_job                       = var.access_mode == "multi_device" || var.enable_control_plane_iap
+  use_finops_digest_job                  = var.enable_weekly_finops_digest && local.use_idp_sync_job
+  mount_oidc_client_secret               = var.auth_mode == "oidc_sso" || trimspace(var.oidc_client_id) != ""
+  effective_secret_replication_locations = var.secret_replication_locations != null ? var.secret_replication_locations : [var.region]
+  effective_oidc_service_account_roles   = trimspace(var.oidc_service_account_roles) != "" ? trimspace(var.oidc_service_account_roles) : "${var.idp_sync_sa_email}=directory_sync"
 
-  # Inline ESM runner used by the weekly FinOps Digest Cloud Run v2 Job under IAP/multi_device
-  # mode so digest delivery works without IAP 401s or hardened OIDC_SERVICE_ACCOUNT_ROLES 403s.
-  finops_digest_job_script = <<-EOT
-    import fs from 'node:fs';
-    import { buildApp } from './apps/api/dist/server.js';
-    if (fs.existsSync('./apps/api/dist/finopsDigestJob.js')) {
-      const mod = await import('./apps/api/dist/finopsDigestJob.js');
-      if (typeof mod.runFinopsDigestJob === 'function') {
-        const result = await mod.runFinopsDigestJob({ target: 'all', range: '7d' });
-        console.log(JSON.stringify({ severity: 'INFO', event: 'weekly_finops_digest_completed', source: 'cloud_run_job', ...result }));
-        process.exit(0);
-      }
-    }
-    const { app } = await buildApp({
-      authMode: 'dev_open',
-      oidcEnforce: false,
-      trustIapHeaders: false,
-      seedMode: 'none',
-      syncPublicHostsFromEnv: false,
-    });
-    try {
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/analytics/digest/send',
-        payload: { target: 'all', range: '7d' },
-      });
-      console.log(JSON.stringify({
-        severity: res.statusCode >= 200 && res.statusCode < 300 ? 'INFO' : 'ERROR',
-        event: 'weekly_finops_digest_completed',
-        source: 'cloud_run_job',
-        statusCode: res.statusCode,
-        body: res.body,
-      }));
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        process.exitCode = 1;
-      }
-    } finally {
-      await app.close();
-    }
-  EOT
+  has_pg_ca_cert   = trimspace(var.cloud_sql_server_ca_cert) != ""
+  node_pg_ssl_mode = local.has_pg_ca_cert ? "verify-ca" : "require"
+
+  has_external_mtls_edge_secret_id = trimspace(var.mtls_edge_secret_id) != ""
+  create_mtls_edge_secret          = var.enable_gateway_mtls && !local.has_external_mtls_edge_secret_id
+  has_broker_signing_keys_json     = trimspace(var.broker_signing_keys_json_secret_id) != ""
+  has_alert_push_token_secret      = trimspace(var.alert_push_token_secret_id) != ""
+  has_partner_hmac_secrets_json    = trimspace(var.partner_hmac_secrets_json_secret_id) != ""
 
   # Deterministic Cloud Run v2 HTTPS URL for Control Plane so Gateway's `/agy-broker/*`
   # IAP relay can call Control Plane without introducing a Terraform resource cycle
@@ -83,17 +51,18 @@ locals {
   # Full name of the evaluation runner job. Empty means that evaluations cannot be started.
   eval_runner_job_path = var.eval_runner_image != "" ? "projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.eval_runner[0].name}" : ""
 
-  # True when Cloud Run checks callers of the Gateway itself. It then removes the signature from their
-  # token, so the Control Plane cannot check a delivery from Pub/Sub without a token of its own.
-  gateway_requires_invoker_iam = !(var.access_mode == "multi_device" || var.enable_gateway_mtls) && var.argolis_require_invoker_iam
-  alert_push_token             = local.gateway_requires_invoker_iam ? sha256(tls_private_key.alert_push_token_seed[0].private_key_pem) : ""
+  # True when Cloud Run enforces IAM invoker checks directly on the Gateway service.
+  gateway_requires_invoker_iam = !(var.access_mode == "multi_device" || var.enable_gateway_mtls || var.enable_external_alb) && var.argolis_require_invoker_iam
 
   # Match Control Plane and gateway/custom_auth.py 1-based TRUSTED_PROXY_HOPS semantics
   # (1 = direct Cloud Run GFE, 2 = Cloud Run behind an additional internal or external ALB).
-  gateway_behind_alb         = var.access_mode == "internal_vpc" || var.enable_gateway_mtls
-  gateway_trusted_proxy_hops = local.gateway_behind_alb ? max(var.trusted_proxy_hops, 2) : var.trusted_proxy_hops
+  gateway_behind_alb               = var.access_mode == "internal_vpc" || var.enable_gateway_mtls || var.enable_external_alb
+  control_plane_behind_alb         = var.access_mode == "internal_vpc" || var.enable_external_alb
+  gateway_trusted_proxy_hops       = local.gateway_behind_alb ? max(var.trusted_proxy_hops, 2) : var.trusted_proxy_hops
+  control_plane_trusted_proxy_hops = local.control_plane_behind_alb ? max(var.trusted_proxy_hops, 2) : var.trusted_proxy_hops
 
   # Email settings, shared by the Control Plane and the hourly checks.
+  # ALERT_EMAIL_WEBHOOK_URL is mounted from Secret Manager (never a plaintext env var, OPS-16).
   email_env = {
     SMTP_HOST = var.smtp_host
     SMTP_PORT = var.smtp_host != "" ? tostring(var.smtp_port) : ""
@@ -103,8 +72,9 @@ locals {
   email_secret_env = {
     for name, secret_id in {
       SMTP_PASS                 = var.smtp_password_secret_id
+      ALERT_EMAIL_WEBHOOK_URL   = var.alert_email_webhook_url_secret_id
       ALERT_EMAIL_WEBHOOK_TOKEN = var.alert_email_webhook_token_secret_id
-    } : name => secret_id if secret_id != ""
+    } : name => secret_id if trimspace(secret_id) != ""
   }
 
   # Plan-time-known IAP principals (humans, groups, domains).
@@ -172,10 +142,39 @@ resource "google_secret_manager_secret" "otel_config" {
   secret_id = "agy-otel-config-${var.environment}"
 
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(local.effective_secret_replication_locations) == 0 ? [1] : []
+      content {
+        dynamic "customer_managed_encryption" {
+          for_each = var.secret_cmek_key_id != "" ? [1] : []
+          content {
+            kms_key_name = var.secret_cmek_key_id
+          }
+        }
+      }
+    }
+
+    dynamic "user_managed" {
+      for_each = length(local.effective_secret_replication_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = local.effective_secret_replication_locations
+          content {
+            location = replicas.value
+            dynamic "customer_managed_encryption" {
+              for_each = var.secret_cmek_key_id != "" ? [1] : []
+              content {
+                kms_key_name = var.secret_cmek_key_id
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
+# Non-secret OpenTelemetry Collector YAML (contains no credentials).
 resource "google_secret_manager_secret_version" "otel_config" {
   secret      = google_secret_manager_secret.otel_config.id
   secret_data = local.otel_collector_config_yaml
@@ -188,20 +187,55 @@ resource "google_secret_manager_secret_iam_member" "otel_config_gateway_accessor
   member    = "serviceAccount:${var.gateway_sa_email}"
 }
 
-# Store Memorystore Redis AUTH password in Secret Manager so it never appears
-# as a plaintext environment variable in Cloud Run revision specs or audit logs.
+# Store Memorystore Redis AUTH password in Secret Manager using write-only
+# `secret_data_wo` so this version resource never persists plaintext in state
+# (note: `google_redis_instance.auth_string` remains on the Redis resource in
+# provider 8.x, so remote CMEK GCS state is still required for ha_prod).
 resource "google_secret_manager_secret" "redis_auth" {
   project   = var.project_id
   secret_id = "agy-redis-auth-${var.environment}"
 
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(local.effective_secret_replication_locations) == 0 ? [1] : []
+      content {
+        dynamic "customer_managed_encryption" {
+          for_each = var.secret_cmek_key_id != "" ? [1] : []
+          content {
+            kms_key_name = var.secret_cmek_key_id
+          }
+        }
+      }
+    }
+
+    dynamic "user_managed" {
+      for_each = length(local.effective_secret_replication_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = local.effective_secret_replication_locations
+          content {
+            location = replicas.value
+            dynamic "customer_managed_encryption" {
+              for_each = var.secret_cmek_key_id != "" ? [1] : []
+              content {
+                kms_key_name = var.secret_cmek_key_id
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
 resource "google_secret_manager_secret_version" "redis_auth" {
-  secret      = google_secret_manager_secret.redis_auth.id
-  secret_data = var.redis_auth_string
+  secret                 = google_secret_manager_secret.redis_auth.id
+  secret_data_wo         = var.redis_auth_string
+  secret_data_wo_version = tostring(var.redis_auth_wo_version)
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_secret_manager_secret_iam_member" "redis_auth_gateway_accessor" {
@@ -218,57 +252,88 @@ resource "google_secret_manager_secret_iam_member" "redis_auth_control_plane_acc
   member    = "serviceAccount:${var.control_plane_sa_email}"
 }
 
-# Shared ALB -> Gateway edge secret for anti-spoofing mTLS header verification
+# Shared ALB -> Gateway edge secret for anti-spoofing mTLS header verification.
+# Set `mtls_edge_secret_id` to reuse an out-of-band Secret Manager secret instead.
 resource "google_secret_manager_secret" "mtls_edge_secret" {
-  count     = var.enable_gateway_mtls ? 1 : 0
+  count     = local.create_mtls_edge_secret ? 1 : 0
   project   = var.project_id
   secret_id = "agy-mtls-edge-secret-${var.environment}"
 
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(local.effective_secret_replication_locations) == 0 ? [1] : []
+      content {
+        dynamic "customer_managed_encryption" {
+          for_each = var.secret_cmek_key_id != "" ? [1] : []
+          content {
+            kms_key_name = var.secret_cmek_key_id
+          }
+        }
+      }
+    }
+
+    dynamic "user_managed" {
+      for_each = length(local.effective_secret_replication_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = local.effective_secret_replication_locations
+          content {
+            location = replicas.value
+            dynamic "customer_managed_encryption" {
+              for_each = var.secret_cmek_key_id != "" ? [1] : []
+              content {
+                kms_key_name = var.secret_cmek_key_id
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
 resource "google_secret_manager_secret_version" "mtls_edge_secret" {
-  count       = var.enable_gateway_mtls ? 1 : 0
-  secret      = google_secret_manager_secret.mtls_edge_secret[0].id
-  secret_data = var.mtls_edge_secret
+  count                  = local.create_mtls_edge_secret ? 1 : 0
+  secret                 = google_secret_manager_secret.mtls_edge_secret[0].id
+  secret_data_wo         = var.mtls_edge_secret
+  secret_data_wo_version = tostring(var.mtls_edge_secret_wo_version)
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_secret_manager_secret_iam_member" "mtls_edge_secret_gateway_accessor" {
   count     = var.enable_gateway_mtls ? 1 : 0
   project   = var.project_id
-  secret_id = google_secret_manager_secret.mtls_edge_secret[0].secret_id
+  secret_id = local.has_external_mtls_edge_secret_id ? trimspace(var.mtls_edge_secret_id) : google_secret_manager_secret.mtls_edge_secret[0].secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${var.gateway_sa_email}"
 }
 
-# Token that Pub/Sub adds to its deliveries when Cloud Run checks callers of the Gateway itself
-resource "tls_private_key" "alert_push_token_seed" {
-  count     = local.gateway_requires_invoker_iam ? 1 : 0
-  algorithm = "ED25519"
-}
-
-resource "google_secret_manager_secret" "alert_push_token" {
-  count     = local.gateway_requires_invoker_iam ? 1 : 0
+# Optional out-of-band header-based alert push token (never sent in URL query strings, OPS-16).
+resource "google_secret_manager_secret_iam_member" "alert_push_token_secret_control_plane_accessor" {
+  count     = local.has_alert_push_token_secret ? 1 : 0
   project   = var.project_id
-  secret_id = "agy-alert-push-token-${var.environment}"
-
-  replication {
-    auto {}
-  }
+  secret_id = trimspace(var.alert_push_token_secret_id)
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
 }
 
-resource "google_secret_manager_secret_version" "alert_push_token" {
-  count       = local.gateway_requires_invoker_iam ? 1 : 0
-  secret      = google_secret_manager_secret.alert_push_token[0].id
-  secret_data = local.alert_push_token
-}
-
-resource "google_secret_manager_secret_iam_member" "alert_push_token_control_plane_accessor" {
-  count     = local.gateway_requires_invoker_iam ? 1 : 0
+# Optional dual-key JWKS rotation secret (BROKER_SIGNING_KEYS_JSON).
+resource "google_secret_manager_secret_iam_member" "broker_signing_keys_json_control_plane_accessor" {
+  count     = local.has_broker_signing_keys_json ? 1 : 0
   project   = var.project_id
-  secret_id = google_secret_manager_secret.alert_push_token[0].secret_id
+  secret_id = trimspace(var.broker_signing_keys_json_secret_id)
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
+}
+
+# Optional partner HMAC federation secrets map (PARTNER_HMAC_SECRETS_JSON).
+resource "google_secret_manager_secret_iam_member" "partner_hmac_secrets_json_control_plane_accessor" {
+  count     = local.has_partner_hmac_secrets_json ? 1 : 0
+  project   = var.project_id
+  secret_id = trimspace(var.partner_hmac_secrets_json_secret_id)
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${var.control_plane_sa_email}"
 }
@@ -303,18 +368,19 @@ resource "google_secret_manager_secret_iam_member" "broker_relay_secret_control_
 # 1. LiteLLM OSS Gateway (Data Plane — 3600s SSE Timeout, OTel Sidecar)
 # ------------------------------------------------------------------------------
 resource "google_cloud_run_v2_service" "litellm_gateway" {
-  project  = var.project_id
-  name     = var.gateway_service_name
-  location = var.region
+  project             = var.project_id
+  name                = var.gateway_service_name
+  location            = var.region
+  deletion_protection = var.cloud_run_deletion_protection
 
   # In 'multi_device' mode, INGRESS_TRAFFIC_ALL lets macOS/Windows/Linux laptops
-  # connect directly over Google-trusted HTTPS with bearer virtual API keys
+  # connect directly over Google-trusted HTTPS with DPoP-bound broker tokens
   # (invoker_iam_disabled = true, zero allUsers IAM bindings).
   # In 'internal_vpc' mode, INGRESS_TRAFFIC_INTERNAL_ONLY restricts traffic strictly
   # to the Regional Internal HTTPS ALB (INTERNAL_MANAGED) and private VPC egress.
-  # When enable_gateway_mtls is true, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER blocks direct
-  # `*.run.app` calls so every external workstation must traverse the mTLS-verifying ALB.
-  ingress              = var.enable_gateway_mtls ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
+  # When enable_gateway_mtls or enable_external_alb is true, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER
+  # blocks direct `*.run.app` calls so every external caller traverses the ALB / Cloud Armor WAF.
+  ingress              = (var.enable_gateway_mtls || var.enable_external_alb) ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
   invoker_iam_disabled = !local.gateway_requires_invoker_iam
   custom_audiences     = compact([var.gateway_public_url])
 
@@ -397,6 +463,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name  = "LITELLM_WORKERS"
         value = tostring(var.litellm_workers)
       }
+      env {
+        name  = "DISABLE_SCHEMA_UPDATE"
+        value = var.enable_litellm_prisma_migrate_job ? "true" : "false"
+      }
 
       env {
         name  = "GCP_PROJECT_ID"
@@ -405,6 +475,14 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       env {
         name  = "GCP_REGION"
         value = var.region
+      }
+      env {
+        name  = "VERTEX_DEFAULT_LOCATION"
+        value = var.vertex_default_location
+      }
+      env {
+        name  = "STRICT_DATA_RESIDENCY"
+        value = var.strict_data_residency ? "true" : "false"
       }
       env {
         name  = "MODEL_ARMOR_TEMPLATE_ID"
@@ -430,9 +508,19 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name  = "PGUSER"
         value = var.pg_user
       }
+      # NOTE (OPS-18): gateway/entrypoint.sh builds DATABASE_URL from PGSSLMODE without yet writing
+      # PG_CA_CERT to a sslrootcert file; keep gateway_pg_ssl_mode = "require" until entrypoint.sh
+      # materializes PG_CA_CERT to avoid breaking LiteLLM/Prisma startup.
       env {
         name  = "PGSSLMODE"
-        value = "require"
+        value = var.gateway_pg_ssl_mode
+      }
+      dynamic "env" {
+        for_each = local.has_pg_ca_cert ? [1] : []
+        content {
+          name  = "PG_CA_CERT"
+          value = var.cloud_sql_server_ca_cert
+        }
       }
       env {
         name = "PGPASSWORD"
@@ -550,12 +638,19 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = tostring(local.gateway_trusted_proxy_hops)
       }
       dynamic "env" {
+        for_each = trimspace(var.trusted_proxy_cidrs) != "" ? [1] : []
+        content {
+          name  = "TRUSTED_PROXY_CIDRS"
+          value = trimspace(var.trusted_proxy_cidrs)
+        }
+      }
+      dynamic "env" {
         for_each = var.enable_gateway_mtls ? [1] : []
         content {
           name = "MTLS_EDGE_SECRET"
           value_source {
             secret_key_ref {
-              secret  = google_secret_manager_secret.mtls_edge_secret[0].secret_id
+              secret  = local.has_external_mtls_edge_secret_id ? trimspace(var.mtls_edge_secret_id) : google_secret_manager_secret.mtls_edge_secret[0].secret_id
               version = "latest"
             }
           }
@@ -599,12 +694,19 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name  = "OTEL_TRACES_SAMPLER"
         value = var.gateway_otel_traces_sampler
       }
+      dynamic "env" {
+        for_each = trimspace(var.gateway_otel_traces_sampler_arg) != "" ? [1] : []
+        content {
+          name  = "OTEL_TRACES_SAMPLER_ARG"
+          value = trimspace(var.gateway_otel_traces_sampler_arg)
+        }
+      }
     }
 
     # OpenTelemetry Collector sidecar -> Google Cloud Trace (prompt bodies excluded)
     containers {
       name  = "otel-collector"
-      image = "us-docker.pkg.dev/cloud-ops-agents-artifacts/google-cloud-opentelemetry-collector/otelcol-google:0.166.0"
+      image = "us-docker.pkg.dev/cloud-ops-agents-artifacts/google-cloud-opentelemetry-collector/otelcol-google:0.166.0@sha256:0636f9e9b777de1ac52107ee3d527ba01ac58667b609638cccaa80d7e9c916f8"
       args  = ["--config=/etc/otelcol-google/config.yaml"]
 
       volume_mounts {
@@ -638,6 +740,7 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
           cpu    = "1"
           memory = "512Mi"
         }
+        cpu_idle = false
       }
     }
   }
@@ -689,6 +792,121 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_admin_invoker" {
   member   = "user:${var.admin_user_email}"
 }
 
+# Optional Pre-Rollout LiteLLM Prisma Schema Migration Job (OPS-18)
+# When enabled, sets DISABLE_SCHEMA_UPDATE=true on serving litellm_gateway instances so concurrent
+# cold starts never race Prisma schema updates. Run once before shifting traffic on upgrades.
+resource "google_cloud_run_v2_job" "litellm_prisma_migrate" {
+  count               = var.enable_litellm_prisma_migrate_job ? 1 : 0
+  project             = var.project_id
+  name                = "agy-litellm-prisma-migrate-job-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = var.gateway_sa_email
+      timeout         = "600s"
+      max_retries     = 0
+
+      vpc_access {
+        network_interfaces {
+          network    = var.vpc_name
+          subnetwork = var.subnet_name
+        }
+        egress = "ALL_TRAFFIC"
+      }
+
+      containers {
+        image   = var.gateway_image
+        command = ["/bin/bash", "-euo", "pipefail", "-c"]
+        args = [
+          <<-EOT
+            export DATABASE_URL="$(python3 -c 'import os, urllib.parse; u=urllib.parse.quote(os.environ.get("PGUSER") or "agy", safe=""); p=urllib.parse.quote(os.environ.get("PGPASSWORD",""), safe=""); h=os.environ["PGHOST"]; port=os.environ.get("PGPORT") or "5432"; db=urllib.parse.quote(os.environ.get("PGDATABASE") or "litellm", safe=""); sm=urllib.parse.quote(os.environ.get("PGSSLMODE") or "require", safe=""); auth=f"{u}:{p}" if p else u; print(f"postgresql://{auth}@{h}:{port}/{db}?sslmode={sm}")')"
+            unset PGPASSWORD
+            exec env DISABLE_SCHEMA_UPDATE=false litellm --config /app/config.yaml --skip_server_startup
+          EOT
+        ]
+
+        resources {
+          limits = {
+            cpu    = "2"
+            memory = "2Gi"
+          }
+        }
+
+        env {
+          name  = "GCP_PROJECT_ID"
+          value = var.project_id
+        }
+        env {
+          name  = "GCP_REGION"
+          value = var.region
+        }
+        env {
+          name  = "VERTEX_DEFAULT_LOCATION"
+          value = var.vertex_default_location
+        }
+        env {
+          name  = "PGHOST"
+          value = var.cloud_sql_private_ip
+        }
+        env {
+          name  = "PGPORT"
+          value = "5432"
+        }
+        env {
+          name  = "PGDATABASE"
+          value = var.litellm_db_name
+        }
+        env {
+          name  = "PGUSER"
+          value = var.pg_user
+        }
+        env {
+          name  = "PGSSLMODE"
+          value = var.gateway_pg_ssl_mode
+        }
+        dynamic "env" {
+          for_each = local.has_pg_ca_cert ? [1] : []
+          content {
+            name  = "PG_CA_CERT"
+            value = var.cloud_sql_server_ca_cert
+          }
+        }
+        env {
+          name = "PGPASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.gateway_secret_ids["agy-pg-password"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "LITELLM_MASTER_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = var.gateway_secret_ids["agy-litellm-master-key"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "LITELLM_SALT_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = var.gateway_secret_ids["agy-litellm-salt-key"]
+              version = "latest"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 # ------------------------------------------------------------------------------
 # 2. Control Plane API + Compiled React Admin UI & Developer Portal
 # ------------------------------------------------------------------------------
@@ -705,14 +923,16 @@ resource "google_cloud_run_v2_service" "control_plane" {
   project              = var.project_id
   name                 = var.control_plane_service_name
   location             = var.region
-  ingress              = var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  deletion_protection  = var.cloud_run_deletion_protection
+  ingress              = var.enable_external_alb ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
   iap_enabled          = var.enable_control_plane_iap
-  invoker_iam_disabled = var.enable_control_plane_iap ? false : (var.access_mode == "multi_device" ? true : !var.argolis_require_invoker_iam)
+  invoker_iam_disabled = var.enable_control_plane_iap ? false : ((var.access_mode == "multi_device" || var.enable_external_alb) ? true : !var.argolis_require_invoker_iam)
   custom_audiences     = distinct(compact([var.control_plane_public_url, local.control_plane_internal_url]))
 
   template {
-    service_account = var.control_plane_sa_email
-    timeout         = "300s"
+    service_account                  = var.control_plane_sa_email
+    timeout                          = "300s"
+    max_instance_request_concurrency = var.control_plane_max_concurrency
 
     scaling {
       min_instance_count = var.control_plane_min_instances
@@ -743,6 +963,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
           cpu    = var.control_plane_cpu
           memory = var.control_plane_memory
         }
+        cpu_idle = var.control_plane_cpu_idle
       }
 
       startup_probe {
@@ -850,11 +1071,19 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
         value = var.idp_sync_sa_email
       }
+      env {
+        name  = "OIDC_SERVICE_ACCOUNT_ROLES"
+        value = local.effective_oidc_service_account_roles
+      }
+      env {
+        name  = "ALLOW_INSECURE_DEV_OPEN_IN_PROD"
+        value = var.allow_insecure_dev_open_in_prod ? "true" : "false"
+      }
       dynamic "env" {
-        for_each = trimspace(var.oidc_service_account_roles) != "" ? [1] : []
+        for_each = trimspace(var.iap_jwt_audience) != "" ? [1] : []
         content {
-          name  = "OIDC_SERVICE_ACCOUNT_ROLES"
-          value = trimspace(var.oidc_service_account_roles)
+          name  = "IAP_JWT_AUDIENCE"
+          value = trimspace(var.iap_jwt_audience)
         }
       }
       env {
@@ -911,7 +1140,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
       env {
         name  = "LITELLM_IAM_AUDIENCE"
-        value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+        value = local.gateway_requires_invoker_iam ? google_cloud_run_v2_service.litellm_gateway.uri : ""
       }
       env {
         name = "LITELLM_MASTER_KEY"
@@ -940,7 +1169,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
       env {
         name  = "PGSSLMODE"
-        value = "require"
+        value = local.node_pg_ssl_mode
+      }
+      dynamic "env" {
+        for_each = local.has_pg_ca_cert ? [1] : []
+        content {
+          name  = "PG_CA_CERT"
+          value = var.cloud_sql_server_ca_cert
+        }
       }
       env {
         name = "PGPASSWORD"
@@ -994,12 +1230,12 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.alert_push_sa_email
       }
       dynamic "env" {
-        for_each = local.gateway_requires_invoker_iam ? [1] : []
+        for_each = local.has_alert_push_token_secret ? [1] : []
         content {
           name = "PUBSUB_PUSH_TOKEN"
           value_source {
             secret_key_ref {
-              secret  = google_secret_manager_secret.alert_push_token[0].secret_id
+              secret  = trimspace(var.alert_push_token_secret_id)
               version = "latest"
             }
           }
@@ -1011,10 +1247,6 @@ resource "google_cloud_run_v2_service" "control_plane" {
           name  = env.key
           value = env.value
         }
-      }
-      env {
-        name  = "ALERT_EMAIL_WEBHOOK_URL"
-        value = var.alert_email_webhook_url
       }
       dynamic "env" {
         for_each = local.email_secret_env
@@ -1048,6 +1280,20 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "BQ_AGY_VERTEX_AUDIT_TABLE"
         value = var.bq_agy_vertex_audit_table
       }
+      dynamic "env" {
+        for_each = var.bq_max_bytes_billed_usage != null ? [1] : []
+        content {
+          name  = "BQ_MAX_BYTES_BILLED_USAGE"
+          value = tostring(var.bq_max_bytes_billed_usage)
+        }
+      }
+      dynamic "env" {
+        for_each = var.bq_max_bytes_billed_audit != null ? [1] : []
+        content {
+          name  = "BQ_MAX_BYTES_BILLED_AUDIT"
+          value = tostring(var.bq_max_bytes_billed_audit)
+        }
+      }
       env {
         name  = "MODEL_ARMOR_TEMPLATE_ID"
         value = var.model_armor_template_id
@@ -1072,9 +1318,37 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "CLIENT_EXTENSION_PUBLISHER_ID"
         value = var.client_extension_publisher_id
       }
+      dynamic "env" {
+        for_each = trimspace(var.agy_connect_version) != "" ? [1] : []
+        content {
+          name  = "AGY_CONNECT_VERSION"
+          value = trimspace(var.agy_connect_version)
+        }
+      }
       env {
         name  = "TRUSTED_PROXY_HOPS"
-        value = tostring(var.trusted_proxy_hops)
+        value = tostring(local.control_plane_trusted_proxy_hops)
+      }
+      dynamic "env" {
+        for_each = trimspace(var.trusted_proxy_cidrs) != "" ? [1] : []
+        content {
+          name  = "TRUSTED_PROXY_CIDRS"
+          value = trimspace(var.trusted_proxy_cidrs)
+        }
+      }
+      dynamic "env" {
+        for_each = trimspace(var.recaptcha_project_id) != "" ? [1] : []
+        content {
+          name  = "RECAPTCHA_PROJECT_ID"
+          value = trimspace(var.recaptcha_project_id)
+        }
+      }
+      dynamic "env" {
+        for_each = trimspace(var.recaptcha_enterprise_site_key) != "" ? [1] : []
+        content {
+          name  = "RECAPTCHA_ENTERPRISE_SITE_KEY"
+          value = trimspace(var.recaptcha_enterprise_site_key)
+        }
       }
       env {
         name  = "SELF_SERVE_ALLOWED_DOMAINS"
@@ -1147,6 +1421,30 @@ resource "google_cloud_run_v2_service" "control_plane" {
         }
       }
       dynamic "env" {
+        for_each = local.has_broker_signing_keys_json ? [1] : []
+        content {
+          name = "BROKER_SIGNING_KEYS_JSON"
+          value_source {
+            secret_key_ref {
+              secret  = trimspace(var.broker_signing_keys_json_secret_id)
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = local.has_partner_hmac_secrets_json ? [1] : []
+        content {
+          name = "PARTNER_HMAC_SECRETS_JSON"
+          value_source {
+            secret_key_ref {
+              secret  = trimspace(var.partner_hmac_secrets_json_secret_id)
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
         for_each = local.effective_citizen_id_pepper_secret_id != "" ? [1] : []
         content {
           name = "CITIZEN_ID_PEPPER"
@@ -1164,8 +1462,9 @@ resource "google_cloud_run_v2_service" "control_plane" {
   depends_on = [
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
-    google_secret_manager_secret_version.alert_push_token,
-    google_secret_manager_secret_iam_member.alert_push_token_control_plane_accessor,
+    google_secret_manager_secret_iam_member.alert_push_token_secret_control_plane_accessor,
+    google_secret_manager_secret_iam_member.broker_signing_keys_json_control_plane_accessor,
+    google_secret_manager_secret_iam_member.partner_hmac_secrets_json_control_plane_accessor,
     google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor,
     google_secret_manager_secret_iam_member.broker_relay_secret_control_plane_accessor,
     google_project_service_identity.iap_sa,
@@ -1184,6 +1483,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
     precondition {
       condition     = !var.enable_scim_relay || !(var.enable_gateway_mtls || local.gateway_requires_invoker_iam)
       error_message = "enable_scim_relay needs a Gateway that your identity provider can call. Leave enable_gateway_mtls off, and use access_mode = \"multi_device\" or argolis_require_invoker_iam = false."
+    }
+    precondition {
+      condition     = !var.allow_insecure_dev_open_in_prod || var.enable_control_plane_iap
+      error_message = "allow_insecure_dev_open_in_prod requires enable_control_plane_iap = true (only for isolated IAP-fronted demo deployments)."
     }
   }
 }
@@ -1366,7 +1669,7 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
         }
         env {
           name  = "LITELLM_IAM_AUDIENCE"
-          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+          value = local.gateway_requires_invoker_iam ? google_cloud_run_v2_service.litellm_gateway.uri : ""
         }
         env {
           name = "LITELLM_MASTER_KEY"
@@ -1395,7 +1698,14 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
         }
         env {
           name  = "PGSSLMODE"
-          value = "require"
+          value = local.node_pg_ssl_mode
+        }
+        dynamic "env" {
+          for_each = local.has_pg_ca_cert ? [1] : []
+          content {
+            name  = "PG_CA_CERT"
+            value = var.cloud_sql_server_ca_cert
+          }
         }
         env {
           name = "PGPASSWORD"
@@ -1616,12 +1926,9 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
           name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
           value = var.idp_sync_sa_email
         }
-        dynamic "env" {
-          for_each = trimspace(var.oidc_service_account_roles) != "" ? [1] : []
-          content {
-            name  = "OIDC_SERVICE_ACCOUNT_ROLES"
-            value = trimspace(var.oidc_service_account_roles)
-          }
+        env {
+          name  = "OIDC_SERVICE_ACCOUNT_ROLES"
+          value = local.effective_oidc_service_account_roles
         }
         env {
           name  = "CORS_ALLOWED_ORIGINS"
@@ -1665,7 +1972,7 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         }
         env {
           name  = "LITELLM_IAM_AUDIENCE"
-          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+          value = local.gateway_requires_invoker_iam ? google_cloud_run_v2_service.litellm_gateway.uri : ""
         }
         env {
           name = "LITELLM_MASTER_KEY"
@@ -1694,7 +2001,14 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         }
         env {
           name  = "PGSSLMODE"
-          value = "require"
+          value = local.node_pg_ssl_mode
+        }
+        dynamic "env" {
+          for_each = local.has_pg_ca_cert ? [1] : []
+          content {
+            name  = "PG_CA_CERT"
+            value = var.cloud_sql_server_ca_cert
+          }
         }
         env {
           name = "PGPASSWORD"
@@ -1741,6 +2055,20 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         env {
           name  = "BQ_SOC_AUDIT_TABLE"
           value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
+        }
+        dynamic "env" {
+          for_each = var.bq_max_bytes_billed_usage != null ? [1] : []
+          content {
+            name  = "BQ_MAX_BYTES_BILLED_USAGE"
+            value = tostring(var.bq_max_bytes_billed_usage)
+          }
+        }
+        dynamic "env" {
+          for_each = var.bq_max_bytes_billed_audit != null ? [1] : []
+          content {
+            name  = "BQ_MAX_BYTES_BILLED_AUDIT"
+            value = tostring(var.bq_max_bytes_billed_audit)
+          }
         }
         env {
           name  = "PROMPT_AUDIT_RETENTION_DAYS"
@@ -1844,6 +2172,18 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
             }
           }
         }
+        dynamic "env" {
+          for_each = local.has_broker_signing_keys_json ? [1] : []
+          content {
+            name = "BROKER_SIGNING_KEYS_JSON"
+            value_source {
+              secret_key_ref {
+                secret  = trimspace(var.broker_signing_keys_json_secret_id)
+                version = "latest"
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -1851,6 +2191,7 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
   depends_on = [
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_secret_manager_secret_iam_member.broker_signing_keys_json_control_plane_accessor,
   ]
 }
 
@@ -1897,8 +2238,7 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
 
       containers {
         image   = var.control_plane_image
-        command = ["node", "--input-type=module", "-e"]
-        args    = [local.finops_digest_job_script]
+        command = ["node", "apps/api/dist/finopsDigestJob.js"]
 
         resources {
           limits = {
@@ -1910,6 +2250,10 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
         env {
           name  = "NODE_ENV"
           value = "production"
+        }
+        env {
+          name  = "SKIP_SCHEMA_INIT"
+          value = "true"
         }
         env {
           name  = "GCP_PROJECT_ID"
@@ -1961,7 +2305,14 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
         }
         env {
           name  = "PGSSLMODE"
-          value = "require"
+          value = local.node_pg_ssl_mode
+        }
+        dynamic "env" {
+          for_each = local.has_pg_ca_cert ? [1] : []
+          content {
+            name  = "PG_CA_CERT"
+            value = var.cloud_sql_server_ca_cert
+          }
         }
         env {
           name = "PGPASSWORD"
@@ -2017,6 +2368,13 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
           name  = "BQ_AGY_VERTEX_AUDIT_TABLE"
           value = var.bq_agy_vertex_audit_table
         }
+        dynamic "env" {
+          for_each = var.bq_max_bytes_billed_usage != null ? [1] : []
+          content {
+            name  = "BQ_MAX_BYTES_BILLED_USAGE"
+            value = tostring(var.bq_max_bytes_billed_usage)
+          }
+        }
         env {
           name = "SESSION_SECRET"
           value_source {
@@ -2050,6 +2408,30 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
             }
           }
         }
+        dynamic "env" {
+          for_each = local.effective_mfa_encryption_key_secret_id != "" ? [1] : []
+          content {
+            name = "MFA_ENCRYPTION_KEY"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_mfa_encryption_key_secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.has_broker_signing_keys_json ? [1] : []
+          content {
+            name = "BROKER_SIGNING_KEYS_JSON"
+            value_source {
+              secret_key_ref {
+                secret  = trimspace(var.broker_signing_keys_json_secret_id)
+                version = "latest"
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -2057,6 +2439,7 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
   depends_on = [
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_secret_manager_secret_iam_member.broker_signing_keys_json_control_plane_accessor,
   ]
 }
 
@@ -2182,7 +2565,7 @@ resource "google_cloud_run_v2_job" "maintenance" {
         }
         env {
           name  = "LITELLM_IAM_AUDIENCE"
-          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+          value = local.gateway_requires_invoker_iam ? google_cloud_run_v2_service.litellm_gateway.uri : ""
         }
         env {
           name = "LITELLM_MASTER_KEY"
@@ -2211,7 +2594,14 @@ resource "google_cloud_run_v2_job" "maintenance" {
         }
         env {
           name  = "PGSSLMODE"
-          value = "require"
+          value = local.node_pg_ssl_mode
+        }
+        dynamic "env" {
+          for_each = local.has_pg_ca_cert ? [1] : []
+          content {
+            name  = "PG_CA_CERT"
+            value = var.cloud_sql_server_ca_cert
+          }
         }
         env {
           name = "PGPASSWORD"
@@ -2259,6 +2649,20 @@ resource "google_cloud_run_v2_job" "maintenance" {
           name  = "BQ_SOC_AUDIT_TABLE"
           value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
         }
+        dynamic "env" {
+          for_each = var.bq_max_bytes_billed_usage != null ? [1] : []
+          content {
+            name  = "BQ_MAX_BYTES_BILLED_USAGE"
+            value = tostring(var.bq_max_bytes_billed_usage)
+          }
+        }
+        dynamic "env" {
+          for_each = var.bq_max_bytes_billed_audit != null ? [1] : []
+          content {
+            name  = "BQ_MAX_BYTES_BILLED_AUDIT"
+            value = tostring(var.bq_max_bytes_billed_audit)
+          }
+        }
         env {
           name  = "PROMPT_AUDIT_RETENTION_DAYS"
           value = tostring(var.prompt_audit_retention_days)
@@ -2270,10 +2674,6 @@ resource "google_cloud_run_v2_job" "maintenance" {
             value = env.value
           }
         }
-        env {
-          name  = "ALERT_EMAIL_WEBHOOK_URL"
-          value = var.alert_email_webhook_url
-        }
         dynamic "env" {
           for_each = local.email_secret_env
           content {
@@ -2281,6 +2681,18 @@ resource "google_cloud_run_v2_job" "maintenance" {
             value_source {
               secret_key_ref {
                 secret  = env.value
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_mfa_encryption_key_secret_id != "" ? [1] : []
+          content {
+            name = "MFA_ENCRYPTION_KEY"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_mfa_encryption_key_secret_id
                 version = "latest"
               }
             }

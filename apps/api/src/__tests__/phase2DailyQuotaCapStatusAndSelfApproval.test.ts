@@ -9,6 +9,7 @@ import type { Redis } from 'ioredis';
 import {
   LiveCapStatusResponseSchema,
   type BrokerPersonalUsageResponse,
+  type EnforcementScope,
   type InboxItemDetail,
   type InboxResponse,
   type LiveCapStatusResponse,
@@ -587,7 +588,7 @@ describe('Phase 2 — Daily-Only Personal Quotas, Org Admin Self-Approval, Inbox
       eventTs: new Date(nowMs - 1_000).toISOString(),
       clientSurface: 'ops-eval-runner',
       budgetAction: 'BLOCK',
-      triggeredScope: 'model_armor_response',
+      triggeredScope: 'model_armor_response' as unknown as EnforcementScope,
       httpStatus: 400,
       errorCode: 'MODEL_ARMOR_RESPONSE_BLOCKED',
     });

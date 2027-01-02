@@ -4,7 +4,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Cross-compile Zero-Dependency Pure-Go `agy-connect` CLI (6 targets)
 # -----------------------------------------------------------------------------
-FROM golang:1.25-alpine AS agy-connect-builder
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 AS agy-connect-builder
 WORKDIR /src/client/agy-connect
 
 ARG AGY_CONNECT_VERSION=2.0.0
@@ -44,7 +44,7 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 # Stage 2: Build Node/TypeScript Control Plane API, Web UI & Citizen Artifacts
 # -----------------------------------------------------------------------------
-FROM node:24-slim AS builder
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS builder
 WORKDIR /workspace
 
 ARG AGY_CONNECT_VERSION=2.0.0
@@ -114,32 +114,37 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 # Production Runtime Stage (Nonroot UID 1000 `node` user)
 # -----------------------------------------------------------------------------
-FROM node:24-slim AS runtime
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
+    HOME=/tmp \
     WEB_DIST_DIR=/app/apps/web/dist \
     BOOTSTRAP_CONFIG_PATH=/app/config/starter-bootstrap.json \
     REDIS_LUA_PATH=/app/gateway/redis_budget.lua \
     SQLITE_PATH=/tmp/agy-control-plane.db \
     CLIENT_DOWNLOADS_DIR=/app/client-downloads
 
-COPY --from=builder --chown=node:node /client-downloads ./client-downloads
+# Keep application code, dependencies, and served client installers owned by root:root
+# (read-only to the non-root `node` runtime user); only /tmp is writable at runtime.
+COPY --from=builder --chown=root:root /client-downloads ./client-downloads
 
-COPY --from=builder --chown=node:node /workspace/package.json /workspace/pnpm-workspace.yaml ./
-COPY --from=builder --chown=node:node /workspace/node_modules ./node_modules
-COPY --from=builder --chown=node:node /workspace/packages/shared/package.json ./packages/shared/
-COPY --from=builder --chown=node:node /workspace/packages/shared/dist ./packages/shared/dist
-COPY --from=builder --chown=node:node /workspace/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=builder --chown=node:node /workspace/apps/api/package.json ./apps/api/
-COPY --from=builder --chown=node:node /workspace/apps/api/dist ./apps/api/dist
-COPY --from=builder --chown=node:node /workspace/apps/api/node_modules ./apps/api/node_modules
-COPY --from=builder --chown=node:node /workspace/apps/web/dist ./apps/web/dist
+COPY --from=builder --chown=root:root /workspace/package.json /workspace/pnpm-workspace.yaml ./
+COPY --from=builder --chown=root:root /workspace/node_modules ./node_modules
+COPY --from=builder --chown=root:root /workspace/packages/shared/package.json ./packages/shared/
+COPY --from=builder --chown=root:root /workspace/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=root:root /workspace/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=builder --chown=root:root /workspace/apps/api/package.json ./apps/api/
+COPY --from=builder --chown=root:root /workspace/apps/api/dist ./apps/api/dist
+COPY --from=builder --chown=root:root /workspace/apps/api/node_modules ./apps/api/node_modules
+COPY --from=builder --chown=root:root /workspace/apps/web/dist ./apps/web/dist
 # Copies config/starter-bootstrap.json and config/templates/*.json into /app/config
-COPY --from=builder --chown=node:node /workspace/config ./config
-COPY --from=builder --chown=node:node /workspace/gateway/redis_budget.lua ./gateway/redis_budget.lua
+COPY --from=builder --chown=root:root /workspace/config ./config
+COPY --from=builder --chown=root:root /workspace/gateway/redis_budget.lua ./gateway/redis_budget.lua
+
+RUN chown root:root /app && chmod -R u=rwX,go=rX /app
 
 USER node
 EXPOSE 8080

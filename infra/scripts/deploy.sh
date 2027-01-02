@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Unified 1-Command GCP Deployer
+# AI Enterprise Gateway — Unified 1-Command GCP Deployer
 # ==============================================================================
 # Customer-friendly, idempotent 1-command deployer supporting any Google Cloud
 # organization or standalone GCP project with zero local Docker:
@@ -67,13 +67,28 @@ BOOTSTRAP_CONFIG="${BOOTSTRAP_CONFIG:-}"
 ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}"
 SELF_SERVE_REQUIRE_INVITE_CODE="${SELF_SERVE_REQUIRE_INVITE_CODE:-false}"
 BQ_BILLING_EXPORT_TABLE="${BQ_BILLING_EXPORT_TABLE:-}"
+BQ_FINOPS_DATASET_ID="${BQ_FINOPS_DATASET_ID:-ag_finops}"
+BQ_SOC_AUDIT_DATASET_ID="${BQ_SOC_AUDIT_DATASET_ID:-ag_audit_prompts}"
 BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-}"
 BQ_FINOPS_RETENTION_DAYS="${BQ_FINOPS_RETENTION_DAYS:-}"
 REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-}"
 ENABLE_CONSOLE_SOC_AUDIT_VIEWER="${ENABLE_CONSOLE_SOC_AUDIT_VIEWER:-true}"
-ENABLE_MODEL_GARDEN_MANAGEMENT="${ENABLE_MODEL_GARDEN_MANAGEMENT:-true}"
+ENABLE_MODEL_GARDEN_MANAGEMENT="${ENABLE_MODEL_GARDEN_MANAGEMENT:-}"
 MODEL_GARDEN_MAAS_ONLY="${MODEL_GARDEN_MAAS_ONLY:-true}"
-SIZING="${SIZING:-pilot}"
+SIZING="${SIZING:-${DEPLOYMENT_PROFILE:-pilot}}"
+CLOUD_RUN_DELETION_PROTECTION="${CLOUD_RUN_DELETION_PROTECTION:-}"
+GATEWAY_OTEL_TRACES_SAMPLER="${GATEWAY_OTEL_TRACES_SAMPLER:-}"
+GATEWAY_OTEL_TRACES_SAMPLER_ARG="${GATEWAY_OTEL_TRACES_SAMPLER_ARG:-}"
+ENABLE_EXTERNAL_ALB="${ENABLE_EXTERNAL_ALB:-false}"
+EXTERNAL_GATEWAY_DOMAIN="${EXTERNAL_GATEWAY_DOMAIN:-}"
+EXTERNAL_CONTROL_PLANE_DOMAIN="${EXTERNAL_CONTROL_PLANE_DOMAIN:-}"
+ENABLE_LITELLM_PRISMA_MIGRATE_JOB="${ENABLE_LITELLM_PRISMA_MIGRATE_JOB:-false}"
+SECRET_REPLICATION_POLICY="${SECRET_REPLICATION_POLICY:-}"
+SECRET_REPLICATION_LOCATIONS="${SECRET_REPLICATION_LOCATIONS:-}"
+SECRET_CMEK_KEY_ID="${SECRET_CMEK_KEY_ID:-}"
+VERTEX_DEFAULT_LOCATION="${VERTEX_DEFAULT_LOCATION:-}"
+ENABLE_MONITORING_ALERTS="${ENABLE_MONITORING_ALERTS:-true}"
+ALERT_NOTIFICATION_EMAIL="${ALERT_NOTIFICATION_EMAIL:-}"
 IAP_MEMBERS="${IAP_MEMBERS:-}"
 GATEWAY_URL="${GATEWAY_URL:-}"
 PORTAL_URL="${PORTAL_URL:-}"
@@ -87,19 +102,19 @@ OIDC_ENFORCE="${OIDC_ENFORCE:-}"
 ENABLE_TEST_VM="${ENABLE_TEST_VM:-false}"
 ENABLE_BOOTSTRAP_RESET_JOB="${ENABLE_BOOTSTRAP_RESET_JOB:-false}"
 OIDC_SERVICE_ACCOUNT_ROLES="${OIDC_SERVICE_ACCOUNT_ROLES:-}"
-REQUIRE_PINNED_LITELLM_DIGEST="${REQUIRE_PINNED_LITELLM_DIGEST:-false}"
+REQUIRE_PINNED_LITELLM_DIGEST="${REQUIRE_PINNED_LITELLM_DIGEST:-}"
 ENABLE_EVAL_RUNNER="${ENABLE_EVAL_RUNNER:-true}"
 EVAL_AGY_VERSION="${EVAL_AGY_VERSION:-}"
+IMAGE_TAG="${IMAGE_TAG:-}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 AUTO_APPROVE="${AUTO_APPROVE:-false}"
 
 # Optional environment overrides
 AR_REPO="${AR_REPO:-agy-governance}"
-MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
-# Pin LITELLM_BASE_IMAGE to an immutable @sha256 digest in production (INFRA-06):
+MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template-${ENV_NAME}}"
+# Pin LITELLM_BASE_IMAGE to an immutable @sha256 digest in production (OPS-03 / INFRA-06):
 #   crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
-#   LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<VERIFIED_DIGEST>"
-LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
+LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable@sha256:3da50b8ad7c69c7188b1da1bde3c42f0b60d87abdf4d931a374e916dfc041c31}}"
 IDP_PROVIDER="${IDP_PROVIDER:-}"
 OIDC_ISSUER_URL="${OIDC_ISSUER_URL:-}"
 OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-}"
@@ -116,6 +131,7 @@ SMTP_USER="${SMTP_USER:-}"
 SMTP_FROM="${SMTP_FROM:-}"
 SMTP_PASSWORD_SECRET_ID="${SMTP_PASSWORD_SECRET_ID:-}"
 ALERT_EMAIL_WEBHOOK_URL="${ALERT_EMAIL_WEBHOOK_URL:-}"
+ALERT_EMAIL_WEBHOOK_URL_SECRET_ID="${ALERT_EMAIL_WEBHOOK_URL_SECRET_ID:-}"
 ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID="${ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID:-}"
 ENABLE_SCIM_RELAY="${ENABLE_SCIM_RELAY:-false}"
 ORG_ID="${ORG_ID:-}"
@@ -209,8 +225,8 @@ Deployment Options:
   -h, --help                      Show this help message.
 
 Environment Overrides:
-  LITELLM_BASE_IMAGE (default: ghcr.io/berriai/litellm:main-stable; pin @sha256:<digest> for ha_prod)
-  REQUIRE_PINNED_LITELLM_DIGEST (default: false; set true to fail builds without @sha256: digest)
+  LITELLM_BASE_IMAGE (default: pinned ghcr.io/berriai/litellm:main-stable@sha256:...; @sha256: required in ha_prod)
+  REQUIRE_PINNED_LITELLM_DIGEST (default: true in ha_prod, false in pilot)
   PINNED_BROKER_HOSTS (optional comma-separated broker/gateway host allowlist baked into agy-connect binaries),
   ENABLE_EVAL_RUNNER (default: true; false is the same as --skip-eval-runner),
   EVAL_AGY_VERSION (optional; stops the build when the evaluation runner would get another agy version),
@@ -226,7 +242,11 @@ Environment Overrides:
   REDIS_ENABLE_RDB_PERSISTENCE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
   CLIENT_RELEASE_BASE_URL, CLIENT_EXTENSION_PUBLISHER_ID, TRUSTED_PROXY_HOPS,
   GATEWAY_MAX_CONCURRENCY, LITELLM_WORKERS, INTERNAL_DNS_DOMAIN,
-  ENABLE_MODEL_GARDEN_MANAGEMENT (default: true), MODEL_GARDEN_MAAS_ONLY (default: true),
+  ENABLE_MODEL_GARDEN_MANAGEMENT (default: false in ha_prod, true in pilot), MODEL_GARDEN_MAAS_ONLY (default: true),
+  SECRET_REPLICATION_LOCATIONS (optional comma-separated GCP regions; defaults to REGION),
+  SECRET_CMEK_KEY_ID, VERTEX_DEFAULT_LOCATION, BQ_FINOPS_DATASET_ID, BQ_SOC_AUDIT_DATASET_ID,
+  ENABLE_LITELLM_PRISMA_MIGRATE_JOB (default: false),
+  ENABLE_EXTERNAL_ALB (default: false), EXTERNAL_GATEWAY_DOMAIN, EXTERNAL_CONTROL_PLANE_DOMAIN,
   FINOPS_VIEWER_GROUP_EMAIL, SOC_AUDIT_GROUP_EMAIL, ADMIN_USER_EMAIL,
   INTERNAL_ALB_SSL_CERT_ID, PROMPT_AUDIT_RETENTION_DAYS, ORG_ID, FOLDER_ID, BILLING_ACCOUNT_ID
 
@@ -236,8 +256,9 @@ Alert Emails and SCIM (steps in docs/operations.md):
   SMTP_USER, SMTP_PASSWORD_SECRET_ID
                                   Sign-in for the mail server. The second one is the name of a Secret Manager
                                   secret that you create. Never put the password itself in deploy.env.
-  ALERT_EMAIL_WEBHOOK_URL, ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID
-                                  Email service that takes messages over HTTPS, used instead of a mail server.
+  ALERT_EMAIL_WEBHOOK_URL_SECRET_ID, ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID
+                                  Secret Manager secret IDs (prefixed with 'agy-') for an HTTPS email webhook service,
+                                  used instead of a mail server. Plaintext ALERT_EMAIL_WEBHOOK_URL is rejected.
   ENABLE_SCIM_RELAY (default: false)
                                   Set true to let Entra ID or Okta create and disable people through the Gateway.
 
@@ -532,11 +553,8 @@ if [[ "${SIZING}" != "pilot" && "${SIZING}" != "ha_prod" ]]; then
 fi
 
 if [[ -z "${OIDC_ENFORCE}" ]]; then
-  if [[ "${AUTH_MODE}" == "gcp_identity" || "${AUTH_MODE}" == "oidc_sso" || "${SIZING}" == "ha_prod" ]]; then
-    OIDC_ENFORCE="true"
-  else
-    OIDC_ENFORCE="false"
-  fi
+  # Default to true even for local_pilot so enabling Stage 2 Hybrid OIDC later enforces JWT verification (OPS-22).
+  OIDC_ENFORCE="true"
 elif [[ "${OIDC_ENFORCE}" == "false" && ( "${AUTH_MODE}" == "gcp_identity" || "${AUTH_MODE}" == "oidc_sso" ) ]]; then
   echo "  [WARN] --oidc-enforce false overrides default cryptographic JWT verification for ${AUTH_MODE}. Use only for temporary debugging." >&2
 fi
@@ -564,6 +582,19 @@ fi
 if [[ "${ENABLE_BOOTSTRAP_RESET_JOB}" != "true" && "${ENABLE_BOOTSTRAP_RESET_JOB}" != "false" ]]; then
   echo "ERROR: ENABLE_BOOTSTRAP_RESET_JOB must be 'true' or 'false' (got '${ENABLE_BOOTSTRAP_RESET_JOB}')." >&2
   exit 1
+fi
+
+if [[ -n "${ALERT_EMAIL_WEBHOOK_URL}" ]]; then
+  echo "ERROR: Plaintext ALERT_EMAIL_WEBHOOK_URL is no longer supported (OPS-16). Store the webhook URL in Secret Manager (prefixed with 'agy-') and set ALERT_EMAIL_WEBHOOK_URL_SECRET_ID instead." >&2
+  exit 1
+fi
+
+if [[ "${ENABLE_MODEL_GARDEN_MANAGEMENT}" == "" ]]; then
+  if [[ "${SIZING}" == "ha_prod" ]]; then
+    ENABLE_MODEL_GARDEN_MANAGEMENT="false"
+  else
+    ENABLE_MODEL_GARDEN_MANAGEMENT="true"
+  fi
 fi
 
 if [[ "${ENABLE_MODEL_GARDEN_MANAGEMENT}" != "true" && "${ENABLE_MODEL_GARDEN_MANAGEMENT}" != "false" ]]; then
@@ -601,6 +632,14 @@ if [[ -n "${BQ_FINOPS_RETENTION_DAYS}" && ! "${BQ_FINOPS_RETENTION_DAYS}" =~ ^[0
   exit 1
 fi
 
+if [[ -z "${REQUIRE_PINNED_LITELLM_DIGEST}" ]]; then
+  if [[ "${SIZING}" == "ha_prod" ]]; then
+    REQUIRE_PINNED_LITELLM_DIGEST="true"
+  else
+    REQUIRE_PINNED_LITELLM_DIGEST="false"
+  fi
+fi
+
 if [[ "${SKIP_BUILD}" != "true" ]]; then
   case "${LITELLM_BASE_IMAGE}" in
     *REPLACE_WITH*|*PINNED_SHA256*|*\<*|*\>*)
@@ -615,12 +654,9 @@ EOF
       ;;
   esac
   if [[ "${LITELLM_BASE_IMAGE}" != *"@sha256:"* ]]; then
-    if [[ "${REQUIRE_PINNED_LITELLM_DIGEST}" == "true" ]]; then
-      echo "ERROR: REQUIRE_PINNED_LITELLM_DIGEST=true requires LITELLM_BASE_IMAGE to include an immutable @sha256: digest (got '${LITELLM_BASE_IMAGE}')." >&2
+    if [[ "${REQUIRE_PINNED_LITELLM_DIGEST}" == "true" || "${SIZING}" == "ha_prod" ]]; then
+      echo "ERROR: ha_prod / REQUIRE_PINNED_LITELLM_DIGEST=true requires LITELLM_BASE_IMAGE to include an immutable @sha256: digest (got '${LITELLM_BASE_IMAGE}')." >&2
       exit 1
-    fi
-    if [[ "${SIZING}" == "ha_prod" ]]; then
-      echo "  [WARN] LITELLM_BASE_IMAGE ('${LITELLM_BASE_IMAGE}') uses a mutable tag in ha_prod. Pin an immutable @sha256: digest in environments/${ENV_NAME}/deploy.env (crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable)." >&2
     fi
   fi
 fi
@@ -640,6 +676,7 @@ if [[ "${SIZING}" == "ha_prod" ]]; then
   PG_AVAILABILITY_TYPE="REGIONAL"
   PG_TIER="db-custom-4-15360"
   PG_DELETION_PROTECTION="true"
+  CLOUD_RUN_DELETION_PROTECTION="${CLOUD_RUN_DELETION_PROTECTION:-true}"
   CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS:-600}"
   REDIS_TIER="STANDARD_HA"
   REDIS_MEMORY_SIZE_GB="4"
@@ -648,11 +685,14 @@ if [[ "${SIZING}" == "ha_prod" ]]; then
   CONTROL_PLANE_MIN_INSTANCES="${CONTROL_PLANE_MIN_INSTANCES:-2}"
   BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-true}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-90}"
+  GATEWAY_OTEL_TRACES_SAMPLER="${GATEWAY_OTEL_TRACES_SAMPLER:-parentbased_traceidratio}"
+  GATEWAY_OTEL_TRACES_SAMPLER_ARG="${GATEWAY_OTEL_TRACES_SAMPLER_ARG:-0.1}"
 else
   PG_AVAILABILITY_TYPE="ZONAL"
   PG_TIER="db-custom-2-7680"
   PG_DELETION_PROTECTION="false"
-  CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS:-400}"
+  CLOUD_RUN_DELETION_PROTECTION="${CLOUD_RUN_DELETION_PROTECTION:-false}"
+  CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS:-450}"
   REDIS_TIER="BASIC"
   REDIS_MEMORY_SIZE_GB="1"
   REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-false}"
@@ -660,6 +700,8 @@ else
   CONTROL_PLANE_MIN_INSTANCES="${CONTROL_PLANE_MIN_INSTANCES:-1}"
   BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-false}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-30}"
+  GATEWAY_OTEL_TRACES_SAMPLER="${GATEWAY_OTEL_TRACES_SAMPLER:-always_on}"
+  GATEWAY_OTEL_TRACES_SAMPLER_ARG="${GATEWAY_OTEL_TRACES_SAMPLER_ARG:-}"
 fi
 
 if [[ ! "${CLOUD_SQL_MAX_CONNECTIONS}" =~ ^[0-9]+$ ]] || (( 10#${CLOUD_SQL_MAX_CONNECTIONS} < 14 || 10#${CLOUD_SQL_MAX_CONNECTIONS} > 262142 )); then
@@ -712,6 +754,7 @@ if [[ "${MODE}" == "multi_device" ]]; then
     fi
   fi
   CREATE_SELF_SIGNED_CERT="false"
+  ALLOW_STATEFUL_SELF_SIGNED_CA="false"
   # Leave URLs empty by default so Terraform derives deterministic *.run.app URLs
   GATEWAY_PUBLIC_URL="${GATEWAY_URL}"
   CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL}"
@@ -720,11 +763,22 @@ else
   ENABLE_CONTROL_PLANE_IAP="${ENABLE_CONTROL_PLANE_IAP:-false}"
   if [[ -n "${INTERNAL_ALB_SSL_CERT_ID}" ]]; then
     CREATE_SELF_SIGNED_CERT="false"
+    ALLOW_STATEFUL_SELF_SIGNED_CA="false"
   else
+    if [[ "${SIZING}" == "ha_prod" ]]; then
+      echo "ERROR: internal_vpc with sizing=ha_prod requires INTERNAL_ALB_SSL_CERT_ID (corporate PKI / Google CAS) so no self-signed CA private key is stored in Terraform state (OPS-04)." >&2
+      exit 1
+    fi
     CREATE_SELF_SIGNED_CERT="true"
+    ALLOW_STATEFUL_SELF_SIGNED_CA="true"
   fi
   GATEWAY_PUBLIC_URL="${GATEWAY_URL:-https://agy-gateway.${INTERNAL_DNS_DOMAIN}}"
   CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL:-https://ai-portal.${INTERNAL_DNS_DOMAIN}}"
+fi
+
+if [[ "${ENABLE_EXTERNAL_ALB}" == "true" && "${ENABLE_EVAL_RUNNER}" == "true" ]]; then
+  echo "  [INFO] Leaving out the evaluation runner: Gateway ingress is locked to the External ALB."
+  ENABLE_EVAL_RUNNER="false"
 fi
 
 if [[ "${ENABLE_CONTROL_PLANE_IAP}" != "true" && "${ENABLE_CONTROL_PLANE_IAP}" != "false" ]]; then
@@ -732,9 +786,10 @@ if [[ "${ENABLE_CONTROL_PLANE_IAP}" != "true" && "${ENABLE_CONTROL_PLANE_IAP}" !
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/agy-deploy-XXXXXX)"
+TMP_DIR="$(umask 077 && mktemp -d /tmp/agy-deploy-XXXXXX)"
 cleanup() {
   rm -rf "${TMP_DIR}"
+  unset TF_VAR_pg_password 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -747,11 +802,16 @@ command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl not found in PATH."
 
 if ! command -v terraform >/dev/null 2>&1; then
   cat >&2 <<'EOF'
-ERROR: `terraform` (>= 1.7.0) is not installed on this machine.
+ERROR: `terraform` (>= 1.11.0) is not installed on this machine.
 
-Install Terraform (>= 1.7.0) or run from Google Cloud Shell:
+Install Terraform (>= 1.11.0) or run from Google Cloud Shell:
   https://developer.hashicorp.com/terraform/install
 EOF
+  exit 1
+fi
+TF_VER="$(terraform version 2>/dev/null | head -n1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")"
+if ! python3 -c 'import sys; a=tuple(int(x) for x in sys.argv[1].split(".")[:3]); sys.exit(0 if a >= (1, 11, 0) else 1)' "${TF_VER}"; then
+  echo "ERROR: Terraform >= 1.11.0 is required (found v${TF_VER})." >&2
   exit 1
 fi
 
@@ -884,7 +944,7 @@ PYEOF
 )"
 
 echo "================================================================================"
-echo " Antigravity Enterprise Budget Gateway — Unified GCP Deployment"
+echo " AI Enterprise Gateway — Unified GCP Deployment"
 echo " Account    : ${ACTIVE_ACCOUNT}"
 echo " Project ID : ${PROJECT_ID} (create=${CREATE_PROJECT})"
 echo " Region/Zone: ${REGION} / ${ZONE}"
@@ -977,10 +1037,9 @@ else
 fi
 
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)' --quiet)"
-gcloud config set project "${PROJECT_ID}" --quiet
-if ! gcloud auth application-default set-quota-project "${PROJECT_ID}" --quiet 2>/dev/null; then
-  echo "  [WARN] Could not update ADC quota project to '${PROJECT_ID}'; continuing with existing ADC context." >&2
-fi
+# Export process-scoped project context without mutating global operator gcloud/ADC config (OPS-22).
+export CLOUDSDK_CORE_PROJECT="${PROJECT_ID}"
+export GOOGLE_CLOUD_QUOTA_PROJECT="${PROJECT_ID}"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -1037,6 +1096,13 @@ echo ""
 # Step 3: Bootstrap GCP APIs, Artifact Registry, Model Armor & Secrets
 # ------------------------------------------------------------------------------
 echo "==> [Step 3/${TOTAL_STEPS}] Bootstrapping APIs, Artifact Registry (${REGION}), Model Armor (${MODEL_ARMOR_LOCATION}) & Secrets..."
+if [[ -z "${SECRET_REPLICATION_POLICY}" && -z "${SECRET_REPLICATION_LOCATIONS}" ]]; then
+  if gcloud secrets describe "agy-pg-password-${ENV_NAME}" \
+    --project="${PROJECT_ID}" --format='json(replication)' 2>/dev/null | grep -q '"automatic"'; then
+    SECRET_REPLICATION_POLICY="automatic"
+    echo "  [INFO] Detected existing automatic-replicated secret agy-pg-password-${ENV_NAME}; setting secret_replication_locations = [] to avoid immutable secret replacement."
+  fi
+fi
 GCP_PROJECT_ID="${PROJECT_ID}" \
 GCP_REGION="${REGION}" \
 MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION}" \
@@ -1046,6 +1112,9 @@ OIDC_CLIENT_ID="${OIDC_CLIENT_ID}" \
 AR_REPO="${AR_REPO}" \
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE}" \
+SECRET_REPLICATION_POLICY="${SECRET_REPLICATION_POLICY:-user-managed}" \
+SECRET_REPLICATION_LOCATIONS="${SECRET_REPLICATION_LOCATIONS}" \
+SECRET_CMEK_KEY_ID="${SECRET_CMEK_KEY_ID}" \
 OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}" \
   bash "${REPO_ROOT}/infra/scripts/bootstrap_gcp.sh"
 echo ""
@@ -1053,9 +1122,15 @@ echo ""
 # ------------------------------------------------------------------------------
 # Step 4: Remote Cloud Build for Gateway, Control Plane & Evaluation Runner (Zero Local Docker)
 # ------------------------------------------------------------------------------
-GW_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:main-stable"
-CP_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:v1.0.0"
-EVAL_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-eval-runner:v1.0.0"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo "nogit")"
+IMAGE_TAG="${IMAGE_TAG:-${ENV_NAME}-${GIT_SHA}}"
+if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: Invalid IMAGE_TAG '${IMAGE_TAG}'." >&2
+  exit 1
+fi
+GW_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:${IMAGE_TAG}"
+CP_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${IMAGE_TAG}"
+EVAL_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-eval-runner:${IMAGE_TAG}"
 EVAL_IMAGE=""
 
 if [[ "${SKIP_BUILD}" == "true" ]]; then
@@ -1117,17 +1192,36 @@ else
     echo "  [OK] Reusing dedicated Cloud Build SA: ${CB_SA_EMAIL}"
   fi
 
-  for role in \
-    roles/cloudbuild.builds.builder \
-    roles/artifactregistry.writer \
-    roles/logging.logWriter \
-    roles/storage.objectUser; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${CB_SA_EMAIL}" \
-      --role="${role}" \
-      --condition=None \
-      --quiet >/dev/null
-  done
+  # Dedicated private Cloud Build source staging bucket (scoped per env; avoids project-wide storage.objectUser, OPS-07).
+  CB_STAGING_BUCKET="${CB_STAGING_BUCKET:-${PROJECT_ID}-agy-cb-staging-${ENV_NAME}}"
+  if ! gcloud storage buckets describe "gs://${CB_STAGING_BUCKET}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+    gcloud storage buckets create "gs://${CB_STAGING_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --location="${REGION}" \
+      --uniform-bucket-level-access \
+      --public-access-prevention \
+      --quiet
+    echo "  [OK] Created dedicated Cloud Build staging bucket: gs://${CB_STAGING_BUCKET}"
+  fi
+
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${CB_SA_EMAIL}" \
+    --role="roles/logging.logWriter" \
+    --condition=None \
+    --quiet >/dev/null
+
+  gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGING_BUCKET}" \
+    --member="serviceAccount:${CB_SA_EMAIL}" \
+    --role="roles/storage.objectUser" \
+    --project="${PROJECT_ID}" \
+    --quiet >/dev/null
+
+  gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
+    --location="${REGION}" \
+    --member="serviceAccount:${CB_SA_EMAIL}" \
+    --role="roles/artifactregistry.writer" \
+    --project="${PROJECT_ID}" \
+    --quiet >/dev/null
 
   if [[ "${CB_SA_CREATED}" == "true" ]]; then
     echo "  Waiting 30s for newly created Cloud Build SA IAM propagation..."
@@ -1169,11 +1263,50 @@ options:
   logging: CLOUD_LOGGING_ONLY
 EOF
 
+  CB_IGNORE_FILE="${TMP_DIR}/cloudbuild.gcloudignore"
+  cat <<'EOF' >"${CB_IGNORE_FILE}"
+.git/
+node_modules/
+apps/*/node_modules/
+packages/*/node_modules/
+.pnpm-store/
+.data/
+**/dist/
+**/__pycache__/
+.pytest_cache/
+tests/
+.env
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+*.p12
+*.pfx
+*.srl
+infra/terraform/.terraform/
+infra/terraform/*.tfstate*
+infra/terraform/terraform.tfstate.d/
+infra/terraform/backend.tf
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+environments/*
+!environments/example.env
+eval-runner/
+*.log
+EOF
+
+  CB_IGNORE_FILE_EVAL="${TMP_DIR}/cloudbuild.eval.gcloudignore"
+  grep -vx 'eval-runner/' "${CB_IGNORE_FILE}" >"${CB_IGNORE_FILE_EVAL}"
+
   echo "  Building LiteLLM Gateway image (${GW_IMAGE_TAGGED}, base=${LITELLM_BASE_IMAGE})..."
   submit_cloud_build "${REPO_ROOT}/gateway" \
     --region="${REGION}" \
     --service-account="${CB_SA_RESOURCE}" \
+    --gcs-source-staging-dir="gs://${CB_STAGING_BUCKET}/source" \
     --config="${GW_CLOUDBUILD_YAML}" \
+    --ignore-file="${CB_IGNORE_FILE}" \
     --project="${PROJECT_ID}" \
     --quiet
 
@@ -1275,43 +1408,11 @@ options:
 EOF
   } >"${CP_CLOUDBUILD_YAML}"
 
-  CB_IGNORE_FILE="${TMP_DIR}/cloudbuild.gcloudignore"
-  cat <<'EOF' >"${CB_IGNORE_FILE}"
-.git/
-node_modules/
-apps/*/node_modules/
-packages/*/node_modules/
-.pnpm-store/
-.data/
-**/dist/
-**/__pycache__/
-.pytest_cache/
-.env
-.env.*
-!.env.example
-certs/
-*.pem
-*.key
-*.p12
-*.pfx
-*.srl
-infra/terraform/.terraform/
-infra/terraform/*.tfstate*
-infra/terraform/terraform.tfstate.d/
-infra/terraform/backend.tf
-*.tfvars
-*.tfvars.json
-!*.tfvars.example
-environments/*
-!environments/example.env
-eval-runner/
-*.log
-EOF
-
   echo "  Building Control Plane image (${CP_IMAGE_TAGGED}, PinnedBrokerHosts=${RESOLVED_PINNED_BROKER_HOSTS:-<unpinned>})..."
   submit_cloud_build "${REPO_ROOT}" \
     --region="${REGION}" \
     --service-account="${CB_SA_RESOURCE}" \
+    --gcs-source-staging-dir="gs://${CB_STAGING_BUCKET}/source" \
     --config="${CP_CLOUDBUILD_YAML}" \
     --ignore-file="${CB_IGNORE_FILE}" \
     --project="${PROJECT_ID}" \
@@ -1349,7 +1450,9 @@ EOF
     if ! submit_cloud_build "${REPO_ROOT}/eval-runner" \
       --region="${REGION}" \
       --service-account="${CB_SA_RESOURCE}" \
+      --gcs-source-staging-dir="gs://${CB_STAGING_BUCKET}/source" \
       --config="${EVAL_CLOUDBUILD_YAML}" \
+      --ignore-file="${CB_IGNORE_FILE_EVAL}" \
       --project="${PROJECT_ID}" \
       --quiet; then
       echo "ERROR: The evaluation runner image did not build. Use --skip-eval-runner to deploy without it." >&2
@@ -1374,106 +1477,237 @@ fi
 # ------------------------------------------------------------------------------
 ENV_DIR="${REPO_ROOT}/environments/${ENV_NAME}"
 mkdir -p "${ENV_DIR}"
+chmod 0700 "${ENV_DIR}"
 GENERATED_TFVARS="${ENV_DIR}/generated.auto.tfvars"
 OVERRIDES_TFVARS="${ENV_DIR}/overrides.tfvars"
 
 echo "==> [Step 5/${TOTAL_STEPS}] Generating environments/${ENV_NAME}/generated.auto.tfvars, isolating state & importing pre-seeded resources..."
 unset GOOGLE_OAUTH_ACCESS_TOKEN || true
 
-cat <<EOF >"${GENERATED_TFVARS}"
-# Generated by infra/scripts/deploy.sh (env=${ENV_NAME}, mode=${MODE}, sizing=${SIZING}, region=${REGION})
-# Do NOT edit manually; place persistent custom overrides (mTLS, VPC CIDR, monitoring alerts,
-# oidc_service_account_roles, etc.) in environments/${ENV_NAME}/overrides.tfvars.
-project_id  = "${PROJECT_ID}"
-region      = "${REGION}"
-environment = "${ENV_NAME}"
+# Write generated.auto.tfvars using Python JSON-to-HCL escaping under umask 077 so
+# quotes, backslashes, and `${` / `%{` sequences cannot break or inject HCL (OPS-22).
+(
+  umask 077
+  PROJECT_ID="${PROJECT_ID}" \
+  REGION="${REGION}" \
+  ENV_NAME="${ENV_NAME}" \
+  SIZING="${SIZING}" \
+  MODE="${MODE}" \
+  AUTH_MODE="${AUTH_MODE}" \
+  SEED_MODE="${SEED_MODE}" \
+  BOOTSTRAP_CONFIG_FILE="${BOOTSTRAP_CONFIG_FILE}" \
+  BOOTSTRAP_SKIP_WIZARD="${BOOTSTRAP_SKIP_WIZARD}" \
+  ALLOW_BOOTSTRAP_RECOVERY="${ALLOW_BOOTSTRAP_RECOVERY}" \
+  ENABLE_CONSOLE_SOC_AUDIT_VIEWER="${ENABLE_CONSOLE_SOC_AUDIT_VIEWER}" \
+  ENABLE_MODEL_GARDEN_MANAGEMENT="${ENABLE_MODEL_GARDEN_MANAGEMENT}" \
+  MODEL_GARDEN_MAAS_ONLY="${MODEL_GARDEN_MAAS_ONLY}" \
+  BQ_BILLING_EXPORT_TABLE="${BQ_BILLING_EXPORT_TABLE}" \
+  BQ_FINOPS_DATASET_ID="${BQ_FINOPS_DATASET_ID}" \
+  BQ_SOC_AUDIT_DATASET_ID="${BQ_SOC_AUDIT_DATASET_ID}" \
+  ALLOWED_DOMAINS_HCL="${ALLOWED_DOMAINS_HCL}" \
+  SELF_SERVE_REQUIRE_INVITE_CODE="${SELF_SERVE_REQUIRE_INVITE_CODE}" \
+  ENABLE_INTERNAL_ALB="${ENABLE_INTERNAL_ALB}" \
+  ENABLE_EXTERNAL_ALB="${ENABLE_EXTERNAL_ALB}" \
+  EXTERNAL_GATEWAY_DOMAIN="${EXTERNAL_GATEWAY_DOMAIN}" \
+  EXTERNAL_CONTROL_PLANE_DOMAIN="${EXTERNAL_CONTROL_PLANE_DOMAIN}" \
+  ENABLE_CONTROL_PLANE_IAP="${ENABLE_CONTROL_PLANE_IAP}" \
+  IAP_MEMBERS_HCL="${IAP_MEMBERS_HCL}" \
+  GW_IMAGE="${GW_IMAGE}" \
+  CP_IMAGE="${CP_IMAGE}" \
+  EVAL_IMAGE="${EVAL_IMAGE}" \
+  GATEWAY_PUBLIC_URL="${GATEWAY_PUBLIC_URL}" \
+  CONTROL_PLANE_PUBLIC_URL="${CONTROL_PLANE_PUBLIC_URL}" \
+  INTERNAL_DNS_DOMAIN="${INTERNAL_DNS_DOMAIN}" \
+  CLIENT_RELEASE_BASE_URL="${CLIENT_RELEASE_BASE_URL}" \
+  MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION}" \
+  MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
+  PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS}" \
+  BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION}" \
+  FINOPS_VIEWER_GROUP_EMAIL="${FINOPS_VIEWER_GROUP_EMAIL}" \
+  SOC_AUDIT_GROUP_EMAIL="${SOC_AUDIT_GROUP_EMAIL}" \
+  ADMIN_USER_EMAIL="${ADMIN_USER_EMAIL}" \
+  ALERT_NOTIFICATION_EMAIL="${ALERT_NOTIFICATION_EMAIL}" \
+  ENABLE_MONITORING_ALERTS="${ENABLE_MONITORING_ALERTS}" \
+  IDP_PROVIDER="${IDP_PROVIDER}" \
+  GCP_DIRECTORY_CUSTOMER_ID="${GCP_DIRECTORY_CUSTOMER_ID}" \
+  OIDC_ISSUER_URL="${OIDC_ISSUER_URL}" \
+  OIDC_CLIENT_ID="${OIDC_CLIENT_ID}" \
+  IDP_CLIENT_SECRET_IDS_HCL="${IDP_CLIENT_SECRET_IDS_HCL}" \
+  OIDC_ENFORCE="${OIDC_ENFORCE}" \
+  OIDC_SERVICE_ACCOUNT_ROLES="${OIDC_SERVICE_ACCOUNT_ROLES}" \
+  SMTP_HOST="${SMTP_HOST}" \
+  SMTP_PORT="${SMTP_PORT}" \
+  SMTP_USER="${SMTP_USER}" \
+  SMTP_FROM="${SMTP_FROM}" \
+  SMTP_PASSWORD_SECRET_ID="${SMTP_PASSWORD_SECRET_ID}" \
+  ALERT_EMAIL_WEBHOOK_URL_SECRET_ID="${ALERT_EMAIL_WEBHOOK_URL_SECRET_ID}" \
+  ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID="${ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID}" \
+  ENABLE_SCIM_RELAY="${ENABLE_SCIM_RELAY}" \
+  PG_AVAILABILITY_TYPE="${PG_AVAILABILITY_TYPE}" \
+  PG_TIER="${PG_TIER}" \
+  PG_DELETION_PROTECTION="${PG_DELETION_PROTECTION}" \
+  CLOUD_RUN_DELETION_PROTECTION="${CLOUD_RUN_DELETION_PROTECTION}" \
+  CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS}" \
+  REDIS_TIER="${REDIS_TIER}" \
+  REDIS_MEMORY_SIZE_GB="${REDIS_MEMORY_SIZE_GB}" \
+  REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE}" \
+  GATEWAY_MIN_INSTANCES="${GATEWAY_MIN_INSTANCES}" \
+  CONTROL_PLANE_MIN_INSTANCES="${CONTROL_PLANE_MIN_INSTANCES}" \
+  GATEWAY_OTEL_TRACES_SAMPLER="${GATEWAY_OTEL_TRACES_SAMPLER}" \
+  GATEWAY_OTEL_TRACES_SAMPLER_ARG="${GATEWAY_OTEL_TRACES_SAMPLER_ARG}" \
+  ENABLE_LITELLM_PRISMA_MIGRATE_JOB="${ENABLE_LITELLM_PRISMA_MIGRATE_JOB}" \
+  VERTEX_DEFAULT_LOCATION="${VERTEX_DEFAULT_LOCATION}" \
+  SECRET_REPLICATION_POLICY="${SECRET_REPLICATION_POLICY}" \
+  SECRET_REPLICATION_LOCATIONS="${SECRET_REPLICATION_LOCATIONS}" \
+  SECRET_CMEK_KEY_ID="${SECRET_CMEK_KEY_ID}" \
+  INTERNAL_ALB_SSL_CERT_ID="${INTERNAL_ALB_SSL_CERT_ID}" \
+  CREATE_SELF_SIGNED_CERT="${CREATE_SELF_SIGNED_CERT}" \
+  ALLOW_STATEFUL_SELF_SIGNED_CA="${ALLOW_STATEFUL_SELF_SIGNED_CA}" \
+  ENABLE_BOOTSTRAP_RESET_JOB="${ENABLE_BOOTSTRAP_RESET_JOB}" \
+  ENABLE_TEST_VM="${ENABLE_TEST_VM}" \
+  ZONE="${ZONE}" \
+  CLIENT_EXTENSION_PUBLISHER_ID="${CLIENT_EXTENSION_PUBLISHER_ID}" \
+  TRUSTED_PROXY_HOPS="${TRUSTED_PROXY_HOPS}" \
+  GATEWAY_MAX_CONCURRENCY="${GATEWAY_MAX_CONCURRENCY}" \
+  LITELLM_WORKERS="${LITELLM_WORKERS}" \
+  BQ_FINOPS_RETENTION_DAYS="${BQ_FINOPS_RETENTION_DAYS}" \
+  python3 - "${GENERATED_TFVARS}" <<'PYEOF'
+import json
+import os
+import sys
 
-# Deployment access & auth profile
-access_mode                     = "${MODE}"
-auth_mode                       = "${AUTH_MODE}"
-seed_mode                       = "${SEED_MODE}"
-bootstrap_config_file           = "${BOOTSTRAP_CONFIG_FILE}"
-bootstrap_skip_wizard           = ${BOOTSTRAP_SKIP_WIZARD}
-allow_bootstrap_recovery        = ${ALLOW_BOOTSTRAP_RECOVERY}
-enable_console_soc_audit_viewer = ${ENABLE_CONSOLE_SOC_AUDIT_VIEWER}
-enable_model_garden_management  = ${ENABLE_MODEL_GARDEN_MANAGEMENT}
-model_garden_maas_only          = ${MODEL_GARDEN_MAAS_ONLY}
-bq_billing_export_table         = "${BQ_BILLING_EXPORT_TABLE}"
-self_serve_allowed_domains      = ${ALLOWED_DOMAINS_HCL}
-self_serve_require_invite_code  = ${SELF_SERVE_REQUIRE_INVITE_CODE}
-enable_internal_alb             = ${ENABLE_INTERNAL_ALB}
-enable_control_plane_iap        = ${ENABLE_CONTROL_PLANE_IAP}
-iap_access_members              = ${IAP_MEMBERS_HCL}
+out_path = sys.argv[1]
 
-gateway_image       = "${GW_IMAGE}"
-control_plane_image = "${CP_IMAGE}"
-eval_runner_image   = "${EVAL_IMAGE}"
+def hcl_str(val: str) -> str:
+    escaped = val.replace("${", "$${").replace("%{", "%%{")
+    return json.dumps(escaped)
 
-gateway_public_url       = "${GATEWAY_PUBLIC_URL}"
-control_plane_public_url = "${CONTROL_PLANE_PUBLIC_URL}"
-internal_dns_domain      = "${INTERNAL_DNS_DOMAIN}"
-client_release_base_url  = "${CLIENT_RELEASE_BASE_URL}"
+def hcl_bool(name: str) -> str:
+    return "true" if os.environ.get(name, "").strip().lower() == "true" else "false"
 
-model_armor_location        = "${MODEL_ARMOR_LOCATION}"
-model_armor_template_id     = "${MODEL_ARMOR_TEMPLATE_ID}"
-prompt_audit_retention_days = ${PROMPT_AUDIT_RETENTION_DAYS}
-bq_deletion_protection      = ${BQ_DELETION_PROTECTION}
+def hcl_int(name: str) -> str:
+    return str(int(os.environ[name].strip()))
 
-finops_viewer_group_email = "${FINOPS_VIEWER_GROUP_EMAIL}"
-soc_audit_group_email     = "${SOC_AUDIT_GROUP_EMAIL}"
-admin_user_email          = "${ADMIN_USER_EMAIL}"
+def hcl_list_from_json(name: str) -> str:
+    items = json.loads(os.environ[name])
+    return "[" + ", ".join(hcl_str(str(x)) for x in items) + "]"
 
-idp_provider               = "${IDP_PROVIDER}"
-gcp_directory_customer_id  = "${GCP_DIRECTORY_CUSTOMER_ID}"
-oidc_issuer_url            = "${OIDC_ISSUER_URL}"
-oidc_client_id             = "${OIDC_CLIENT_ID}"
-idp_client_secret_ids      = ${IDP_CLIENT_SECRET_IDS_HCL}
-oidc_enforce               = ${OIDC_ENFORCE}
-oidc_service_account_roles = "${OIDC_SERVICE_ACCOUNT_ROLES}"
+env = os.environ
+lines = [
+    f"# Generated by infra/scripts/deploy.sh (env={env['ENV_NAME']}, mode={env['MODE']}, sizing={env['SIZING']}, region={env['REGION']})",
+    "# Do NOT edit manually; place persistent custom overrides (mTLS, VPC CIDR, monitoring alerts,",
+    f"# oidc_service_account_roles, etc.) in environments/{env['ENV_NAME']}/overrides.tfvars.",
+    f"project_id         = {hcl_str(env['PROJECT_ID'])}",
+    f"region             = {hcl_str(env['REGION'])}",
+    f"environment        = {hcl_str(env['ENV_NAME'])}",
+    f"deployment_profile = {hcl_str(env['SIZING'])}",
+    "",
+    "# Deployment access & auth profile",
+    f"access_mode                     = {hcl_str(env['MODE'])}",
+    f"auth_mode                       = {hcl_str(env['AUTH_MODE'])}",
+    f"seed_mode                       = {hcl_str(env['SEED_MODE'])}",
+    f"bootstrap_config_file           = {hcl_str(env['BOOTSTRAP_CONFIG_FILE'])}",
+    f"bootstrap_skip_wizard           = {hcl_bool('BOOTSTRAP_SKIP_WIZARD')}",
+    f"allow_bootstrap_recovery        = {hcl_bool('ALLOW_BOOTSTRAP_RECOVERY')}",
+    f"enable_console_soc_audit_viewer = {hcl_bool('ENABLE_CONSOLE_SOC_AUDIT_VIEWER')}",
+    f"enable_model_garden_management  = {hcl_bool('ENABLE_MODEL_GARDEN_MANAGEMENT')}",
+    f"model_garden_maas_only          = {hcl_bool('MODEL_GARDEN_MAAS_ONLY')}",
+    f"bq_billing_export_table         = {hcl_str(env['BQ_BILLING_EXPORT_TABLE'])}",
+    f"bq_finops_dataset_id            = {hcl_str(env['BQ_FINOPS_DATASET_ID'])}",
+    f"bq_soc_audit_dataset_id         = {hcl_str(env['BQ_SOC_AUDIT_DATASET_ID'])}",
+    f"self_serve_allowed_domains      = {hcl_list_from_json('ALLOWED_DOMAINS_HCL')}",
+    f"self_serve_require_invite_code  = {hcl_bool('SELF_SERVE_REQUIRE_INVITE_CODE')}",
+    f"enable_internal_alb             = {hcl_bool('ENABLE_INTERNAL_ALB')}",
+    f"enable_external_alb             = {hcl_bool('ENABLE_EXTERNAL_ALB')}",
+    f"external_gateway_domain         = {hcl_str(env['EXTERNAL_GATEWAY_DOMAIN'])}",
+    f"external_control_plane_domain   = {hcl_str(env['EXTERNAL_CONTROL_PLANE_DOMAIN'])}",
+    f"enable_control_plane_iap        = {hcl_bool('ENABLE_CONTROL_PLANE_IAP')}",
+    f"iap_access_members              = {hcl_list_from_json('IAP_MEMBERS_HCL')}",
+    "",
+    f"gateway_image       = {hcl_str(env['GW_IMAGE'])}",
+    f"control_plane_image = {hcl_str(env['CP_IMAGE'])}",
+    f"eval_runner_image   = {hcl_str(env['EVAL_IMAGE'])}",
+    "",
+    f"gateway_public_url       = {hcl_str(env['GATEWAY_PUBLIC_URL'])}",
+    f"control_plane_public_url = {hcl_str(env['CONTROL_PLANE_PUBLIC_URL'])}",
+    f"internal_dns_domain      = {hcl_str(env['INTERNAL_DNS_DOMAIN'])}",
+    f"client_release_base_url  = {hcl_str(env['CLIENT_RELEASE_BASE_URL'])}",
+    "",
+    f"model_armor_location        = {hcl_str(env['MODEL_ARMOR_LOCATION'])}",
+    f"model_armor_template_id     = {hcl_str(env['MODEL_ARMOR_TEMPLATE_ID'])}",
+    f"vertex_default_location     = {hcl_str(env['VERTEX_DEFAULT_LOCATION'])}",
+    f"secret_cmek_key_id          = {hcl_str(env['SECRET_CMEK_KEY_ID'])}",
+    f"prompt_audit_retention_days = {hcl_int('PROMPT_AUDIT_RETENTION_DAYS')}",
+    f"bq_deletion_protection      = {hcl_bool('BQ_DELETION_PROTECTION')}",
+    "",
+    f"finops_viewer_group_email = {hcl_str(env['FINOPS_VIEWER_GROUP_EMAIL'])}",
+    f"soc_audit_group_email     = {hcl_str(env['SOC_AUDIT_GROUP_EMAIL'])}",
+    f"admin_user_email          = {hcl_str(env['ADMIN_USER_EMAIL'])}",
+    f"alert_notification_email  = {hcl_str(env['ALERT_NOTIFICATION_EMAIL'])}",
+    f"enable_monitoring_alerts  = {hcl_bool('ENABLE_MONITORING_ALERTS')}",
+    "",
+    f"idp_provider               = {hcl_str(env['IDP_PROVIDER'])}",
+    f"gcp_directory_customer_id  = {hcl_str(env['GCP_DIRECTORY_CUSTOMER_ID'])}",
+    f"oidc_issuer_url            = {hcl_str(env['OIDC_ISSUER_URL'])}",
+    f"oidc_client_id             = {hcl_str(env['OIDC_CLIENT_ID'])}",
+    f"idp_client_secret_ids      = {hcl_list_from_json('IDP_CLIENT_SECRET_IDS_HCL')}",
+    f"oidc_enforce               = {hcl_bool('OIDC_ENFORCE')}",
+    f"oidc_service_account_roles = {hcl_str(env['OIDC_SERVICE_ACCOUNT_ROLES'])}",
+    "",
+    "# Alert emails and SCIM",
+    f"smtp_host                           = {hcl_str(env['SMTP_HOST'])}",
+    f"smtp_port                           = {hcl_int('SMTP_PORT')}",
+    f"smtp_user                           = {hcl_str(env['SMTP_USER'])}",
+    f"smtp_from                           = {hcl_str(env['SMTP_FROM'])}",
+    f"smtp_password_secret_id             = {hcl_str(env['SMTP_PASSWORD_SECRET_ID'])}",
+    f"alert_email_webhook_url_secret_id   = {hcl_str(env['ALERT_EMAIL_WEBHOOK_URL_SECRET_ID'])}",
+    f"alert_email_webhook_token_secret_id = {hcl_str(env['ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID'])}",
+    f"enable_scim_relay                   = {hcl_bool('ENABLE_SCIM_RELAY')}",
+    "",
+    f"# Sizing profile ({env['SIZING']})",
+    f"pg_availability_type              = {hcl_str(env['PG_AVAILABILITY_TYPE'])}",
+    f"pg_tier                           = {hcl_str(env['PG_TIER'])}",
+    f"pg_deletion_protection            = {hcl_bool('PG_DELETION_PROTECTION')}",
+    f"cloud_run_deletion_protection     = {hcl_bool('CLOUD_RUN_DELETION_PROTECTION')}",
+    f"cloud_sql_max_connections         = {hcl_int('CLOUD_SQL_MAX_CONNECTIONS')}",
+    f"redis_tier                        = {hcl_str(env['REDIS_TIER'])}",
+    f"redis_memory_size_gb              = {hcl_int('REDIS_MEMORY_SIZE_GB')}",
+    f"redis_enable_rdb_persistence      = {hcl_bool('REDIS_ENABLE_RDB_PERSISTENCE')}",
+    f"gateway_min_instances             = {hcl_int('GATEWAY_MIN_INSTANCES')}",
+    f"control_plane_min_instances       = {hcl_int('CONTROL_PLANE_MIN_INSTANCES')}",
+    f"gateway_otel_traces_sampler       = {hcl_str(env['GATEWAY_OTEL_TRACES_SAMPLER'])}",
+    f"gateway_otel_traces_sampler_arg   = {hcl_str(env['GATEWAY_OTEL_TRACES_SAMPLER_ARG'])}",
+    f"enable_litellm_prisma_migrate_job = {hcl_bool('ENABLE_LITELLM_PRISMA_MIGRATE_JOB')}",
+    "argolis_require_invoker_iam       = true",
+    f"internal_alb_ssl_certificate_id   = {hcl_str(env['INTERNAL_ALB_SSL_CERT_ID'])}",
+    f"create_self_signed_internal_cert  = {hcl_bool('CREATE_SELF_SIGNED_CERT')}",
+    f"allow_stateful_self_signed_ca     = {hcl_bool('ALLOW_STATEFUL_SELF_SIGNED_CA')}",
+    f"enable_bootstrap_reset_job        = {hcl_bool('ENABLE_BOOTSTRAP_RESET_JOB')}",
+    f"enable_test_vm                    = {hcl_bool('ENABLE_TEST_VM')}",
+    f"test_vm_zone                      = {hcl_str(env['ZONE'])}",
+]
 
-# Alert emails and SCIM
-smtp_host                           = "${SMTP_HOST}"
-smtp_port                           = ${SMTP_PORT}
-smtp_user                           = "${SMTP_USER}"
-smtp_from                           = "${SMTP_FROM}"
-smtp_password_secret_id             = "${SMTP_PASSWORD_SECRET_ID}"
-alert_email_webhook_url             = "${ALERT_EMAIL_WEBHOOK_URL}"
-alert_email_webhook_token_secret_id = "${ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID}"
-enable_scim_relay                   = ${ENABLE_SCIM_RELAY}
+if env.get("SECRET_REPLICATION_POLICY", "").strip() == "automatic":
+    lines.append("secret_replication_locations = []")
+elif env.get("SECRET_REPLICATION_LOCATIONS", "").strip():
+    locs = [x.strip() for x in env["SECRET_REPLICATION_LOCATIONS"].split(",") if x.strip()]
+    lines.append("secret_replication_locations = [" + ", ".join(hcl_str(x) for x in locs) + "]")
+if env.get("CLIENT_EXTENSION_PUBLISHER_ID"):
+    lines.append(f"client_extension_publisher_id = {hcl_str(env['CLIENT_EXTENSION_PUBLISHER_ID'])}")
+for env_key, tf_key in (
+    ("TRUSTED_PROXY_HOPS", "trusted_proxy_hops"),
+    ("GATEWAY_MAX_CONCURRENCY", "gateway_max_concurrency"),
+    ("LITELLM_WORKERS", "litellm_workers"),
+    ("BQ_FINOPS_RETENTION_DAYS", "bq_finops_retention_days"),
+):
+    if env.get(env_key):
+        lines.append(f"{tf_key} = {hcl_int(env_key)}")
 
-# Sizing profile (${SIZING})
-pg_availability_type             = "${PG_AVAILABILITY_TYPE}"
-pg_tier                          = "${PG_TIER}"
-pg_deletion_protection           = ${PG_DELETION_PROTECTION}
-cloud_sql_max_connections        = ${CLOUD_SQL_MAX_CONNECTIONS}
-redis_tier                       = "${REDIS_TIER}"
-redis_memory_size_gb             = ${REDIS_MEMORY_SIZE_GB}
-redis_enable_rdb_persistence     = ${REDIS_ENABLE_RDB_PERSISTENCE}
-gateway_min_instances            = ${GATEWAY_MIN_INSTANCES}
-control_plane_min_instances      = ${CONTROL_PLANE_MIN_INSTANCES}
-argolis_require_invoker_iam      = true
-internal_alb_ssl_certificate_id  = "${INTERNAL_ALB_SSL_CERT_ID}"
-create_self_signed_internal_cert = ${CREATE_SELF_SIGNED_CERT}
-enable_bootstrap_reset_job       = ${ENABLE_BOOTSTRAP_RESET_JOB}
-enable_test_vm                   = ${ENABLE_TEST_VM}
-test_vm_zone                     = "${ZONE}"
-EOF
-
-if [[ -n "${CLIENT_EXTENSION_PUBLISHER_ID}" ]]; then
-  printf 'client_extension_publisher_id = "%s"\n' "${CLIENT_EXTENSION_PUBLISHER_ID}" >>"${GENERATED_TFVARS}"
-fi
-if [[ -n "${TRUSTED_PROXY_HOPS}" ]]; then
-  printf 'trusted_proxy_hops = %s\n' "${TRUSTED_PROXY_HOPS}" >>"${GENERATED_TFVARS}"
-fi
-if [[ -n "${GATEWAY_MAX_CONCURRENCY}" ]]; then
-  printf 'gateway_max_concurrency = %s\n' "${GATEWAY_MAX_CONCURRENCY}" >>"${GENERATED_TFVARS}"
-fi
-if [[ -n "${LITELLM_WORKERS}" ]]; then
-  printf 'litellm_workers = %s\n' "${LITELLM_WORKERS}" >>"${GENERATED_TFVARS}"
-fi
-if [[ -n "${BQ_FINOPS_RETENTION_DAYS}" ]]; then
-  printf 'bq_finops_retention_days = %s\n' "${BQ_FINOPS_RETENTION_DAYS}" >>"${GENERATED_TFVARS}"
-fi
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+PYEOF
+)
+chmod 0600 "${GENERATED_TFVARS}"
 
 TF_VAR_FILE_ARGS=("-var-file=${GENERATED_TFVARS}")
 if [[ -f "${OVERRIDES_TFVARS}" ]]; then
@@ -1491,6 +1725,12 @@ if grep -Eq '^[[:space:]]*backend[[:space:]]+"gcs"' "${TF_DIR}"/*.tf 2>/dev/null
   HAS_GCS_BACKEND="true"
 fi
 
+if [[ "${HAS_GCS_BACKEND}" != "true" && "${SIZING}" == "ha_prod" ]]; then
+  echo "ERROR: deployment_profile/sizing 'ha_prod' requires a remote GCS Terraform backend (OPS-04)." >&2
+  echo "       Copy infra/terraform/backend.tf.example to infra/terraform/backend.tf and configure a versioned, UBLA, PAP bucket." >&2
+  exit 1
+fi
+
 if [[ "${HAS_GCS_BACKEND}" == "true" ]]; then
   GCS_STATE_PREFIX="${TF_BACKEND_PREFIX:-agy/${PROJECT_ID}/${ENV_NAME}}"
   terraform -chdir="${TF_DIR}" init -input=false -reconfigure -backend-config="prefix=${GCS_STATE_PREFIX}"
@@ -1500,12 +1740,23 @@ else
   terraform -chdir="${TF_DIR}" init -input=false
   if [[ -f "${TF_DIR}/terraform.tfstate" ]] && ! terraform -chdir="${TF_DIR}" workspace list 2>/dev/null | grep -Eq "^[*[:space:]]+${ENV_NAME}$"; then
     echo "  [INFO] Legacy local default state detected at infra/terraform/terraform.tfstate; creating isolated workspace '${ENV_NAME}'."
-    echo "         If migrating an existing single-env local pilot into workspace '${ENV_NAME}', copy state first:"
-    echo "         terraform -chdir=infra/terraform state pull > /tmp/legacy.tfstate && terraform -chdir=infra/terraform workspace select -or-create ${ENV_NAME} && terraform -chdir=infra/terraform state push /tmp/legacy.tfstate && rm -f /tmp/legacy.tfstate"
+    echo "         If migrating an existing single-env local pilot into workspace '${ENV_NAME}', copy state safely first:"
+    echo "         (umask 077 && tmp=\"\$(mktemp /tmp/agy-legacy-state-XXXXXX.tfstate)\" && trap 'rm -f \"\$tmp\"' EXIT && terraform -chdir=infra/terraform state pull > \"\$tmp\" && terraform -chdir=infra/terraform workspace select -or-create ${ENV_NAME} && terraform -chdir=infra/terraform state push \"\$tmp\")"
   fi
   terraform -chdir="${TF_DIR}" workspace select -or-create "${ENV_NAME}"
   TF_STATE_SCOPE="workspace:${ENV_NAME}"
   echo "  [OK] Isolated local Terraform workspace: ${ENV_NAME}"
+fi
+
+# Supply PostgreSQL password ephemerally via TF_VAR_pg_password so it never touches tfvars, plan, or state (OPS-04).
+if [[ -z "${TF_VAR_pg_password:-}" ]]; then
+  if TF_VAR_pg_password="$(gcloud secrets versions access latest --secret="agy-pg-password-${ENV_NAME}" --project="${PROJECT_ID}" --quiet 2>/dev/null)" && [[ -n "${TF_VAR_pg_password}" ]]; then
+    export TF_VAR_pg_password
+  else
+    unset TF_VAR_pg_password || true
+    echo "ERROR: Could not read agy-pg-password-${ENV_NAME} from Secret Manager for ephemeral TF_VAR_pg_password." >&2
+    exit 1
+  fi
 fi
 
 # Guard against cross-project state corruption before import/plan/apply
@@ -1610,21 +1861,61 @@ migrate_bq_additive_columns() {
   local token
   token="$(gcloud auth print-access-token --quiet 2>/dev/null || true)"
   if [[ -z "${token}" ]]; then
+    echo "  [WARN] Unable to acquire access token for BigQuery additive migration check." >&2
     return 0
   fi
   local bq_url="https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/queries"
+  # Keep canonical `ag_finops.*` / `ag_audit_prompts.*` literal templates for static schema parity tests,
+  # then substitute parameterized dataset IDs when overridden.
   local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64, ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING, ADD COLUMN IF NOT EXISTS conversation_id STRING, ADD COLUMN IF NOT EXISTS effort STRING, ADD COLUMN IF NOT EXISTS cache_creation_tokens INT64, ADD COLUMN IF NOT EXISTS web_search_queries INT64"
   local soc_ddl="ALTER TABLE \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ADD COLUMN IF NOT EXISTS detected_findings STRING, ADD COLUMN IF NOT EXISTS is_test BOOL, ADD COLUMN IF NOT EXISTS is_eval BOOL, ADD COLUMN IF NOT EXISTS test_actor_email STRING"
   local tools_ddl="CREATE TABLE IF NOT EXISTS \`${PROJECT_ID}.ag_finops.tool_usage_events\` (event_ts TIMESTAMP NOT NULL, event_id STRING NOT NULL, telemetry_source STRING NOT NULL, event_kind STRING NOT NULL, request_id STRING, trace_id STRING, conversation_id STRING, trajectory_id STRING, execution_id STRING, tool_call_id STRING, org_id STRING NOT NULL, bu_id STRING NOT NULL, team_id STRING NOT NULL, user_id STRING NOT NULL, user_email STRING NOT NULL, client_surface STRING, client_version STRING, auth_method STRING, served_model STRING, tool_name STRING, tool_category STRING, mcp_server STRING, step_type STRING, status STRING NOT NULL, error_code STRING, duration_ms INT64, arg_bytes INT64, result_bytes INT64, result_est_tokens INT64, declared_tool_count INT64, tool_schema_est_tokens INT64, attributed_usd NUMERIC, generator_invocations INT64, programming_language STRING, termination_reason STRING) PARTITION BY DATE(event_ts) CLUSTER BY org_id, bu_id, team_id, tool_name"
   local tools_columns_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.tool_usage_events\` ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING"
+  if [[ "${BQ_FINOPS_DATASET_ID}" != "ag_finops" ]]; then
+    finops_ddl="${finops_ddl//.ag_finops./.${BQ_FINOPS_DATASET_ID}.}"
+    tools_ddl="${tools_ddl//.ag_finops./.${BQ_FINOPS_DATASET_ID}.}"
+    tools_columns_ddl="${tools_columns_ddl//.ag_finops./.${BQ_FINOPS_DATASET_ID}.}"
+  fi
+  if [[ "${BQ_SOC_AUDIT_DATASET_ID}" != "ag_audit_prompts" ]]; then
+    soc_ddl="${soc_ddl//.ag_audit_prompts./.${BQ_SOC_AUDIT_DATASET_ID}.}"
+  fi
+  local resp_file="${TMP_DIR}/bq_migrate_resp.json"
+  local ddl payload http_code check_out
   for ddl in "${finops_ddl}" "${soc_ddl}" "${tools_ddl}" "${tools_columns_ddl}"; do
-    local payload
-    payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}" 2>/dev/null || true)"
-    if [[ -n "${payload}" ]]; then
-      curl -sS -o /dev/null -X POST "${bq_url}" \
-        -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
-        -H "Content-Type: application/json" \
-        -d "${payload}" || true
+    payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}")"
+    http_code="$(curl -sS -o "${resp_file}" -w "%{http_code}" --max-time 60 -X POST "${bq_url}" \
+      -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
+      -H "Content-Type: application/json" \
+      -d "${payload}")"
+    if [[ "${http_code}" == "404" ]]; then
+      echo "  [INFO] BigQuery dataset/table not found yet (HTTP 404); Terraform will create it."
+      continue
+    fi
+    check_out="$(python3 - "${http_code}" "${resp_file}" <<'PYEOF'
+import json, sys
+code = int(sys.argv[1])
+try:
+    body = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+except Exception:
+    body = {}
+err = body.get("error") or {}
+msg = str(err.get("message") or "")
+errs = body.get("errors") or []
+if code == 400 and "Not found:" in msg:
+    print("NOT_FOUND")
+    sys.exit(0)
+if code < 200 or code >= 300 or err or errs:
+    detail = msg or json.dumps(errs[:3])
+    print(f"ERROR:{code}:{detail[:300]}")
+    sys.exit(1)
+print("OK")
+PYEOF
+    )" || {
+      echo "ERROR: BigQuery additive schema migration failed (${check_out})." >&2
+      return 1
+    }
+    if [[ "${check_out}" == "NOT_FOUND" ]]; then
+      echo "  [INFO] BigQuery target dataset/table not found yet; Terraform will create it."
     fi
   done
 }
@@ -1636,7 +1927,7 @@ import_existing_bq_tool_usage_table() {
   fi
   local exists="false"
   if command -v bq >/dev/null 2>&1; then
-    if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:ag_finops.tool_usage_events" >/dev/null 2>&1; then
+    if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:${BQ_FINOPS_DATASET_ID}.tool_usage_events" >/dev/null 2>&1; then
       exists="true"
     fi
   else
@@ -1645,16 +1936,16 @@ import_existing_bq_tool_usage_table() {
     if [[ -n "${token}" ]]; then
       http_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 \
         -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
-        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/ag_finops/tables/tool_usage_events" 2>/dev/null || echo 000)"
+        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/${BQ_FINOPS_DATASET_ID}/tables/tool_usage_events" 2>/dev/null || echo 000)"
       if [[ "${http_code}" == "200" ]]; then
         exists="true"
       fi
     fi
   fi
   if [[ "${exists}" == "true" ]]; then
-    echo "  Importing existing BigQuery table (ag_finops.tool_usage_events) into Terraform state..."
+    echo "  Importing existing BigQuery table (${BQ_FINOPS_DATASET_ID}.tool_usage_events) into Terraform state..."
     terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" \
-      "${addr}" "projects/${PROJECT_ID}/datasets/ag_finops/tables/tool_usage_events"
+      "${addr}" "projects/${PROJECT_ID}/datasets/${BQ_FINOPS_DATASET_ID}/tables/tool_usage_events"
   fi
 }
 
@@ -1681,21 +1972,21 @@ import_existing_bq_views() {
     fi
     exists="false"
     if command -v bq >/dev/null 2>&1; then
-      if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:ag_finops.${view_id}" >/dev/null 2>&1; then
+      if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:${BQ_FINOPS_DATASET_ID}.${view_id}" >/dev/null 2>&1; then
         exists="true"
       fi
     elif [[ -n "${token}" ]]; then
       http_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 \
         -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
-        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/ag_finops/tables/${view_id}" 2>/dev/null || echo 000)"
+        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/${BQ_FINOPS_DATASET_ID}/tables/${view_id}" 2>/dev/null || echo 000)"
       if [[ "${http_code}" == "200" ]]; then
         exists="true"
       fi
     fi
     if [[ "${exists}" == "true" ]]; then
-      echo "  Importing existing BigQuery view (ag_finops.${view_id}) into Terraform state..."
+      echo "  Importing existing BigQuery view (${BQ_FINOPS_DATASET_ID}.${view_id}) into Terraform state..."
       terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" \
-        "${addr}" "projects/${PROJECT_ID}/datasets/ag_finops/tables/${view_id}"
+        "${addr}" "projects/${PROJECT_ID}/datasets/${BQ_FINOPS_DATASET_ID}/tables/${view_id}"
     fi
   done
 }
@@ -1773,21 +2064,38 @@ if [[ "${ENABLE_TEST_VM}" == "true" ]]; then
     sleep 10
   done
 
-  echo "  Uploading loopback helper & verification script to ${VM_NAME}..."
-  gcloud compute scp \
-    "${REPO_ROOT}/client/loopback_helper/agy_auth_helper.py" \
-    "${REPO_ROOT}/scripts/verify.sh" \
-    "${VM_NAME}:/tmp/" \
-    --zone="${ZONE}" \
-    --project="${PROJECT_ID}" \
-    --tunnel-through-iap \
-    --quiet
-  gcloud compute ssh "${VM_NAME}" \
-    --zone="${ZONE}" \
-    --project="${PROJECT_ID}" \
-    --tunnel-through-iap \
-    --quiet \
-    --command="sudo install -d -m 0755 /opt/agy-helper && sudo install -m 0644 /tmp/agy_auth_helper.py /opt/agy-helper/agy_auth_helper.py && chmod +x /tmp/verify.sh && sudo systemctl daemon-reload && sudo systemctl enable agy-loopback-proxy.service && sudo systemctl restart agy-loopback-proxy.service"
+  echo "  Uploading verification script to ${VM_NAME}..."
+  if [[ -f "${REPO_ROOT}/client/loopback_helper/agy_auth_helper.py" ]]; then
+    gcloud compute scp \
+      "${REPO_ROOT}/client/loopback_helper/agy_auth_helper.py" \
+      "${REPO_ROOT}/scripts/verify.sh" \
+      "${VM_NAME}:/tmp/" \
+      --zone="${ZONE}" \
+      --project="${PROJECT_ID}" \
+      --tunnel-through-iap \
+      --quiet
+    gcloud compute ssh "${VM_NAME}" \
+      --zone="${ZONE}" \
+      --project="${PROJECT_ID}" \
+      --tunnel-through-iap \
+      --quiet \
+      --command="sudo install -d -m 0755 /opt/agy-helper && sudo install -m 0644 /tmp/agy_auth_helper.py /opt/agy-helper/agy_auth_helper.py && chmod +x /tmp/verify.sh && sudo systemctl daemon-reload && sudo systemctl enable agy-loopback-proxy.service && sudo systemctl restart agy-loopback-proxy.service"
+  else
+    gcloud compute scp \
+      "${REPO_ROOT}/scripts/verify.sh" \
+      "${VM_NAME}:/tmp/" \
+      --zone="${ZONE}" \
+      --project="${PROJECT_ID}" \
+      --tunnel-through-iap \
+      --quiet
+    gcloud compute ssh "${VM_NAME}" \
+      --zone="${ZONE}" \
+      --project="${PROJECT_ID}" \
+      --tunnel-through-iap \
+      --quiet \
+      --command="chmod +x /tmp/verify.sh"
+    echo "  [INFO] Legacy client/loopback_helper/agy_auth_helper.py was retired in v2.0.0; install agy-connect on the test VM to enroll."
+  fi
   echo ""
 fi
 
@@ -1817,6 +2125,19 @@ if [[ -z "${GATEWAY_ENDPOINT_URL}" ]]; then
   fi
 fi
 
+# Execute optional LiteLLM Prisma migration job when enabled (run prior to gateway upgrades).
+PRISMA_MIGRATE_JOB="$(tf_out litellm_prisma_migrate_job_name)"
+if [[ "${ENABLE_LITELLM_PRISMA_MIGRATE_JOB}" == "true" && -n "${PRISMA_MIGRATE_JOB}" ]]; then
+  echo "  Running LiteLLM Prisma migration job (${PRISMA_MIGRATE_JOB})..."
+  if gcloud run jobs execute "${PRISMA_MIGRATE_JOB}" --region="${REGION}" --project="${PROJECT_ID}" --wait --quiet; then
+    echo "  [OK] LiteLLM Prisma migration job (${PRISMA_MIGRATE_JOB}) succeeded."
+  else
+    echo "  ERROR: LiteLLM Prisma migration job (${PRISMA_MIGRATE_JOB}) failed. Inspect Cloud Run Job logs before sending traffic." >&2
+    exit 1
+  fi
+  echo ""
+fi
+
 # Run the hourly checks once now. Until the first run, System Health warns that they never ran.
 MAINTENANCE_JOB="$(tf_out maintenance_job_name)"
 if [[ -n "${MAINTENANCE_JOB}" ]]; then
@@ -1837,7 +2158,7 @@ CONTROL_PLANE_SA_EMAIL="${CONTROL_PLANE_SA_EMAIL:-agy-control-plane-sa-${ENV_NAM
 
 cat <<EOF
 ================================================================================
- Antigravity Enterprise Budget Gateway — Deployment Complete!
+ AI Enterprise Gateway — Deployment Complete!
 ================================================================================
  Project ID          : ${PROJECT_ID} (number: ${PROJECT_NUMBER})
  Region / Env        : ${REGION} / ${ENV_NAME}
@@ -1943,7 +2264,7 @@ if [[ "${MODE}" == "multi_device" ]]; then
   fi
   cat <<EOF
 
-Zero-Key-Exposure Developer Onboarding (v1.1.0 — ES256 + RFC 9449 DPoP, Zero Static Keys):
+Zero-Key-Exposure Developer Onboarding (v2.0.0 — ES256 + RFC 9449 DPoP, Zero Static Keys):
 
   Step 1) ${STEP1_LABEL}
           ${ADMIN_CONSOLE_URL}/?mode=portal

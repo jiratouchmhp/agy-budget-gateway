@@ -1,12 +1,14 @@
 terraform {
+  required_version = ">= 1.11.0"
+
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 6.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
   }
 }
@@ -17,9 +19,16 @@ terraform {
 # Plane A: Metadata-Only FinOps & Hierarchical Chargeback (ZERO prompts or code)
 resource "google_bigquery_dataset" "ag_finops" {
   project       = var.project_id
-  dataset_id    = "ag_finops"
+  dataset_id    = var.bq_finops_dataset_id
   friendly_name = "AI Enterprise Gateway & Hierarchical Cost Attribution (Metadata Only)"
   location      = var.region
+
+  dynamic "default_encryption_configuration" {
+    for_each = var.finops_cmek_key_id != "" ? [1] : []
+    content {
+      kms_key_name = var.finops_cmek_key_id
+    }
+  }
 
   access {
     role          = "OWNER"
@@ -54,11 +63,19 @@ resource "google_bigquery_dataset" "ag_finops" {
 }
 
 resource "google_bigquery_table" "inference_usage_events" {
-  project             = var.project_id
-  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
-  table_id            = "inference_usage_events"
-  friendly_name       = "AI Enterprise Gateway Inference Usage Events (Metadata Only)"
-  deletion_protection = var.bq_deletion_protection
+  project                  = var.project_id
+  dataset_id               = google_bigquery_dataset.ag_finops.dataset_id
+  table_id                 = "inference_usage_events"
+  friendly_name            = "AI Enterprise Gateway Inference Usage Events (Metadata Only)"
+  deletion_protection      = var.bq_deletion_protection
+  require_partition_filter = var.bq_require_partition_filter
+
+  dynamic "encryption_configuration" {
+    for_each = var.finops_cmek_key_id != "" ? [1] : []
+    content {
+      kms_key_name = var.finops_cmek_key_id
+    }
+  }
 
   time_partitioning {
     type          = "DAY"
@@ -109,11 +126,19 @@ resource "google_bigquery_table" "inference_usage_events" {
 }
 
 resource "google_bigquery_table" "tool_usage_events" {
-  project             = var.project_id
-  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
-  table_id            = "tool_usage_events"
-  friendly_name       = "AI Enterprise Gateway Tool & Agentic Usage Events (Metadata Only: Layer 1 Wire + Layer 2 Client OTLP)"
-  deletion_protection = var.bq_deletion_protection
+  project                  = var.project_id
+  dataset_id               = google_bigquery_dataset.ag_finops.dataset_id
+  table_id                 = "tool_usage_events"
+  friendly_name            = "AI Enterprise Gateway Tool & Agentic Usage Events (Metadata Only: Layer 1 Wire + Layer 2 Client OTLP)"
+  deletion_protection      = var.bq_deletion_protection
+  require_partition_filter = var.bq_require_partition_filter
+
+  dynamic "encryption_configuration" {
+    for_each = var.finops_cmek_key_id != "" ? [1] : []
+    content {
+      kms_key_name = var.finops_cmek_key_id
+    }
+  }
 
   time_partitioning {
     type          = "DAY"
@@ -455,8 +480,8 @@ resource "google_bigquery_table" "v_tool_usage_unified" {
 # Plane B: CMEK-Encrypted, Model Armor SDP-Redacted Prompt Audit (Strict SOC IAM Only)
 resource "google_bigquery_dataset" "ag_audit_prompts" {
   project       = var.project_id
-  dataset_id    = "ag_audit_prompts"
-  friendly_name = "Antigravity Redacted Prompt & Response Audit (SOC Only)"
+  dataset_id    = var.bq_soc_audit_dataset_id
+  friendly_name = "AI Enterprise Gateway Redacted Prompt & Response Audit (SOC Only)"
   location      = var.region
   # Use partition-level expiration so BigQuery drops expired partitions rather than the entire table.
   default_partition_expiration_ms = var.prompt_audit_retention_days * 86400 * 1000
@@ -501,11 +526,12 @@ resource "google_bigquery_dataset" "ag_audit_prompts" {
 }
 
 resource "google_bigquery_table" "prompt_audit_events" {
-  project             = var.project_id
-  dataset_id          = google_bigquery_dataset.ag_audit_prompts.dataset_id
-  table_id            = "prompt_audit_events"
-  friendly_name       = "Antigravity Redacted Prompt & Response Audit Events (SOC Only)"
-  deletion_protection = var.bq_deletion_protection
+  project                  = var.project_id
+  dataset_id               = google_bigquery_dataset.ag_audit_prompts.dataset_id
+  table_id                 = "prompt_audit_events"
+  friendly_name            = "AI Enterprise Gateway Redacted Prompt & Response Audit Events (SOC Only)"
+  deletion_protection      = var.bq_deletion_protection
+  require_partition_filter = var.bq_require_partition_filter
 
   encryption_configuration {
     kms_key_name = var.soc_audit_cmek_key_id
@@ -560,9 +586,27 @@ resource "google_project_service_identity" "pubsub_sa" {
   service  = "pubsub.googleapis.com"
 }
 
+locals {
+  effective_pubsub_regions = var.pubsub_allowed_persistence_regions != null ? var.pubsub_allowed_persistence_regions : [var.region]
+}
+
+resource "google_kms_crypto_key_iam_member" "pubsub_cmek_encrypter" {
+  count         = var.pubsub_cmek_key_id != "" ? 1 : 0
+  crypto_key_id = var.pubsub_cmek_key_id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${google_project_service_identity.pubsub_sa.email}"
+}
+
 resource "google_pubsub_topic" "budget_alerts" {
-  project = var.project_id
-  name    = "agy-budget-alerts-${var.environment}"
+  project      = var.project_id
+  name         = "agy-budget-alerts-${var.environment}"
+  kms_key_name = var.pubsub_cmek_key_id != "" ? var.pubsub_cmek_key_id : null
+
+  message_storage_policy {
+    allowed_persistence_regions = local.effective_pubsub_regions
+  }
+
+  depends_on = [google_kms_crypto_key_iam_member.pubsub_cmek_encrypter]
 }
 
 resource "google_pubsub_topic_iam_member" "gateway_budget_alerts_publisher" {
@@ -573,8 +617,15 @@ resource "google_pubsub_topic_iam_member" "gateway_budget_alerts_publisher" {
 }
 
 resource "google_pubsub_topic" "budget_alerts_dlq" {
-  project = var.project_id
-  name    = "agy-budget-alerts-dlq-${var.environment}"
+  project      = var.project_id
+  name         = "agy-budget-alerts-dlq-${var.environment}"
+  kms_key_name = var.pubsub_cmek_key_id != "" ? var.pubsub_cmek_key_id : null
+
+  message_storage_policy {
+    allowed_persistence_regions = local.effective_pubsub_regions
+  }
+
+  depends_on = [google_kms_crypto_key_iam_member.pubsub_cmek_encrypter]
 }
 
 # Pub/Sub attaches an identity token for this account to every delivery.
@@ -593,8 +644,12 @@ resource "google_pubsub_subscription" "budget_alerts_sub" {
   ack_deadline_seconds       = 30
   message_retention_duration = "604800s" # 7 days
 
+  # NOTE (OPS-16): Never embed shared secrets in the push_endpoint query string (?token=).
+  # Pub/Sub authenticates with an OIDC token for alert_push_sa_email; when Cloud Run invoker IAM
+  # strips the outer JWT signature before forwarding to the Gateway, configure broker_relay_secret_id
+  # so the Gateway relays alerts with `X-AGY-Relay-Secret`.
   push_config {
-    push_endpoint = "${var.alert_push_base_url}/agy-broker/internal/alerts${nonsensitive(var.alert_push_token != "") ? "?token=${var.alert_push_token}" : ""}"
+    push_endpoint = "${var.alert_push_base_url}/agy-broker/internal/alerts"
 
     oidc_token {
       service_account_email = var.alert_push_sa_email
@@ -654,35 +709,60 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 locals {
   effective_alert_email        = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
   effective_alert_webhook      = trimspace(var.alert_webhook_channel_url)
+  has_alert_webhook            = nonsensitive(local.effective_alert_webhook != "")
+  has_monitoring_channel       = local.effective_alert_email != "" || local.has_alert_webhook || length(var.alert_notification_channel_ids) > 0
   effective_gateway_svc        = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
   effective_cp_svc             = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
   effective_idp_sync_job       = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
   effective_redis_instance     = var.redis_instance_name != "" ? var.redis_instance_name : "agy-budget-redis-${var.environment}"
   effective_sql_instance       = var.cloud_sql_instance_name != "" ? var.cloud_sql_instance_name : "agy-budget-pg-${var.environment}"
+  effective_sql_dr_instance    = var.cloud_sql_dr_instance_name != "" ? var.cloud_sql_dr_instance_name : "agy-budget-pg-dr-${var.environment}"
   effective_bq_daily_alert_mib = var.bq_daily_scanned_alert_mib > 0 ? var.bq_daily_scanned_alert_mib : max(1024, floor(var.bq_daily_query_quota_mib * 0.8))
   monitoring_channels = concat(
     var.enable_monitoring_alerts && local.effective_alert_email != "" ? [google_monitoring_notification_channel.ops_email[0].id] : [],
-    var.enable_monitoring_alerts && local.effective_alert_webhook != "" ? [google_monitoring_notification_channel.webhook[0].id] : [],
+    var.enable_monitoring_alerts && local.has_alert_webhook ? [google_monitoring_notification_channel.webhook[0].id] : [],
+    var.enable_monitoring_alerts ? var.alert_notification_channel_ids : [],
   )
+}
+
+# Hard-fail plan/apply when monitoring alerts are enabled without any destination channel (OPS-15).
+resource "terraform_data" "monitoring_notification_channels" {
+  lifecycle {
+    precondition {
+      condition     = !var.enable_monitoring_alerts || local.has_monitoring_channel
+      error_message = "enable_monitoring_alerts is true, but no notification channel is configured. Set alert_notification_email, admin_user_email, alert_webhook_channel_url, or alert_notification_channel_ids (or set enable_monitoring_alerts = false)."
+    }
+  }
 }
 
 resource "google_monitoring_notification_channel" "ops_email" {
   count        = var.enable_monitoring_alerts && local.effective_alert_email != "" ? 1 : 0
   project      = var.project_id
-  display_name = "Antigravity Platform Ops (${var.environment})"
+  display_name = "AI Enterprise Gateway Platform Ops (${var.environment})"
   type         = "email"
   labels = {
     email_address = local.effective_alert_email
   }
 }
 
+# NOTE (OPS-04): Do not embed bearer tokens or query-string secrets inside alert_webhook_channel_url.
+# Supply auth tokens via ephemeral alert_webhook_auth_token (auth_token_wo) or reference a pre-created
+# channel via alert_notification_channel_ids.
 resource "google_monitoring_notification_channel" "webhook" {
-  count        = var.enable_monitoring_alerts && local.effective_alert_webhook != "" ? 1 : 0
+  count        = var.enable_monitoring_alerts && local.has_alert_webhook ? 1 : 0
   project      = var.project_id
-  display_name = "Antigravity Platform Ops Webhook (${var.environment})"
+  display_name = "AI Enterprise Gateway Platform Ops Webhook (${var.environment})"
   type         = "webhook_tokenauth"
   labels = {
     url = local.effective_alert_webhook
+  }
+
+  dynamic "sensitive_labels" {
+    for_each = var.alert_webhook_use_auth_token ? [1] : []
+    content {
+      auth_token_wo         = var.alert_webhook_auth_token
+      auth_token_wo_version = tostring(var.alert_webhook_auth_token_wo_version)
+    }
   }
 }
 
@@ -1293,4 +1373,764 @@ resource "google_monitoring_alert_policy" "bq_daily_scanned_bytes_high" {
     mime_type = "text/markdown"
     content   = "BigQuery on-demand billed bytes exceeded ${local.effective_bq_daily_alert_mib} MiB over 24 hours in project `${var.project_id}` (daily project quota cap: ${var.bq_daily_query_quota_mib} MiB when enabled). Group `INFORMATION_SCHEMA.JOBS_BY_PROJECT` by `labels.surface` where `labels.app = 'agy-finops'` to identify which console route is driving scan volume."
   }
+}
+
+# ------------------------------------------------------------------------------
+# Additional SRE Alerts (Cloud SQL connections/memory/lag, Redis clients, Cloud Run
+# CPU/memory/instance saturation, Model Armor 5xx/latency, internal_vpc IdP sync,
+# and weekly FinOps digest — OPS-15)
+# ------------------------------------------------------------------------------
+resource "google_monitoring_alert_policy" "cloud_sql_connections_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Cloud SQL Connections > 80% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Cloud SQL active connections > ${max(1, floor(var.cloud_sql_max_connections * 0.80))} for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${var.project_id}:${local.effective_sql_instance}\" AND metric.type = \"cloudsql.googleapis.com/database/postgresql/num_backends\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = max(1, floor(var.cloud_sql_max_connections * 0.80))
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 80% of configured `cloud_sql_max_connections` (${var.cloud_sql_max_connections}) for 5 minutes. Inspect `pg_stat_activity`, rolling-deploy surge overlap, and scheduled job pools."
+  }
+}
+
+resource "google_monitoring_alert_policy" "cloud_sql_memory_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Cloud SQL Memory Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Cloud SQL memory utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${var.project_id}:${local.effective_sql_instance}\" AND metric.type = \"cloudsql.googleapis.com/database/memory/utilization\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 85% memory utilization for 5 minutes. Review active backend count, work_mem usage, and `pg_tier` sizing."
+  }
+}
+
+resource "google_monitoring_alert_policy" "cloud_sql_dr_replica_lag_high" {
+  count        = var.enable_monitoring_alerts && var.enable_sql_dr_replica ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Cloud SQL DR Replica Lag High (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Cloud SQL DR replica lag > ${var.sql_dr_replica_lag_threshold_sec}s for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${var.project_id}:${local.effective_sql_dr_instance}\" AND metric.type = \"cloudsql.googleapis.com/database/replication/replica_lag\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = var.sql_dr_replica_lag_threshold_sec
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud SQL cross-region DR replica (`${local.effective_sql_dr_instance}`) replication lag exceeded ${var.sql_dr_replica_lag_threshold_sec} seconds for 5 minutes. Check primary write volume, long-running replica queries, and network health."
+  }
+}
+
+resource "google_monitoring_alert_policy" "redis_clients_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Memorystore Redis Connected Clients High (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Redis connected clients > ${var.redis_connected_clients_threshold} for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"redis_instance\" AND resource.labels.instance_id = \"projects/${var.project_id}/locations/${var.region}/instances/${local.effective_redis_instance}\" AND metric.type = \"redis.googleapis.com/clients/connected\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = var.redis_connected_clients_threshold
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Memorystore Redis instance (`${local.effective_redis_instance}`) exceeded ${var.redis_connected_clients_threshold} connected clients for 5 minutes. Check for connection leaks or raise `redis_memory_size_gb` (which scales the Memorystore client limit)."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_cpu_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway CPU Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway p95 CPU utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/container/cpu/utilizations\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_PERCENTILE_95"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Gateway (`${local.effective_gateway_svc}`) p95 CPU utilization exceeded 85% for 5 minutes. Lower `gateway_max_concurrency` or raise `gateway_cpu` / `gateway_max_instances`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_memory_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Memory Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway p95 memory utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/container/memory/utilizations\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_PERCENTILE_95"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Gateway (`${local.effective_gateway_svc}`) p95 memory utilization exceeded 85% for 5 minutes (risk of OOM kill on LiteLLM or otel-collector sidecar). Raise `gateway_memory` or adjust `gateway_otel_traces_sampler_arg` / `litellm_workers`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_instance_saturation" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Instance Count Near Max (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway active instances > ${max(1, floor(var.gateway_max_instances * 0.85))} for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/container/instance_count\" AND metric.labels.state = \"active\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = max(1, floor(var.gateway_max_instances * 0.85))
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MAX"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Gateway (`${local.effective_gateway_svc}`) active instances exceeded 85% of `gateway_max_instances` (${var.gateway_max_instances}) for 5 minutes. Raise `gateway_max_instances` and `cloud_sql_max_connections` together if traffic growth is sustained."
+  }
+}
+
+resource "google_monitoring_alert_policy" "control_plane_cpu_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Control Plane CPU Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Control Plane p95 CPU utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/container/cpu/utilizations\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_PERCENTILE_95"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Control Plane (`${local.effective_cp_svc}`) p95 CPU utilization exceeded 85% for 5 minutes. Raise `control_plane_cpu` or `control_plane_max_instances`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "control_plane_memory_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Control Plane Memory Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Control Plane p95 memory utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/container/memory/utilizations\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_PERCENTILE_95"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Control Plane (`${local.effective_cp_svc}`) p95 memory utilization exceeded 85% for 5 minutes. Check Node.js heap usage and raise `control_plane_memory`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "control_plane_instance_saturation" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Control Plane Instance Count Near Max (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Control Plane active instances > ${max(1, floor(var.control_plane_max_instances * 0.85))} for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/container/instance_count\" AND metric.labels.state = \"active\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = max(1, floor(var.control_plane_max_instances * 0.85))
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MAX"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run Control Plane (`${local.effective_cp_svc}`) active instances exceeded 85% of `control_plane_max_instances` (${var.control_plane_max_instances}) for 5 minutes."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_model_armor_unavailable" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Model Armor Unavailable / 5xx (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Model Armor unavailable (fail-closed 503) logged"
+    condition_matched_log {
+      filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND jsonPayload.error_code=\"MODEL_ARMOR_UNAVAILABLE\""
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+    notification_rate_limit {
+      period = "300s"
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Gateway (`${local.effective_gateway_svc}`) recorded `MODEL_ARMOR_UNAVAILABLE` (distinct from 429 quota exhaustion). Inspect Model Armor regional endpoint status, template IAM (`roles/modelarmor.user` and `roles/dlp.user`), and Gateway error logs."
+  }
+}
+
+resource "google_logging_metric" "gateway_model_armor_latency" {
+  count           = var.enable_monitoring_alerts ? 1 : 0
+  project         = var.project_id
+  name            = "agy_gateway_model_armor_ms_${var.environment}"
+  description     = "Distribution of inline Model Armor sanitization latency (ms) reported by ${local.effective_gateway_svc}."
+  filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND jsonPayload.model_armor_ms > 0"
+  value_extractor = "EXTRACT(jsonPayload.model_armor_ms)"
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "DISTRIBUTION"
+    unit        = "ms"
+  }
+
+  bucket_options {
+    exponential_buckets {
+      num_finite_buckets = 32
+      growth_factor      = 1.4
+      scale              = 10
+    }
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_model_armor_latency_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Model Armor p95 Latency High (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Model Armor p95 latency > ${var.model_armor_p95_latency_threshold_ms}ms for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"logging.googleapis.com/user/${google_logging_metric.gateway_model_armor_latency[0].name}\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = var.model_armor_p95_latency_threshold_ms
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_PERCENTILE_95"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Inline Model Armor p95 sanitization latency on `${local.effective_gateway_svc}` exceeded ${var.model_armor_p95_latency_threshold_ms} ms for 5 minutes."
+  }
+
+  depends_on = [google_logging_metric.gateway_model_armor_latency]
+}
+
+resource "google_monitoring_alert_policy" "idp_sync_scheduler_failure" {
+  count        = var.enable_monitoring_alerts && !var.enable_idp_sync_job ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY IdP Directory Sync Scheduler Failure (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "IdP sync HTTP scheduler non-2xx attempts > 0 in 15m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_scheduler_job\" AND resource.labels.job_id = \"agy-idp-directory-sync-${var.environment}\" AND metric.type = \"cloudscheduler.googleapis.com/job/attempt_count\" AND metric.labels.response_class != \"2xx\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Scheduler HTTP IdP sync job (`agy-idp-directory-sync-${var.environment}`, internal_vpc non-IAP mode) returned a non-2xx response. Verify Control Plane reachability and `OIDC_SERVICE_ACCOUNT_ROLES`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "idp_sync_scheduler_missing" {
+  count        = var.enable_monitoring_alerts && !var.enable_idp_sync_job ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY IdP Directory Sync Scheduler Missing (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "No successful IdP sync HTTP scheduler attempt for 1h"
+    condition_absent {
+      filter   = "resource.type = \"cloud_scheduler_job\" AND resource.labels.job_id = \"agy-idp-directory-sync-${var.environment}\" AND metric.type = \"cloudscheduler.googleapis.com/job/attempt_count\" AND metric.labels.response_class = \"2xx\""
+      duration = "3600s"
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "No successful 2xx attempt from Cloud Scheduler `agy-idp-directory-sync-${var.environment}` (internal_vpc non-IAP mode) for 1 hour."
+  }
+}
+
+resource "google_monitoring_alert_policy" "weekly_finops_digest_failure" {
+  count        = var.enable_monitoring_alerts && var.enable_weekly_finops_digest ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Weekly FinOps Digest Failure (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Weekly FinOps digest failed execution > 0"
+    condition_threshold {
+      filter          = var.enable_idp_sync_job ? "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"agy-weekly-finops-digest-job-${var.environment}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"failed\"" : "resource.type = \"cloud_scheduler_job\" AND resource.labels.job_id = \"agy-weekly-finops-digest-${var.environment}\" AND metric.type = \"cloudscheduler.googleapis.com/job/attempt_count\" AND metric.labels.response_class != \"2xx\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "1800s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "The weekly Executive FinOps Digest failed to execute or deliver. Inspect Cloud Run Job `agy-weekly-finops-digest-job-${var.environment}` (or Cloud Scheduler `agy-weekly-finops-digest-${var.environment}` in internal_vpc HTTP mode), webhook configuration, and `MFA_ENCRYPTION_KEY` access."
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Cloud Monitoring Service Level Objectives (SLOs) & Fast-Burn Alert (OPS-15)
+# ------------------------------------------------------------------------------
+resource "google_monitoring_custom_service" "gateway" {
+  count        = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project      = var.project_id
+  service_id   = "agy-gateway-${var.environment}"
+  display_name = "AI Enterprise Gateway (${var.environment})"
+}
+
+resource "google_monitoring_custom_service" "control_plane" {
+  count        = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project      = var.project_id
+  service_id   = "agy-control-plane-${var.environment}"
+  display_name = "AI Enterprise Gateway Control Plane (${var.environment})"
+}
+
+resource "google_monitoring_slo" "gateway_availability" {
+  count               = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project             = var.project_id
+  service             = google_monitoring_custom_service.gateway[0].service_id
+  slo_id              = "agy-gateway-availability-${var.environment}"
+  display_name        = "Gateway Availability (Non-5xx)"
+  goal                = var.gateway_availability_slo_goal
+  rolling_period_days = 28
+
+  request_based_sli {
+    good_total_ratio {
+      bad_service_filter   = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code_class=\"5xx\""
+      total_service_filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_count\""
+    }
+  }
+}
+
+resource "google_monitoring_slo" "gateway_latency" {
+  count               = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project             = var.project_id
+  service             = google_monitoring_custom_service.gateway[0].service_id
+  slo_id              = "agy-gateway-latency-${var.environment}"
+  display_name        = "Gateway Request Duration (<= ${var.gateway_latency_slo_threshold_ms}ms)"
+  goal                = var.gateway_latency_slo_goal
+  rolling_period_days = 28
+
+  request_based_sli {
+    distribution_cut {
+      distribution_filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_latencies\""
+      range {
+        max = var.gateway_latency_slo_threshold_ms
+      }
+    }
+  }
+}
+
+resource "google_monitoring_slo" "control_plane_availability" {
+  count               = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project             = var.project_id
+  service             = google_monitoring_custom_service.control_plane[0].service_id
+  slo_id              = "agy-control-plane-availability-${var.environment}"
+  display_name        = "Control Plane Availability (Non-5xx)"
+  goal                = var.control_plane_availability_slo_goal
+  rolling_period_days = 28
+
+  request_based_sli {
+    good_total_ratio {
+      bad_service_filter   = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_cp_svc}\" AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code_class=\"5xx\""
+      total_service_filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_cp_svc}\" AND metric.type=\"run.googleapis.com/request_count\""
+    }
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_slo_burn_rate_high" {
+  count        = var.enable_monitoring_alerts && var.enable_monitoring_slos ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Availability SLO Fast Burn Rate (${var.environment})"
+  combiner     = "AND"
+  enabled      = true
+
+  conditions {
+    display_name = "1h error budget burn rate > 14.4x"
+    condition_threshold {
+      filter          = "select_slo_burn_rate(\"${google_monitoring_slo.gateway_availability[0].name}\", \"3600s\")"
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 14.4
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  conditions {
+    display_name = "5m error budget burn rate > 14.4x"
+    condition_threshold {
+      filter          = "select_slo_burn_rate(\"${google_monitoring_slo.gateway_availability[0].name}\", \"300s\")"
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 14.4
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Gateway availability SLO (`${google_monitoring_slo.gateway_availability[0].slo_id}`) is burning 28-day error budget at > 14.4x across both 1h and 5m windows (~2% budget consumed per hour)."
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Cloud Monitoring Dashboard-as-Code (OPS-15)
+# ------------------------------------------------------------------------------
+resource "google_monitoring_dashboard" "platform_overview" {
+  count   = var.enable_monitoring_alerts ? 1 : 0
+  project = var.project_id
+  dashboard_json = jsonencode({
+    displayName = "AI Enterprise Gateway — SRE Overview (${var.environment})"
+    mosaicLayout = {
+      columns = 12
+      tiles = [
+        {
+          xPos   = 0
+          yPos   = 0
+          width  = 6
+          height = 4
+          widget = {
+            title = "Gateway Request Rate by Status Class"
+            xyChart = {
+              dataSets = [{
+                plotType = "LINE"
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_count\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_RATE"
+                      crossSeriesReducer = "REDUCE_SUM"
+                      groupByFields      = ["metric.label.response_code_class"]
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        },
+        {
+          xPos   = 6
+          yPos   = 0
+          width  = 6
+          height = 4
+          widget = {
+            title = "Gateway Request Latency (p95 / p99 ms)"
+            xyChart = {
+              dataSets = [
+                {
+                  plotType       = "LINE"
+                  legendTemplate = "p95"
+                  timeSeriesQuery = {
+                    timeSeriesFilter = {
+                      filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_latencies\""
+                      aggregation = {
+                        alignmentPeriod    = "60s"
+                        perSeriesAligner   = "ALIGN_PERCENTILE_95"
+                        crossSeriesReducer = "REDUCE_MAX"
+                      }
+                    }
+                  }
+                },
+                {
+                  plotType       = "LINE"
+                  legendTemplate = "p99"
+                  timeSeriesQuery = {
+                    timeSeriesFilter = {
+                      filter = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.effective_gateway_svc}\" AND metric.type=\"run.googleapis.com/request_latencies\""
+                      aggregation = {
+                        alignmentPeriod    = "60s"
+                        perSeriesAligner   = "ALIGN_PERCENTILE_99"
+                        crossSeriesReducer = "REDUCE_MAX"
+                      }
+                    }
+                  }
+                },
+              ]
+            }
+          }
+        },
+        {
+          xPos   = 0
+          yPos   = 4
+          width  = 6
+          height = 4
+          widget = {
+            title = "Cloud SQL Connections & Utilization"
+            xyChart = {
+              dataSets = [{
+                plotType = "LINE"
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "resource.type=\"cloudsql_database\" AND resource.labels.database_id=\"${var.project_id}:${local.effective_sql_instance}\" AND metric.type=\"cloudsql.googleapis.com/database/postgresql/num_backends\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_MEAN"
+                      crossSeriesReducer = "REDUCE_SUM"
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        },
+        {
+          xPos   = 6
+          yPos   = 4
+          width  = 6
+          height = 4
+          widget = {
+            title = "Memorystore Redis Memory Ratio"
+            xyChart = {
+              dataSets = [{
+                plotType = "LINE"
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "resource.type=\"redis_instance\" AND resource.labels.instance_id=\"projects/${var.project_id}/locations/${var.region}/instances/${local.effective_redis_instance}\" AND metric.type=\"redis.googleapis.com/stats/memory/usage_ratio\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_MEAN"
+                      crossSeriesReducer = "REDUCE_MAX"
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        },
+      ]
+    }
+  })
 }

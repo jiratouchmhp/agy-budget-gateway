@@ -12,9 +12,11 @@ mock_provider "google-beta" {}
 mock_provider "tls" {}
 
 variables {
-  project_id  = "example-project"
-  region      = "us-central1"
-  environment = "pilot"
+  project_id               = "example-project"
+  region                   = "us-central1"
+  environment              = "pilot"
+  pg_password              = "mock-ephemeral-pg-password"
+  alert_notification_email = "ops@example.com"
 
   gateway_image       = "us-central1-docker.pkg.dev/example-project/agy/gateway:1"
   control_plane_image = "us-central1-docker.pkg.dev/example-project/agy/control-plane:1"

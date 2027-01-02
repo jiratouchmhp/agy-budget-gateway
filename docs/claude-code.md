@@ -49,7 +49,7 @@ Both client options write the same `~/.claude/settings.json` keys and point `ANT
 
 Best when developers keep Antigravity IDE or VS Code open.
 
-1. Download and install the pre-configured `agy-connect.vsix` (version **1.8.0 or newer**) from **Connect tools**.
+1. Download and install the immutable `agy-connect.vsix` (recommended `v2.0.0`) from **Connect tools** (pair with `managed_extension_settings.json` for MDM host pinning).
 2. Sign in once with the extension.
 3. Open Claude Code and start chatting.
 

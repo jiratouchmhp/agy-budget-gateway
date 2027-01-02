@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fitResult } from '../lib/limits.mjs';
-import { applyDiff, buildTestFolder, changedFiles, initRepository, makeDiff, readTree, removeTree, safeRelativePath, writeFiles } from '../lib/workspace.mjs';
+import { applyDiff, buildApplyCommand, buildTestFolder, changedFiles, initRepository, makeDiff, readTree, removeTree, safeRelativePath, writeFiles } from '../lib/workspace.mjs';
 
 const me = process.getuid();
 const temp = (t) => {
@@ -262,4 +262,44 @@ test('fitResult keeps checkRuns and enforces name and array limits', () => {
   assert.deepEqual(out.checkRuns.ownTests, { passed: 1, total: 1, failedNames: [] });
   assert.equal(out.checkRuns.newlySkipped.length, 100);
   assert.ok(out.checkRuns.newlySkipped.every((n) => n.length === 300));
+});
+
+test('OPS-21: applyDiff drops to an unprivileged UID/GID via setpriv when root and refuses uid/gid 0', (t) => {
+  const rootCmd = buildApplyCommand(['apply', '--whitespace=nowarn'], { currentUid: 0, uid: 10001, gid: 10001, setprivPath: '/usr/bin/setpriv' });
+  assert.equal(rootCmd.command, '/usr/bin/setpriv');
+  assert.ok(rootCmd.args.includes('--reuid=10001'));
+  assert.ok(rootCmd.args.includes('--regid=10001'));
+  assert.ok(rootCmd.args.includes('--clear-groups'));
+  assert.ok(rootCmd.args.includes('--no-new-privs'));
+  assert.ok(rootCmd.args.includes('--bounding-set=-all'));
+  assert.equal(rootCmd.needsChown, true);
+
+  // Default uid when root is never 0.
+  const defaultRoot = buildApplyCommand(['init', '-q'], { currentUid: 0, setprivPath: '/usr/bin/setpriv' });
+  assert.equal(defaultRoot.dropUid, 10001);
+  assert.throws(() => buildApplyCommand(['init', '-q'], { currentUid: 0, setprivPath: null }), /setpriv is required/);
+  assert.throws(() => buildApplyCommand(['init', '-q'], { currentUid: 0, uid: 0 }), /refuses to run git as root/);
+  assert.throws(() => buildApplyCommand(['init', '-q'], { currentUid: 1000, gid: 0 }), /refuses to run git as root/);
+
+  const repo = path.join(temp(t), 'repo');
+  fs.mkdirSync(repo);
+  writeFiles(repo, [{ path: 'a.txt', content: 'one\n' }]);
+  assert.throws(() => applyDiff(repo, '', { uid: 0 }), /refuses to run git as root/);
+
+  const chowned = [];
+  const calls = [];
+  applyDiff(repo, 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n', {
+    currentUid: 0,
+    uid: 10001,
+    gid: 10001,
+    setprivPath: '/usr/bin/setpriv',
+    chown: (p, u, g) => chowned.push([path.relative(repo, p) || '.', u, g]),
+    execFile: (cmd, args) => {
+      calls.push({ cmd, args });
+      return Buffer.from('');
+    },
+  });
+  assert.ok(chowned.some(([p, u, g]) => p === '.' && u === 10001 && g === 10001));
+  assert.ok(chowned.some(([p, u, g]) => p === 'a.txt' && u === 10001 && g === 10001));
+  assert.ok(calls.length >= 4 && calls.every((c) => c.cmd === '/usr/bin/setpriv' && c.args.includes('--reuid=10001')));
 });

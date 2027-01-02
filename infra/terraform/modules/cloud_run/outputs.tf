@@ -38,6 +38,11 @@ output "eval_runner_job_name" {
   value       = try(google_cloud_run_v2_job.eval_runner[0].name, "")
 }
 
+output "litellm_prisma_migrate_job_name" {
+  description = "Optional pre-rollout LiteLLM Prisma schema migration Cloud Run job name (empty when enable_litellm_prisma_migrate_job is false)."
+  value       = try(google_cloud_run_v2_job.litellm_prisma_migrate[0].name, "")
+}
+
 output "alert_push_base_url" {
   description = "Cloud Run address of the Gateway for budget alert deliveries (exported once the Gateway and the Control Plane are ready to take them)."
   value       = google_cloud_run_v2_service.litellm_gateway.uri
@@ -45,10 +50,4 @@ output "alert_push_base_url" {
     google_cloud_run_v2_service.control_plane,
     google_cloud_run_v2_service_iam_member.gateway_alert_push_invoker,
   ]
-}
-
-output "alert_push_token" {
-  description = "Token for the delivery address of the budget alert subscription. Empty unless Cloud Run checks callers of the Gateway itself."
-  value       = local.alert_push_token
-  sensitive   = true
 }

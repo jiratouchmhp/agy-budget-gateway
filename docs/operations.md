@@ -322,7 +322,7 @@ The runner needs `multi_device` without `enable_gateway_mtls`. It has no access 
 - **Each attempt** gets its own key, which ends after 45 minutes at the latest. The agent never sees the key or the hidden tests.
 - **The agent and the tests** run as separate users without network access. The agent can only call the one model it is tested with. If the sandbox cannot be set up, the attempt ends as an error and never runs without it.
 
-The container itself starts as root, because it needs that to set up the sandbox. See `eval-runner/README.md` for details and known limits.
+The container itself starts as root solely to create the Linux namespaces (`unshare`) and apply `setpriv` / `prlimit` caps (`RLIMIT_NPROC`, `RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_CPU`). In `v2.0.0`, IPC namespace verification fails closed, `/dev/mqueue` is isolated strictly, `applyDiff` runs unprivileged, the per-attempt Unix proxy socket uses `0o660` (`0:agentUid`), `GET /v1beta/models` is cached and bounded, the Python test sentinel travels over a private pipe FD instead of `argv`, and `EVAL_RUN_TOKEN` supports file/secret-backed delivery (`EVAL_RUN_TOKEN_FILE` / `EVAL_RUN_TOKEN_SECRET`). See `eval-runner/README.md` and [Pentest and Trust Boundaries](pentest-and-trust-boundaries.md#tb-6-eval-runner-sandbox) for details and known limits.
 
 **Limits**
 
@@ -484,7 +484,7 @@ curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"  # Verify new kid, then disable 
 
 On boot, the Control Plane computes `kid = "agy-bk-<thumbprint[:16]>"` and publishes the public JWK to `agy:broker:jwks`. Gateway workers cache JWKS for 60 seconds and reload immediately on an unknown `kid`.
 
-In-flight 15-minute `agy_bt_<jwt>` tokens signed by the old key receive one `HTTP 401`, and `agy-connect` automatically mints a fresh token using its OS Keychain refresh token — users never re-login. If Redis starts cold during an incident, `BROKER_JWKS_JSON` on the Gateway serves as a static fallback.
+In-flight 15-minute `agy_bt_<jwt>` tokens signed by the old key receive one `HTTP 401`, and `agy-connect` automatically mints a fresh token using its OS Keychain refresh token (users never re-login). For zero-`401` planned rotation, configure dual keys via `BROKER_SIGNING_KEYS_JSON` (during a **compromise**, remove the leaked key immediately instead; see [Incident Response](incident-response.md)). If Redis starts cold during an incident, `BROKER_JWKS_JSON` on the Gateway serves as a static fallback.
 
 ### Tenant Config Export and Import (promoting across environments)
 
@@ -654,7 +654,7 @@ When **System health** (`/health`) reports dropped BigQuery usage rows (or the d
 
 ### Cloud Trace waterfalls, System Health, and SRE alerts
 
-`agy-litellm-gateway-<env>` runs with `OTEL_TRACES_SAMPLER=always_on` (`gateway_otel_traces_sampler`) and propagates W3C `traceparent` and `X-Cloud-Trace-Context`. It emits `agy.model_armor.prompt`, `agy.budget.check`, and `agy.model_armor.response` spans even on `429`, `403`, `400`, and `90%` downgrade requests. Both services emit correlated JSON logs (`severity`, `logging.googleapis.com/trace`, `logging.googleapis.com/spanId`; `200` `/healthz` probes are suppressed).
+`agy-litellm-gateway-<env>` configures trace sampling via `gateway_otel_traces_sampler` (`parentbased_traceidratio` at `0.1` by default in `ha_prod`, or `always_on` in `pilot`) and propagates W3C `traceparent` and `X-Cloud-Trace-Context`. It emits `agy.model_armor.prompt`, `agy.budget.check`, and `agy.model_armor.response` spans even on `429`, `403`, `400`, and `90%` downgrade requests. Both services emit correlated JSON logs (`severity`, `logging.googleapis.com/trace`, `logging.googleapis.com/spanId`; `200` `/healthz` probes are suppressed). In `GET /api/v1/ops/health-summary`, `cloud_trace` reports `degraded` if recent traffic exists with zero traces, and `overallStatus` degrades if alert email recipients are configured with no email transport.
 
 Click any row in **Costs → Requests** to open the 3-tier Trace Waterfall (`GET /api/v1/logs/traces/:traceId`, RBAC-scoped), with direct links to `cloudTraceUrl` and `cloudLoggingUrl`:
 
@@ -685,17 +685,19 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 
 ### Role permission matrix (RBAC)
 
-| Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `developer` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Dashboard (ROI & Usage Analytics) | All org | Own BU | Own team | All org (read-only) | Own user only |
-| Edit Org / BU / IdP / Partner Federations / Guardrails | Yes | No | No | No | No |
-| Edit Teams (incl. Cohort `expiresAt`), Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No |
-| View & Revoke Enrolled Broker Devices (`/broker/devices`) | All org | Own BU (no `org_admin`) | Own team (no admins) | Read-only (all org) | Own devices only |
-| Approve Top-Ups & Emergency Overrides | All org | Own BU | Own team & members (approve only) | No | Request own top-up |
-| Model Catalog & Live Probes | Yes | Yes | View only | View only | No |
-| Plane A FinOps Ledger & CSV Export | All org | Own BU | Own team | All org | Own user only |
-| Plane B SOC Prompt Audit | All org | Own BU | No (`403`) | No (`403`) | No (`403`) |
-| Admin Change Audit Trail (`/logs/admin`) | All org | Read-only | No (`403`) | No (`403`) | No (`403`) |
+Six human user roles are defined in `packages/shared/src/rbac.ts` (plus two scoped automation service-account roles configured via `OIDC_SERVICE_ACCOUNT_ROLES`: `directory_sync` for `POST /api/v1/identity/sync` + health checks, and `finops_digest` for `POST /api/v1/analytics/digest/send` + health checks):
+
+| Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `security_auditor` | `developer` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Dashboard (ROI & Usage Analytics) | All org | Own BU | Own team | All org (read-only) | All org (read-only) | Own user only |
+| Edit Org / BU / IdP / Partner Federations / Guardrails | Yes | No | No | No | No | No |
+| Edit Teams (incl. Cohort `expiresAt`), Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No | No |
+| View & Revoke Enrolled Broker Devices (`/broker/devices`) | All org | Own BU (no `org_admin`) | Own team (no admins) | Read-only (all org) | No (`403`) | Own devices only |
+| Approve Top-Ups & Emergency Overrides | All org | Own BU | Own team & members (approve only) | No | No | Request own top-up |
+| Model Catalog & Live Probes | Yes | Yes | View only | View only | View + self-scoped test | No |
+| Plane A FinOps Ledger & CSV Export | All org | Own BU | Own team | All org | All org | Own user only |
+| Plane B SOC Prompt Audit | All org | Own BU | No (`403`) | No (`403`) | All org (incl. triage) | No (`403`) |
+| Admin Change Audit Trail (`/logs/admin`) | All org | Read-only | No (`403`) | No (`403`) | Read-only (all org) | No (`403`) |
 
 ### Upgrades and Cloud SQL backups
 
@@ -709,7 +711,7 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 
 **GitHub Copilot:** The first upgrade that brings it switches it on, except where **Antigravity IDE only** was on. There it stays off until an admin switches it on in **Settings → Workstations**.
 
-To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rotate the database password, see [Rollback, Restore, and Password Rotation](rollback.md).
+To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rotate the database password, see [Rollback, Restore, and Password Rotation](rollback.md). For cross-region DR failover/failback and Redis `noeviction` cold rebuild details, see [Disaster Recovery](disaster-recovery.md); for `NOT VALID` constraints, `CONCURRENTLY` indexes, and pre-rollout Prisma migrations, see [Database Migrations](database-migrations.md).
 
 ### `LiteLLM_SpendLogs` retention and one-time cleanup
 
@@ -798,3 +800,5 @@ Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference
 - [Customer Handoff and APAC Replication](customer-handoff.md): PAYG vs. WIF FAQ, APAC residency matrix, monthly GCP costs, and IT pre-flight checklist.
 - [Rollback, Restore, and Password Rotation](rollback.md): Pinned `@sha256` image rollbacks, `v1.1.0` evaluation-key SQL note, Cloud SQL restore/PITR, and database password rotation.
 - [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging sink filters, Pub/Sub routing, and the built-in blocked-attack alert.
+- [Disaster Recovery](disaster-recovery.md), [Incident Response](incident-response.md), and [Database Migrations](database-migrations.md): RPO/RTO runbooks, compromise response, `revocation_outbox` drain, break-glass, and online Postgres/Prisma migrations.
+- [Capacity Sizing and TCO](capacity-and-tco.md), [VPC-SC and Air-Gap Guide](vpc-sc-and-airgap.md), [Compliance Matrix](compliance-matrix.md), and [Pentest and Trust Boundaries](pentest-and-trust-boundaries.md): Enterprise scale, air-gap, compliance, and security review guides.

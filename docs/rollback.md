@@ -2,12 +2,14 @@
 
 Use this runbook to roll back a release using pinned container digests, restore Cloud SQL PostgreSQL from a backup or Point-in-Time Recovery (PITR), or rotate the database password.
 
+For full regional outage failover/failback (cross-region Cloud SQL DR replica), Redis `noeviction` cold rebuild, and quantitative RPO/RTO targets, see [Disaster Recovery](disaster-recovery.md). For schema migration rules, see [Database Migrations](database-migrations.md).
+
 Replace `my-gcp-project`, `<REGION>`, and `<ENV>` (for example `pilot` or `prod`) with your environment values.
 
 ## 1. Before You Roll Back
 
-- **Use pinned `@sha256` digests, never rebuild `main-stable`.** `infra/scripts/deploy.sh` builds the Gateway on top of `LITELLM_BASE_IMAGE` (which defaults to the moving `ghcr.io/berriai/litellm:main-stable` tag unless pinned). Rebuilding an older Git tag pulls today's upstream LiteLLM instead of your last working image.
-- **Do not rely on `deploy.sh --skip-build` for a rollback.** `--skip-build` resolves the mutable Artifact Registry tags (`agy-litellm-gateway:main-stable` and `agy-control-plane:v1.0.0`), which already point to the newest pushed image after an upgrade.
+- **Use pinned `@sha256` digests, never rebuild a moving tag.** Although `v2.0.0` pins `LITELLM_IMAGE` to an immutable `@sha256:` digest in `gateway/Dockerfile` (and requires a pinned digest in `ha_prod`), rebuilding an older Git tag without pinning pulls whatever upstream LiteLLM image happens to be current. Always roll back using recorded `@sha256:` digests from Artifact Registry.
+- **Do not rely on `deploy.sh --skip-build` for a rollback.** `--skip-build` points to the most recently built environment tag rather than your previous known-good revision digest.
 - **Note all workloads that share an image:**
   - `agy-litellm-gateway-<ENV>` (Cloud Run service) uses `gateway_image`.
   - `agy-control-plane-<ENV>` (Cloud Run service) uses `control_plane_image`.
@@ -165,7 +167,7 @@ gcloud sql instances clone "agy-budget-pg-${ENV}" "agy-budget-pg-${ENV}-pitr" \
 
 ## 4. Rotating the Database Password
 
-`infra/terraform/modules/data/main.tf` sets `lifecycle { ignore_changes = [password] }` on `google_sql_user.agy_app`, so Terraform will not overwrite a rotated password on later applies. Both Cloud Run services and all Control Plane Cloud Run jobs mount `agy-pg-password-<ENV>` at version `latest`.
+`infra/terraform/modules/data/main.tf` uses Terraform `>= 1.11` write-only password management (ignoring manual drift after creation), so Terraform will not overwrite a rotated password or persist it in state on later applies. Both Cloud Run services and all Control Plane Cloud Run jobs mount `agy-pg-password-<ENV>` from Secret Manager.
 
 Expect a brief window of HTTP `503` responses between updating the PostgreSQL user password and finishing the Cloud Run rollouts, so run this during a planned maintenance window.
 
@@ -174,21 +176,27 @@ export PROJECT_ID="my-gcp-project"
 export REGION="<REGION>"
 export ENV="<ENV>"
 
-# 1. Generate a strong URL-safe password (never print it to stdout or logs)
-NEW_PG_PASS="$(openssl rand -base64 24 | tr -d '\n' | tr '+/' '-_')"
+# 1. Generate a strong URL-safe password in a 0600 temp file (never pass --password on the CLI where ps can expose it)
+umask 077
+PW_TMP="$(mktemp)"
+trap 'rm -f "${PW_TMP}"' EXIT
+openssl rand -base64 24 | tr -d '\n' | tr '+/' '-_' > "${PW_TMP}"
 
 # 2. Add the new password as the latest Secret Manager version
-printf '%s' "${NEW_PG_PASS}" | gcloud secrets versions add "agy-pg-password-${ENV}" \
-  --data-file=- --project="${PROJECT_ID}" --quiet
+gcloud secrets versions add "agy-pg-password-${ENV}" \
+  --data-file="${PW_TMP}" --project="${PROJECT_ID}" --quiet
 
-# 3. Update the PostgreSQL 'agy' user in Cloud SQL (or omit --password and pass interactively)
-gcloud sql users set-password "agy" \
+# 3. Update the PostgreSQL 'agy' user via --prompt-for-password (reads stdin / prompt; not visible in process args)
+printf '%s\n' "$(cat "${PW_TMP}")" | gcloud sql users set-password "agy" \
   --instance="agy-budget-pg-${ENV}" \
-  --password="${NEW_PG_PASS}" \
+  --prompt-for-password \
   --project="${PROJECT_ID}" --quiet
 
-# Clear the password variable from the shell immediately
-unset NEW_PG_PASS
+# Or, if running interactively without piping, run:
+# gcloud sql users set-password "agy" --instance="agy-budget-pg-${ENV}" --prompt-for-password --project="${PROJECT_ID}"
+
+# Remove the temporary file immediately
+rm -f "${PW_TMP}"
 
 # 4. Roll both Cloud Run services so new revisions mount version 'latest'
 ROTATED_AT="$(date +%Y%m%d%H%M)"

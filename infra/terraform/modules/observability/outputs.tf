@@ -50,3 +50,13 @@ output "budget_alerts_dlq_subscription_name" {
   description = "Subscription holding budget alerts that could not be delivered (read it with gcloud pubsub subscriptions pull)."
   value       = google_pubsub_subscription.budget_alerts_dlq_sub.name
 }
+
+output "monitoring_dashboard_id" {
+  description = "Cloud Monitoring SRE overview dashboard ID (empty when enable_monitoring_alerts is false)."
+  value       = try(google_monitoring_dashboard.platform_overview[0].id, "")
+}
+
+output "gateway_availability_slo_name" {
+  description = "Resource name of the Gateway availability SLO (empty when alerts or SLOs are disabled)."
+  value       = try(google_monitoring_slo.gateway_availability[0].name, "")
+}

@@ -6,6 +6,11 @@
   "icon": "assets/icon.png",
   "description": "Connect Antigravity, GitHub Copilot (requires VS Code 1.147+), Claude Code, Codex, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway.git",
+    "directory": "client/agy-connect-vscode"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

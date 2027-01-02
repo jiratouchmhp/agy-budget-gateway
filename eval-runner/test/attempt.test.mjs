@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { agyArgs, decideOutcome, readAgyOutput, resolveMaxAttemptBudgetUsd, runAttempt } from '../lib/attempt.mjs';
+import { agyArgs, decideOutcome, MAX_TIMEOUT_SEC, readAgyOutput, resolveMaxAttemptBudgetUsd, resolveTimeoutSec, runAttempt, runHiddenTests } from '../lib/attempt.mjs';
 import { emptySpending } from '../lib/limits.mjs';
 import { makeDiff } from '../lib/workspace.mjs';
 import { canUnshare, listen, localSandbox, reply, RUNNER_ROOT, trialFor } from './helpers.mjs';
@@ -223,17 +223,22 @@ test('an oddly named file is left out and the attempt is still scored', real, as
   assert.match(result.errorDetail, /1 files with unusable names were left out/);
 });
 
-test('each attempt gets its own socket, and the hidden tests sit behind a folder of the test user', real, async (t) => {
+test('each attempt gets its own 0o660 socket, and the hidden tests sit behind a folder of the test user', real, async (t) => {
   const sockets = [];
-  const gates = [];
-  const local = localSandbox({ chown: (file, _uid, gid) => gates.push([path.basename(file), gid, fs.statSync(file).mode & 0o777]) });
+  const chowns = [];
+  const local = localSandbox({
+    chown: (file, uid, gid) => chowns.push([path.basename(file), uid, gid, fs.statSync(file).mode & 0o777]),
+  });
   const sandbox = { ...local, uids: { agent: local.uids.agent, tester: local.uids.agent }, run: (o) => (o.bridgeSocket && sockets.push(o.bridgeSocket), local.run(o)) };
   for (let i = 0; i < 2; i += 1) await attempt(t, (_req, res) => reply(res, say([{ text: 'ok' }])), { sandbox });
   assert.equal(new Set(sockets.map((s) => path.basename(path.dirname(s)))).size, 2);
   assert.ok(sockets.every((s) => /^[0-9a-f]{32}$/.test(path.basename(path.dirname(s)))));
-  const gateDirs = gates.filter(([, gid, mode]) => gid === local.uids.tester && mode === 0o710);
+  const socketDirs = chowns.filter(([name, , gid, mode]) => /^[0-9a-f]{32}$/.test(name) && gid === local.uids.agent && mode === 0o710);
+  assert.equal(socketDirs.length, 2);
+  const socketFiles = chowns.filter(([name, uid, gid, mode]) => name === 'model.sock' && uid === process.getuid() && gid === local.uids.agent && mode === 0o660);
+  assert.equal(socketFiles.length, 2);
+  const gateDirs = chowns.filter(([name, , gid, mode]) => /^[0-9a-f]{16}$/.test(name) && gid === local.uids.tester && mode === 0o710);
   assert.equal(gateDirs.length, 2);
-  assert.ok(gateDirs.every(([name]) => /^[0-9a-f]{16}$/.test(name)));
   assert.equal(new Set(gateDirs.map(([name]) => name)).size, 2);
 });
 
@@ -886,4 +891,43 @@ test('plain JS/TS check scripts pass when exiting 0 and fail on throw in hidden 
     }),
   });
   assert.deepEqual(emptyHidden.tests, { passed: 0, total: 1, failedNames: ['The hidden tests did not finish cleanly'] });
+});
+
+test('OPS-21: MAX_TIMEOUT_SEC clamps untrusted limits and runHiddenTests works for node and python without ReferenceError', real, async (t) => {
+  assert.equal(resolveTimeoutSec(999_999), MAX_TIMEOUT_SEC);
+  assert.equal(resolveTimeoutSec(999_999, 120), 120);
+  assert.equal(resolveTimeoutSec(60, 120), 60);
+  assert.equal(resolveTimeoutSec(-5), 900);
+  assert.equal(resolveTimeoutSec(NaN, 300), 300);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rht-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'add.py'), 'def add(a, b):\n    return a + b\n');
+  const pyHidden = {
+    path: 'test_add.py',
+    content: [
+      'import os, sys, unittest',
+      'from add import add',
+      'class T(unittest.TestCase):',
+      '    def test_ok(self):',
+      '        assert "--sentinel-fd" in getattr(sys, "orig_argv", [])',
+      '        self.assertEqual(add(2, 3), 5)',
+      '        try:',
+      '            os.read(3, 1)',
+      '            self.fail("fd 3 remained open")',
+      '        except OSError:',
+      '            pass',
+    ].join('\n'),
+  };
+  fs.writeFileSync(path.join(dir, pyHidden.path), pyHidden.content);
+  const pyRes = await runHiddenTests({
+    sandbox: localSandbox(),
+    folder: dir,
+    task: { testRunner: 'python', hiddenTests: [pyHidden] },
+    pythonDriver: path.join(RUNNER_ROOT, 'python_tests.py'),
+    signal: new AbortController().signal,
+    testTimeoutMs: 20_000,
+    env: { HOME: dir, TMPDIR: dir },
+  });
+  assert.deepEqual(pyRes, { passed: 1, total: 1, failedNames: [] });
 });

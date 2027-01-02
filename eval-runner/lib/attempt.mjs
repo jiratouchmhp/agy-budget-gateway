@@ -11,6 +11,7 @@ import {
   hasExecutableJs,
   isPlainCheckScript,
   isTestFile,
+  judge,
   judgeDetails,
   testCommand,
 } from './scoring.mjs';
@@ -29,11 +30,24 @@ import {
 } from './workspace.mjs';
 
 export const TEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_TIMEOUT_SEC = 900;
+export const MAX_TIMEOUT_SEC = 1800;
 export const DEFAULT_MAX_ATTEMPT_BUDGET_USD = 1.5;
 const BRIDGE_URL = 'http://127.0.0.1:8787';
 // Linux refuses a single argument longer than 128 KiB.
 const MAX_PROMPT_BYTES = 120_000;
 const SAVED_DIFF_ERROR = 'The saved changes could not be applied.';
+const PYTHON_SENTINEL_FD = 3;
+
+/** Clamps a requested timeout in seconds against the local `MAX_TIMEOUT_SEC` hard cap. */
+export function resolveTimeoutSec(raw, maxTimeoutSec = MAX_TIMEOUT_SEC) {
+  const ceiling = Number.isFinite(Number(maxTimeoutSec)) && Number(maxTimeoutSec) > 0
+    ? Math.min(Number(maxTimeoutSec), MAX_TIMEOUT_SEC)
+    : MAX_TIMEOUT_SEC;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return Math.min(DEFAULT_TIMEOUT_SEC, ceiling);
+  return Math.min(value, ceiling);
+}
 
 /** Picks the per-trial/per-model spend cap from a claim payload, falling back to the legacy limit. */
 export function resolveMaxAttemptBudgetUsd(trial) {
@@ -138,9 +152,17 @@ export async function runAttempt(trial, options) {
     meter = {},
     agentCommand = '/opt/agy/agy',
     testTimeoutMs = TEST_TIMEOUT_MS,
+    maxTimeoutSec = MAX_TIMEOUT_SEC,
+    upstreamTimeoutMs,
+    tlsConfig = null,
     log = () => {},
   } = options;
   const { task, limits } = trial;
+  const timeoutSec = resolveTimeoutSec(limits?.timeoutSec, maxTimeoutSec);
+  const clampedTestTimeoutMs = Math.min(
+    Number.isFinite(Number(testTimeoutMs)) && Number(testTimeoutMs) > 0 ? Number(testTimeoutMs) : TEST_TIMEOUT_MS,
+    MAX_TIMEOUT_SEC * 1000,
+  );
   const base = fs.mkdtempSync(path.join(workRoot, 'attempt-'));
   fs.chmodSync(base, 0o711);
   // A new name each time: nothing that knew the last socket can find this one.
@@ -202,7 +224,12 @@ export async function runAttempt(trial, options) {
 
     if (saved) {
       try {
-        applyDiff(repo, trial.savedDiff);
+        chownTree(repo, sandbox.uids.agent, sandbox.chown, sandbox.uids.agent);
+        applyDiff(repo, trial.savedDiff, {
+          uid: sandbox.uids.agent,
+          gid: sandbox.uids.agent,
+          chown: sandbox.chown,
+        });
       } catch {
         signal.throwIfAborted();
         result.outcome = 'infra_error';
@@ -210,6 +237,7 @@ export async function runAttempt(trial, options) {
         result.errorDetail = SAVED_DIFF_ERROR;
         return result;
       }
+      ownerUid = sandbox.uids.agent;
       result.retryable = false;
       signal.throwIfAborted();
     } else {
@@ -224,23 +252,30 @@ export async function runAttempt(trial, options) {
         agyModelId: trial.agyModelId,
         rates: trial.rates,
         maxCostUsd: maxAttemptBudgetUsd,
+        upstreamTimeoutMs,
+        tlsConfig,
         onSpendLimit: () => stop.abort(),
         onDowngraded: () => stop.abort(),
         onBlocked: () => stop.abort(),
       });
       meter.read = proxy.spending;
-      fs.mkdirSync(socketDir);
-      fs.chmodSync(socketDir, 0o711);
+      fs.mkdirSync(socketDir, { mode: 0o700 });
+      fs.chmodSync(socketDir, 0o710);
+      sandbox.chown(socketDir, process.getuid(), sandbox.uids.agent);
       await proxy.listen(socket);
-      fs.chmodSync(socket, 0o666);
+      fs.chmodSync(socket, 0o660);
+      sandbox.chown(socket, process.getuid(), sandbox.uids.agent);
 
       const run = await sandbox.run({
         user: 'agent',
         command: agentCommand,
-        args: agyArgs({ prompt: task.prompt, agyModelId: trial.agyModelId, timeoutSec: limits.timeoutSec }),
+        args: agyArgs({ prompt: task.prompt, agyModelId: trial.agyModelId, timeoutSec }),
         cwd: repo,
         env: {
           ...personalDirs('agent'),
+          // Cap Go+cgo OS thread arenas so `agy` stays under `DEFAULT_RLIMITS.as` (3 GiB)
+          // even when running on high-core-count hosts (Cloud Run job allocates 2 vCPU).
+          GOMAXPROCS: '4',
           AGY_LLM_GATEWAY_URL: BRIDGE_URL,
           AGY_LLM_GATEWAY_API_KEY: 'added-by-the-runner',
           AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
@@ -248,7 +283,7 @@ export async function runAttempt(trial, options) {
           AGY_LLM_GATEWAY_MODELS: trial.agyModelId,
         },
         bridgeSocket: socket,
-        timeoutMs: limits.timeoutSec * 1000,
+        timeoutMs: timeoutSec * 1000,
         signal: AbortSignal.any([signal, stop.signal]),
         maxOutputBytes: Math.max(limits.maxOutputBytes, 1024 * 1024),
       });
@@ -312,14 +347,20 @@ export async function runAttempt(trial, options) {
         env = personalDirs('tester', tag);
         const folder = path.join(gate, 'files');
         buildTestFolder(folder, tree.files, overlay, sandbox.uids.tester, sandbox.chown);
-        const { command, args, parse } = testCommand(testFiles, task.testRunner, pythonDriver);
+        const { command, args, parse, sentinel, sentinelFd } = testCommand(
+          testFiles,
+          task.testRunner,
+          pythonDriver,
+          { sentinelFd: PYTHON_SENTINEL_FD },
+        );
         const run = await sandbox.run({
           user: 'tester',
           command,
           args,
           cwd: folder,
           env,
-          timeoutMs: testTimeoutMs,
+          ...(sentinel != null ? { fdInput: { fd: sentinelFd, data: `${sentinel}\n` } } : {}),
+          timeoutMs: clampedTestTimeoutMs,
           signal,
           maxOutputBytes: 16 * 1024 * 1024,
         });
@@ -466,15 +507,25 @@ export async function runAttempt(trial, options) {
   }
 }
 
-export async function runHiddenTests({ sandbox, folder, task, pythonDriver, signal, testTimeoutMs, env }) {
-  const { command, args, parse } = testCommand(task.hiddenTests, task.testRunner, pythonDriver);
+export async function runHiddenTests({ sandbox, folder, task, pythonDriver, signal, testTimeoutMs = TEST_TIMEOUT_MS, env = {} }) {
+  const { command, args, parse, sentinel, sentinelFd } = testCommand(
+    task.hiddenTests,
+    task.testRunner,
+    pythonDriver,
+    { sentinelFd: PYTHON_SENTINEL_FD },
+  );
+  const clampedMs = Math.min(
+    Number.isFinite(Number(testTimeoutMs)) && Number(testTimeoutMs) > 0 ? Number(testTimeoutMs) : TEST_TIMEOUT_MS,
+    MAX_TIMEOUT_SEC * 1000,
+  );
   const run = await sandbox.run({
     user: 'tester',
     command,
     args,
     cwd: folder,
     env,
-    timeoutMs: testTimeoutMs,
+    ...(sentinel != null ? { fdInput: { fd: sentinelFd, data: `${sentinel}\n` } } : {}),
+    timeoutMs: clampedMs,
     signal,
     maxOutputBytes: 16 * 1024 * 1024,
   });

@@ -42,8 +42,40 @@ variable "pg_user" {
 }
 
 variable "pg_password_secret_id" {
-  description = "Secret Manager secret ID storing the PostgreSQL password for var.pg_user (from modules/security)."
+  description = "Secret Manager secret ID storing the PostgreSQL password for var.pg_user (reference only; runtime password is supplied ephemerally via pg_password so plaintext never enters Terraform state)."
   type        = string
+  default     = ""
+}
+
+variable "manage_pg_user_password" {
+  description = "When true (default), writes var.pg_password to google_sql_user.agy_app using write-only password_wo / password_wo_version. Set false during destroy or when rotating passwords strictly out-of-band / via Cloud SQL IAM auth."
+  type        = bool
+  default     = true
+}
+
+variable "pg_password" {
+  description = "Ephemeral PostgreSQL password for var.pg_user (set via TF_VAR_pg_password in memory; never written to Terraform state or plan files)."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+
+  validation {
+    condition     = !var.manage_pg_user_password || (var.pg_password != null ? length(trimspace(var.pg_password)) > 0 : false)
+    error_message = "pg_password must be supplied (e.g. via TF_VAR_pg_password from Secret Manager) when manage_pg_user_password is true."
+  }
+}
+
+variable "pg_password_wo_version" {
+  description = "Monotonic integer version paired with password_wo on google_sql_user.agy_app. Increment when rotating the PostgreSQL password via Terraform."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.pg_password_wo_version >= 1 && floor(var.pg_password_wo_version) == var.pg_password_wo_version
+    error_message = "pg_password_wo_version must be a whole number >= 1."
+  }
 }
 
 variable "deletion_protection" {
@@ -123,6 +155,29 @@ variable "sql_encryption_key_name" {
   description = "Optional Cloud KMS CryptoKey resource ID for Cloud SQL CMEK encryption at rest (leave empty for Google-managed encryption)."
   type        = string
   default     = ""
+}
+
+variable "sql_dr_encryption_key_name" {
+  description = "Optional Cloud KMS CryptoKey resource ID (in sql_dr_replica_region) for Cloud SQL DR replica CMEK encryption at rest."
+  type        = string
+  default     = ""
+}
+
+variable "sql_backup_location" {
+  description = "Optional GCP region or multi-region for automated Cloud SQL backups (e.g. 'us', 'eu', or 'asia-southeast1'). Leave empty for GCP default."
+  type        = string
+  default     = ""
+}
+
+variable "sql_backup_start_time" {
+  description = "UTC start time (HH:MM) for automated daily Cloud SQL backups (defaults to 02:00 UTC, staggered 1h before the Sunday 03:00 UTC maintenance window)."
+  type        = string
+  default     = "02:00"
+
+  validation {
+    condition     = can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.sql_backup_start_time))
+    error_message = "sql_backup_start_time must be a valid 24-hour UTC time in HH:MM format."
+  }
 }
 
 variable "enable_sql_dr_replica" {

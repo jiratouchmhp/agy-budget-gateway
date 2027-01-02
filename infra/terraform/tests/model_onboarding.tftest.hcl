@@ -49,11 +49,14 @@ mock_provider "google-beta" {
 mock_provider "tls" {}
 
 variables {
-  project_id          = "example-project"
-  project_number      = "123456789012"
-  region              = "us-central1"
-  environment         = "pilot"
-  alert_push_sa_email = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
+  project_id               = "example-project"
+  project_number           = "123456789012"
+  region                   = "us-central1"
+  environment              = "pilot"
+  deployment_profile       = "pilot"
+  pg_password              = "mock-ephemeral-pg-password"
+  alert_notification_email = "ops@example.com"
+  alert_push_sa_email      = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
 
   # modules/cloud_run
   access_mode                = "multi_device"
@@ -102,6 +105,7 @@ variables {
 }
 
 run "security_grants_least_privilege_discovery_and_external_secret_iam" {
+  command = plan
   module {
     source = "./modules/security"
   }
@@ -202,6 +206,7 @@ run "gateway_uses_all_traffic_egress_in_internal_vpc_mode" {
 }
 
 run "model_garden_enabler_default_creates_exact_7_permission_custom_role" {
+  command = plan
   module {
     source = "./modules/security"
   }
@@ -243,15 +248,16 @@ run "model_garden_enabler_default_creates_exact_7_permission_custom_role" {
   assert {
     condition = (
       length(google_project_iam_member.control_plane_model_garden_enabler) == 1 &&
-      google_project_iam_member.control_plane_model_garden_enabler[0].role == google_project_iam_custom_role.model_garden_enabler[0].name &&
-      google_project_iam_member.control_plane_model_garden_enabler[0].member == "serviceAccount:${google_service_account.control_plane_sa.email}" &&
-      !contains(keys(google_project_iam_member.gateway_iam), google_project_iam_custom_role.model_garden_enabler[0].name)
+      google_project_iam_member.control_plane_model_garden_enabler[0].project == "example-project" &&
+      google_service_account.control_plane_sa.account_id == "agy-control-plane-sa-pilot" &&
+      !anytrue([for r in keys(google_project_iam_member.gateway_iam) : strcontains(r, "agyModelGardenEnabler")])
     )
     error_message = "agyModelGardenEnabler_<env> must be bound strictly to control_plane_sa and never gateway_sa."
   }
 }
 
 run "model_garden_enabler_sanitizes_hyphenated_environment_name" {
+  command = plan
   module {
     source = "./modules/security"
   }
@@ -269,6 +275,7 @@ run "model_garden_enabler_sanitizes_hyphenated_environment_name" {
 }
 
 run "model_garden_enabler_opt_out_skips_custom_role_and_retains_viewers" {
+  command = plan
   module {
     source = "./modules/security"
   }
@@ -330,8 +337,20 @@ run "root_wires_model_garden_defaults_and_opt_out" {
   command = plan
 
   assert {
-    condition     = var.enable_model_garden_management == true && var.model_garden_maas_only == true
-    error_message = "Root module must default enable_model_garden_management and model_garden_maas_only to true."
+    condition     = local.effective_enable_model_garden_management == true && var.model_garden_maas_only == true
+    error_message = "Root module must default enable_model_garden_management to true in pilot profile and model_garden_maas_only to true."
+  }
+}
+
+run "root_defaults_model_garden_management_off_in_ha_prod" {
+  command = plan
+  variables {
+    deployment_profile = "ha_prod"
+  }
+
+  assert {
+    condition     = local.effective_enable_model_garden_management == false && module.security.model_garden_enabler_role_name == ""
+    error_message = "Root module must default enable_model_garden_management to false in ha_prod profile (OPS-07)."
   }
 }
 

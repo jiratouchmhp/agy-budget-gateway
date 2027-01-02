@@ -7,13 +7,15 @@ Pay-As-You-Go Vertex AI avoids fixed Antigravity seat licenses, but teams still 
 ## What it does
 
 - **One Home screen and one Inbox:** Open **Home** to see spend against cap, team tiles, month-over-month drivers, savings gauge, and 90-day activity, and clear budget requests (including approving a different amount in one step), limit alerts, unusual spend, security findings (with bulk clear for routine redactions), and sign-in conflicts from one **Inbox**.
-- **Deep-dive analytics and dual-layer tool diagnostics:** Every data screen—Adoption, Tools, People, Models, Health, Guardrails, Audit, and **My usage**—opens with custom date-range charts and a **See the numbers** table toggle, backed by push-down BigQuery/PostgreSQL analytics, FOCUS 1.2 chargeback exports, and dual-layer tool diagnostics combining gateway wire-level tool calls with client OTLP tool spans and workspace attribution.
+- **Deep-dive analytics and dual-layer tool diagnostics:** Every data screen (Adoption, Tools, People, Models, Health, Guardrails, Audit, and **My usage**) opens with custom date-range charts and a **See the numbers** table toggle, backed by push-down BigQuery/PostgreSQL analytics, FOCUS 1.2 chargeback exports, and dual-layer tool diagnostics combining gateway wire-level tool calls with client OTLP tool spans and workspace attribution.
+- **Air-gapped web console and strict CSP (`v2.0.0`):** Bundles `@fontsource/*` `.woff2` fonts directly into the console with zero external CDN requests, enforces `font-src 'self'` CSP, sandboxes exported HTML reports, and scales to 1,000-10,000+ users with server-side inbox/alert filtering, searchable pickers, and code-split routes.
 - **Clean Day-0 bootstrap guarantee:** Production PostgreSQL deployments enforce `SEED_MODE=bootstrap` at startup so customer environments never boot with synthetic users or mock spend (`SEED_MODE=demo` is blocked unless `ALLOW_DEMO_SEED_IN_PROD=true` is set for an isolated evaluation stack).
 - **Hard budget guardrails:** Enforce org, unit, team, and user USD limits with 70%/85% alerts, 90% model downgrade, and a hard cap that stops requests at 100%.
-- **No static API keys on laptops:** Authenticate workstations using short-lived `agy-connect` tokens or corporate mTLS certificates instead of storing static keys on disk.
+- **No static API keys on laptops (`v2.0.0`):** Authenticate workstations using short-lived ES256 `agy-connect` tokens with RFC 9449 DPoP proofs (or corporate mTLS certificates) instead of storing static keys on disk. Client updates verify offline Ed25519 signatures over `SHA256SUMS`, the `.vsix` is served immutable, and MDM delivers host pinning via `managed_extension_settings.json`.
 - **GitHub Copilot (VS Code Chat and CLI):** The same sign-in adds your models to Copilot Chat in VS Code and the Copilot CLI, with the same budgets, safety checks, and reports. See [GitHub Copilot](docs/github-copilot.md).
-- **Claude Code (CLI and editor extensions):** Turn on Claude Code (version 1.8.0+) to share `~/.claude/settings.json` with zero static keys, Model Armor scanning, budgets, and per-tool reporting. See [Claude Code](docs/claude-code.md).
-- **OpenAI Codex (CLI, VS Code, and Desktop):** Turn on Codex (version 1.9.0+) to share `~/.codex/config.toml` over stateless `/v1/responses` with zero static keys, Model Armor scanning, budgets, and optional MDM lock-down policies. See [OpenAI Codex](docs/codex.md).
+- **Claude Code (CLI and editor extensions):** Turn on Claude Code to configure `~/.claude/settings.json` with zero static keys, Model Armor scanning, budgets, and per-tool reporting. See [Claude Code](docs/claude-code.md).
+- **OpenAI Codex (CLI, VS Code, and Desktop):** Turn on Codex to configure `~/.codex/config.toml` over stateless `/v1/responses` with zero static keys, Model Armor scanning, budgets, and optional MDM lock-down policies. See [OpenAI Codex](docs/codex.md).
+- **Model Evaluations (`eval-runner/`):** Compare candidate models and effort levels on coding tasks inside an optional, zero-IAM, namespace-isolated Cloud Run Gen2 job with hidden tests and per-run spend caps. See [Day-2 Operations](docs/operations.md#evaluation-runner).
 - **Live personal usage in IDE and terminal:** Show every user their daily spend, pool balance, and downgrade status in the VS Code sidebar, the `agy-connect` CLI, and **My usage** (`/me`).
 - **Five default 1P Google models + dynamic Vertex AI Model Garden MaaS:** Ship Day 0 with five active first-party Google Gemini models (`gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), then dynamically discover every Model Garden publisher and MaaS model live via a single wildcard call (`publishers/*/models?filter=is_hf_wildcard(false)`) with live LiteLLM pricing hints, GCP enablement status, 1-click **Enable in Vertex AI** (EULA, partner Service Usage, and Anthropic data-sharing consent via a least-privilege 7-permission custom IAM role), and 1-click **Test & Activate** — with optional `MODEL_GARDEN_MAAS_ONLY=false` opt-in for external API keys or Vertex Dedicated Endpoints.
 - **3-stage enterprise identity lifecycle (OIDC, SAML 2.0, and optional IAP):** Deploy Day 0 with Platform Auth (zero IdP/IAP setup required, forced first-login password rotation, and TOTP 2FA with recovery codes), connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or SAML 2.0 in-place with zero redeploy and real interactive SSO login tests, then enforce IdP-Only with anti-lockout verification, Email-First Home Realm Discovery, automatic periodic offboarding, and audited SRE break-glass recovery.
@@ -85,7 +87,7 @@ Run `make clean` to reset `.data/control-plane.db`. To run the full local stack 
 
 ### Deploy to Google Cloud
 
-Container images and client packages build remotely in Cloud Build, so you do not need Docker or Go locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`.
+Container images and client packages build remotely in Cloud Build, so you do not need Docker or Go locally. Install `gcloud`, `terraform >= 1.11`, `python3 >= 3.10`, and `openssl`.
 
 Choose either deployment path:
 
@@ -129,7 +131,7 @@ Pick the ingress, sizing, identity, and rollout profile that fits your organizat
 | **RBAC & Governance** | 6 aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) with Segregation of Duties and a live **Identity and access → Roles** matrix | [Corporate Onboarding](docs/onboarding.md) |
 | **Model Garden MaaS** | 5 default 1P Google models (`gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), live wildcard discovery (`publishers/*/models?filter=is_hf_wildcard(false)`), dynamic LiteLLM pricing hints, 1-click **Enable in Vertex AI** (opt-in 7-permission `agyModelGardenEnabler_<env>` custom role via `enable_model_garden_management`, or read-only viewer opt-out), and streamlined MaaS UI (`model_garden_maas_only = true` default; set `false` for external keys / Dedicated Endpoints) | [Corporate Onboarding](docs/onboarding.md), [Infrastructure & Security](docs/infrastructure.md) |
 | **Analytics & Tool Diagnostics** | Enterprise deep-dive dashboards across Adoption, Tools, People, Models, Health, Guardrails, Audit, and **My usage** with custom date ranges and dual-layer OTLP + gateway wire tool diagnostics | [Day-2 Operations](docs/operations.md), [Infrastructure & Security](docs/infrastructure.md) |
-| **Client Rollout** | VS Code extension (`agy-connect.vsix`, also for GitHub Copilot, Claude Code, and Codex), optional always-on `agy-connect` terminal agent, signed macOS/Windows/Linux installers, Jamf/Intune/Linux MDM, corporate mTLS, or hosted browser IDE | [Corporate Onboarding](docs/onboarding.md), [GitHub Copilot](docs/github-copilot.md), [Claude Code](docs/claude-code.md), [OpenAI Codex](docs/codex.md), [Citizen Programs](docs/citizen-programs.md) |
+| **Client Rollout** | Immutable VS Code extension (`agy-connect.vsix` `v2.0.0`, also for GitHub Copilot, Claude Code, and Codex), optional always-on `agy-connect` background service (`agy-connect service install`), Ed25519-verified signed macOS/Windows/Linux installers, `managed_extension_settings.json` MDM kits (Jamf/Intune/Linux), corporate mTLS, or hosted browser IDE | [Corporate Onboarding](docs/onboarding.md), [GitHub Copilot](docs/github-copilot.md), [Claude Code](docs/claude-code.md), [OpenAI Codex](docs/codex.md), [Citizen Programs](docs/citizen-programs.md) |
 | **Shell-Script Safety** | Hosted `curl \| bash` and `irm \| iex` endpoints return HTTP 403 by default to prevent phishing; admins can opt in for internal pilots | [Citizen Programs](docs/citizen-programs.md), [Day-2 Operations](docs/operations.md) |
 
 ## Project structure
@@ -139,14 +141,15 @@ setup.sh        Prerequisite check (--doctor) and environment setup wizard
 apps/           Fastify Control Plane API (api/) and React UI (web/)
 packages/       Shared TypeScript types, Zod schemas, and pricing math
 gateway/        LiteLLM proxy, auth hooks, Redis budgets, OTLP relay
-client/         Go CLI, VS Code extension, laptop scripts, MDM kits
+eval-runner/    Optional sandboxed Cloud Run Gen2 evaluation job (tasks, harness, tests)
+client/         Go 1.25 CLI (agy-connect/), VS Code extension, conformance fixtures, MDM kits
 packaging/      Native macOS, Windows, Linux, winget, and Homebrew installers
 config/         Starter bootstrap JSON and identity provider templates
 environments/   Example deploy config and gitignored per-environment settings
-db/             PostgreSQL DDL migrations and BigQuery SQL views (provisioned by Terraform)
-infra/          Terraform modules and deploy, bootstrap, and teardown scripts
+db/             PostgreSQL DDL schema and BigQuery SQL views (provisioned by Terraform)
+infra/          Terraform modules (>= 1.11) and deploy, bootstrap, and teardown scripts
 scripts/        Live 8-gate E2E verifier, CI Terraform/text parity guards, and dev mTLS cert generator
-docs/           Setup, onboarding, operations, and handoff guides plus screenshots
+docs/           Setup, onboarding, operations, compliance, DR, IR, sizing, and handoff guides
 ```
 
 ## Documentation
@@ -162,8 +165,11 @@ Choose the guide that matches your role.
 | **Claude Code Admins** | [Claude Code](docs/claude-code.md) | Setup for Claude Code CLI and editor extensions, model mapping, terminal agent, and troubleshooting |
 | **Codex Admins** | [OpenAI Codex](docs/codex.md) | Setup for Codex CLI, VS Code, and Desktop, stateless Responses API, MDM policy templates, and troubleshooting |
 | **Public-Sector Leads** | [Citizen Programs](docs/citizen-programs.md) | ThaID deduplication, Partner Portal handoffs, and safe distribution guardrails |
-| **SRE & FinOps Teams** | [Day-2 Operations](docs/operations.md) | Budget tuning, device revocation, secret rotation, BigQuery SQL, troubleshooting |
-| **Security & Cloud Architects** | [Infrastructure & Security](docs/infrastructure.md) | GCP topology, Terraform, IAM, threat model, IAP relay, signed release pipeline |
+| **SRE & FinOps Teams** | [Day-2 Operations](docs/operations.md), [Rollback & Restore](docs/rollback.md), [Database Migrations](docs/database-migrations.md) | Budget tuning, device revocation, secret rotation, BigQuery SQL, pinned digest rollbacks, PITR, and online Postgres/Prisma migrations |
+| **Continuity & Incident Leads** | [Disaster Recovery](docs/disaster-recovery.md), [Incident Response](docs/incident-response.md), [SIEM Forwarding](docs/siem-forwarding.md) | RPO/RTO targets, SQL DR replica failover/failback, Redis `noeviction` cold rebuild, compromise runbooks, break-glass, and SIEM routing |
+| **Capacity & Finance Leads** | [Capacity & TCO](docs/capacity-and-tco.md), [Project Budgets](docs/project-budgets.md) | 500 / 2,000 / 10,000 developer sizing, Cloud SQL connection math, Model Armor quotas, monthly TCO, and `.agy-project` / team budgets |
+| **Security & Cloud Architects** | [Infrastructure & Security](docs/infrastructure.md), [VPC-SC & Air-Gap](docs/vpc-sc-and-airgap.md), [Pentest & Trust Boundaries](docs/pentest-and-trust-boundaries.md), [Laptop Safety](docs/laptop-safety.md) | GCP topology, Terraform, IAM, threat model, IAP relay, Ed25519 signed releases, air-gapped console/CSP, VPC-SC, trust boundaries, and endpoint safety |
+| **Compliance & Risk Teams** | [Compliance Matrix](docs/compliance-matrix.md) | Control mappings supporting customer alignment with SOC 2 Type II, ISO/IEC 27001, ISO/IEC 42001, GDPR, and PDPA |
 | **Account & Delivery Teams** | [Customer Handoff](docs/customer-handoff.md) | Pay-As-You-Go vs WIF FAQ, APAC residency, monthly costs, IT checklist, 15-min POV |
-| **Contributors** | [Local Development](docs/local-development.md), [Contributing](CONTRIBUTING.md) | Local dev servers, Docker Compose, 4 test suites, and PR standards |
-| **Security Contacts** | [Security Policy](SECURITY.md), [License](LICENSE) | Security boundaries, hardening checklist, vulnerability reporting, Apache 2.0 license |
+| **Contributors** | [Local Development](docs/local-development.md), [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md) | Local dev servers, Docker Compose, test suites, PR standards, and `v2.0.0` release notes |
+| **Security & Legal Contacts** | [Security Policy](SECURITY.md), [License](LICENSE), [Third-Party Notices](THIRD_PARTY_NOTICES.md) | Security boundaries, hardening checklist, vulnerability SLAs, Apache 2.0 license, and bundled OSS/trademark notices |

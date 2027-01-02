@@ -1,15 +1,20 @@
 // The only way out of the agent's sandbox. Listens on a unix socket, lets through calls to
 // the one assigned model, adds the key, and keeps count of tokens, cost and errors.
 import http from 'node:http';
-import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { addRequest, emptySpending, spendingUsd, usageFromMetadata } from './limits.mjs';
 import { cleanRequest, observedEffort } from './request.mjs';
+import { buildRequestParams } from './tls.mjs';
 
 const MODEL_CALL = /^\/v1beta\/models\/([A-Za-z0-9._@-]+):(streamGenerateContent|generateContent)$/;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_WAITING_BYTES = 64 * 1024 * 1024;
 const MAX_PARALLEL_CALLS = 4;
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 180_000;
+export const MODELS_CACHE_TTL_MS = 60_000;
+export const MAX_MODELS_RESPONSE_BYTES = 1 * 1024 * 1024;
+export const MAX_MODELS_REQUESTS = 64;
+export const MAX_MODELS_WAITERS = 16;
 // Assumed length of an answer that was cut off or has not arrived yet.
 const ASSUMED_OUTPUT_TOKENS = 2000;
 const PASSED_HEADERS = ['content-type', 'retry-after'];
@@ -104,13 +109,22 @@ export function createModelProxy({
   agyModelId,
   rates,
   maxCostUsd,
+  upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+  modelsCacheTtlMs = MODELS_CACHE_TTL_MS,
+  maxModelsBytes = MAX_MODELS_RESPONSE_BYTES,
+  maxModelsRequests = MAX_MODELS_REQUESTS,
+  maxModelsWaiters = MAX_MODELS_WAITERS,
+  tlsConfig = null,
   onSpendLimit = () => {},
   onDowngraded = () => {},
   onBlocked = () => {},
 }) {
   const upstream = new URL(upstreamUrl);
   const prefix = upstream.pathname.replace(/\/+$/, '');
-  const transport = upstream.protocol === 'https:' ? https : http;
+  const effectiveUpstreamTimeoutMs =
+    Number.isFinite(Number(upstreamTimeoutMs)) && Number(upstreamTimeoutMs) > 0
+      ? Number(upstreamTimeoutMs)
+      : DEFAULT_UPSTREAM_TIMEOUT_MS;
   const allowedModels = new Set([modelId, agyModelId]);
   const live = new Set();
   const stats = {
@@ -135,6 +149,10 @@ export function createModelProxy({
   let lastFinished = 0;
   const waiting = [];
   let heldBytes = 0;
+  let modelsCache = null;
+  let modelsRequests = 0;
+  let modelsInFlight = null;
+  const modelsWaiters = [];
 
   const priceOf = (usage, options) => spendingUsd(addRequest(emptySpending(), usage, rates, options), rates);
   /** Everything used so far. With `reserve`, calls still open count with what they are expected to cost. */
@@ -322,14 +340,15 @@ export function createModelProxy({
     if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
     if (body.length) headers['content-length'] = body.length;
 
+    const { transport, options: reqOptions } = buildRequestParams(upstream, {
+      method: req.method,
+      pathAndQuery: prefix + path,
+      headers,
+      timeout: effectiveUpstreamTimeoutMs,
+      tlsConfig,
+    });
     const up = transport.request(
-      {
-        hostname: upstream.hostname,
-        port: upstream.port || undefined,
-        method: req.method,
-        path: prefix + path,
-        headers,
-      },
+      reqOptions,
       (upRes) => {
         status = upRes.statusCode ?? 502;
         if (model) {
@@ -394,17 +413,31 @@ export function createModelProxy({
     };
     live.add(call);
 
+    up.setTimeout(effectiveUpstreamTimeoutMs, () => {
+      up.destroy(Object.assign(new Error('Upstream request timed out'), { code: 'ETIMEDOUT' }));
+    });
     up.on('socket', (socket) => {
       if (!socket.connecting) connected = true;
       else socket.once('connect', () => (connected = true));
     });
     up.on('error', (err) => {
       if (done) return;
-      if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { code: 502, status: 'UNAVAILABLE', message: 'No answer' } }));
+      const isTimeout = err?.code === 'ETIMEDOUT';
+      const sentBefore = res.headersSent;
+      if (!sentBefore) {
+        const errStatus = isTimeout ? 504 : 502;
+        res.writeHead(errStatus, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: errStatus,
+              status: isTimeout ? 'DEADLINE_EXCEEDED' : 'UNAVAILABLE',
+              message: isTimeout ? 'Upstream request timed out' : 'No answer',
+            },
+          }),
+        );
       } else if (!res.writableEnded) res.destroy();
-      finish({ status: 0, detail: err.message });
+      finish({ status: isTimeout && !sentBefore ? 504 : 0, detail: err.message });
     });
     // The agent hung up: stop paying for an answer nobody reads.
     res.on('close', () => {
@@ -462,11 +495,151 @@ export function createModelProxy({
     });
   }
 
+  function flushModelsWaiters(deliver) {
+    for (const waiter of modelsWaiters.splice(0)) {
+      if (waiter.destroyed || waiter.writableEnded) continue;
+      deliver(waiter);
+    }
+  }
+
+  /** Serves cached, single-flight, bounded `GET /v1beta/models` subject to halt/spend checks. */
+  function handleModels(req, res) {
+    if (haltReason || stats.spendLimitHit || spentUsd() >= maxCostUsd) {
+      if (!haltReason) checkSpend();
+      return refuse(res, 403, HALT_MESSAGES[haltReason] ?? HALT_MESSAGES.spend_limit);
+    }
+    if (modelsRequests >= maxModelsRequests) {
+      stats.refused += 1;
+      return refuse(res, 429, 'Too many model list requests.', { 'retry-after': '60' });
+    }
+    if (modelsCache && Date.now() < modelsCache.expiresAt) {
+      modelsRequests += 1;
+      res.writeHead(modelsCache.status, { ...modelsCache.headers, 'content-length': modelsCache.body.length });
+      res.end(modelsCache.body);
+      return;
+    }
+    if (modelsInFlight) {
+      if (modelsWaiters.length >= maxModelsWaiters) {
+        stats.refused += 1;
+        return refuse(res, 429, 'Too many concurrent model list requests.', { 'retry-after': '1' });
+      }
+      modelsRequests += 1;
+      modelsWaiters.push(res);
+      res.on('close', () => {
+        const idx = modelsWaiters.indexOf(res);
+        if (idx !== -1) modelsWaiters.splice(idx, 1);
+        if (modelsWaiters.length === 0) modelsInFlight?.stop();
+      });
+      return;
+    }
+
+    modelsRequests += 1;
+    modelsWaiters.push(res);
+    const headers = {
+      host: upstream.host,
+      accept: req.headers.accept ?? '*/*',
+      'accept-encoding': 'identity',
+      authorization: `Bearer ${apiKey}`,
+      'x-agy-client-surface': 'ops-eval-runner',
+    };
+    const modelsTimeoutMs = Math.min(effectiveUpstreamTimeoutMs, 30_000);
+    const { transport, options: reqOptions } = buildRequestParams(upstream, {
+      method: 'GET',
+      pathAndQuery: `${prefix}/v1beta/models`,
+      headers,
+      timeout: modelsTimeoutMs,
+      tlsConfig,
+    });
+    let finished = false;
+    const finishModels = () => {
+      if (finished) return false;
+      finished = true;
+      live.delete(call);
+      modelsInFlight = null;
+      return true;
+    };
+    const sendError = (status, code, message) => {
+      if (!finishModels()) return;
+      flushModelsWaiters((w) => {
+        if (!w.headersSent) {
+          w.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
+          w.end(JSON.stringify({ error: { code: status, status: code, message } }));
+        } else {
+          w.destroy();
+        }
+      });
+    };
+
+    const up = transport.request(reqOptions, (upRes) => {
+      const status = upRes.statusCode ?? 502;
+      const out = {};
+      for (const [key, value] of Object.entries(upRes.headers)) {
+        if (PASSED_HEADERS.includes(key) || key.startsWith('x-agy-')) out[key] = value;
+      }
+      const chunks = [];
+      let size = 0;
+      upRes.on('data', (chunk) => {
+        if (finished) return;
+        size += chunk.length;
+        if (size > maxModelsBytes) {
+          up.destroy();
+          sendError(502, 'UNAVAILABLE', 'Model list response is too large.');
+          return;
+        }
+        chunks.push(chunk);
+      });
+      upRes.on('end', () => {
+        if (!finishModels()) return;
+        const body = Buffer.concat(chunks);
+        if (status === 200 && modelsCacheTtlMs > 0) {
+          modelsCache = { status, headers: out, body, expiresAt: Date.now() + modelsCacheTtlMs };
+        }
+        flushModelsWaiters((w) => {
+          w.writeHead(status, { ...out, 'content-length': body.length });
+          w.end(body);
+        });
+      });
+      upRes.on('error', () => sendError(502, 'UNAVAILABLE', 'No answer'));
+    });
+
+    const call = {
+      model: null,
+      stop() {
+        if (!finishModels()) return;
+        up.destroy();
+        flushModelsWaiters((w) => {
+          if (haltReason) refuse(w, 403, HALT_MESSAGES[haltReason] ?? HALT_MESSAGES.spend_limit);
+          else w.destroy();
+        });
+      },
+    };
+    modelsInFlight = call;
+    live.add(call);
+
+    up.setTimeout(modelsTimeoutMs, () => {
+      up.destroy(Object.assign(new Error('Upstream request timed out'), { code: 'ETIMEDOUT' }));
+    });
+    up.on('error', (err) => {
+      const isTimeout = err?.code === 'ETIMEDOUT';
+      sendError(
+        isTimeout ? 504 : 502,
+        isTimeout ? 'DEADLINE_EXCEEDED' : 'UNAVAILABLE',
+        isTimeout ? 'Upstream request timed out' : 'No answer',
+      );
+    });
+    res.on('close', () => {
+      const idx = modelsWaiters.indexOf(res);
+      if (idx !== -1) modelsWaiters.splice(idx, 1);
+      if (!finished && modelsWaiters.length === 0) call.stop();
+    });
+    up.end();
+  }
+
   const server = http.createServer((req, res) => {
     const [path, query = ''] = String(req.url).split('?');
     if (req.method === 'GET' && path === '/v1beta/models') {
       req.resume();
-      return forward({ req, res, path });
+      return handleModels(req, res);
     }
     const match = req.method === 'POST' ? MODEL_CALL.exec(path) : null;
     if (!match || !allowedModels.has(match[1])) {

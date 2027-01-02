@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
-import { createSandbox } from '../lib/sandbox.mjs';
+import { createSandbox, DEFAULT_RLIMITS, MQUEUE_ISOLATE_CMD } from '../lib/sandbox.mjs';
 
 export const RUNNER_ROOT = path.resolve(import.meta.dirname, '..');
 const OWN_PROCESSES = ['--ipc', '--pid', '--fork', '--kill-child', '--mount-proc'];
@@ -20,7 +20,7 @@ export function localSandbox(overrides = {}) {
         '--',
         'sh',
         '-c',
-        'ip link set lo up && (if [ -d /dev/mqueue ]; then mount -t mqueue mqueue /dev/mqueue 2>/dev/null || umount -l /dev/mqueue 2>/dev/null || true; fi) && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"',
+        `ip link set lo up && (${MQUEUE_ISOLATE_CMD}) && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"`,
         child,
       ],
     ],
@@ -30,6 +30,10 @@ export function localSandbox(overrides = {}) {
     chown: () => {},
     sharedDirs: [],
     pathEnv: process.env.PATH,
+    // In an unprivileged user namespace Linux still accounts RLIMIT_NPROC against the host user's
+    // total process/thread count, so skip only nproc here while keeping as/fsize/nofile/cpu active.
+    rlimits: { ...DEFAULT_RLIMITS, nproc: null },
+    requirePrlimit: false,
     ...overrides,
   });
 }

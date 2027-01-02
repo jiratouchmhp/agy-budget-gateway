@@ -17,6 +17,7 @@ output "control_plane_sa_email" {
     google_secret_manager_secret_iam_member.control_plane_secret_access,
     google_secret_manager_secret_iam_member.control_plane_external_provider_secret_viewer,
     google_secret_manager_secret_iam_member.control_plane_idp_client_secret_access,
+    google_secret_manager_secret_iam_member.control_plane_custom_override_secret_access,
     google_kms_crypto_key_iam_member.control_plane_soc_cmek_decrypter,
   ]
 }

@@ -327,11 +327,92 @@ function checkSummaryModes(output) {
   }
 }
 
+const DEFAULT_APPLY_UID = 10001;
+
+function findSetpriv(pathEnv = process.env.PATH) {
+  const dirs = new Set([...String(pathEnv ?? '').split(path.delimiter).filter(Boolean), '/usr/bin', '/bin', '/usr/local/bin', '/usr/sbin', '/sbin']);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, 'setpriv');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Try next directory.
+    }
+  }
+  return null;
+}
+
 /**
- * Applies a saved unified diff inside `root` with git settings turned off. Rejects paths outside
- * `root`, `.git` paths, binary diffs, copy patches, shortened diffs, and symlinks or submodules.
+ * Builds the `git` (or `setpriv ... -- git` when running as root) invocation for `applyDiff`.
+ * Always refuses to execute `git` as UID/GID 0.
  */
-export function applyDiff(root, diff) {
+export function buildApplyCommand(
+  gitArgs,
+  {
+    currentUid = typeof process.getuid === 'function' ? process.getuid() : 0,
+    currentGid = typeof process.getgid === 'function' ? process.getgid() : currentUid,
+    uid,
+    gid,
+    setprivPath,
+    pathEnv = process.env.PATH,
+  } = {},
+) {
+  const dropUid = uid ?? (currentUid === 0 ? DEFAULT_APPLY_UID : currentUid);
+  const dropGid = gid ?? (uid === undefined && currentUid !== 0 ? currentGid : dropUid);
+  if (!Number.isInteger(dropUid) || dropUid < 0 || !Number.isInteger(dropGid) || dropGid < 0) {
+    throw new Error('Invalid uid/gid for applyDiff.');
+  }
+  if (dropUid === 0 || dropGid === 0) {
+    throw new Error('applyDiff refuses to run git as root.');
+  }
+  const fullGitArgs = [...APPLY_CONFIG, ...gitArgs];
+  if (currentUid === 0) {
+    const bin = setprivPath === undefined ? findSetpriv(pathEnv) : setprivPath;
+    if (!bin) throw new Error('setpriv is required to run applyDiff unprivileged.');
+    return {
+      command: bin,
+      args: [
+        `--reuid=${dropUid}`,
+        `--regid=${dropGid}`,
+        '--clear-groups',
+        '--no-new-privs',
+        '--bounding-set=-all',
+        '--inh-caps=-all',
+        '--',
+        'git',
+        ...fullGitArgs,
+      ],
+      dropUid,
+      dropGid,
+      needsChown: true,
+    };
+  }
+  return {
+    command: 'git',
+    args: fullGitArgs,
+    dropUid,
+    dropGid,
+    needsChown: dropUid !== currentUid || dropGid !== currentGid,
+  };
+}
+
+/**
+ * Applies a saved unified diff inside `root` with git settings turned off and dropped to an
+ * unprivileged UID/GID (never root). Rejects paths outside `root`, `.git` paths, binary diffs,
+ * copy patches, shortened diffs, and symlinks or submodules.
+ */
+export function applyDiff(root, diff, options = {}) {
+  const {
+    uid,
+    gid,
+    chown = fs.lchownSync,
+    execFile = execFileSync,
+    currentUid,
+    currentGid,
+    setprivPath,
+  } = options;
+  if (uid === 0 || gid === 0) throw new Error('applyDiff refuses to run git as root.');
   if (diff === '') return;
   const patch = prepareDiff(diff);
   let existingBytes = 0;
@@ -343,10 +424,16 @@ export function applyDiff(root, diff) {
     throw new Error('Diff exceeds workspace size limit');
   }
   const env = { ...gitEnv(), GIT_ATTR_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(root)) };
+  const cmdOpts = { uid, gid, currentUid, currentGid, setprivPath, pathEnv: env.PATH };
+  const probe = buildApplyCommand(['version'], cmdOpts);
+  if (probe.needsChown) {
+    chownTree(root, probe.dropUid, chown, probe.dropGid);
+  }
   const gitDir = path.join(root, '.git');
   const hadGit = fs.existsSync(gitDir);
-  const run = (args, input) =>
-    execFileSync('git', [...APPLY_CONFIG, ...args], {
+  const run = (args, input) => {
+    const { command, args: cmdArgs } = buildApplyCommand(args, cmdOpts);
+    return execFile(command, cmdArgs, {
       cwd: root,
       env,
       input,
@@ -354,6 +441,7 @@ export function applyDiff(root, diff) {
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 30_000,
     }).toString('utf8');
+  };
   try {
     if (!hadGit) run(['init', '-q']);
     checkNumstatPaths(run(['apply', '--numstat', '-z'], patch));
@@ -362,7 +450,7 @@ export function applyDiff(root, diff) {
     const onlyFiles = walk(root, (_rel, stat) => stat.isFile());
     if (!onlyFiles) throw new Error('Applied diff left an unsupported entry');
   } finally {
-    if (!hadGit) fs.rmSync(gitDir, { recursive: true, force: true });
+    if (!hadGit) removeTree(gitDir);
   }
 }
 
@@ -380,12 +468,12 @@ export function initRepository(root) {
   git('commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', 'Initial commit');
 }
 
-export function chownTree(root, uid, chown) {
-  chown(root, uid, uid);
+export function chownTree(root, uid, chown, gid = uid) {
+  chown(root, uid, gid);
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     const file = path.join(root, entry.name);
-    if (entry.isDirectory()) chownTree(file, uid, chown);
-    else chown(file, uid, uid);
+    if (entry.isDirectory()) chownTree(file, uid, chown, gid);
+    else chown(file, uid, gid);
   }
 }
 

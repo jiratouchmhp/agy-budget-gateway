@@ -154,7 +154,7 @@ echo "[PASS] Parsed manifest (pipeToShell=${PIPE_TO_SHELL})"
 
 # 3. Verify every available: true artifact
 AVAILABLE_COUNT=0
-while IFS='|' read -r ART_ID ART_KIND ART_FILE ART_URL ART_SHA IS_EXTERNAL; do
+while IFS='|' read -r ART_ID _ ART_FILE ART_URL ART_SHA IS_EXTERNAL; do
   [ -n "${ART_ID}" ] || continue
   AVAILABLE_COUNT=$((AVAILABLE_COUNT + 1))
 

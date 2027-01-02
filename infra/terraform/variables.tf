@@ -18,6 +18,17 @@ variable "environment" {
   default     = "prod"
 }
 
+variable "deployment_profile" {
+  description = "Deployment sizing profile ('ha_prod' default or 'pilot'). Controls safe defaults for cloud_run_deletion_protection, enable_model_garden_management, gateway_otel_traces_sampler, and stateful self-signed CA prohibition."
+  type        = string
+  default     = "ha_prod"
+
+  validation {
+    condition     = contains(["pilot", "ha_prod"], var.deployment_profile)
+    error_message = "deployment_profile must be either 'pilot' or 'ha_prod'."
+  }
+}
+
 variable "access_mode" {
   description = "Deployment access profile: 'multi_device' (default: public HTTPS Cloud Run Gateway with invoker_iam_disabled = true + Cloud Run Control Plane with optional opt-in IAP; zero VM/ALB) or 'internal_vpc' (INGRESS_TRAFFIC_INTERNAL_ONLY + Regional Internal HTTPS ALB + Private Cloud DNS)."
   type        = string
@@ -105,6 +116,11 @@ variable "bq_billing_export_table" {
   description = "Optional BigQuery Standard Cloud Billing Export table FQN (project.dataset.gcp_billing_export_v1_...) for real Cloud Billing reconciliation in the Overview dashboard."
   type        = string
   default     = ""
+
+  validation {
+    condition     = trimspace(var.bq_billing_export_table) == "" || can(regex("^[A-Za-z0-9_.:-]+\\.[A-Za-z0-9_]+\\.[A-Za-z0-9_$-]+$", trimspace(var.bq_billing_export_table)))
+    error_message = "bq_billing_export_table must be empty or a valid BigQuery table FQN (<project>.<dataset>.<table>)."
+  }
 }
 
 variable "bq_agy_vertex_direct_table" {
@@ -208,6 +224,37 @@ variable "pg_user" {
   default     = "agy"
 }
 
+variable "manage_pg_user_password" {
+  description = "When true (default), writes pg_password to google_sql_user.agy_app via write-only password_wo / password_wo_version. Set false during destroy or when rotating strictly out-of-band / via Cloud SQL IAM auth."
+  type        = bool
+  default     = true
+}
+
+variable "pg_password" {
+  description = "Ephemeral PostgreSQL password for pg_user, supplied at runtime via TF_VAR_pg_password (deploy.sh reads it from Secret Manager agy-pg-password-<env> into memory). Never written to Terraform state or plan files."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+
+  validation {
+    condition     = !var.manage_pg_user_password || (var.pg_password != null ? length(trimspace(var.pg_password)) > 0 : false)
+    error_message = "pg_password must be supplied (e.g. via TF_VAR_pg_password from Secret Manager) when manage_pg_user_password is true."
+  }
+}
+
+variable "pg_password_wo_version" {
+  description = "Monotonic integer version paired with password_wo on google_sql_user.agy_app. Increment when rotating the PostgreSQL password via Terraform."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.pg_password_wo_version >= 1 && floor(var.pg_password_wo_version) == var.pg_password_wo_version
+    error_message = "pg_password_wo_version must be a whole number >= 1."
+  }
+}
+
 variable "pg_deletion_protection" {
   description = "Protect the Cloud SQL PostgreSQL instance from accidental deletion (set false only for temporary pilots)."
   type        = bool
@@ -271,13 +318,24 @@ variable "sql_disk_autoresize_limit_gb" {
 }
 
 variable "cloud_sql_max_connections" {
-  description = "Explicit PostgreSQL max_connections database flag applied to Cloud SQL (and the optional DR replica). Defaults to 600 for the ha_prod tier (db-custom-4-15360) to cover gateway_max_instances * litellm_workers * 5 + control_plane_max_instances * 20 plus headroom for rolling deploys, scheduled jobs, and reserved connections (deploy.sh sets 400 for pilot). Changing this flag restarts Cloud SQL briefly."
+  description = "Explicit PostgreSQL max_connections database flag applied to Cloud SQL (and the optional DR replica). Defaults to 600 for ha_prod to cover serving pools * rolling surge headroom + active Cloud Run jobs + reserved connections (deploy.sh sets 450 for pilot). Changing this flag restarts Cloud SQL briefly."
   type        = number
   default     = 600
 
   validation {
     condition     = var.cloud_sql_max_connections >= 14 && var.cloud_sql_max_connections <= 262142 && floor(var.cloud_sql_max_connections) == var.cloud_sql_max_connections
     error_message = "cloud_sql_max_connections must be a whole number between 14 and 262142."
+  }
+}
+
+variable "cloud_sql_rolling_surge_factor" {
+  description = "Rolling-deploy surge multiplier applied to steady-state Gateway + Control Plane pools in the cloud_sql_connection_budget precondition (default 1.25 = 25% headroom)."
+  type        = number
+  default     = 1.25
+
+  validation {
+    condition     = var.cloud_sql_rolling_surge_factor >= 1.0 && var.cloud_sql_rolling_surge_factor <= 2.5
+    error_message = "cloud_sql_rolling_surge_factor must be between 1.0 and 2.5."
   }
 }
 
@@ -713,7 +771,7 @@ variable "alert_webhook_channel_url" {
 # Alert Emails & SCIM
 # ------------------------------------------------------------------------------
 variable "smtp_host" {
-  description = "Mail server that sends budget and spend alerts by email (e.g., smtp.example.com). Leave empty to use alert_email_webhook_url, or to send no email."
+  description = "Mail server that sends budget and spend alerts by email (e.g., smtp.example.com). Leave empty to use alert_email_webhook_url_secret_id, or to send no email."
   type        = string
   default     = ""
 }
@@ -742,27 +800,36 @@ variable "smtp_from" {
 }
 
 variable "smtp_password_secret_id" {
-  description = "Name of an existing Secret Manager secret that holds the password for smtp_user. Terraform lets the Control Plane read it. The password itself never enters Terraform."
+  description = "Name of an existing Secret Manager secret (strictly prefixed with 'agy-') that holds the password for smtp_user. Terraform lets the Control Plane read it. The password itself never enters Terraform."
   type        = string
   default     = ""
-}
-
-variable "alert_email_webhook_url" {
-  description = "HTTPS address of an email service that takes alert emails as JSON. Used instead of SMTP when both are set."
-  type        = string
-  default     = ""
-  sensitive   = true
 
   validation {
-    condition     = var.alert_email_webhook_url == "" || startswith(var.alert_email_webhook_url, "https://")
-    error_message = "alert_email_webhook_url must start with https://."
+    condition     = var.smtp_password_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.smtp_password_secret_id))
+    error_message = "smtp_password_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "alert_email_webhook_url_secret_id" {
+  description = "Name of an existing Secret Manager secret (strictly prefixed with 'agy-') holding the HTTPS alert email webhook URL, mounted as ALERT_EMAIL_WEBHOOK_URL on Control Plane and maintenance job (never passed as a plaintext env var)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.alert_email_webhook_url_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_email_webhook_url_secret_id))
+    error_message = "alert_email_webhook_url_secret_id must be empty or start with 'agy-'."
   }
 }
 
 variable "alert_email_webhook_token_secret_id" {
-  description = "Name of an existing Secret Manager secret that holds the bearer token for alert_email_webhook_url. Leave empty when the service needs none."
+  description = "Name of an existing Secret Manager secret (strictly prefixed with 'agy-') that holds the bearer token for alert_email_webhook_url_secret_id. Leave empty when the service needs none."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.alert_email_webhook_token_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_email_webhook_token_secret_id))
+    error_message = "alert_email_webhook_token_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "enable_scim_relay" {
@@ -772,13 +839,14 @@ variable "enable_scim_relay" {
 }
 
 variable "enable_cloud_armor_waf" {
-  description = "When true, provisions a Google Cloud Armor WAF security policy (OWASP sqli-v33-stable & xss-v33-stable rules plus per-IP rate limiting on /agy-broker/device/*, /agy-broker/token, and /v1beta/*) and attaches it to the External mTLS Gateway backend service. Defaults to false for zero disruption on private/dev applies; true recommended for production external ALBs."
+  description = "When true, provisions a Google Cloud Armor WAF security policy (Adaptive Protection, optional IP allowlist, OWASP sqli-v33-stable & xss-v33-stable excluding LLM inference JSON bodies, plus per-IP rate limiting) and attaches it to external Gateway and Control Plane backend services. Defaults to enable_external_alb when null."
   type        = bool
-  default     = false
+  default     = null
+  nullable    = true
 }
 
 variable "cloud_armor_broker_rpm_limit" {
-  description = "Per-IP requests-per-minute (RPM) throttle threshold enforced by Cloud Armor on /agy-broker/device/* and /agy-broker/token endpoints when enable_cloud_armor_waf is true."
+  description = "Per-IP requests-per-minute (RPM) throttle threshold enforced by Cloud Armor on /agy-broker/device/*, /agy-broker/token, /api/v1/auth/*, and /scim/* (inference and OTLP routes use 5x this limit)."
   type        = number
   default     = 120
 
@@ -789,9 +857,17 @@ variable "cloud_armor_broker_rpm_limit" {
 }
 
 variable "gateway_otel_traces_sampler" {
-  description = "OpenTelemetry traces sampler on LiteLLM Gateway (always_on guarantees 100% capture of governance traces including 429 BLOCK and 90% DOWNGRADE)."
+  description = "OpenTelemetry traces sampler on LiteLLM Gateway. When null, defaults to 'parentbased_traceidratio' in ha_prod (with arg '0.1') and 'always_on' in pilot."
   type        = string
-  default     = "always_on"
+  default     = null
+  nullable    = true
+}
+
+variable "gateway_otel_traces_sampler_arg" {
+  description = "Optional OpenTelemetry traces sampler argument (OTEL_TRACES_SAMPLER_ARG). When null, defaults to '0.1' when gateway_otel_traces_sampler resolves to 'parentbased_traceidratio', otherwise ''."
+  type        = string
+  default     = null
+  nullable    = true
 }
 
 variable "enable_weekly_finops_digest" {
@@ -810,36 +886,57 @@ variable "weekly_finops_digest_schedule" {
 # Zero-Key-Exposure ES256 Token Broker & Citizen Deduplication Secrets
 # ------------------------------------------------------------------------------
 variable "broker_signing_key_secret_id" {
-  description = "Optional custom Secret Manager secret resource ID override for BROKER_SIGNING_PRIVATE_KEY_PEM (leave empty to use the Terraform-managed agy-broker-signing-key-<environment> secret)."
+  description = "Optional custom Secret Manager secret ID (strictly prefixed with 'agy-') override for BROKER_SIGNING_PRIVATE_KEY_PEM (leave empty to use agy-broker-signing-key-<environment>)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.broker_signing_key_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.broker_signing_key_secret_id))
+    error_message = "broker_signing_key_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "citizen_id_pepper_secret_id" {
-  description = "Optional custom Secret Manager secret resource ID override for CITIZEN_ID_PEPPER (leave empty to use the Terraform-managed agy-citizen-id-pepper-<environment> secret)."
+  description = "Optional custom Secret Manager secret ID (strictly prefixed with 'agy-') override for CITIZEN_ID_PEPPER (leave empty to use agy-citizen-id-pepper-<environment>)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.citizen_id_pepper_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.citizen_id_pepper_secret_id))
+    error_message = "citizen_id_pepper_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "mfa_encryption_key_secret_id" {
-  description = "Optional custom Secret Manager secret resource ID override for MFA_ENCRYPTION_KEY (leave empty to use the Terraform-managed agy-mfa-encryption-key-<environment> secret)."
+  description = "Optional custom Secret Manager secret ID (strictly prefixed with 'agy-') override for MFA_ENCRYPTION_KEY (leave empty to use agy-mfa-encryption-key-<environment>)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.mfa_encryption_key_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.mfa_encryption_key_secret_id))
+    error_message = "mfa_encryption_key_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "broker_relay_secret_id" {
-  description = "Optional existing Secret Manager secret ID mounted as AGY_BROKER_RELAY_SECRET on Gateway and Control Plane. Leave empty to derive deterministically via HMAC-SHA256 from LITELLM_MASTER_KEY."
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as AGY_BROKER_RELAY_SECRET on Gateway and Control Plane."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.broker_relay_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.broker_relay_secret_id))
+    error_message = "broker_relay_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 # ------------------------------------------------------------------------------
 # Vertex AI Model Garden MaaS Discovery, 1-Click Enablement & Catalog Mode
 # ------------------------------------------------------------------------------
 variable "enable_model_garden_management" {
-  description = "When true (default), creates the least-privilege custom IAM role agyModelGardenEnabler_<env> (7 exact Vertex AI & Service Usage permissions) bound exclusively to control_plane_sa and sets ENABLE_MODEL_GARDEN_MANAGEMENT=true so org_admin users can accept Model Garden EULAs, enable partner MaaS services, and configure publisher data sharing in-platform. Set false for strictly read-only discovery (roles/aiplatform.viewer + roles/serviceusage.serviceUsageViewer)."
+  description = "When true, creates the least-privilege custom IAM role agyModelGardenEnabler_<env> bound to control_plane_sa for 1-click Model Garden MaaS enablement. When null, defaults to false in ha_prod and true in pilot."
   type        = bool
-  default     = true
+  default     = null
+  nullable    = true
 }
 
 variable "model_garden_maas_only" {
@@ -863,4 +960,384 @@ variable "external_provider_secret_ids" {
     ])
     error_message = "Every entry in external_provider_secret_ids must start with 'agy-ext-' and contain only letters, digits, underscores, or hyphens."
   }
+}
+
+# ------------------------------------------------------------------------------
+# Wave 5 Hardening: Residency, CMEK, External ALB, Deletion Protection & Runtime
+# ------------------------------------------------------------------------------
+variable "cloud_run_deletion_protection" {
+  description = "Protect litellm_gateway and control_plane Cloud Run v2 services from accidental deletion. When null, defaults to true in ha_prod and false in pilot."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
+variable "secret_replication_locations" {
+  description = "GCP regions for user-managed Secret Manager replication (defaults to [var.region] for data residency). Pass [] to opt into legacy global automatic replication."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "secret_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for Secret Manager CMEK encryption at rest."
+  type        = string
+  default     = ""
+}
+
+variable "kms_protection_level" {
+  description = "Cloud KMS protection level for the SOC prompt audit CMEK key ('SOFTWARE' or 'HSM')."
+  type        = string
+  default     = "SOFTWARE"
+
+  validation {
+    condition     = contains(["SOFTWARE", "HSM"], var.kms_protection_level)
+    error_message = "kms_protection_level must be 'SOFTWARE' or 'HSM'."
+  }
+}
+
+variable "vertex_default_location" {
+  description = "Optional default Vertex AI location wired to VERTEX_DEFAULT_LOCATION on litellm_gateway (e.g. 'us-central1', 'europe-west4', or 'global')."
+  type        = string
+  default     = ""
+}
+
+variable "strict_data_residency" {
+  description = "When true, passes STRICT_DATA_RESIDENCY=true to litellm_gateway so unset VERTEX_DEFAULT_LOCATION stays pinned to var.region."
+  type        = bool
+  default     = false
+}
+
+variable "sql_dr_encryption_key_name" {
+  description = "Optional Cloud KMS CryptoKey resource ID (in sql_dr_replica_region) for Cloud SQL DR replica CMEK encryption at rest."
+  type        = string
+  default     = ""
+}
+
+variable "sql_backup_location" {
+  description = "Optional GCP region or multi-region for automated Cloud SQL backups (e.g. 'us', 'eu', or 'asia-southeast1')."
+  type        = string
+  default     = ""
+}
+
+variable "sql_backup_start_time" {
+  description = "UTC start time (HH:MM) for automated daily Cloud SQL backups (default '02:00')."
+  type        = string
+  default     = "02:00"
+}
+
+variable "finops_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for CMEK encryption on the Plane A FinOps BigQuery dataset and tables."
+  type        = string
+  default     = ""
+}
+
+variable "pubsub_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for CMEK encryption on Pub/Sub budget alert topics."
+  type        = string
+  default     = ""
+}
+
+variable "pubsub_allowed_persistence_regions" {
+  description = "GCP regions allowed in Pub/Sub message_storage_policy (defaults to [var.region])."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "bq_finops_dataset_id" {
+  description = "BigQuery dataset ID for Plane A metadata-only FinOps tables and views (defaults to 'ag_finops' for backward compatibility)."
+  type        = string
+  default     = "ag_finops"
+
+  validation {
+    condition     = length(var.bq_finops_dataset_id) <= 1024 && can(regex("^[A-Za-z0-9_]+$", var.bq_finops_dataset_id))
+    error_message = "bq_finops_dataset_id must contain only letters, digits, and underscores (1-1024 chars)."
+  }
+}
+
+variable "bq_soc_audit_dataset_id" {
+  description = "BigQuery dataset ID for Plane B CMEK-encrypted SOC prompt audit records (defaults to 'ag_audit_prompts' for backward compatibility)."
+  type        = string
+  default     = "ag_audit_prompts"
+
+  validation {
+    condition     = length(var.bq_soc_audit_dataset_id) <= 1024 && can(regex("^[A-Za-z0-9_]+$", var.bq_soc_audit_dataset_id))
+    error_message = "bq_soc_audit_dataset_id must contain only letters, digits, and underscores (1-1024 chars)."
+  }
+}
+
+variable "bq_require_partition_filter" {
+  description = "When true, sets require_partition_filter = true on inference_usage_events, tool_usage_events, and prompt_audit_events. Defaults to false because the 5 published BigQuery FinOps/tool views transform or aggregate event_ts without an inner partition predicate; opting in requires querying the base tables directly with an event_ts filter (the Control Plane API already queries base tables with partition pruning)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_external_alb" {
+  description = "When true, provisions a standalone Global External HTTPS ALB covering both Gateway (unless fronted by external mTLS ALB) and Control Plane with Cloud Armor WAF."
+  type        = bool
+  default     = false
+}
+
+variable "external_gateway_domain" {
+  description = "Public HTTPS domain for the Gateway on the standalone External HTTPS ALB."
+  type        = string
+  default     = ""
+}
+
+variable "external_control_plane_domain" {
+  description = "Public HTTPS domain for the Control Plane on the standalone External HTTPS ALB."
+  type        = string
+  default     = ""
+}
+
+variable "external_alb_ssl_certificate_ids" {
+  description = "Optional existing global SSL certificate self-links for the standalone External HTTPS ALB."
+  type        = list(string)
+  default     = []
+}
+
+variable "cloud_armor_enable_adaptive_protection" {
+  description = "Enable Cloud Armor Adaptive Protection (Layer 7 DDoS defense) on the WAF security policy."
+  type        = bool
+  default     = true
+}
+
+variable "cloud_armor_allowed_ip_ranges" {
+  description = "Optional list of up to 5 CIDR ranges permitted through Cloud Armor WAF (all other IPs receive HTTP 403). Use Cloud Armor Address Groups when allowing more than 5 CIDRs."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.cloud_armor_allowed_ip_ranges) <= 5 && alltrue([for cidr in var.cloud_armor_allowed_ip_ranges : can(cidrhost(cidr, 0))])
+    error_message = "cloud_armor_allowed_ip_ranges must contain at most 5 valid IPv4/IPv6 CIDR blocks (Cloud Armor CEL subexpression limit; use Address Groups for larger lists)."
+  }
+}
+
+variable "lb_log_sample_rate" {
+  description = "HTTP(S) Load Balancer backend service access-log sample rate (0.0 to 1.0; default 1.0)."
+  type        = number
+  default     = 1.0
+
+  validation {
+    condition     = var.lb_log_sample_rate >= 0.0 && var.lb_log_sample_rate <= 1.0
+    error_message = "lb_log_sample_rate must be between 0.0 and 1.0."
+  }
+}
+
+variable "allow_stateful_self_signed_ca" {
+  description = "Pilot/lab opt-in allowing create_self_signed_internal_cert to generate tls_private_key resources in Terraform state. Disallowed in ha_prod."
+  type        = bool
+  default     = false
+}
+
+variable "internal_alb_cert_wo_version" {
+  description = "Version tracker paired with private_key_wo on google_compute_region_ssl_certificate.self_signed_internal."
+  type        = number
+  default     = 1
+}
+
+variable "mtls_edge_secret" {
+  description = "Optional externally supplied shared edge secret (e.g. via TF_VAR_mtls_edge_secret) injected as X-AGY-LB-Edge-Secret when enable_gateway_mtls = true."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "mtls_edge_secret_id" {
+  description = "Optional existing out-of-band Secret Manager secret ID (strictly prefixed with 'agy-') mounted as MTLS_EDGE_SECRET on Gateway."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mtls_edge_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.mtls_edge_secret_id))
+    error_message = "mtls_edge_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "allow_stateful_mtls_edge_secret" {
+  description = "Legacy pilot/lab opt-in allowing Terraform to generate tls_private_key.mtls_edge_secret_seed in state when mtls_edge_secret is empty."
+  type        = bool
+  default     = false
+}
+
+variable "redis_auth_wo_version" {
+  description = "Version tracker paired with secret_data_wo on google_secret_manager_secret_version.redis_auth."
+  type        = number
+  default     = 1
+}
+
+variable "mtls_edge_secret_wo_version" {
+  description = "Version tracker paired with secret_data_wo on google_secret_manager_secret_version.mtls_edge_secret."
+  type        = number
+  default     = 1
+}
+
+variable "broker_signing_keys_json_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as BROKER_SIGNING_KEYS_JSON for dual-key JWKS rotation."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.broker_signing_keys_json_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.broker_signing_keys_json_secret_id))
+    error_message = "broker_signing_keys_json_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "partner_hmac_secrets_json_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as PARTNER_HMAC_SECRETS_JSON on Control Plane."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.partner_hmac_secrets_json_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.partner_hmac_secrets_json_secret_id))
+    error_message = "partner_hmac_secrets_json_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "alert_push_token_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as PUBSUB_PUSH_TOKEN for header-based alert ingestion (never passed in query strings)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.alert_push_token_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_push_token_secret_id))
+    error_message = "alert_push_token_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "gateway_pg_ssl_mode" {
+  description = "PGSSLMODE for LiteLLM Gateway and optional Prisma migration job (default 'require' until gateway/entrypoint.sh writes PG_CA_CERT to sslrootcert)."
+  type        = string
+  default     = "require"
+
+  validation {
+    condition     = contains(["require", "verify-ca", "verify-full"], var.gateway_pg_ssl_mode)
+    error_message = "gateway_pg_ssl_mode must be 'require', 'verify-ca', or 'verify-full'."
+  }
+}
+
+variable "enable_litellm_prisma_migrate_job" {
+  description = "When true, provisions a pre-rollout LiteLLM Prisma migration Cloud Run job and sets DISABLE_SCHEMA_UPDATE=true on serving litellm_gateway instances."
+  type        = bool
+  default     = false
+}
+
+variable "control_plane_max_concurrency" {
+  description = "Maximum concurrent requests per Cloud Run Control Plane instance."
+  type        = number
+  default     = 80
+}
+
+variable "control_plane_cpu_idle" {
+  description = "Whether Cloud Run throttles Control Plane CPU between requests."
+  type        = bool
+  default     = true
+}
+
+variable "bq_max_bytes_billed_usage" {
+  description = "Optional per-query BigQuery bytes-billed cap wired to BQ_MAX_BYTES_BILLED_USAGE."
+  type        = number
+  default     = null
+  nullable    = true
+}
+
+variable "bq_max_bytes_billed_audit" {
+  description = "Optional per-query BigQuery bytes-billed cap wired to BQ_MAX_BYTES_BILLED_AUDIT."
+  type        = number
+  default     = null
+  nullable    = true
+}
+
+variable "iap_jwt_audience" {
+  description = "Optional comma-separated allowed aud values wired to IAP_JWT_AUDIENCE on Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "allow_insecure_dev_open_in_prod" {
+  description = "Explicit opt-in flag wired to ALLOW_INSECURE_DEV_OPEN_IN_PROD (only allowed together with enable_control_plane_iap = true)."
+  type        = bool
+  default     = false
+}
+
+variable "trusted_proxy_cidrs" {
+  description = "Optional comma-separated CIDR ranges wired to TRUSTED_PROXY_CIDRS on Gateway and Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "recaptcha_project_id" {
+  description = "Optional GCP project ID wired to RECAPTCHA_PROJECT_ID on Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "recaptcha_enterprise_site_key" {
+  description = "Optional reCAPTCHA Enterprise site key wired to RECAPTCHA_ENTERPRISE_SITE_KEY on Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "agy_connect_version" {
+  description = "Optional override for AGY_CONNECT_VERSION advertised by Control Plane setup manifest."
+  type        = string
+  default     = ""
+}
+
+variable "alert_notification_channel_ids" {
+  description = "Optional list of existing Cloud Monitoring notification channel IDs attached to SRE alert policies."
+  type        = list(string)
+  default     = []
+}
+
+variable "alert_webhook_use_auth_token" {
+  description = "When true together with alert_webhook_channel_url, attaches ephemeral alert_webhook_auth_token via write-only sensitive_labels.auth_token_wo."
+  type        = bool
+  default     = false
+}
+
+variable "alert_webhook_auth_token" {
+  description = "Optional ephemeral bearer/auth token for the Cloud Monitoring webhook notification channel."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+}
+
+variable "alert_webhook_auth_token_wo_version" {
+  description = "Version tracker paired with sensitive_labels.auth_token_wo on the webhook notification channel."
+  type        = number
+  default     = 1
+}
+
+variable "enable_monitoring_slos" {
+  description = "When true (together with enable_monitoring_alerts), provisions Cloud Monitoring SLOs and multi-window burn-rate alerts."
+  type        = bool
+  default     = true
+}
+
+variable "sql_dr_replica_lag_threshold_sec" {
+  description = "Alert threshold in seconds for Cloud SQL DR replica lag (default 300s)."
+  type        = number
+  default     = 300
+}
+
+variable "redis_connected_clients_threshold" {
+  description = "Alert threshold for Memorystore Redis connected clients (default 5000)."
+  type        = number
+  default     = 5000
+}
+
+variable "model_armor_p95_latency_threshold_ms" {
+  description = "Alert threshold in milliseconds for inline Model Armor p95 sanitization latency (default 5000ms)."
+  type        = number
+  default     = 5000
+}
+
+variable "test_vm_agy_installer_sha256" {
+  description = "Optional lowercase 64-char SHA-256 digest verifying the agy CLI installer script before executing on the optional test VM."
+  type        = string
+  default     = ""
 }

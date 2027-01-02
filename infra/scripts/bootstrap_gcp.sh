@@ -19,14 +19,20 @@ ENV_NAME="${ENV_NAME:-prod}"
 AUTH_MODE="${AUTH_MODE:-local_pilot}"
 OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-}"
 OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}"
-MODEL_ARMOR_TEMPLATE="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
+MODEL_ARMOR_TEMPLATE="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template-${ENV_NAME}}"
 AR_REPO="${AR_REPO:-agy-governance}"
-# Pin to an immutable @sha256 digest in production (INFRA-06), e.g.:
+AR_CMEK_KEY_ID="${AR_CMEK_KEY_ID:-}"
+SECRET_REPLICATION_POLICY="${SECRET_REPLICATION_POLICY:-user-managed}"
+SECRET_REPLICATION_LOCATIONS="${SECRET_REPLICATION_LOCATIONS:-${REGION}}"
+SECRET_CMEK_KEY_ID="${SECRET_CMEK_KEY_ID:-}"
+# Pin to an immutable @sha256 digest in production (OPS-03 / INFRA-06), e.g.:
 #   crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
-#   LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<VERIFIED_DIGEST>"
-LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
-GW_IMAGE_TAG="${GW_IMAGE_TAG:-main-stable}"
-CP_IMAGE_TAG="${CP_IMAGE_TAG:-v1.0.0}"
+LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable@sha256:3da50b8ad7c69c7188b1da1bde3c42f0b60d87abdf4d931a374e916dfc041c31}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo "nogit")"
+GW_IMAGE_TAG="${GW_IMAGE_TAG:-${ENV_NAME}-${GIT_SHA}}"
+CP_IMAGE_TAG="${CP_IMAGE_TAG:-${ENV_NAME}-${GIT_SHA}}"
 
 REQUIRED_APIS=(
   aiplatform.googleapis.com
@@ -42,6 +48,11 @@ REQUIRED_APIS=(
   pubsub.googleapis.com
   cloudtrace.googleapis.com
   logging.googleapis.com
+  monitoring.googleapis.com
+  serviceusage.googleapis.com
+  cloudquotas.googleapis.com
+  certificatemanager.googleapis.com
+  networksecurity.googleapis.com
   servicenetworking.googleapis.com
   artifactregistry.googleapis.com
   cloudscheduler.googleapis.com
@@ -77,7 +88,12 @@ for api in \
   "secretmanager.googleapis.com" \
   "iap.googleapis.com" \
   "cloudidentity.googleapis.com" \
-  "dns.googleapis.com"; do
+  "dns.googleapis.com" \
+  "monitoring.googleapis.com" \
+  "serviceusage.googleapis.com" \
+  "cloudquotas.googleapis.com" \
+  "certificatemanager.googleapis.com" \
+  "networksecurity.googleapis.com"; do
   if ! printf '%s\n' "${ENABLED_SERVICES}" | grep -qx "${api}"; then
     echo "ERROR: Required API '${api}' is not enabled in project ${PROJECT_ID}." >&2
     exit 1
@@ -92,12 +108,17 @@ if gcloud artifacts repositories describe "${AR_REPO}" \
   --quiet >/dev/null 2>&1; then
   echo "  Artifact Registry repo '${AR_REPO}' already exists in ${REGION}."
 else
-  gcloud artifacts repositories create "${AR_REPO}" \
-    --repository-format=docker \
-    --location="${REGION}" \
-    --description="Antigravity Enterprise Budget Gateway & Control Plane images" \
-    --project="${PROJECT_ID}" \
+  AR_CREATE_ARGS=(
+    --repository-format=docker
+    --location="${REGION}"
+    --description="AI Enterprise Gateway & Control Plane images"
+    --project="${PROJECT_ID}"
     --quiet
+  )
+  if [[ -n "${AR_CMEK_KEY_ID}" ]]; then
+    AR_CREATE_ARGS+=(--kms-key="${AR_CMEK_KEY_ID}")
+  fi
+  gcloud artifacts repositories create "${AR_REPO}" "${AR_CREATE_ARGS[@]}"
 fi
 
 echo "==> [4/5] Configuring Advanced Cloud DLP SDP templates & regional Model Armor template (${MODEL_ARMOR_TEMPLATE} in ${MODEL_ARMOR_LOCATION})..."
@@ -365,11 +386,25 @@ echo "  [NOTE] Google's default Model Armor limit is 1,200 checks/minute per pro
 echo "         Companies beyond a small pilot should request a RequestsPerMinute quota increase from Google Cloud Customer Care before rollout (typically 24-48 hours for triage). See docs/infrastructure.md for sizing."
 
 echo "==> [5/5] Seeding Secret Manager secret versions (if absent)..."
+create_secret_shell() {
+  local name="$1"
+  local args=(--project="${PROJECT_ID}" --quiet)
+  if [[ "${SECRET_REPLICATION_POLICY}" == "automatic" ]]; then
+    args+=(--replication-policy="automatic")
+  else
+    args+=(--replication-policy="user-managed" --locations="${SECRET_REPLICATION_LOCATIONS}")
+  fi
+  if [[ -n "${SECRET_CMEK_KEY_ID}" ]]; then
+    args+=(--kms-key-name="${SECRET_CMEK_KEY_ID}")
+  fi
+  gcloud secrets create "${name}" "${args[@]}"
+}
+
 seed_secret() {
   local name="$1"
   local value="$2"
   if ! gcloud secrets describe "${name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
-    gcloud secrets create "${name}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
+    create_secret_shell "${name}"
   fi
   if ! gcloud secrets versions list "${name}" --project="${PROJECT_ID}" --filter="state=ENABLED" --format="value(name)" --quiet | grep -q .; then
     printf "%s" "${value}" | gcloud secrets versions add "${name}" --data-file=- --project="${PROJECT_ID}" --quiet >/dev/null
@@ -382,7 +417,7 @@ seed_secret() {
 ensure_secret_shell() {
   local name="$1"
   if ! gcloud secrets describe "${name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
-    gcloud secrets create "${name}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
+    create_secret_shell "${name}"
     echo "  Created optional secret shell ${name} (no version seeded yet)"
   else
     echo "  Secret shell ${name} already exists; skipping."
@@ -414,7 +449,7 @@ seed_secret "agy-self-serve-invite-code-${ENV_NAME}" "${SELF_SERVE_INVITE_CODE_I
 # idempotently (only creates an initial version when no ENABLED version exists).
 BROKER_KEY_SECRET="agy-broker-signing-key-${ENV_NAME}"
 if ! gcloud secrets describe "${BROKER_KEY_SECRET}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
-  gcloud secrets create "${BROKER_KEY_SECRET}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
+  create_secret_shell "${BROKER_KEY_SECRET}"
 fi
 if ! gcloud secrets versions list "${BROKER_KEY_SECRET}" --project="${PROJECT_ID}" --filter="state=ENABLED" --format="value(name)" --quiet | grep -q .; then
   openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null \
@@ -450,9 +485,17 @@ Next — Exact 3-Step Build & Terraform Deployment (copy-paste ready):
 --- Step 1: Build & Push Gateway (base: ${LITELLM_BASE_IMAGE}) + Control Plane Images ---
 gcloud builds submit ./gateway \\
   --region="${REGION}" \\
-  --tag "${GW_IMAGE}" \\
   --project "${PROJECT_ID}" \\
-  --quiet
+  --quiet \\
+  --config /dev/stdin <<'CBEOF'
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "--build-arg", "LITELLM_IMAGE=${LITELLM_BASE_IMAGE}", "-t", "${GW_IMAGE}", "."]
+images:
+  - "${GW_IMAGE}"
+options:
+  logging: CLOUD_LOGGING_ONLY
+CBEOF
 
 gcloud builds submit . \\
   --region="${REGION}" \\
@@ -470,16 +513,19 @@ CBEOF
 
 --- Step 2: Configure Terraform Variables & Import Pre-Seeded Secret Shells ---
 cd infra/terraform
+mkdir -p ../../environments/${ENV_NAME}
 cp terraform.tfvars.example ../../environments/${ENV_NAME}/overrides.tfvars
 # Edit environments/${ENV_NAME}/overrides.tfvars (or run infra/scripts/deploy.sh)
+# Export the PostgreSQL password ephemerally so it never enters Terraform state or tfvars:
+export TF_VAR_pg_password="\$(gcloud secrets versions access latest --secret=agy-pg-password-${ENV_NAME} --project=${PROJECT_ID})"
 terraform init
 terraform workspace select -or-create "${ENV_NAME}"
 for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper agy-client-ip-hash-salt agy-mfa-encryption-key; do
   terraform import -var-file="../../environments/${ENV_NAME}/overrides.tfvars" "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
 done
 
---- Step 3: Validate, Plan & Apply Modular Terraform ---
+--- Step 3: Validate, Plan & Apply Modular Terraform (requires Terraform >= 1.11.0) ---
 terraform validate
-terraform plan
-terraform apply
+terraform plan -var-file="../../environments/${ENV_NAME}/overrides.tfvars"
+terraform apply -var-file="../../environments/${ENV_NAME}/overrides.tfvars"
 EOF

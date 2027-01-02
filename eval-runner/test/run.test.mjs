@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { createProtocolClient, RunOverError } from '../lib/protocol.mjs';
-import { readEnvironment, work } from '../run.mjs';
+import { readEnvironment, resolveRunToken, work } from '../run.mjs';
 import { listen, trialFor } from './helpers.mjs';
 
 const RESULT = { outcome: 'finished', files: [], diff: '', finalText: '', errorDetail: null, tests: null, checkRuns: null };
@@ -143,4 +146,67 @@ test('heartbeats say what was used so far, and a failed cleanup reports it too',
   // A heartbeat already on its way can still arrive after the result.
   const sent = seen.find((s) => s.route === 'result').body;
   assert.deepEqual([sent.outcome, sent.tests, sent.checkRuns, sent.usage], ['infra_error', null, null, used]);
+});
+
+test('OPS-08: reads EVAL_RUN_TOKEN_FILE and EVAL_RUN_TOKEN_SECRET before falling back to EVAL_RUN_TOKEN', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-tok-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tokFile = path.join(dir, 'token');
+  fs.writeFileSync(tokFile, '  file-token-123  \n', { mode: 0o600 });
+
+  const envFile = {
+    EVAL_RUN_ID: 'r1',
+    EVAL_GATEWAY_URL: 'https://gw.example',
+    EVAL_RUN_TOKEN_FILE: tokFile,
+    EVAL_RUN_TOKEN: 'ignored-env-token',
+    EVAL_MAX_TIMEOUT_SEC: '99999',
+  };
+  const fromFile = readEnvironment(envFile);
+  assert.equal(fromFile.token, 'file-token-123');
+  assert.equal(fromFile.tokenSource, 'file');
+  assert.equal(fromFile.maxTimeoutSec, 1800);
+  assert.equal(envFile.EVAL_RUN_TOKEN, undefined);
+  assert.equal(envFile.EVAL_RUN_TOKEN_FILE, undefined);
+
+  assert.throws(
+    () => readEnvironment({ EVAL_RUN_ID: 'r1', EVAL_GATEWAY_URL: 'https://gw.example', EVAL_RUN_TOKEN_FILE: path.join(dir, 'missing'), EVAL_RUN_TOKEN: 'fallback' }),
+    /Could not read EVAL_RUN_TOKEN_FILE/,
+  );
+
+  const envSecret = {
+    EVAL_RUN_ID: 'r2',
+    EVAL_GATEWAY_URL: 'https://gw.example',
+    EVAL_RUN_TOKEN_SECRET: 'projects/example-proj/secrets/agy-eval-run-token/versions/7',
+    EVAL_RUN_TOKEN: 'ignored-env-token',
+  };
+  const fromSecret = readEnvironment(envSecret);
+  assert.equal(fromSecret.token, null);
+  assert.equal(fromSecret.tokenSource, 'secret_manager');
+  assert.equal(envSecret.EVAL_RUN_TOKEN, undefined);
+  assert.equal(envSecret.EVAL_RUN_TOKEN_SECRET, undefined);
+
+  const seenUrls = [];
+  const resolved = await resolveRunToken(fromSecret, {
+    metadataFetchImpl: async (url) => {
+      seenUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ access_token: 'gcp-tok' }) };
+    },
+    fetchImpl: async (url, init) => {
+      seenUrls.push(String(url));
+      assert.equal(init.headers.Authorization, 'Bearer gcp-tok');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ payload: { data: Buffer.from('sm-token-xyz\n', 'utf8').toString('base64') } }),
+      };
+    },
+  });
+  assert.equal(resolved, 'sm-token-xyz');
+  assert.equal(seenUrls.length, 2);
+  assert.match(seenUrls[1], /secretmanager\.googleapis\.com\/v1\/projects\/example-proj\/secrets\/agy-eval-run-token\/versions\/7:access$/);
+
+  assert.throws(
+    () => readEnvironment({ EVAL_RUN_ID: 'r3', EVAL_GATEWAY_URL: 'https://gw.example', EVAL_RUN_TOKEN_SECRET: '../bad' }),
+    /Invalid EVAL_RUN_TOKEN_SECRET/,
+  );
 });

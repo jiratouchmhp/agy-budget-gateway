@@ -2,8 +2,9 @@
   "name": "@agy/web",
   "version": "1.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
-  "description": "Antigravity Enterprise Operations Console & Developer Self-Serve Portal",
+  "description": "AI Enterprise Gateway Operations Console and developer self-service portal",
   "scripts": {
     "dev": "vite --port 5173 --host 127.0.0.1",
     "build": "tsc -p tsconfig.json --noEmit && vite build",

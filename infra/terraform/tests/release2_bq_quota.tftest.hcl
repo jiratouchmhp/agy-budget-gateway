@@ -17,18 +17,20 @@ mock_provider "google-beta" {
 mock_provider "tls" {}
 
 variables {
-  project_id             = "example-project"
-  region                 = "us-central1"
-  environment            = "pilot"
-  gateway_sa_email       = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
-  control_plane_sa_email = "agy-control-plane-sa-pilot@example-project.iam.gserviceaccount.com"
-  soc_audit_cmek_key_id  = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
-  alert_push_base_url    = "https://example-abc123-uc.a.run.app"
-  alert_push_sa_email    = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
-  maintenance_job_name   = "agy-maintenance-job-pilot"
+  project_id               = "example-project"
+  region                   = "us-central1"
+  environment              = "pilot"
+  alert_notification_email = "ops@example.com"
+  gateway_sa_email         = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
+  control_plane_sa_email   = "agy-control-plane-sa-pilot@example-project.iam.gserviceaccount.com"
+  soc_audit_cmek_key_id    = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
+  alert_push_base_url      = "https://example-abc123-uc.a.run.app"
+  alert_push_sa_email      = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
+  maintenance_job_name     = "agy-maintenance-job-pilot"
 }
 
 run "observability_adds_soc_test_columns_and_default_daily_bq_quota" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -79,6 +81,7 @@ run "observability_adds_soc_test_columns_and_default_daily_bq_quota" {
 }
 
 run "observability_respects_quota_opt_out_and_custom_alert_threshold" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -99,6 +102,7 @@ run "observability_respects_quota_opt_out_and_custom_alert_threshold" {
 }
 
 run "observability_omits_bq_scanned_alert_when_monitoring_disabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }

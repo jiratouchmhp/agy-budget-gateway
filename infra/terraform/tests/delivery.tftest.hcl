@@ -12,11 +12,12 @@ mock_provider "google-beta" {}
 mock_provider "tls" {}
 
 variables {
-  project_id          = "example-project"
-  project_number      = "123456789012"
-  region              = "us-central1"
-  environment         = "pilot"
-  alert_push_sa_email = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
+  project_id               = "example-project"
+  project_number           = "123456789012"
+  region                   = "us-central1"
+  environment              = "pilot"
+  alert_notification_email = "ops@example.com"
+  alert_push_sa_email      = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
 
   # modules/observability
   gateway_sa_email       = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
@@ -70,6 +71,14 @@ variables {
 }
 
 run "alerts_are_pushed_to_the_gateway" {
+  command = plan
+  override_resource {
+    target          = google_pubsub_topic.budget_alerts_dlq
+    override_during = plan
+    values = {
+      id = "projects/example-project/topics/agy-budget-alerts-dlq-prod"
+    }
+  }
   module {
     source = "./modules/observability"
   }
@@ -101,17 +110,19 @@ run "alerts_are_pushed_to_the_gateway" {
   }
 }
 
-run "deliveries_carry_a_token_when_cloud_run_checks_callers" {
+run "deliveries_never_append_query_string_token" {
+  command = plan
   module {
     source = "./modules/observability"
   }
-  variables {
-    alert_push_token = "example-token"
-  }
 
   assert {
-    condition     = endswith(google_pubsub_subscription.budget_alerts_sub.push_config[0].push_endpoint, "/agy-broker/internal/alerts?token=example-token")
-    error_message = "The Control Plane cannot check a delivery without this token."
+    condition = (
+      endswith(google_pubsub_subscription.budget_alerts_sub.push_config[0].push_endpoint, "/agy-broker/internal/alerts") &&
+      !strcontains(google_pubsub_subscription.budget_alerts_sub.push_config[0].push_endpoint, "token=") &&
+      length(google_pubsub_subscription.budget_alerts_sub.push_config[0].oidc_token) == 1
+    )
+    error_message = "Pub/Sub push_endpoint must use OIDC / header relay auth and never pass a token in the query string (OPS-16)."
   }
 }
 
@@ -132,8 +143,8 @@ run "control_plane_expects_what_pubsub_sends" {
     error_message = "Pub/Sub must be allowed to call the Gateway."
   }
   assert {
-    condition     = output.alert_push_token == "" && !contains([for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name], "PUBSUB_PUSH_TOKEN")
-    error_message = "No extra token is needed while the Gateway takes calls directly."
+    condition     = !contains([for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name], "PUBSUB_PUSH_TOKEN")
+    error_message = "No extra token is mounted unless alert_push_token_secret_id is explicitly configured."
   }
   assert {
     condition = alltrue([
@@ -144,7 +155,7 @@ run "control_plane_expects_what_pubsub_sends" {
   }
 }
 
-run "private_network_gets_a_token" {
+run "private_network_mounts_optional_out_of_band_push_token_secret" {
   module {
     source = "./modules/cloud_run"
   }
@@ -152,15 +163,15 @@ run "private_network_gets_a_token" {
     access_mode                 = "internal_vpc"
     enable_control_plane_iap    = false
     argolis_require_invoker_iam = true
+    alert_push_token_secret_id  = "agy-alert-push-token-pilot"
   }
 
   assert {
-    condition     = output.alert_push_token != "" && google_secret_manager_secret_version.alert_push_token[0].secret_data == output.alert_push_token
-    error_message = "The subscription and the Control Plane must share one token."
-  }
-  assert {
-    condition     = contains([for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name], "PUBSUB_PUSH_TOKEN")
-    error_message = "The Control Plane must know the token."
+    condition = (
+      { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => try(e.value_source[0].secret_key_ref[0].secret, "") }["PUBSUB_PUSH_TOKEN"] == "agy-alert-push-token-pilot" &&
+      google_secret_manager_secret_iam_member.alert_push_token_secret_control_plane_accessor[0].secret_id == "agy-alert-push-token-pilot"
+    )
+    error_message = "When alert_push_token_secret_id is provided, Control Plane must mount PUBSUB_PUSH_TOKEN from Secret Manager with accessor IAM."
   }
   assert {
     condition     = { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => e.value }["CONTROL_PLANE_INTERNAL_ONLY"] == "true"
@@ -193,11 +204,12 @@ run "email_settings_reach_the_server_and_the_job" {
     source = "./modules/cloud_run"
   }
   variables {
-    smtp_host               = "smtp.example.com"
-    smtp_from               = "ai-budget@example.com"
-    smtp_user               = "ai-budget@example.com"
-    smtp_password_secret_id = "agy-smtp-password-pilot"
-    enable_scim_relay       = true
+    smtp_host                         = "smtp.example.com"
+    smtp_from                         = "ai-budget@example.com"
+    smtp_user                         = "ai-budget@example.com"
+    smtp_password_secret_id           = "agy-smtp-password-pilot"
+    alert_email_webhook_url_secret_id = "agy-alert-webhook-url-pilot"
+    enable_scim_relay                 = true
   }
 
   assert {
@@ -209,13 +221,17 @@ run "email_settings_reach_the_server_and_the_job" {
       { for e in containers[0].env : e.name => e.value }["SMTP_HOST"] == "smtp.example.com" &&
       { for e in containers[0].env : e.name => e.value }["SMTP_PORT"] == "587" &&
       { for e in containers[0].env : e.name => e.value }["SMTP_FROM"] == "ai-budget@example.com" &&
-      { for e in containers[0].env : e.name => try(e.value_source[0].secret_key_ref[0].secret, "") }["SMTP_PASS"] == "agy-smtp-password-pilot"
+      { for e in containers[0].env : e.name => try(e.value_source[0].secret_key_ref[0].secret, "") }["SMTP_PASS"] == "agy-smtp-password-pilot" &&
+      { for e in containers[0].env : e.name => try(e.value_source[0].secret_key_ref[0].secret, "") }["ALERT_EMAIL_WEBHOOK_URL"] == "agy-alert-webhook-url-pilot"
     ])
-    error_message = "The server and the hourly checks both send email and need the same settings."
+    error_message = "The server and the hourly checks both send email and need the same SMTP and Secret Manager webhook settings."
   }
   assert {
-    condition     = google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor["SMTP_PASS"].secret_id == "agy-smtp-password-pilot"
-    error_message = "The Control Plane must be allowed to read the mail password."
+    condition = (
+      google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor["SMTP_PASS"].secret_id == "agy-smtp-password-pilot" &&
+      google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor["ALERT_EMAIL_WEBHOOK_URL"].secret_id == "agy-alert-webhook-url-pilot"
+    )
+    error_message = "The Control Plane must be allowed to read the mail password and webhook URL secret."
   }
   assert {
     condition = alltrue([
@@ -257,6 +273,7 @@ run "scim_behind_client_certificates_is_refused" {
   }
   variables {
     enable_gateway_mtls = true
+    mtls_edge_secret    = "mock-edge-secret"
     enable_scim_relay   = true
   }
   expect_failures = [google_cloud_run_v2_service.control_plane]

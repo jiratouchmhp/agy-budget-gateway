@@ -563,3 +563,71 @@ test('very long requests are priced one by one', () => {
   assert.deepEqual(spending.longContextUsage, long);
   assert.ok(Math.abs(spendingUsd(spending, rates) - (2 * costUsd(short, RATES) + 5 * costUsd(long, RATES))) < 1e-9);
 });
+
+test('OPS-08: GET /v1beta/models is cached, single-flight, size-bounded, rate-limited, and respects halt', async (t) => {
+  let upstreamCalls = 0;
+  let releaseFirst;
+  const { proxy, send } = await setup(
+    t,
+    (_req, res) => {
+      upstreamCalls += 1;
+      releaseFirst = () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"models":[{"name":"models/gemini-4-neon"}]}');
+      };
+    },
+    { modelsCacheTtlMs: 60_000, maxModelsRequests: 5, maxModelsWaiters: 2 },
+  );
+
+  // Concurrent requests share one upstream fetch and overflow waiters get 429.
+  const p1 = send('/v1beta/models?a=1', { method: 'GET' });
+  const p2 = send('/v1beta/models?a=2', { method: 'GET' });
+  await new Promise((r) => setTimeout(r, 20));
+  const pOverflow = await send('/v1beta/models?a=3', { method: 'GET' });
+  assert.equal(pOverflow.status, 429);
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(upstreamCalls, 1);
+
+  // Subsequent hits are served from cache until maxModelsRequests is reached.
+  for (let i = 0; i < 3; i += 1) assert.equal((await send('/v1beta/models', { method: 'GET' })).status, 200);
+  assert.equal(upstreamCalls, 1);
+  assert.equal((await send('/v1beta/models', { method: 'GET' })).status, 429);
+  assert.equal(proxy.report().steps, 0);
+
+  // Oversized /v1beta/models response returns 502 and is not cached.
+  let bigCalls = 0;
+  const big = await setup(
+    t,
+    (_req, res) => {
+      bigCalls += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('x'.repeat(2048));
+    },
+    { maxModelsBytes: 512 },
+  );
+  assert.equal((await big.send('/v1beta/models', { method: 'GET' })).status, 502);
+  assert.equal(bigCalls, 1);
+
+  // Halted proxy refuses GET /v1beta/models too.
+  let haltedCalls = 0;
+  const halted = await setup(t, (req, res) => {
+    haltedCalls += 1;
+    if (req.method === 'POST') return res.writeHead(403).end('{"error":"blocked"}');
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"models":[]}');
+  });
+  assert.equal((await halted.send(CALL)).status, 403);
+  assert.equal((await halted.send('/v1beta/models', { method: 'GET' })).status, 403);
+  assert.equal(haltedCalls, 1);
+});
+
+test('OPS-21: upstream HTTP socket timeout returns 504 on stalled POST and GET /v1beta/models', async (t) => {
+  const { proxy, send } = await setup(t, () => {}, { upstreamTimeoutMs: 60 });
+  const postRes = await send(CALL);
+  assert.equal(postRes.status, 504);
+  assert.equal(proxy.report().lastCallError.status, 504);
+  const getRes = await send('/v1beta/models', { method: 'GET' });
+  assert.equal(getRes.status, 504);
+});

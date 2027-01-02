@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,10 +25,16 @@ function score(files, hidden, runner) {
       fs.mkdirSync(path.dirname(path.join(dir, f.path)), { recursive: true });
       fs.writeFileSync(path.join(dir, f.path), f.content);
     }
-    const { command, args, parse } = testCommand(hidden, runner, driver);
+    const { command, args, parse, sentinel } = testCommand(hidden, runner, driver, runner === 'python' ? { sentinelFd: 0 } : {});
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
-    const run = spawnSync(command, args, { cwd: dir, env, encoding: 'utf8', timeout: 30_000 });
+    const run = spawnSync(command, args, {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+      input: sentinel != null ? `${sentinel}\n` : undefined,
+      timeout: 30_000,
+    });
     return judge(expectedTests(hidden, runner), parse(run.stdout), run.status);
   } finally {
     fs.rmSync(dir, { recursive: true });
@@ -268,4 +274,51 @@ test('node: plain check scripts without test() wrappers pass on exit 0 and fail 
     failedNames: ['check.mjs'],
   });
   assert.equal(judge({ names: [], complete: false }, { results: [], done: false, plainFiles: ['check.mjs'] }, 0).passed, 0);
+});
+
+test('OPS-21: python sentinel travels over a private pipe FD and is absent from argv, orig_argv, and /proc/self/cmdline', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pyfd-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hidden = [
+    {
+      path: 'test_leak.py',
+      content: [
+        'import os, sys, unittest',
+        'class LeakTests(unittest.TestCase):',
+        '    def test_no_leak(self):',
+        '        cmdline = open("/proc/self/cmdline", "rb").read().decode("utf-8", "replace")',
+        '        print("ARGV=" + repr(sys.argv))',
+        '        print("ORIG=" + repr(getattr(sys, "orig_argv", [])))',
+        '        print("CMDLINE=" + repr(cmdline))',
+        '        try:',
+        '            os.read(3, 64)',
+        '            self.fail("fd 3 was still open")',
+        '        except OSError:',
+        '            pass',
+      ].join('\n'),
+    },
+  ];
+  fs.writeFileSync(path.join(dir, hidden[0].path), hidden[0].content);
+
+  const { command, args, sentinel, parse } = testCommand(hidden, 'python', driver, { sentinelFd: 3 });
+  assert.equal(args.some((a) => a.includes(sentinel)), false, 'sentinel must not appear in argv');
+  assert.ok(args.includes('--sentinel-fd') && args.includes('3'));
+
+  const child = spawn(command, args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+  child.stdio[3].end(`${sentinel}\n`);
+  let stdout = '';
+  child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+  const code = await new Promise((resolve) => child.once('close', resolve));
+  assert.equal(code, 0);
+  const infoLines = stdout.split('\n').filter((l) => /^(ARGV|ORIG|CMDLINE)=/.test(l)).join('\n');
+  assert.equal(infoLines.includes(sentinel), false, 'sentinel leaked into argv/orig_argv/cmdline');
+  assert.deepEqual(judge(expectedTests(hidden, 'python'), parse(stdout), code), { passed: 1, total: 1, failedNames: [] });
+
+  // Bare positional sentinel without --sentinel-fd or opt-in flag fails closed.
+  const bare = spawnSync('python3', ['-I', '-B', driver, sentinel, 'test_leak.py'], { cwd: dir, encoding: 'utf8' });
+  assert.notEqual(bare.status, 0);
+
+  // Empty pipe on --sentinel-fd fails closed.
+  const empty = spawnSync('python3', ['-I', '-B', driver, '--sentinel-fd', '0', 'test_leak.py'], { cwd: dir, input: '', encoding: 'utf8' });
+  assert.notEqual(empty.status, 0);
 });

@@ -329,13 +329,28 @@ export function combineRerun(first, second) {
   return { passed: Math.max(0, total - failedNames.length), total, failedNames };
 }
 
-export function testCommand(files, runner, driver) {
+export function testCommand(files, runner, driver, { sentinelFd = null } = {}) {
   if (runner === 'python') {
     const paths = files.map((f) => f.path).filter((p) => isTestFile(p, runner));
     const code = randomBytes(16).toString('hex');
+    if (sentinelFd !== null) {
+      if (!Number.isInteger(sentinelFd) || sentinelFd < 0 || sentinelFd === 1 || sentinelFd === 2) {
+        throw new Error(`Invalid sentinelFd: ${sentinelFd}`);
+      }
+      return {
+        command: 'python3',
+        args: ['-I', '-B', driver, '--sentinel-fd', String(sentinelFd), ...paths],
+        sentinel: code,
+        sentinelFd,
+        parse: (stdout) => parsePython(stdout, code),
+      };
+    }
+    // Opt-in argv fallback solely for un-sandboxed callers (e.g. validate_tasks.mjs) that
+    // invoke `spawnSync` without forwarding a private pipe FD. Sandboxed runs always pass `sentinelFd`.
     return {
       command: 'python3',
-      args: ['-I', '-B', driver, code, ...paths],
+      args: ['-I', '-B', driver, '--unsafe-argv-sentinel', code, ...paths],
+      sentinel: code,
       parse: (stdout) => parsePython(stdout, code),
     };
   }

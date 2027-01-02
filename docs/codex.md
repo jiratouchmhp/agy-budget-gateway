@@ -1,6 +1,6 @@
 # OpenAI Codex
 
-Developers can use your company's models in OpenAI Codex CLI, the VS Code extension (`openai.chatgpt`), and the Desktop app through AI Enterprise Gateway. They install the same extension or `agy-connect` terminal agent (version **1.9.0 or newer**) and sign in once.
+Developers can use your company's models in OpenAI Codex CLI, the VS Code extension (`openai.chatgpt`), and the Desktop app through AI Enterprise Gateway. They install the same extension or `agy-connect` terminal agent (recommended **`v2.0.0`**) and sign in once.
 
 This guide is for the IT admin setting it up.
 
@@ -57,7 +57,7 @@ Both client options write the same marker-delimited blocks in `~/.codex/config.t
 
 Best when developers keep Antigravity IDE or VS Code open.
 
-1. Download and install the pre-configured `agy-connect.vsix` (version **1.9.0 or newer**) from **Connect tools**.
+1. Download and install the immutable `agy-connect.vsix` (recommended **`v2.0.0`**) from **Connect tools** (pair with `managed_extension_settings.json` for MDM host pinning).
 2. Sign in once with the extension.
 3. Open Codex (CLI, VS Code extension, or Desktop app) and start chatting.
 

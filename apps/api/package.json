@@ -2,8 +2,9 @@
   "name": "@agy/api",
   "version": "1.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
-  "description": "Fastify Control Plane API, Token Broker & Live Atomic Budget Gateway Engine for Antigravity Enterprise Governance",
+  "description": "Fastify Control Plane API, Token Broker, and atomic budget engine for AI Enterprise Gateway",
   "main": "./dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",

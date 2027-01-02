@@ -10,8 +10,8 @@ Install these tools before running local builds or tests:
 | :--- | :--- | :--- |
 | Node.js | `>= 24` | Control Plane API, shared package, React UI, and VS Code extension tests |
 | pnpm | `>= 10` | Workspace installs, builds, and scripts |
-| Python | `>= 3.10` | Gateway callback and loopback helper unit tests |
-| Go | `>= 1.24` | Building `client/agy-connect` and running `make test-go` / `make test-all` |
+| Python | `>= 3.10` | Gateway callback unit tests |
+| Go | `>= 1.25` | Building `client/agy-connect` and running `make test-go` / `make test-all` |
 | Docker and Docker Compose *(optional)* | Current | Running the full multi-container stack (`make docker-up`) |
 
 ## Option A: Fast Local Demo and Dev (SQLite + Seeded Dataset)
@@ -103,7 +103,7 @@ Individual build and test targets:
 | `make build` | `pnpm typecheck && pnpm build` | Typechecks and builds `@agy/shared`, `@agy/api`, and `@agy/web` |
 | `make test-all` | `make test && make test-vsix && make test-go` | Runs all four suites: Vitest, Python `unittest`, VSIX `node --test`, and Go `go test -race` |
 | `make test` | `pnpm test && pnpm test:py` | Vitest suites (`apps/api/src/tests/` and `apps/api/src/__tests__/`) plus Python tests |
-| `make test-py` | `pnpm test:py` | Python `unittest` suites in `gateway/tests/` and `client/loopback_helper/tests/` |
+| `make test-py` | `pnpm test:py` | Python `unittest` suites in `gateway/tests/` |
 | `make test-vsix` | `cd client/agy-connect-vscode && npm test` | VS Code and Antigravity IDE extension (`agy-connect.vsix`) unit tests |
 | `make test-go` | `cd client/agy-connect && go test -race ./...` | Go `agy-connect` CLI broker, keychain, URI handler, and usage monitor tests |
 
@@ -125,11 +125,12 @@ node client/agy-connect-vscode/test/e2e/run.mjs --vsix /tmp/agy-connect.vsix
 | `apps/api/src/db/` | SQLite (`repository.ts`), PostgreSQL (`pgRepository.ts`), shared chart-series queries (`seriesQueries.ts`), `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
 | `apps/api/src/idpSyncJob.ts` | Cloud Run v2 Job entrypoint for scheduled 15-minute IdP directory sync |
 | `apps/api/src/maintenanceJob.ts` | Cloud Run v2 Job entrypoint for hourly unusual-spend checks, prompt retention, and expired top-up cleanup |
+| `apps/api/src/finopsDigestJob.ts` | Cloud Run v2 Job entrypoint for optional weekly FinOps digest emails (`SKIP_SCHEMA_INIT=true`) |
 | `apps/api/src/bootstrapResetJob.ts` | Cloud Run v2 Job entrypoint for scoped staging DB and Redis reset |
 | `apps/web/src/pages/` | React 19 pages for the 14-link navigation (`HomePage`, `InboxPage`, `CostsPage`, `SavingsPage`, `AdoptionPage`, `ChargebackPage`, `BudgetsPage`, `PeoplePage`, `ModelsPage`, `GuardrailsPage`, `AccessPage`, `AuditPage`, `SystemHealthPage`, `SettingsPage`), plus `DeveloperPortalPage` (`/me`), `OnboardingWizardPage`, and `AuthGatePage` |
 | `gateway/` | LiteLLM `config.yaml`, `callbacks.py` (compat, Model Armor, hierarchical budget), `custom_auth.py` (DPoP and broker auth), `otel_ingest.py`, `redis_budget.lua`, `entrypoint.sh`, and Python tests (`tests/`) |
 | `eval-runner/` | Evaluation runner: runs `agy` on test tasks in a sandbox, with the tasks (`tasks/`) and its tests (`test/`). After changing a task, run `node eval-runner/build_tasks.mjs`, then `node scripts/build-eval-tasks.mjs` |
-| `client/` | Go broker CLI (`agy-connect/`), VS Code and Antigravity extension (`agy-connect-vscode/`), MDM profiles for Jamf, Intune, and Linux (`mdm/`), Phase 1 setup scripts (`setup/`), and legacy Phase 2 Python loopback helper (`loopback_helper/`) |
+| `client/` | Go 1.25 broker CLI (`agy-connect/`), immutable VS Code and Antigravity extension (`agy-connect-vscode/`), shared JS/Go conformance suite (`conformance/`), and MDM profiles for Jamf, Intune, and Linux (`mdm/`) |
 | `packaging/` | Native installer specs and build scripts: macOS `.pkg` (`macos/`), Windows `.msi` (`windows/`), Linux `.deb`/`.rpm` (`linux/`), Homebrew formula (`homebrew/`), and WinGet manifest (`winget/`) |
 | `config/` | Neutral `starter-bootstrap.json` and four IdP templates under `config/templates/` |
 | `environments/` | Tracked `example.env` plus gitignored per-environment `deploy.env` and `bootstrap.json` files |

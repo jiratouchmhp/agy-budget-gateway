@@ -177,3 +177,33 @@ output "mtls_external_gateway_ip" {
   description = "Global static IPv4 address of the External mTLS HTTPS ALB (point your DNS A-record for mtls_gateway_domain here when enable_gateway_mtls = true and mtls_alb_scheme = 'external')."
   value       = module.networking.mtls_external_gateway_ip
 }
+
+output "external_alb_ip" {
+  description = "Global static IPv4 address of the standalone External HTTPS ALB covering Gateway and Control Plane (empty when enable_external_alb is false)."
+  value       = module.networking.external_alb_ip
+}
+
+output "internal_alb_control_plane_ip" {
+  description = "Dedicated private IPv4 address of the non-mTLS Control Plane Internal HTTPS ALB forwarding rule when internal mTLS is enabled (empty otherwise)."
+  value       = module.networking.internal_alb_control_plane_ip
+}
+
+output "cloud_armor_security_policy_id" {
+  description = "Cloud Armor WAF security policy ID attached to external backend services (empty when WAF is disabled)."
+  value       = module.networking.cloud_armor_security_policy_id
+}
+
+output "litellm_prisma_migrate_job_name" {
+  description = "Optional pre-rollout LiteLLM Prisma schema migration Cloud Run job name (empty when enable_litellm_prisma_migrate_job is false)."
+  value       = module.cloud_run.litellm_prisma_migrate_job_name
+}
+
+output "monitoring_dashboard_id" {
+  description = "Cloud Monitoring SRE overview dashboard ID (empty when enable_monitoring_alerts is false)."
+  value       = module.observability.monitoring_dashboard_id
+}
+
+output "gateway_availability_slo_name" {
+  description = "Resource name of the Gateway availability SLO (empty when alerts or SLOs are disabled)."
+  value       = module.observability.gateway_availability_slo_name
+}

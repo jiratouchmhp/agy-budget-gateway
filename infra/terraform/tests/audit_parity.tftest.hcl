@@ -70,11 +70,13 @@ mock_provider "google-beta" {
 mock_provider "tls" {}
 
 variables {
-  project_id          = "example-project"
-  project_number      = "123456789012"
-  region              = "us-central1"
-  environment         = "pilot"
-  alert_push_sa_email = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
+  project_id               = "example-project"
+  project_number           = "123456789012"
+  region                   = "us-central1"
+  environment              = "pilot"
+  pg_password              = "mock-ephemeral-pg-password"
+  alert_notification_email = "ops@example.com"
+  alert_push_sa_email      = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
 
   # modules/observability
   gateway_sa_email       = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
@@ -170,6 +172,7 @@ run "maintenance_and_bootstrap_reset_jobs_have_full_env_parity" {
 }
 
 run "security_provisions_mfa_encryption_key_strictly_for_control_plane" {
+  command = plan
   module {
     source = "./modules/security"
   }
@@ -252,8 +255,10 @@ run "internal_vpc_alb_routes_broker_scim_health_and_custom_dns_domain" {
     source = "./modules/networking"
   }
   variables {
+    deployment_profile               = "pilot"
     enable_internal_alb              = true
     create_self_signed_internal_cert = true
+    allow_stateful_self_signed_ca    = true
     internal_dns_domain              = "ai.acme.internal"
     gateway_public_url               = "https://agy-gateway.ai.acme.internal"
     control_plane_public_url         = "https://ai-portal.ai.acme.internal"
@@ -288,6 +293,7 @@ run "internal_vpc_alb_routes_broker_scim_health_and_custom_dns_domain" {
 }
 
 run "observability_provisions_bq_views_governance_and_streaming_latency_alert" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -334,6 +340,7 @@ run "observability_provisions_bq_views_governance_and_streaming_latency_alert" {
 }
 
 run "observability_skips_reconciliation_view_when_billing_table_empty" {
+  command = plan
   module {
     source = "./modules/observability"
   }

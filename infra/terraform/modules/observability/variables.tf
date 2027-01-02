@@ -70,9 +70,61 @@ variable "bq_finops_retention_days" {
 }
 
 variable "bq_billing_export_table" {
-  description = "Optional BigQuery Standard Cloud Billing Export table FQN (project.dataset.gcp_billing_export_v1_...). When non-empty, provisions the ag_finops.v_reconciliation_daily view."
+  description = "Optional BigQuery Standard Cloud Billing Export table FQN (project.dataset.gcp_billing_export_v1_...). When non-empty, provisions the v_reconciliation_daily view."
   type        = string
   default     = ""
+
+  validation {
+    condition     = trimspace(var.bq_billing_export_table) == "" || can(regex("^[A-Za-z0-9_.:-]+\\.[A-Za-z0-9_]+\\.[A-Za-z0-9_$-]+$", trimspace(var.bq_billing_export_table)))
+    error_message = "bq_billing_export_table must be empty or a valid BigQuery table FQN (<project>.<dataset>.<table>)."
+  }
+}
+
+variable "bq_finops_dataset_id" {
+  description = "BigQuery dataset ID for Plane A metadata-only FinOps tables and views (defaults to 'ag_finops' for backward compatibility)."
+  type        = string
+  default     = "ag_finops"
+
+  validation {
+    condition     = length(var.bq_finops_dataset_id) <= 1024 && can(regex("^[A-Za-z0-9_]+$", var.bq_finops_dataset_id))
+    error_message = "bq_finops_dataset_id must contain only letters, digits, and underscores (1-1024 chars)."
+  }
+}
+
+variable "bq_soc_audit_dataset_id" {
+  description = "BigQuery dataset ID for Plane B CMEK-encrypted SOC prompt audit records (defaults to 'ag_audit_prompts' for backward compatibility)."
+  type        = string
+  default     = "ag_audit_prompts"
+
+  validation {
+    condition     = length(var.bq_soc_audit_dataset_id) <= 1024 && can(regex("^[A-Za-z0-9_]+$", var.bq_soc_audit_dataset_id))
+    error_message = "bq_soc_audit_dataset_id must contain only letters, digits, and underscores (1-1024 chars)."
+  }
+}
+
+variable "bq_require_partition_filter" {
+  description = "When true, sets require_partition_filter = true on inference_usage_events, tool_usage_events, and prompt_audit_events so queries must filter on event_ts. Defaults to false because the 5 published FinOps/tool views transform or aggregate event_ts without an inner WHERE predicate; enable only when callers query base tables directly with event_ts filters."
+  type        = bool
+  default     = false
+}
+
+variable "finops_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for CMEK encryption on the Plane A FinOps BigQuery dataset and tables."
+  type        = string
+  default     = ""
+}
+
+variable "pubsub_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for CMEK encryption on the Pub/Sub budget_alerts and budget_alerts_dlq topics."
+  type        = string
+  default     = ""
+}
+
+variable "pubsub_allowed_persistence_regions" {
+  description = "GCP regions allowed in Pub/Sub message_storage_policy (defaults to [var.region] for data residency)."
+  type        = list(string)
+  default     = null
+  nullable    = true
 }
 
 variable "enable_bq_daily_quota" {
@@ -185,14 +237,118 @@ variable "alert_push_sa_email" {
   type        = string
 }
 
-variable "alert_push_token" {
-  description = "Extra token added to the delivery address when Cloud Run checks the caller itself (from modules/cloud_run). Empty otherwise."
-  type        = string
-  default     = ""
-  sensitive   = true
-}
-
 variable "maintenance_job_name" {
   description = "Cloud Run job that runs the hourly checks, watched by the job failure alert policy (from modules/cloud_run)."
   type        = string
+}
+
+variable "alert_notification_channel_ids" {
+  description = "Optional list of existing Cloud Monitoring notification channel IDs (e.g. projects/<proj>/notificationChannels/<id>) to attach alongside or instead of inline email/webhook channels."
+  type        = list(string)
+  default     = []
+}
+
+variable "alert_webhook_use_auth_token" {
+  description = "When true together with alert_webhook_channel_url, attaches ephemeral alert_webhook_auth_token via write-only sensitive_labels.auth_token_wo."
+  type        = bool
+  default     = false
+}
+
+variable "alert_webhook_auth_token" {
+  description = "Optional ephemeral bearer/auth token for the Cloud Monitoring webhook notification channel (never written to state)."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+}
+
+variable "alert_webhook_auth_token_wo_version" {
+  description = "Version tracker paired with sensitive_labels.auth_token_wo on the webhook notification channel."
+  type        = number
+  default     = 1
+}
+
+variable "cloud_sql_max_connections" {
+  description = "Configured PostgreSQL max_connections used to compute the 80% connection saturation alert threshold."
+  type        = number
+  default     = 600
+}
+
+variable "enable_sql_dr_replica" {
+  description = "When true, enables the Cloud SQL DR replica lag alert policy."
+  type        = bool
+  default     = false
+}
+
+variable "cloud_sql_dr_instance_name" {
+  description = "Optional Cloud SQL DR replica instance name override (defaults to agy-budget-pg-dr-<environment>)."
+  type        = string
+  default     = ""
+}
+
+variable "sql_dr_replica_lag_threshold_sec" {
+  description = "Alert threshold in seconds for Cloud SQL DR replica lag (default 300s)."
+  type        = number
+  default     = 300
+}
+
+variable "redis_connected_clients_threshold" {
+  description = "Alert threshold for Memorystore Redis connected clients (default 5000)."
+  type        = number
+  default     = 5000
+}
+
+variable "gateway_max_instances" {
+  description = "Configured Gateway max_instance_count used to compute the 85% saturation alert threshold."
+  type        = number
+  default     = 20
+}
+
+variable "control_plane_max_instances" {
+  description = "Configured Control Plane max_instance_count used to compute the 85% saturation alert threshold."
+  type        = number
+  default     = 5
+}
+
+variable "model_armor_p95_latency_threshold_ms" {
+  description = "Alert threshold in milliseconds for inline Model Armor p95 sanitization latency (default 5000ms)."
+  type        = number
+  default     = 5000
+}
+
+variable "enable_weekly_finops_digest" {
+  description = "When true, enables the weekly FinOps digest failure alert policy."
+  type        = bool
+  default     = false
+}
+
+variable "enable_monitoring_slos" {
+  description = "When true (together with enable_monitoring_alerts), provisions Cloud Monitoring custom services, availability/latency SLOs, and multi-window burn-rate alerts."
+  type        = bool
+  default     = true
+}
+
+variable "gateway_availability_slo_goal" {
+  description = "28-day rolling availability SLO goal (fraction of non-5xx requests) for the Gateway."
+  type        = number
+  default     = 0.999
+}
+
+variable "gateway_latency_slo_goal" {
+  description = "28-day rolling latency SLO goal for the Gateway."
+  type        = number
+  default     = 0.95
+}
+
+variable "gateway_latency_slo_threshold_ms" {
+  description = "Latency cut threshold in milliseconds for the Gateway latency SLO."
+  type        = number
+  default     = 30000
+}
+
+variable "control_plane_availability_slo_goal" {
+  description = "28-day rolling availability SLO goal (fraction of non-5xx requests) for the Control Plane."
+  type        = number
+  default     = 0.999
 }

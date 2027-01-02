@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   typescript:
     name: TypeScript Build & Vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -50,8 +55,14 @@ jobs:
           pnpm --filter @agy/api build
           pnpm --filter @agy/web build
 
+      - name: Typecheck all TypeScript workspaces
+        run: pnpm typecheck
+
       - name: Check web text and typography
         run: node scripts/check-web-text.mjs
+
+      - name: Run @agy/shared contract & unit tests
+        run: pnpm --filter @agy/shared test
 
       - name: Run Web UI unit tests
         run: pnpm --filter @agy/web test
@@ -64,6 +75,7 @@ jobs:
   python:
     name: Python Gateway Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -80,11 +92,17 @@ jobs:
         run: python3 -m pip install --upgrade pip pyyaml cryptography
 
       - name: Run Gateway callback & budget tests
-        run: python3 -m unittest discover -s gateway/tests -v
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s gateway/tests -v
+          if [ -f gateway/test_otel_routing.py ]; then
+            python3 -m unittest -v gateway/test_otel_routing.py
+          fi
 
   eval_runner:
     name: Evaluation Runner Tests & Tasks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -115,6 +133,7 @@ jobs:
   go_client:
     name: Go agy-connect Client Tests & Cross-Compile
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -154,6 +173,7 @@ jobs:
   infra_and_hygiene:
     name: Terraform, Shell Portability & Hygiene
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -165,7 +185,7 @@ jobs:
 
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: 1.10.5
+          terraform_version: 1.11.4
 
       - name: Terraform format, validate & test
         run: |
@@ -227,18 +247,21 @@ jobs:
           print(f"[OK] Verified {len(tf_secrets)} Terraform secrets match deploy.sh and bootstrap_gcp.sh: {tf_secrets}")
           PY
 
-      - name: ShellCheck static analysis (infra, MDM & verification scripts)
+      - name: ShellCheck static analysis (all tracked shell scripts)
         run: |
           set -euo pipefail
           if ! command -v shellcheck >/dev/null 2>&1; then
-            echo "shellcheck not installed on runner; skipping."
-            exit 0
+            echo "ERROR: shellcheck is required on CI runners but was not found on PATH." >&2
+            exit 1
           fi
           shellcheck --version
-          shopt -s globstar nullglob
-          SCRIPTS=(infra/scripts/*.sh client/mdm/**/*.sh scripts/verify.sh)
-          echo "Running shellcheck (--severity=error) on ${#SCRIPTS[@]} scripts: ${SCRIPTS[*]}"
-          shellcheck --severity=error --shell=bash "${SCRIPTS[@]}"
+          mapfile -t SCRIPTS < <(git ls-files '*.sh')
+          if [ "${#SCRIPTS[@]}" -eq 0 ]; then
+            echo "ERROR: No tracked .sh scripts found." >&2
+            exit 1
+          fi
+          echo "Running shellcheck (--severity=warning) on ${#SCRIPTS[@]} scripts: ${SCRIPTS[*]}"
+          shellcheck --severity=warning "${SCRIPTS[@]}"
 
       - name: Shell syntax & macOS Bash 3.2 portability check
         run: |
@@ -280,6 +303,7 @@ jobs:
   extension_and_packaging:
     name: IDE Extension (.vsix) & Native Packaging
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -337,13 +361,34 @@ jobs:
         run: |
           set -euo pipefail
           PKG_OUT="${RUNNER_TEMP}/linux-pkgs"
-          PKG_VERSION="$(python3 -c 'import json; print(json.load(open("client/agy-connect-vscode/package.json"))["version"])')"
-          GO_VERSION="$(python3 -c 'import pathlib, re; m = re.search(r"var Version = \"([^\"]+)\"", pathlib.Path("client/agy-connect/main.go").read_text()); assert m; print(m.group(1))')"
-          if [[ "${PKG_VERSION}" != "${GO_VERSION}" ]]; then
-            echo "ERROR: Client version drift between package.json (${PKG_VERSION}) and client/agy-connect/main.go (${GO_VERSION})." >&2
-            exit 1
-          fi
-          echo "[OK] Packaging version aligned at ${PKG_VERSION}"
+          PKG_VERSION="$(python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          pkg_ver = json.load(open("client/agy-connect-vscode/package.json", encoding="utf-8"))["version"]
+          go_m = re.search(r'var Version = "([^"]+)"', pathlib.Path("client/agy-connect/main.go").read_text(encoding="utf-8"))
+          assert go_m, "Missing var Version in client/agy-connect/main.go"
+          go_ver = go_m.group(1)
+
+          df_vers = re.findall(r'(?m)^\s*ARG AGY_CONNECT_VERSION=([^\s]+)', pathlib.Path("apps/api/Dockerfile").read_text(encoding="utf-8"))
+          assert df_vers, "Missing ARG AGY_CONNECT_VERSION in apps/api/Dockerfile"
+
+          cfg_m = re.search(r"DEFAULT_CLIENT_LATEST_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/api/src/config.ts").read_text(encoding="utf-8"))
+          assert cfg_m, "Missing DEFAULT_CLIENT_LATEST_VERSION in apps/api/src/config.ts"
+          cfg_ver = cfg_m.group(1)
+
+          versions = {
+              "client/agy-connect-vscode/package.json": pkg_ver,
+              "client/agy-connect/main.go": go_ver,
+              "apps/api/Dockerfile": ",".join(sorted(set(df_vers))),
+              "apps/api/src/config.ts": cfg_ver,
+          }
+          if len(set([pkg_ver, go_ver, cfg_ver, *df_vers])) != 1:
+              sys.stderr.write(f"ERROR: Client version drift detected across 4 files: {versions}\n")
+              sys.exit(1)
+          print(pkg_ver)
+          PY
+          )"
+          echo "[OK] 4-file client version parity aligned at ${PKG_VERSION}"
           mkdir -p "${PKG_OUT}"
           (
             cd client/agy-connect
@@ -392,6 +437,7 @@ jobs:
   container_build_validation:
     name: Container Build & Dockerfile Validation
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -442,5 +488,19 @@ jobs:
         run: |
           set -euo pipefail
           docker build -f gateway/Dockerfile -t agy-litellm-gateway:ci ./gateway
-          docker run --rm --entrypoint bash agy-litellm-gateway:ci -n /app/entrypoint.sh
-          echo "[OK] LiteLLM Gateway container built and entrypoint validated"
+          docker run --rm --entrypoint bash agy-litellm-gateway:ci -c 'bash -n /app/entrypoint.sh && test "$(id -u)" = "65532" && ! test -w /app/callbacks.py'
+          echo "[OK] LiteLLM Gateway container built, entrypoint validated, and /app is read-only to UID 65532"
+
+      - name: Smoke-build Control Plane container image
+        run: |
+          set -euo pipefail
+          docker build -f apps/api/Dockerfile -t agy-control-plane:ci .
+          docker run --rm agy-control-plane:ci sh -eu -c 'test "$(id -u)" != "0" && node --check /app/apps/api/dist/server.js && node --check /app/apps/api/dist/finopsDigestJob.js && ! test -w /app/client-downloads'
+          echo "[OK] Control Plane container built, entrypoints validated, and /app/client-downloads is read-only to node"
+
+      - name: Smoke-build Evaluation Runner container image
+        run: |
+          set -euo pipefail
+          docker build -f eval-runner/Dockerfile -t agy-eval-runner:ci ./eval-runner
+          docker run --rm --entrypoint node agy-eval-runner:ci --check /app/run.mjs
+          echo "[OK] Evaluation Runner container built and entrypoint validated"

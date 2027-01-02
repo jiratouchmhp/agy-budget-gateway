@@ -16,6 +16,11 @@ import unittest.mock
 import unittest.result
 import unittest.suite
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 MODULES = (unittest, unittest.case, unittest.loader, unittest.mock, unittest.result, unittest.suite)
 # Set by unittest itself or by the warnings module while tests run.
 OWN_CHANGES = {"__warningregistry__", "_classSetupFailed", "_class_cleanups"}
@@ -43,11 +48,45 @@ def snapshot():
     return looks
 
 
+def _read_sentinel() -> tuple[str, list[str]]:
+    """Reads the one-time reporting sentinel from a private pipe FD and closes it immediately."""
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == "--sentinel-fd":
+        try:
+            fd = int(args[1])
+        except ValueError:
+            sys.stderr.write("invalid --sentinel-fd value\n")
+            sys.exit(2)
+        if fd < 0 or fd in (1, 2):
+            sys.stderr.write("disallowed --sentinel-fd value\n")
+            sys.exit(2)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", closefd=True) as pipe:
+                code = pipe.readline(256).rstrip("\r\n")
+        except OSError as exc:
+            sys.stderr.write(f"could not read sentinel fd {fd}: {exc}\n")
+            sys.exit(2)
+        files = args[2:]
+    elif len(args) >= 2 and args[0] == "--unsafe-argv-sentinel":
+        # Opt-in fallback solely for trusted local validators that cannot forward a pipe FD.
+        code = args[1]
+        files = args[2:]
+    else:
+        sys.stderr.write("usage: python_tests.py --sentinel-fd <fd> [test.py ...]\n")
+        sys.exit(2)
+
+    if len(code) < 16 or any(ch.isspace() or ch == "\x00" for ch in code):
+        sys.stderr.write("missing or invalid sentinel\n")
+        sys.exit(2)
+    sys.argv = [sys.argv[0], *files]
+    return code, files
+
+
 def main() -> None:
-    code = sys.argv.pop(1)
+    code, files = _read_sentinel()
     root = os.getcwd()
-    files = sys.argv[1:]
-    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    out_fd = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 10) if fcntl is not None else os.dup(1)
+    out = os.fdopen(out_fd, "w", encoding="utf-8")
 
     reported = set()
 

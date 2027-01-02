@@ -1,12 +1,14 @@
 terraform {
+  required_version = ">= 1.11.0"
+
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 6.0.0"
+      version = ">= 7.20.0, < 9.0.0"
     }
   }
 }
@@ -207,12 +209,26 @@ resource "google_kms_key_ring" "agy_keyring" {
   project  = var.project_id
   name     = "agy-governance-kr-${var.environment}"
   location = var.region
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "google_kms_crypto_key" "soc_audit_cmek" {
-  name            = "agy-soc-prompt-audit-key"
-  key_ring        = google_kms_key_ring.agy_keyring.id
-  rotation_period = "7776000s" # 90 days
+  name                       = "agy-soc-prompt-audit-key"
+  key_ring                   = google_kms_key_ring.agy_keyring.id
+  rotation_period            = "7776000s" # 90 days
+  destroy_scheduled_duration = "2592000s" # 30 days protection window
+
+  version_template {
+    algorithm        = "GOOGLE_SYMMETRIC_ENCRYPTION"
+    protection_level = var.kms_protection_level
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "google_kms_crypto_key_iam_member" "bq_cmek_encrypter" {
@@ -233,13 +249,45 @@ resource "google_kms_crypto_key_iam_member" "control_plane_soc_cmek_decrypter" {
 # ------------------------------------------------------------------------------
 # Populate secret versions via `infra/scripts/bootstrap_gcp.sh` (or your secrets vault)
 # so plaintext credentials never enter Terraform state.
+locals {
+  effective_secret_replication_locations = var.secret_replication_locations != null ? var.secret_replication_locations : [var.region]
+}
+
 resource "google_secret_manager_secret" "secrets" {
   for_each  = toset(local.secret_names)
   project   = var.project_id
   secret_id = "${each.value}-${var.environment}"
 
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(local.effective_secret_replication_locations) == 0 ? [1] : []
+      content {
+        dynamic "customer_managed_encryption" {
+          for_each = var.secret_cmek_key_id != "" ? [1] : []
+          content {
+            kms_key_name = var.secret_cmek_key_id
+          }
+        }
+      }
+    }
+
+    dynamic "user_managed" {
+      for_each = length(local.effective_secret_replication_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = local.effective_secret_replication_locations
+          content {
+            location = replicas.value
+            dynamic "customer_managed_encryption" {
+              for_each = var.secret_cmek_key_id != "" ? [1] : []
+              content {
+                kms_key_name = var.secret_cmek_key_id
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -283,6 +331,16 @@ resource "google_secret_manager_secret_iam_member" "control_plane_external_provi
 # (`agy-idp-*` or `agy-oidc-*` prefix only — strictly bound to control_plane_sa, never gateway_sa).
 resource "google_secret_manager_secret_iam_member" "control_plane_idp_client_secret_access" {
   for_each  = toset(var.idp_client_secret_ids)
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
+}
+
+# Least-privilege Secret Manager access for custom Control Plane secret ID overrides
+# (`broker_signing_key_secret_id`, `citizen_id_pepper_secret_id`, `mfa_encryption_key_secret_id`).
+resource "google_secret_manager_secret_iam_member" "control_plane_custom_override_secret_access" {
+  for_each  = toset(var.custom_control_plane_secret_ids)
   project   = var.project_id
   secret_id = each.value
   role      = "roles/secretmanager.secretAccessor"

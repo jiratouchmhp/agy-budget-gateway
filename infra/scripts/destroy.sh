@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Safe Resource Teardown Script
+# AI Enterprise Gateway — Safe Resource Teardown Script
 # ==============================================================================
 # Destroys ONLY Terraform-managed `agy-*` resources in `infra/terraform` and
 # cleans up lingering `agy-*` firewall rules while preserving every unrelated
@@ -92,10 +92,19 @@ if [[ "${ACTIVE_ACCOUNT}" == "(unset)" || -z "${ACTIVE_ACCOUNT}" ]]; then
   exit 1
 fi
 
+STATE_TMP=""
+cleanup_destroy() {
+  rm -f "${STATE_TMP:-}"
+  unset TF_VAR_pg_password 2>/dev/null || true
+}
+trap cleanup_destroy EXIT
+
 unset GOOGLE_OAUTH_ACCESS_TOKEN || true
+export CLOUDSDK_CORE_PROJECT="${PROJECT_ID}"
+export GOOGLE_CLOUD_QUOTA_PROJECT="${PROJECT_ID}"
 
 echo "================================================================================"
-echo " Antigravity Enterprise Budget Gateway — Resource Teardown"
+echo " AI Enterprise Gateway — Resource Teardown"
 echo " Account        : ${ACTIVE_ACCOUNT}"
 echo " Project ID     : ${PROJECT_ID}"
 echo " Region / Env   : ${REGION} / ${ENV_NAME}"
@@ -186,7 +195,7 @@ PYEOF
     fi
 
     if [[ "${READY_TO_DESTROY}" == "true" ]]; then
-      STATE_TMP="$(mktemp /tmp/agy-destroy-state-XXXXXX.json)"
+      STATE_TMP="$(umask 077 && mktemp /tmp/agy-destroy-state-XXXXXX.json)"
       terraform -chdir="${TF_DIR}" state pull >"${STATE_TMP}" 2>/dev/null || true
       STATE_PROJECTS="$(python3 - "${STATE_TMP}" <<'PYEOF'
 import json, sys
@@ -217,7 +226,11 @@ PYEOF
         echo "ERROR: Refusing destroy — active Terraform state (${TF_STATE_SCOPE}) targets GCP project '${STATE_PROJECTS}', which does not match --project '${PROJECT_ID}'." >&2
         exit 1
       fi
-      terraform -chdir="${TF_DIR}" destroy -auto-approve -input=false "${TF_VAR_FILE_ARGS[@]}"
+      if ! terraform -chdir="${TF_DIR}" destroy -auto-approve -input=false -var="manage_pg_user_password=false" "${TF_VAR_FILE_ARGS[@]}"; then
+        echo "  [HINT] If terraform destroy stopped on KMS lifecycle.prevent_destroy (agy_keyring / soc_audit_cmek), remove those two addresses from state before re-running on an ephemeral environment:" >&2
+        echo "         terraform -chdir=\"${TF_DIR}\" state rm module.security.google_kms_key_ring.agy_keyring module.security.google_kms_crypto_key.soc_audit_cmek" >&2
+        exit 1
+      fi
     fi
   else
     echo "  [WARN] Neither environments/${ENV_NAME}/generated.auto.tfvars nor infra/terraform/terraform.tfvars was found; skipping terraform destroy."
@@ -247,34 +260,162 @@ fi
 echo ""
 echo "==> [3/3] Project retention & safety check..."
 if [[ "${DELETE_PROJECT}" == "true" ]]; then
-  echo "  Scanning '${PROJECT_ID}' for unrelated non-agy-* workloads..."
+  echo "  Scanning '${PROJECT_ID}' for unrelated non-agy-* workloads across GCP resource types..."
   NON_AGY=()
+  ENABLED_APIS="$(gcloud services list --enabled --project="${PROJECT_ID}" --format='value(config.name)' --quiet 2>/dev/null || echo "__UNKNOWN__")"
+  api_enabled_or_unknown() {
+    local api="$1"
+    if [[ "${ENABLED_APIS}" == "__UNKNOWN__" ]]; then
+      return 0
+    fi
+    printf '%s\n' "${ENABLED_APIS}" | grep -qx "${api}"
+  }
 
-  if RUN_SVCS="$(gcloud run services list --platform=managed --project="${PROJECT_ID}" --format='value(metadata.name)' --quiet 2>/dev/null)"; then
-    while IFS= read -r svc; do
-      [[ -z "${svc}" || "${svc}" == agy-* ]] && continue
-      NON_AGY+=("Cloud Run service: ${svc}")
-    done <<<"${RUN_SVCS}"
-  else
-    NON_AGY+=("Unable to verify Cloud Run services in ${PROJECT_ID}")
+  if api_enabled_or_unknown "run.googleapis.com"; then
+    if RUN_SVCS="$(gcloud run services list --platform=managed --project="${PROJECT_ID}" --format='value(metadata.name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r svc; do
+        [[ -z "${svc}" || "${svc}" == agy-* ]] && continue
+        NON_AGY+=("Cloud Run service: ${svc}")
+      done <<<"${RUN_SVCS}"
+    else
+      NON_AGY+=("Unable to verify Cloud Run services in ${PROJECT_ID}")
+    fi
+    if RUN_JOBS="$(gcloud run jobs list --project="${PROJECT_ID}" --format='value(metadata.name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r job; do
+        [[ -z "${job}" || "${job}" == agy-* ]] && continue
+        NON_AGY+=("Cloud Run job: ${job}")
+      done <<<"${RUN_JOBS}"
+    else
+      NON_AGY+=("Unable to verify Cloud Run jobs in ${PROJECT_ID}")
+    fi
   fi
 
-  if GCE_VMS="$(gcloud compute instances list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
-    while IFS= read -r vm; do
-      [[ -z "${vm}" || "${vm}" == agy-* ]] && continue
-      NON_AGY+=("Compute VM: ${vm}")
-    done <<<"${GCE_VMS}"
-  else
-    NON_AGY+=("Unable to verify Compute VMs in ${PROJECT_ID}")
+  if api_enabled_or_unknown "compute.googleapis.com"; then
+    if GCE_VMS="$(gcloud compute instances list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r vm; do
+        [[ -z "${vm}" || "${vm}" == agy-* ]] && continue
+        NON_AGY+=("Compute VM: ${vm}")
+      done <<<"${GCE_VMS}"
+    else
+      NON_AGY+=("Unable to verify Compute VMs in ${PROJECT_ID}")
+    fi
+    if VPCS="$(gcloud compute networks list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r vpc; do
+        [[ -z "${vpc}" || "${vpc}" == "default" || "${vpc}" == agy-* ]] && continue
+        NON_AGY+=("VPC network: ${vpc}")
+      done <<<"${VPCS}"
+    else
+      NON_AGY+=("Unable to verify VPC networks in ${PROJECT_ID}")
+    fi
   fi
 
-  if VPCS="$(gcloud compute networks list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
-    while IFS= read -r vpc; do
-      [[ -z "${vpc}" || "${vpc}" == "default" || "${vpc}" == agy-* ]] && continue
-      NON_AGY+=("VPC network: ${vpc}")
-    done <<<"${VPCS}"
-  else
-    NON_AGY+=("Unable to verify VPC networks in ${PROJECT_ID}")
+  if api_enabled_or_unknown "sqladmin.googleapis.com"; then
+    if SQL_INSTS="$(gcloud sql instances list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r inst; do
+        [[ -z "${inst}" || "${inst}" == agy-* ]] && continue
+        NON_AGY+=("Cloud SQL instance: ${inst}")
+      done <<<"${SQL_INSTS}"
+    else
+      NON_AGY+=("Unable to verify Cloud SQL instances in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "redis.googleapis.com"; then
+    if REDIS_INSTS="$(gcloud redis instances list --region=- --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r rinst; do
+        [[ -z "${rinst}" ]] && continue
+        rbase="${rinst##*/}"
+        [[ "${rbase}" == agy-* ]] && continue
+        NON_AGY+=("Memorystore Redis instance: ${rbase}")
+      done <<<"${REDIS_INSTS}"
+    else
+      NON_AGY+=("Unable to verify Memorystore Redis instances in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "bigquery.googleapis.com"; then
+    if command -v bq >/dev/null 2>&1 && BQ_DS="$(bq ls --project_id="${PROJECT_ID}" --format=csv --max_results=1000 2>/dev/null | tail -n +2 | cut -d, -f1)"; then
+      while IFS= read -r ds; do
+        [[ -z "${ds}" || "${ds}" == ag_finops* || "${ds}" == ag_audit_prompts* || "${ds}" == agy_* ]] && continue
+        NON_AGY+=("BigQuery dataset: ${ds}")
+      done <<<"${BQ_DS}"
+    else
+      NON_AGY+=("Unable to verify BigQuery datasets in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "storage.googleapis.com"; then
+    if GCS_BUCKETS="$(gcloud storage buckets list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r bkt; do
+        [[ -z "${bkt}" || "${bkt}" == agy-* || "${bkt}" == "${PROJECT_ID}-agy-"* ]] && continue
+        NON_AGY+=("GCS bucket: ${bkt}")
+      done <<<"${GCS_BUCKETS}"
+    else
+      NON_AGY+=("Unable to verify GCS buckets in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "pubsub.googleapis.com"; then
+    if PS_TOPICS="$(gcloud pubsub topics list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r topic; do
+        [[ -z "${topic}" ]] && continue
+        tbase="${topic##*/}"
+        [[ "${tbase}" == agy-* ]] && continue
+        NON_AGY+=("Pub/Sub topic: ${tbase}")
+      done <<<"${PS_TOPICS}"
+    else
+      NON_AGY+=("Unable to verify Pub/Sub topics in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "artifactregistry.googleapis.com"; then
+    if AR_REPOS="$(gcloud artifacts repositories list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r repo; do
+        [[ -z "${repo}" ]] && continue
+        rname="${repo##*/}"
+        [[ "${rname}" == agy-* ]] && continue
+        NON_AGY+=("Artifact Registry repo: ${rname}")
+      done <<<"${AR_REPOS}"
+    else
+      NON_AGY+=("Unable to verify Artifact Registry repositories in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "secretmanager.googleapis.com"; then
+    if SM_SECRETS="$(gcloud secrets list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r sec; do
+        [[ -z "${sec}" ]] && continue
+        sbase="${sec##*/}"
+        [[ "${sbase}" == agy-* ]] && continue
+        NON_AGY+=("Secret Manager secret: ${sbase}")
+      done <<<"${SM_SECRETS}"
+    else
+      NON_AGY+=("Unable to verify Secret Manager secrets in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "container.googleapis.com"; then
+    if GKE_CLUSTERS="$(gcloud container clusters list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r cl; do
+        [[ -z "${cl}" || "${cl}" == agy-* ]] && continue
+        NON_AGY+=("GKE cluster: ${cl}")
+      done <<<"${GKE_CLUSTERS}"
+    else
+      NON_AGY+=("Unable to verify GKE clusters in ${PROJECT_ID}")
+    fi
+  fi
+
+  if api_enabled_or_unknown "spanner.googleapis.com"; then
+    if SP_INSTS="$(gcloud spanner instances list --project="${PROJECT_ID}" --format='value(name)' --quiet 2>/dev/null)"; then
+      while IFS= read -r sp; do
+        [[ -z "${sp}" ]] && continue
+        spbase="${sp##*/}"
+        [[ "${spbase}" == agy-* ]] && continue
+        NON_AGY+=("Spanner instance: ${spbase}")
+      done <<<"${SP_INSTS}"
+    else
+      NON_AGY+=("Unable to verify Spanner instances in ${PROJECT_ID}")
+    fi
   fi
 
   if [[ "${#NON_AGY[@]}" -gt 0 && "${FORCE_DELETE_SHARED_PROJECT}" != "true" ]]; then
@@ -298,9 +439,13 @@ if [[ "${DELETE_PROJECT}" == "true" ]]; then
 else
   cat <<EOF
   [OK] Terraform agy-* resources removed; GCP project '${PROJECT_ID}' preserved intact.
-  Notes for redeploying into the same project:
-    - Cloud KMS keyrings (agy-governance-kr-${ENV_NAME}) are never permanently deleted;
-      infra/scripts/deploy.sh imports existing keyrings automatically.
+  Notes for redeploying or tearing down ha_prod:
+    - For ha_prod environments, disable deletion protection before destroy by applying
+      cloud_run_deletion_protection = false, pg_deletion_protection = false, and
+      bq_deletion_protection = false in environments/${ENV_NAME}/overrides.tfvars.
+    - Cloud KMS keyrings and crypto keys carry lifecycle.prevent_destroy = true and
+      are never permanently deleted in GCP; remove them from state (terraform state rm)
+      if tearing down an ephemeral environment — deploy.sh imports them automatically.
     - Cloud SQL instance names (agy-budget-pg-${ENV_NAME}) have a 7-day hold after deletion;
       choose a new --env suffix if re-creating immediately.
 EOF

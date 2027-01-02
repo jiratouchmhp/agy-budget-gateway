@@ -13,6 +13,11 @@ output "cloud_sql_private_ip" {
   value       = google_sql_database_instance.agy_pg.private_ip_address
 }
 
+output "cloud_sql_server_ca_cert" {
+  description = "PEM-encoded server CA certificate for TLS verification (verify-ca) against Cloud SQL PostgreSQL 16."
+  value       = try(google_sql_database_instance.agy_pg.server_ca_cert[0].cert, "")
+}
+
 output "dr_replica_private_ip" {
   description = "Private IPv4 address of the optional cross-region Cloud SQL PostgreSQL DR replica (empty when enable_sql_dr_replica is false or sql_dr_replica_region is unset)."
   value       = try(google_sql_database_instance.control_plane_dr_replica[0].private_ip_address, "")

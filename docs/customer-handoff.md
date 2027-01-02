@@ -19,6 +19,8 @@ Customers evaluating Antigravity often ask how this gateway compares to Gemini E
 - **How do we support hybrid direct users without losing FinOps visibility?** Export a Direct GCP PAYG / WIF profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Settings → Installers**. It locks `licenseType: "paygo"`, `gcpProjectId`, `gcpLocation`, and optional `wifProvider` so direct users stay on Pay-As-You-Go billing.
 - **How do we avoid double-counting when both modes run together?** Link `BQ_AGY_VERTEX_DIRECT_TABLE` (Vertex AI Request-Response table) or `BQ_AGY_VERTEX_AUDIT_TABLE` (`aiplatform.googleapis.com` Data Access Audit Sink) in **Settings → Usage data**. **Home**, **Costs**, and **Chargeback** combine gateway and direct spend while excluding `agy-gateway-sa`.
 - **Can developers use GitHub Copilot with the gateway?** Yes, in Copilot Chat in VS Code and in the Copilot CLI. Those calls are billed, budgeted, and checked like every other gateway call. Inline suggestions and GitHub's own models still run at GitHub. See [GitHub Copilot](github-copilot.md).
+- **Can developers use Claude Code or OpenAI Codex with the gateway?** Yes. Enable **Claude Code** (routes `~/.claude/settings.json` over `/v1/messages`) or **OpenAI Codex** (routes `~/.codex/config.toml` over stateless `/v1/responses` for CLI, VS Code, and Desktop) in **Settings → Workstations → Approved AI tools**. Both use zero static keys via `agy-connect` (`v2.0.0`) or `agy-connect.vsix` and share the same budgets, Model Armor scanning, and reports. See [Claude Code](claude-code.md) and [OpenAI Codex](codex.md).
+- **Can we benchmark models before rolling them out?** Yes. **Models → Evaluations** runs coding tasks and hidden tests inside the optional, zero-IAM, sandboxed `agy-eval-runner-<env>` Cloud Run Gen2 job (with per-attempt and per-run spend caps). See [Day-2 Operations](operations.md#evaluation-runner).
 
 ## 1. APAC Region and Data Residency Matrix
 
@@ -43,7 +45,7 @@ Google Cloud Model Armor runs Regional Endpoints (REPs) in a subset of GCP regio
 
 - **In-country APAC options:** Singapore, Japan (Tokyo or Osaka), South Korea (Seoul), India (Mumbai), and Australia (Sydney or Melbourne) keep compute, databases, audit logs, KMS keys, and Model Armor/DLP scanning inside the same country.
 - **Cross-border Model Armor review:** Deployments in Indonesia (`asia-southeast2`), Taiwan (`asia-east1`), or Hong Kong (`asia-east2`) route inline prompt and response inspection through `asia-southeast1` (Singapore) by default. Pass `--model-armor-location` (for example, `asia-northeast1`) if compliance requires another supported REP.
-- **Vertex AI model endpoint:** Default Day-0 Gemini 4 routes in `gateway/config.yaml` read `VERTEX_DEFAULT_LOCATION` (defaulting to `global` in `gateway/entrypoint.sh`) for availability and throughput, while Model Garden discovery queries `global`, `us-central1`, and your deployment's `GCP_REGION`. If regulators require single-region LLM inference, set each model's `vertexLocation` in the Admin Console (**Models → Active catalog** or **Model Garden MaaS**) to an approved regional endpoint (for example, your `GCP_REGION`), and override `VERTEX_DEFAULT_LOCATION` on `agy-litellm-gateway-<env>` (or set `vertex_location` in `gateway/config.yaml`) for the Day-0 Gemini 4 routes.
+- **Vertex AI model endpoint and secret replication:** Default Day-0 Gemini 4 routes in `gateway/config.yaml` read `VERTEX_DEFAULT_LOCATION` (defaulting to `global` in `gateway/entrypoint.sh`, or your `GCP_REGION` when `STRICT_DATA_RESIDENCY=true`). If regulators require single-region LLM inference, set `vertex_default_location` in Terraform and each model's `vertexLocation` in the Admin Console (**Models → Active catalog** or **Model Garden MaaS**) to an approved regional endpoint. Configure `secret_replication_locations` (default `[var.region]` in `v2.0.0`) so Secret Manager payloads remain inside approved regions, and attach optional CMEK keys (`finops_cmek_key_id`, `sql_encryption_key_name`, `sql_dr_encryption_key_name`, `redis_customer_managed_key`, `pubsub_cmek_key_id`) where required. See [Compliance Matrix](compliance-matrix.md) for cross-border DPIA checkpoints.
 
 ## 2. Monthly GCP Infrastructure Cost Estimate
 
@@ -78,7 +80,7 @@ Short chats stay near the low end (around 2,000 inspected tokens per call), whil
 
 ### Warm Gateway scaling cost (`ha_prod`)
 
-Each extra always-on warm Gateway instance (`4 vCPU`, `8 GiB`, `cpu_idle=false`) in `ha_prod` adds roughly **`$220–$300/month`** (for example, raising `gateway_min_instances` from 1 to 2 adds ~$220–$300/month, and raising from 2 to 3 adds another ~$220–$300/month). Each instance serves up to 80 concurrent requests, and Cloud Run starts scaling out around 60% utilization (roughly 48 concurrent requests). When raising `gateway_max_instances`, stay within Cloud SQL's connection limit; see [Sizing profiles (`pilot` vs `ha_prod`)](infrastructure.md#sizing-profiles-pilot-vs-ha_prod).
+Each extra always-on warm Gateway instance (`4 vCPU`, `8 GiB`, `cpu_idle=false`) in `ha_prod` adds roughly **`$220-$300/month`** (for example, raising `gateway_min_instances` from 1 to 2 adds ~$220-$300/month, and raising from 2 to 3 adds another ~$220-$300/month). Each instance serves up to 80 concurrent requests, and Cloud Run starts scaling out around 60% utilization (roughly 48 concurrent requests). When raising `gateway_max_instances`, stay within Cloud SQL's connection limit. For full **500 / 2,000 / 10,000 developer** sizing and monthly TCO tables, see [Capacity Sizing and TCO](capacity-and-tco.md).
 
 For short workshops or customer demos, run `make destroy ENV=pilot` afterward so idle Cloud SQL, Redis, and Cloud Run charges stop right away.
 
@@ -115,8 +117,8 @@ Complete these items before your kickoff call so Day-0 deployment and Day-1 SSO 
 - [ ] Corporate proxy and firewall allow outbound HTTPS to Gateway and Control Plane hosts with **SSE response buffering disabled** and idle timeout `>= 3600s`.
 - [ ] InfoSec decision recorded for `ENABLE_CONSOLE_SOC_AUDIT_VIEWER` (`true` for in-console Plane B review by `org_admin`/`bu_admin`, or `false` for BigQuery-only SOC access).
 - [ ] IAM groups chosen for `FINOPS_VIEWER_GROUP_EMAIL` (Plane A metadata) and `SOC_AUDIT_GROUP_EMAIL` (Plane B CMEK redacted audit).
-- [ ] Optional, for GitHub Copilot: laptops run VS Code 1.147 or newer for Chat (or the `@github/copilot` CLI with `agy-connect` / extension 1.5.0+ for terminal use). With Copilot Business or Copilot Enterprise, a GitHub admin is ready to turn on **Bring Your Own Language Model Key in VS Code** ([guide](github-copilot.md)).
-- [ ] Endpoint team ready to package `agy-connect.vsix` and `agy-connect` CLI via Jamf, Kandji, Intune, Homebrew, WinGet, or Ansible. For short Day-0 pilots, Phase 1 static `admin_settings.json` (`0644` / Windows `Users:(R)`) is also supported.
+- [ ] Optional, for GitHub Copilot, Claude Code, and Codex: laptops run VS Code 1.147 or newer for Copilot Chat, plus `agy-connect.vsix` or `agy-connect` CLI `v2.0.0`. With Copilot Business or Copilot Enterprise, a GitHub admin is ready to turn on **Bring Your Own Language Model Key in VS Code** ([Copilot guide](github-copilot.md), [Claude Code guide](claude-code.md), [Codex guide](codex.md)).
+- [ ] Endpoint team ready to package immutable `agy-connect.vsix` (`v2.0.0`), `agy-connect` CLI (`agy-connect service install`), and `managed_extension_settings.json` via Jamf, Kandji, Intune, Homebrew, WinGet, or Ansible. If enabling automatic client updates, Ed25519 signing keys (`AGY_UPDATE_SIGNING_PRIVATE_KEY_B64` / `AGY_UPDATE_SIGNING_PUBLIC_KEY_B64`) are configured in your release pipeline.
 
 ## 4. APAC Field Replication Quick-Runbook (15-Minute POV)
 
@@ -156,7 +158,7 @@ When using Google Cloud Identity, grant **Groups Reader** to the printed `Contro
    - Open **My usage** (`/me`) and run 1-click `antigravity://` enrollment into `agy-connect.vsix`, or enroll `agy-connect` CLI with hardware-bound ES256 DPoP tokens.
    - Send a live prompt to `gemini-4-hydrogen`, then view personal spend, token breakdown, and remaining budget in the VS Code **AI Enterprise Gateway Usage** sidebar or with `agy-connect usage --once`.
    - Optional: open Copilot Chat in VS Code (or start the Copilot CLI with `copilot --model company-gateway/<id>`), pick one of your models, and show **GitHub Copilot** or **GitHub Copilot CLI** under **Apps** in **Costs**.
-   - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My usage**, run `client/setup/setup_laptop_unix.sh` or `.ps1`, and run `agy models`.
+   - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My usage**, save the downloaded `config.json` to `~/.gemini/config/config.json` (`chmod 600`), and run `agy models`.
 3. **Progressive budget enforcement:** Lower a test user's monthly cap in **People** (or org/BU/team caps in **Budgets**).
    - At 90% spend, confirm auto-downgrade from `gemini-4-neon` to `gemini-4-hydrogen` (`X-AGY-Budget-Action: downgraded`).
    - At 100% spend, confirm the hard cap stops requests with `HTTP 429` and a `/?mode=portal&action=topup` link.
@@ -182,3 +184,6 @@ make destroy ENV=pilot
 - [Infrastructure and Security](infrastructure.md): Architecture, IAM boundaries, and Redis Lua enforcement.
 - [Day-2 Operations](operations.md): Budget operations, BigQuery SQL, and troubleshooting.
 - [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging filters, Pub/Sub routing, and the built-in blocked-attack alert.
+- [Capacity Sizing and TCO](capacity-and-tco.md): Full 500 / 2,000 / 10,000 developer sizing, quotas, and monthly cost estimates.
+- [Compliance Matrix](compliance-matrix.md): Control mappings supporting customer alignment with SOC 2 Type II, ISO/IEC 27001, ISO/IEC 42001, GDPR, and PDPA.
+- [Disaster Recovery](disaster-recovery.md), [Incident Response](incident-response.md), [VPC-SC and Air-Gap Guide](vpc-sc-and-airgap.md), and [Pentest and Trust Boundaries](pentest-and-trust-boundaries.md): Continuity, security, and air-gap runbooks.

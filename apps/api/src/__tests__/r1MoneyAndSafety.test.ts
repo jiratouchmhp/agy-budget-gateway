@@ -628,7 +628,7 @@ describe('Release 1: Money and safety', () => {
         cacheWriteEffectiveAt: null,
       });
       expect(
-        BudgetEngine.serializeModelForRedis(
+        BudgetEngine['serializeModelForRedis'](
           (await activeApp.services.repo.getModel('gemini-4-hydrogen'))!,
         ),
       ).toMatchObject({

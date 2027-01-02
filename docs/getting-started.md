@@ -11,10 +11,10 @@ Install these tools on your workstation, or run from Google Cloud Shell:
 | Tool | Minimum Version | Used For |
 | :--- | :--- | :--- |
 | `gcloud` CLI | Current | Project setup, Cloud Build, Secret Manager, Model Armor, and Cloud Run Jobs |
-| `terraform` | `>= 1.7` | GCP provisioning (`google` and `google-beta >= 6.0`, `tls >= 4.0`) |
+| `terraform` | `>= 1.11` | GCP provisioning (`google` and `google-beta >= 7.20.0, < 9.0.0`, `tls >= 4.0.0, < 5.0.0`; write-only secret attributes) |
 | `python3` | `>= 3.10` | Helper steps inside the setup, deploy, and verification scripts |
 | `openssl` | Current | Generating initial secret values during bootstrap |
-| `node`, `pnpm`, `go` *(optional)* | `node >= 24`, `pnpm >= 10`, `go >= 1.24` | Local preview (`make demo-local`) and full test suite (`make test-all`) |
+| `node`, `pnpm`, `go` *(optional)* | `node >= 24`, `pnpm >= 10`, `go >= 1.25` | Local preview (`make demo-local`) and full test suite (`make test-all`) |
 | `agy` CLI, `bq` *(optional)* | `agy >= 1.2.15` | Live CLI checks and direct BigQuery inspection |
 
 Authenticate both `gcloud` and Application Default Credentials. Terraform and Python helpers read ADC rather than printed access tokens:
@@ -38,10 +38,11 @@ The deploying principal needs `roles/owner` on the target project, or this scope
 
 | Scope | Required Roles |
 | :--- | :--- |
-| Project and IAM | `roles/serviceusage.serviceUsageAdmin`, `roles/iam.serviceAccountAdmin`, `roles/resourcemanager.projectIamAdmin` |
+| Project and IAM | `roles/serviceusage.serviceUsageAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser` (attach custom SAs to Cloud Run and Cloud Build), `roles/iam.roleAdmin` (create custom role `agyModelGardenEnabler_<env>`), `roles/resourcemanager.projectIamAdmin` |
 | Build and compute | `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`, `roles/run.admin`, `roles/compute.networkAdmin`, `roles/compute.loadBalancerAdmin`, `roles/dns.admin` |
 | Data and security | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/secretmanager.admin`, `roles/cloudkms.admin`, `roles/iap.admin`, `roles/modelarmor.admin`, `roles/dlp.admin` |
-| Observability and scheduling | `roles/bigquery.admin`, `roles/pubsub.admin`, `roles/cloudscheduler.admin` |
+| Observability and scheduling | `roles/bigquery.admin`, `roles/pubsub.admin`, `roles/cloudscheduler.admin`, `roles/monitoring.admin` (or `roles/monitoring.editor` for alert policies and SLOs when `enable_monitoring_alerts = true`) |
+| Optional WAF and mTLS | `roles/compute.securityAdmin` (when enabling Cloud Armor WAF), `roles/certificatemanager.owner` and `roles/networksecurity.admin` (when `enable_gateway_mtls = true`) |
 
 If you pass `--create-project` to `infra/scripts/deploy.sh`, you also need `roles/resourcemanager.projectCreator` on the target org or folder and `roles/billing.user` on an open billing account.
 
@@ -278,9 +279,9 @@ This runs `bash infra/scripts/deploy.sh --config environments/pilot/deploy.env` 
 
 1. Verifies the target project and billing link, or creates a project when `--create-project` is passed.
 2. Merges `DATA_READ` and `DATA_WRITE` audit logs for `aiplatform.googleapis.com` without overwriting existing IAM bindings.
-3. Runs `infra/scripts/bootstrap_gcp.sh` to enable 22 GCP APIs, create Artifact Registry `agy-governance`, configure regional Cloud DLP and Model Armor templates, and seed all 10 Secret Manager secrets.
-4. Builds the Gateway, Control Plane, and [evaluation runner](operations.md#evaluation-runner) images in Cloud Build with `agy-cloudbuild-sa-<env>` and pins their `@sha256:` digests. For reproducible `ha_prod` builds, set `LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<digest>"` and `REQUIRE_PINNED_LITELLM_DIGEST="true"`.
-5. Writes `environments/<env>/generated.auto.tfvars` and loads `environments/<env>/overrides.tfvars` if present, leaving `infra/terraform/terraform.tfvars` untouched. It selects the workspace (`terraform workspace select -or-create <env>`) or GCS prefix (`agy/<PROJECT_ID>/<ENV>`) and aborts if existing state targets a different `project_id`. Finally, it imports the 10 pre-seeded secrets, any existing Cloud KMS keyring/key, and `ag_finops.tool_usage_events`, then runs `terraform plan` and `terraform apply`.
+3. Runs `infra/scripts/bootstrap_gcp.sh` to enable 27 GCP APIs (including `monitoring`, `serviceusage`, `cloudquotas`, `certificatemanager`, and `networksecurity`), create Artifact Registry `agy-governance`, configure regional Cloud DLP and Model Armor templates, and seed all 11 Secret Manager secret shells.
+4. Builds the Gateway, Control Plane (including immutable `v2.0.0` `agy-connect.vsix` and 6 Go 1.25 binaries), and [evaluation runner](operations.md#evaluation-runner) images in Cloud Build with `agy-cloudbuild-sa-<env>` (excluding `.env*`, `certs/`, `*.key`, `*.pem`, `*.tfvars`, and `backend.tf` from upload) and pins their `@sha256:` digests. When `SIZING="ha_prod"`, `REQUIRE_PINNED_LITELLM_DIGEST="true"` and a `@sha256:`-pinned `LITELLM_BASE_IMAGE` are required. Pass `--build-arg AGY_UPDATE_SIGNING_PUBLIC_KEY_B64=...` when embedding an offline Ed25519 update-signing key.
+5. Writes `environments/<env>/generated.auto.tfvars` (with `umask 077` and safe HCL escaping) and loads `environments/<env>/overrides.tfvars` if present, leaving `infra/terraform/terraform.tfvars` untouched. It selects the workspace (`terraform workspace select -or-create <env>`) or GCS prefix (`agy/<PROJECT_ID>/<ENV>`, required for `ha_prod`) and aborts if existing state targets a different `project_id`. Finally, it imports the 11 pre-seeded secret shells, any existing Cloud KMS keyring/key, and `ag_finops.tool_usage_events`, runs additive BigQuery migrations, and runs `terraform plan` and `terraform apply`.
 
 For config-only changes (such as updating `IAP_MEMBERS`, `BQ_BILLING_EXPORT_TABLE`, or `BOOTSTRAP_CONFIG`), skip container rebuilds with `--skip-build`:
 
@@ -337,16 +338,17 @@ This runs `bash infra/scripts/destroy.sh --config environments/pilot/deploy.env`
 
 Keep three GCP behaviors in mind before tearing down or redeploying in the same project:
 
-- **Production deletion protection:** `SIZING=ha_prod` sets `pg_deletion_protection = true`. Set `pg_deletion_protection = false` in `environments/<env>/overrides.tfvars` and apply before running `make destroy`.
+- **Production deletion protection:** `SIZING=ha_prod` sets `pg_deletion_protection = true` and `cloud_run_deletion_protection = true` (plus optional `bq_deletion_protection`). Set them to `false` in `environments/<env>/overrides.tfvars` and apply before running `make destroy`.
 - **Cloud SQL 7-day name hold:** GCP reserves deleted Cloud SQL names (`agy-budget-pg-<env>`) for up to 7 days. Pick a new `ENV_NAME` such as `pilot2` if you redeploy immediately in the same project.
-- **Cloud KMS keyrings persist:** GCP never deletes KMS keyrings (`agy-governance-kr-<env>`). `deploy.sh` detects and imports existing keyrings and keys automatically on redeploy.
+- **Cloud KMS keyrings persist:** GCP never deletes KMS keyrings (`agy-governance-kr-<env>`), and `soc_audit_cmek` enforces `prevent_destroy = true`. `deploy.sh` detects and imports existing keyrings and keys automatically on redeploy.
 
-Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` Cloud Run services, Compute VMs, and VPC networks, and refuses to delete shared projects. To reset a staging database without destroying GCP infrastructure, follow the staging reset runbook in [Day-2 Operations](operations.md).
+Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` resources across Cloud Run services and jobs, Compute VMs, VPC networks, Cloud SQL, Memorystore Redis, BigQuery, GCS, Pub/Sub, Artifact Registry, Secret Manager, and GKE, and refuses to delete shared projects. To reset a staging database without destroying GCP infrastructure, follow the staging reset runbook in [Day-2 Operations](operations.md).
 
 ## Next Steps
 
 - Run a clean local starter (`make start-local`) or the seeded walkthrough (`make demo-local`) in the [Demo Guide](../DEMOGUIDE.md).
 - Manage local users, connect your corporate IdP, choose Platform-Managed or Group-Mapped roles, and review the 6-role permissions matrix in [Admin and Developer Onboarding](onboarding.md).
 - Review Pay-As-You-Go billing, APAC data residency, monthly cost estimates, and the IT checklist in [Customer Handoff and APAC Replication](customer-handoff.md).
-- Inspect architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md).
-- Bookmark [Day-2 Operations](operations.md) for model onboarding, budget management, and incident recovery.
+- Inspect architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md), and configure offline Ed25519 client update signing in [VPC-SC and Air-Gap Guide](vpc-sc-and-airgap.md).
+- Plan 500 / 2,000 / 10,000 developer capacity in [Capacity and TCO](capacity-and-tco.md), and review [Compliance Matrix](compliance-matrix.md) for risk reviews.
+- Bookmark [Day-2 Operations](operations.md), [Disaster Recovery](disaster-recovery.md), [Incident Response](incident-response.md), and [Database Migrations](database-migrations.md) for ongoing operations.

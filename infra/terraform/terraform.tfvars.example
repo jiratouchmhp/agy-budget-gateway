@@ -1,20 +1,22 @@
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Terraform Variables Reference
+# AI Enterprise Gateway — Terraform Variables Reference
 # ==============================================================================
 # Recommended: run `./setup.sh` and `make deploy ENV=pilot` (generates
-# terraform.tfvars automatically). Use this template if running Terraform directly:
+# generated.auto.tfvars automatically). Use this template if running Terraform directly:
 #
-#   1. Run `bash ../../infra/scripts/bootstrap_gcp.sh`
+#   1. Run `bash infra/scripts/bootstrap_gcp.sh`
 #   2. Build & push Gateway and Control Plane images to Artifact Registry
-#   3. Copy this file:  cp terraform.tfvars.example terraform.tfvars
-#   4. Edit required values below, then run:
-#        terraform init && terraform plan && terraform apply
+#   3. Copy this file:  cp terraform.tfvars.example ../../environments/pilot/overrides.tfvars
+#   4. Export the PostgreSQL password ephemerally (never stored in tfvars or state):
+#        export TF_VAR_pg_password="$(gcloud secrets versions access latest --secret=agy-pg-password-pilot --project=my-gcp-project)"
+#   5. Run:  terraform init && terraform plan && terraform apply
 # ==============================================================================
 
 # --- 1. Target Project, Region & Environment ---
-project_id  = "my-gcp-project"
-region      = "us-central1"
-environment = "pilot"
+project_id         = "my-gcp-project"
+region             = "us-central1"
+environment        = "pilot"
+deployment_profile = "pilot" # "pilot" | "ha_prod" (ha_prod requires a remote GCS backend in backend.tf)
 
 # --- 2. Ingress & Control Plane Auth Mode (Platform Auth First Default) ---
 # access_mode:
@@ -61,10 +63,10 @@ self_serve_allowed_domains     = []
 self_serve_require_invite_code = false
 
 # --- 4. Container Images (Artifact Registry Digests or Tags) ---
-gateway_image       = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-litellm-gateway:main-stable"
-control_plane_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-control-plane:v1.0.0"
+gateway_image       = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-litellm-gateway:pilot-latest"
+control_plane_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-control-plane:pilot-latest"
 # Optional: lets admins run model evaluations. Leave it out to deploy without the evaluation runner.
-# eval_runner_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-eval-runner:v1.0.0"
+# eval_runner_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-eval-runner:pilot-latest"
 
 # --- 5. Public or Internal Endpoints & Client Distribution ---
 # Leave empty in multi_device mode to auto-derive deterministic *.run.app URLs.
@@ -73,8 +75,12 @@ gateway_public_url               = ""
 control_plane_public_url         = ""
 internal_dns_domain              = "corp.internal"
 internal_alb_ssl_certificate_id  = ""
-create_self_signed_internal_cert = false # Set true for internal_vpc without corporate PKI cert
-client_release_base_url          = ""    # Optional HTTPS release mirror for agy-connect installers & VSIX (e.g. "https://github.com/<org>/<repo>/releases/download/v1.1.0")
+create_self_signed_internal_cert = false # Pilot/lab only (also set allow_stateful_self_signed_ca = true); disallowed in ha_prod
+allow_stateful_self_signed_ca    = false
+enable_external_alb              = false # Standalone Global External HTTPS ALB + Cloud Armor WAF for Gateway & Control Plane
+external_gateway_domain          = ""    # e.g. "agy-gateway.company.com"
+external_control_plane_domain    = ""    # e.g. "ai-portal.company.com"
+client_release_base_url          = ""    # Optional HTTPS release mirror for agy-connect installers & VSIX (e.g. "https://github.com/<org>/<repo>/releases/download/v2.0.0")
 client_extension_publisher_id    = ""    # Optional custom IDE extension ID (e.g. "acme-ai.agy-connect"); empty retains backward-compatible default
 trusted_proxy_hops               = 1     # 1 for direct Cloud Run GFE; set 2 behind an additional external/internal HTTPS ALB
 
@@ -85,6 +91,8 @@ pg_availability_type          = "ZONAL"
 pg_tier                       = "db-custom-2-7680"
 pg_user                       = "agy"
 pg_deletion_protection        = false
+cloud_run_deletion_protection = false # Defaults to true in ha_prod, false in pilot
+cloud_sql_max_connections     = 450   # 600 default in ha_prod (includes 1.25x surge + jobs + reserved)
 redis_tier                    = "BASIC"
 redis_memory_size_gb          = 1
 redis_enable_rdb_persistence  = false # Set true for ha_prod
@@ -96,6 +104,9 @@ gateway_memory                = "8Gi"
 litellm_workers               = 2
 control_plane_min_instances   = 1
 control_plane_max_instances   = 5
+bq_finops_dataset_id          = "ag_finops"
+bq_soc_audit_dataset_id       = "ag_audit_prompts"
+bq_require_partition_filter   = false
 bq_deletion_protection        = false # Set true for ha_prod
 bq_finops_retention_days      = 0     # 0 = keep Plane A FinOps partitions indefinitely
 gateway_p99_latency_threshold_ms = 60000 # 60s full SSE stream duration alert threshold (not TTFB)
@@ -143,8 +154,9 @@ smtp_host               = ""    # e.g. "smtp.example.com"
 smtp_port               = 587   # 587 or 465 (25 only for a server in your own network)
 smtp_from               = ""    # e.g. "ai-budget@example.com" (required with smtp_host)
 smtp_user               = ""    # Leave empty together with smtp_password_secret_id for a relay without a sign-in
-smtp_password_secret_id = ""    # e.g. "agy-smtp-password-pilot"
-alert_email_webhook_url = ""    # Email service over HTTPS, used instead of smtp_host
+smtp_password_secret_id             = "" # e.g. "agy-smtp-password-pilot" (must start with agy-)
+alert_email_webhook_url_secret_id   = "" # e.g. "agy-alert-email-webhook-url-pilot" (mounted from Secret Manager)
+alert_email_webhook_token_secret_id = "" # e.g. "agy-alert-email-webhook-token-pilot"
 enable_scim_relay       = false # Set true to let Entra ID or Okta create and disable people through the Gateway
 
 # --- 11. Vertex AI Model Garden MaaS & Optional External Provider Secrets ---

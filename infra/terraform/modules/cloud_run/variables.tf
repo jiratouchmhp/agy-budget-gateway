@@ -199,27 +199,91 @@ variable "control_plane_secret_ids" {
 }
 
 variable "broker_signing_key_secret_id" {
-  description = "Canonical Secret Manager secret resource ID for the ES256 P-256 broker signing key mounted as BROKER_SIGNING_PRIVATE_KEY_PEM on Control Plane (falls back to control_plane_secret_ids[\"agy-broker-signing-key\"] when empty)."
+  description = "Canonical Secret Manager secret resource ID (or agy-* short name) for the ES256 P-256 broker signing key mounted as BROKER_SIGNING_PRIVATE_KEY_PEM on Control Plane."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.broker_signing_key_secret_id == "" || can(regex("^(projects/[^/]+/secrets/)?agy-[A-Za-z0-9_-]+$", var.broker_signing_key_secret_id))
+    error_message = "broker_signing_key_secret_id must be empty or reference a secret prefixed with 'agy-'."
+  }
 }
 
 variable "citizen_id_pepper_secret_id" {
-  description = "Canonical Secret Manager secret resource ID for the HMAC-SHA256 citizen national ID pepper mounted as CITIZEN_ID_PEPPER on Control Plane (falls back to control_plane_secret_ids[\"agy-citizen-id-pepper\"] when empty)."
+  description = "Canonical Secret Manager secret resource ID (or agy-* short name) for the HMAC-SHA256 citizen national ID pepper mounted as CITIZEN_ID_PEPPER on Control Plane."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.citizen_id_pepper_secret_id == "" || can(regex("^(projects/[^/]+/secrets/)?agy-[A-Za-z0-9_-]+$", var.citizen_id_pepper_secret_id))
+    error_message = "citizen_id_pepper_secret_id must be empty or reference a secret prefixed with 'agy-'."
+  }
 }
 
 variable "mfa_encryption_key_secret_id" {
-  description = "Canonical Secret Manager secret resource ID for the dedicated AES-256-GCM TOTP MFA encryption key mounted as MFA_ENCRYPTION_KEY on Control Plane (falls back to control_plane_secret_ids[\"agy-mfa-encryption-key\"] when empty)."
+  description = "Canonical Secret Manager secret resource ID (or agy-* short name) for the dedicated AES-256-GCM TOTP MFA encryption key mounted as MFA_ENCRYPTION_KEY on Control Plane and scheduled jobs."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.mfa_encryption_key_secret_id == "" || can(regex("^(projects/[^/]+/secrets/)?agy-[A-Za-z0-9_-]+$", var.mfa_encryption_key_secret_id))
+    error_message = "mfa_encryption_key_secret_id must be empty or reference a secret prefixed with 'agy-'."
+  }
 }
 
 variable "broker_relay_secret_id" {
-  description = "Optional existing Secret Manager secret ID mounted as AGY_BROKER_RELAY_SECRET on both Gateway and Control Plane to authenticate X-AGY-Broker-Relay headers. Leave empty to use deterministic HMAC-SHA256 derivation from LITELLM_MASTER_KEY."
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as AGY_BROKER_RELAY_SECRET on both Gateway and Control Plane."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.broker_relay_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.broker_relay_secret_id))
+    error_message = "broker_relay_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "broker_signing_keys_json_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as BROKER_SIGNING_KEYS_JSON for zero-downtime dual-key JWKS rotation."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.broker_signing_keys_json_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.broker_signing_keys_json_secret_id))
+    error_message = "broker_signing_keys_json_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "partner_hmac_secrets_json_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as PARTNER_HMAC_SECRETS_JSON on Control Plane."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.partner_hmac_secrets_json_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.partner_hmac_secrets_json_secret_id))
+    error_message = "partner_hmac_secrets_json_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "alert_push_token_secret_id" {
+  description = "Optional existing Secret Manager secret ID (strictly prefixed with 'agy-') mounted as PUBSUB_PUSH_TOKEN on Control Plane for header-based internal alert ingestion (never passed in query strings)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.alert_push_token_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_push_token_secret_id))
+    error_message = "alert_push_token_secret_id must be empty or start with 'agy-'."
+  }
+}
+
+variable "mtls_edge_secret_id" {
+  description = "Optional existing out-of-band Secret Manager secret ID (strictly prefixed with 'agy-') mounted as MTLS_EDGE_SECRET on Gateway instead of creating a Terraform-managed secret version."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mtls_edge_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.mtls_edge_secret_id))
+    error_message = "mtls_edge_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "client_release_base_url" {
@@ -558,22 +622,36 @@ variable "smtp_from" {
 }
 
 variable "smtp_password_secret_id" {
-  description = "Existing Secret Manager secret that holds the mail server password."
+  description = "Existing Secret Manager secret (strictly prefixed with 'agy-') that holds the mail server password."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.smtp_password_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.smtp_password_secret_id))
+    error_message = "smtp_password_secret_id must be empty or start with 'agy-'."
+  }
 }
 
-variable "alert_email_webhook_url" {
-  description = "HTTPS address of an email service that takes alert emails as JSON. Used instead of SMTP when set."
+variable "alert_email_webhook_url_secret_id" {
+  description = "Existing Secret Manager secret (strictly prefixed with 'agy-') holding the HTTPS alert email webhook URL, mounted as ALERT_EMAIL_WEBHOOK_URL on Control Plane and maintenance job."
   type        = string
   default     = ""
-  sensitive   = true
+
+  validation {
+    condition     = var.alert_email_webhook_url_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_email_webhook_url_secret_id))
+    error_message = "alert_email_webhook_url_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "alert_email_webhook_token_secret_id" {
-  description = "Existing Secret Manager secret that holds the bearer token for alert_email_webhook_url."
+  description = "Existing Secret Manager secret (strictly prefixed with 'agy-') that holds the bearer token for alert_email_webhook_url_secret_id."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.alert_email_webhook_token_secret_id == "" || can(regex("^agy-[A-Za-z0-9_-]+$", var.alert_email_webhook_token_secret_id))
+    error_message = "alert_email_webhook_token_secret_id must be empty or start with 'agy-'."
+  }
 }
 
 variable "enable_scim_relay" {
@@ -590,6 +668,161 @@ variable "eval_runner_image" {
 
 variable "eval_runner_sa_email" {
   description = "Service account of the evaluation runner job. It must have no roles."
+  type        = string
+  default     = ""
+}
+
+variable "cloud_run_deletion_protection" {
+  description = "Protect litellm_gateway and control_plane Cloud Run v2 services from accidental deletion (defaults to true in ha_prod, false in pilot)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_external_alb" {
+  description = "When true, locks Gateway and Control Plane ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER and sets TRUSTED_PROXY_HOPS >= 2."
+  type        = bool
+  default     = false
+}
+
+variable "secret_replication_locations" {
+  description = "GCP regions for user-managed Secret Manager replication on runtime secrets (defaults to [var.region]; pass [] for legacy automatic replication)."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "secret_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for runtime Secret Manager CMEK encryption at rest."
+  type        = string
+  default     = ""
+}
+
+variable "redis_auth_wo_version" {
+  description = "Version tracker paired with secret_data_wo on google_secret_manager_secret_version.redis_auth."
+  type        = number
+  default     = 1
+}
+
+variable "mtls_edge_secret_wo_version" {
+  description = "Version tracker paired with secret_data_wo on google_secret_manager_secret_version.mtls_edge_secret."
+  type        = number
+  default     = 1
+}
+
+variable "vertex_default_location" {
+  description = "Optional default Vertex AI location wired to VERTEX_DEFAULT_LOCATION on litellm_gateway (e.g. 'us-central1', 'europe-west4', or 'global'). Empty delegates to gateway/entrypoint.sh."
+  type        = string
+  default     = ""
+}
+
+variable "strict_data_residency" {
+  description = "When true, passes STRICT_DATA_RESIDENCY=true to litellm_gateway so unset VERTEX_DEFAULT_LOCATION stays regional."
+  type        = bool
+  default     = false
+}
+
+variable "cloud_sql_server_ca_cert" {
+  description = "PEM-encoded Cloud SQL server CA certificate wired to PG_CA_CERT (and PGSSLMODE=verify-ca on Node.js workloads)."
+  type        = string
+  default     = ""
+}
+
+variable "gateway_pg_ssl_mode" {
+  description = "PGSSLMODE for LiteLLM Gateway and Prisma migration job (defaults to 'require' until gateway/entrypoint.sh materializes PG_CA_CERT to sslrootcert)."
+  type        = string
+  default     = "require"
+
+  validation {
+    condition     = contains(["require", "verify-ca", "verify-full"], var.gateway_pg_ssl_mode)
+    error_message = "gateway_pg_ssl_mode must be 'require', 'verify-ca', or 'verify-full'."
+  }
+}
+
+variable "enable_litellm_prisma_migrate_job" {
+  description = "When true, provisions agy-litellm-prisma-migrate-job-<env> and sets DISABLE_SCHEMA_UPDATE=true on serving litellm_gateway instances."
+  type        = bool
+  default     = false
+}
+
+variable "gateway_otel_traces_sampler_arg" {
+  description = "Optional OpenTelemetry sampler argument wired to OTEL_TRACES_SAMPLER_ARG (e.g. '0.1' for parentbased_traceidratio)."
+  type        = string
+  default     = ""
+}
+
+variable "control_plane_max_concurrency" {
+  description = "Maximum concurrent requests per Cloud Run Control Plane instance."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.control_plane_max_concurrency >= 1 && var.control_plane_max_concurrency <= 1000
+    error_message = "control_plane_max_concurrency must be between 1 and 1000."
+  }
+}
+
+variable "control_plane_cpu_idle" {
+  description = "Whether Cloud Run throttles Control Plane CPU between requests (default true; background maintenance and IdP sync run in dedicated jobs)."
+  type        = bool
+  default     = true
+}
+
+variable "bq_max_bytes_billed_usage" {
+  description = "Optional per-query BigQuery bytes-billed cap wired to BQ_MAX_BYTES_BILLED_USAGE."
+  type        = number
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.bq_max_bytes_billed_usage == null ? true : (var.bq_max_bytes_billed_usage >= 1048576 && floor(var.bq_max_bytes_billed_usage) == var.bq_max_bytes_billed_usage)
+    error_message = "bq_max_bytes_billed_usage must be null or a whole number >= 1048576 (1 MiB)."
+  }
+}
+
+variable "bq_max_bytes_billed_audit" {
+  description = "Optional per-query BigQuery bytes-billed cap wired to BQ_MAX_BYTES_BILLED_AUDIT."
+  type        = number
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.bq_max_bytes_billed_audit == null ? true : (var.bq_max_bytes_billed_audit >= 1048576 && floor(var.bq_max_bytes_billed_audit) == var.bq_max_bytes_billed_audit)
+    error_message = "bq_max_bytes_billed_audit must be null or a whole number >= 1048576 (1 MiB)."
+  }
+}
+
+variable "iap_jwt_audience" {
+  description = "Optional comma-separated allowed aud values wired to IAP_JWT_AUDIENCE on Control Plane for strict X-Goog-IAP-JWT-Assertion verification."
+  type        = string
+  default     = ""
+}
+
+variable "allow_insecure_dev_open_in_prod" {
+  description = "Explicit opt-in flag wired to ALLOW_INSECURE_DEV_OPEN_IN_PROD (only allowed together with enable_control_plane_iap = true for isolated demos)."
+  type        = bool
+  default     = false
+}
+
+variable "trusted_proxy_cidrs" {
+  description = "Optional comma-separated CIDR ranges wired to TRUSTED_PROXY_CIDRS on Gateway and Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "recaptcha_project_id" {
+  description = "Optional GCP project ID wired to RECAPTCHA_PROJECT_ID on Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "recaptcha_enterprise_site_key" {
+  description = "Optional reCAPTCHA Enterprise site key wired to RECAPTCHA_ENTERPRISE_SITE_KEY on Control Plane."
+  type        = string
+  default     = ""
+}
+
+variable "agy_connect_version" {
+  description = "Optional override for AGY_CONNECT_VERSION advertised by Control Plane setup manifest."
   type        = string
   default     = ""
 }

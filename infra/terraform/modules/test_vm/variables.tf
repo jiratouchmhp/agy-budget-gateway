@@ -60,3 +60,14 @@ variable "control_plane_service_uri" {
   description = "Cloud Run URI of the Control Plane used as AGY_CONTROL_PLANE_INVOKER_AUDIENCE."
   type        = string
 }
+
+variable "agy_installer_sha256" {
+  description = "Optional lowercase 64-char SHA-256 digest verifying the agy CLI installer script before executing as root on the test VM. Leave empty to skip unattended download."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.agy_installer_sha256 == "" || can(regex("^[a-f0-9]{64}$", var.agy_installer_sha256))
+    error_message = "agy_installer_sha256 must be empty or a 64-character lowercase hexadecimal SHA-256 digest."
+  }
+}

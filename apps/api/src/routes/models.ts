@@ -5572,10 +5572,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               }),
         };
       }
+      const statusClass = res.status >= 400 && res.status < 500 ? '4xx' : '5xx';
+      const detail =
+        statusClass === '4xx'
+          ? `Model Armor status check rejected request (HTTP ${res.status} client error)`
+          : `Model Armor status check failed — service unavailable (HTTP ${res.status} server error)`;
+      console.warn(
+        `[health-summary] Model Armor probe ${statusClass} response (status=${res.status}, location=${cleanLoc}): ${statusClass === '4xx' ? 'client/request error (not a service outage)' : 'upstream server error'}`,
+      );
       return {
         status: 'degraded',
         latencyMs,
-        detail: `Model Armor status check failed (status ${res.status})`,
+        detail,
       };
     } catch (err) {
       return {
@@ -5907,20 +5915,27 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             : bqSocProbe.value.message,
       });
 
+      const cloudTraceEmptyWithTraffic = Boolean(
+        cloudTraceProbe?.ok &&
+          slo24h.totalRequests > 0 &&
+          /\bno recent traces\b/i.test(cloudTraceProbe.detail),
+      );
       components.push({
         id: 'cloud_trace',
         label: 'Request tracing',
         status:
           cloudTraceProbe === null
             ? 'unconfigured'
-            : cloudTraceProbe.ok
+            : cloudTraceProbe.ok && !cloudTraceEmptyWithTraffic
               ? 'healthy'
               : 'degraded',
         latencyMs: cloudTraceProbe?.latencyMs ?? null,
         detail:
           cloudTraceProbe === null
             ? 'Project tracing not configured'
-            : cloudTraceProbe.detail,
+            : cloudTraceEmptyWithTraffic
+              ? `${cloudTraceProbe.detail} — ${slo24h.totalRequests} ${slo24h.totalRequests === 1 ? 'request' : 'requests'} recorded in the last 24h with 0 traces; check the OpenTelemetry collector sidecar`
+              : cloudTraceProbe.detail,
       });
 
       const modelArmorWorked = didModelArmorWork(slo24h);
@@ -6044,11 +6059,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         ...describeScheduledChecks(probes.lastMaintenanceRun),
       });
 
+      const hasConfiguredAlertEmailRecipients = (opsSettings.alertEmailRecipients ?? []).some(
+        (recipient) => recipient.trim().length > 0,
+      );
+      const alertEmailRecipientsUnreachable =
+        hasConfiguredAlertEmailRecipients && getEmailTransport() === 'none';
+      const alertDeliverySummary = await describeAlertDelivery(services, opsSettings);
       components.push({
         id: 'alert_delivery',
         label: 'Alert delivery',
         latencyMs: null,
-        ...(await describeAlertDelivery(services, opsSettings)),
+        ...alertDeliverySummary,
+        detail: alertEmailRecipientsUnreachable
+          ? `${alertDeliverySummary.detail} Alert email recipients are configured, so outbound alert emails are currently dropped.`
+          : alertDeliverySummary.detail,
       });
 
       const [activeDevicesRes] = await Promise.all([
@@ -6071,6 +6095,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             c.status === 'down' ||
             (c.status === 'needs_access' && c.workedLast24h === false),
         ) ||
+        alertEmailRecipientsUnreachable ||
         slo24h.error5xxCount > 0 ||
         usageRowGap.last7Days > 0;
 
@@ -6540,6 +6565,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       if (!tplRes.ok) {
         await tplRes.text().catch(() => '');
+        const statusClass = tplRes.status >= 400 && tplRes.status < 500 ? '4xx' : '5xx';
+        console.warn(
+          `[model-armor-inspect] Template lookup ${statusClass} response (status=${tplRes.status}, location=${resolvedLocation}): ${statusClass === '4xx' ? 'client/request error' : 'upstream server error'}`,
+        );
         return cacheAndReturn({
           ...emptyState,
           status: 'needs_access',
@@ -6548,7 +6577,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           latencyMs,
           checkedAt,
           ...(availableTemplates ? { availableTemplates } : {}),
-          note: `Model Armor template lookup returned HTTP ${tplRes.status}.`,
+          note:
+            statusClass === '4xx'
+              ? `Model Armor template lookup rejected request (HTTP ${tplRes.status} client error).`
+              : `Model Armor template lookup failed — upstream unavailable (HTTP ${tplRes.status} server error).`,
         });
       }
 

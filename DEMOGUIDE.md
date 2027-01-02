@@ -1,4 +1,4 @@
-# AI Enterprise Gateway — Demo Guide
+# AI Enterprise Gateway: Demo Guide
 
 ## Executive Summary & Pitch Context
 
@@ -24,11 +24,12 @@ Organizations adopting agentic coding tools on Pay-As-You-Go APIs usually hit fo
 
 ### Value Proposition
 
-AI Enterprise Gateway adds a governed Pay-As-You-Go Vertex AI layer in front of Antigravity App, `agy` CLI, VS Code, and Visual Studio. No IDE binary patching or fixed seat licenses are required.
+AI Enterprise Gateway adds a governed Pay-As-You-Go Vertex AI layer in front of Antigravity App, `agy` CLI, VS Code, GitHub Copilot (VS Code Chat and CLI), Claude Code, and OpenAI Codex. No IDE binary patching or fixed seat licenses are required.
 
 - **Hierarchical spend caps:** Every request checks four budget tiers (`Org → BU → Team → User`) plus a daily loop cap in Redis. Requests step down to `gemini-4-hydrogen` at 90% and hit a hard HTTP `429` stop at 100%.
-- **No static API keys on laptops:** The `agy-connect` broker and VS Code extension store a device key in the OS Keychain, sign short-lived tokens in RAM, and show live personal spend in the IDE and terminal.
+- **No static API keys on laptops (`v2.0.0`):** The `agy-connect` broker (`agy-connect service install`) and immutable VS Code extension store a device key in the OS Keychain, sign short-lived tokens in RAM with RFC 9449 DPoP proofs, enforce OS-managed `managed_extension_settings.json`, verify offline Ed25519 update signatures, and show live personal spend in the IDE and terminal.
 - **Inline safety scanning:** Google Cloud Model Armor and Cloud DLP redact sensitive data and block prompt injections before requests reach Vertex AI.
+- **Model Evaluations (`eval-runner/`):** Compare candidate models and effort levels on coding tasks inside an optional, zero-IAM, sandboxed Cloud Run Gen2 job with hidden tests and strict spend caps.
 - **Split-plane BigQuery audit:** Billing metadata lands in `ag_finops` for Finance, while redacted prompt records land in a separate CMEK-encrypted `ag_audit_prompts` dataset for SOC teams.
 
 ### Featured Google Cloud Products
@@ -47,7 +48,7 @@ AI Enterprise Gateway adds a governed Pay-As-You-Go Vertex AI layer in front of 
 
 ![IDE Usage Sidebar and CLI Monitor](docs/images/vsix-usage-sidebar.png)
 
-![Models and Provider Keys](docs/images/models-preflight-vault.png)
+![Models and Model Garden MaaS](docs/images/models-preflight-vault.png)
 
 ---
 
@@ -61,11 +62,12 @@ The TypeScript workspace (`pnpm-workspace.yaml`) shares pricing logic, validatio
 
 | File / Path | Purpose |
 | :--- | :--- |
-| `packages/shared/src/pricing.ts` | Defines the 11-model Vertex AI catalog (Gemini 4 1P plus optional Anthropic, OpenAI, and xAI Model Garden routes), cache discounts, thinking-token rates, long-context multipliers, and integer micro-USD math. |
+| `packages/shared/src/pricing.ts` | Defines the Vertex AI pricing catalog (first-party Gemini 4 models plus optional Anthropic, OpenAI, and xAI Model Garden routes), cache discounts, thinking-token rates, long-context multipliers, and integer micro-USD math. |
 | `packages/shared/src/schemas.ts`, `types.ts` | Holds Zod schemas (`BootstrapConfigSchema`), budget policies, IdP configs, partner handoff assertions, and sanitized Tenant Config Export/Import bundles. |
 | `packages/shared/src/finopsEngine.ts`, `toolAnalyticsEngine.ts` | Computes the month-end forecast, cache and downgrade savings, the optional comparison with seats, FOCUS 1.2 rows, and agent tool breakdowns. |
 | `apps/api/Dockerfile` | Builds the Control Plane API and React UI, cross-compiles all 6 `agy-connect` Go binaries, and packages `agy-connect.vsix`, Linux `.deb`/`.rpm` bundles, and a unified `SHA256SUMS` manifest. |
-| `gateway/Dockerfile` | Layers Python callbacks, the Redis Lua script, and LiteLLM proxy config onto the LiteLLM OSS base image (supports pinning an `@sha256:` digest via `LITELLM_BASE_IMAGE`). |
+| `gateway/Dockerfile` | Layers Python callbacks, the Redis Lua script, and LiteLLM proxy config onto the `@sha256:`-pinned LiteLLM OSS base image (overrideable via `LITELLM_BASE_IMAGE`) with read-only `root:root` runtime files. |
+| `eval-runner/` | Optional zero-IAM Cloud Run Gen2 evaluation job running `agy` and hidden tests in an isolated Linux namespace/UID sandbox (no VPC access, `prlimit` caps, `0o660` single-model Unix socket). |
 
 ### Step 2: O(1) Budget Engine, Model Armor SDP & DPoP Enforcement
 
@@ -77,7 +79,7 @@ The data plane (`gateway/`) runs on Cloud Run and handles every inference reques
 | `gateway/callbacks.py` | Runs `pre_call` budget checks before calling Model Armor (`sanitizeUserPrompt`), scans streamed SSE response windows (`sanitizeModelResponse`), sends Gemini Enterprise attribution headers (`User-Agent`, `X-Goog-Api-Client`) to Vertex AI, settles actual token spend in Redis, and streams split-plane rows to `ag_finops` and `ag_audit_prompts`. |
 | `gateway/custom_auth.py` | Verifies ES256 broker tokens (`agy_bt_<jwt>`) bound to RFC 9449 DPoP headers (`jkt`, `htm`, `htu`, `iat`, replay `jti`), checks optional corporate mTLS client certificates, enforces sub-second Redis device revocation, and relays allowlisted `/agy-broker/*` calls to the Control Plane with an IAM ID token when IAP is enabled. |
 | `gateway/otel_ingest.py` | Receives authenticated OpenTelemetry tool metrics on `/agy-otel/*`, ties each call to the user and team, and writes rows to `ag_finops.tool_usage_events`. |
-| `gateway/config.yaml`, `gateway/entrypoint.sh` | Declares the 4 default Gemini 4 Vertex AI Global routes (with commented partner templates), turns off LiteLLM's built-in admin UI (`DISABLE_ADMIN_UI=true` returning HTTP `404`), and launches the proxy with the OpenTelemetry collector. |
+| `gateway/config.yaml`, `gateway/entrypoint.sh` | Declares the 5 default first-party Google Gemini Vertex AI routes (`gemini-4-hydrogen`, `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), turns off LiteLLM's built-in admin UI (`DISABLE_ADMIN_UI=true` returning HTTP `404`), honors `DISABLE_SCHEMA_UPDATE=true`, and launches the proxy with the OpenTelemetry collector. |
 
 ### Step 3: Control Plane API, Multi-IdP Federation & Web Console
 
@@ -96,8 +98,8 @@ Developers and program participants connect without storing static API keys in `
 
 | Component | Key Files & Capabilities |
 | :--- | :--- |
-| **Go DPoP Broker CLI** (`client/agy-connect/`) | `main.go`, `dpop.go`, `proxy.go`, `keychain_*.go`, `config_backup.go`, `uri_handler.go`, `doctor.go`, `usage.go`, `tui.go`, `wrap.go`. Stores a P-256 key in OS Keychain / DPAPI / `libsecret`, runs a local `127.0.0.1:8787` proxy with `/agy-otel` forwarding, backs up and restores config automatically, and provides `agy-connect usage` (`--once`, `--prompt`) and `agy-connect wrap -- agy ...`. |
-| **IDE Extension** (`client/agy-connect-vscode/`) | `src/extension.js`, `loopbackProxy.js`, `copilotProvider.js`, `dpopCrypto.js`, `usageTracker.js`, `usageWebview.js`, `uriValidator.js`, `configBackup.js`. Builds `agy-connect.vsix` (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) with zero external npm dependencies, an **AI Enterprise Gateway Usage** sidebar, a status bar meter, your models in [GitHub Copilot Chat](docs/github-copilot.md), broker host checks, and 1-click config restore. |
+| **Go DPoP Broker CLI** (`client/agy-connect/`) | Go 1.25 stdlib-only (`v2.0.0`): `main.go`, `dpop.go`, `proxy.go`, `service.go`, `update.go`, `keychain_*.go`, `config_backup.go`, `uri_handler.go`, `doctor.go`, `usage.go`, `tui.go`, `wrap.go`. Stores a P-256 key in OS Keychain / native Win32 DPAPI / `libsecret`, manages the user background service (`agy-connect service install`), runs a `127.0.0.1:8787` proxy with `/agy-otel` derived-key forwarding, supports Copilot CLI, Claude Code, and OpenAI Codex (`agy-connect print-key`), backs up and restores config automatically, and provides `agy-connect usage` and `agy-connect wrap`. |
+| **IDE Extension** (`client/agy-connect-vscode/`) | Immutable `agy-connect.vsix` (`v2.0.0`, `antigravity-gateway.agy-connect`) with zero external npm dependencies, offline Ed25519 update verification, OS-managed `managed_extension_settings.json` pinning, **AI Enterprise Gateway Usage** sidebar, status bar meter, and unified routing for Antigravity, [GitHub Copilot Chat & CLI](docs/github-copilot.md), [Claude Code](docs/claude-code.md), and [OpenAI Codex](docs/codex.md). |
 | **Native Installers & MDM** (`packaging/`, `client/mdm/`) | macOS `.pkg` (`packaging/macos/`), Windows per-user WiX v4 `.msi` (`packaging/windows/`), Linux `.deb`/`.rpm` (`packaging/linux/`), Homebrew and winget manifests (`packaging/homebrew/`, `packaging/winget/`), plus Jamf, Microsoft Intune (including `export_windows_scep_cert.ps1`), and Linux `systemd`/Ansible MDM kits (`client/mdm/`). |
 
 ### Step 5: Test & Deploy on Google Cloud
@@ -112,10 +114,10 @@ This target runs TypeScript Vitest tests (`pnpm test`), Python gateway tests (`m
 
 Terraform configuration lives under `infra/terraform/` across six modules: `networking`, `security`, `data`, `observability`, `cloud_run`, and optional `test_vm`. Four scripts automate the lifecycle:
 
-- `setup.sh` — generates environment config and runs local prerequisite checks (`--doctor`).
-- `infra/scripts/bootstrap_gcp.sh` — enables APIs, creates Artifact Registry, configures DLP/Model Armor templates, and seeds 10 Secret Manager secrets.
-- `infra/scripts/deploy.sh` — builds images in Cloud Build and applies Terraform in an isolated workspace with GCS remote state.
-- `scripts/verify.sh` — runs an 8-gate live HTTPS health and policy check.
+- `setup.sh`: generates environment config and runs local prerequisite checks (`--doctor`).
+- `infra/scripts/bootstrap_gcp.sh`: enables required GCP APIs, creates Artifact Registry, configures DLP/Model Armor templates, and seeds 11 Secret Manager secret shells.
+- `infra/scripts/deploy.sh`: builds images in Cloud Build and applies Terraform (`>= 1.11`) in an isolated workspace (local state is allowed for `pilot`; a versioned GCS remote state bucket is required when `SIZING=ha_prod`).
+- `scripts/verify.sh`: runs an 8-gate live HTTPS health and policy check.
 
 ---
 
@@ -132,30 +134,30 @@ Choose **Option A** for a 2-minute local demo with no GCP account, or **Option B
 
 #### Option B: Live GCP Deployment
 
-- Local tools (or Google Cloud Shell): `gcloud` CLI, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`. Docker and Go are not needed locally because Cloud Build compiles both containers remotely.
+- Local tools (or Google Cloud Shell): `gcloud` CLI, `terraform >= 1.11`, `python3 >= 3.10`, and `openssl`. Docker and Go are not needed locally because Cloud Build compiles all containers remotely.
 - A GCP project (`<PROJECT_ID>`) attached to an active Cloud Billing account.
 
 **Required IAM Roles** (`roles/owner` on `<PROJECT_ID>`, or the scoped roles below):
 
 | Area | IAM Roles |
 | :--- | :--- |
-| Project & IAM | `roles/serviceusage.serviceUsageAdmin`, `roles/iam.serviceAccountAdmin`, `roles/resourcemanager.projectIamAdmin` |
-| Build & Compute | `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`, `roles/run.admin`, `roles/compute.networkAdmin`, `roles/compute.loadBalancerAdmin`, `roles/dns.admin` |
-| Data & Security | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/secretmanager.admin`, `roles/cloudkms.admin`, `roles/iap.admin`, `roles/modelarmor.admin`, `roles/dlp.admin` |
-| Observability & Jobs | `roles/bigquery.admin`, `roles/pubsub.admin`, `roles/cloudscheduler.admin` |
+| Project & IAM | `roles/serviceusage.serviceUsageAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/iam.roleAdmin` (for `agyModelGardenEnabler_<env>`), `roles/resourcemanager.projectIamAdmin` |
+| Build & Compute | `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`, `roles/run.admin`, `roles/compute.networkAdmin`, `roles/compute.loadBalancerAdmin`, `roles/compute.securityAdmin` (Cloud Armor WAF), `roles/dns.admin` |
+| Data & Security | `roles/cloudsql.admin`, `roles/redis.admin`, `roles/secretmanager.admin`, `roles/cloudkms.admin`, `roles/iap.admin`, `roles/modelarmor.admin`, `roles/dlp.admin`, plus `roles/certificatemanager.owner` and `roles/networksecurity.admin` when `enable_gateway_mtls = true` |
+| Observability & Jobs | `roles/bigquery.admin`, `roles/pubsub.admin`, `roles/cloudscheduler.admin`, `roles/monitoring.admin` (or `roles/monitoring.editor` for alerts and SLOs) |
 
-**22 GCP APIs Enabled Automatically by `infra/scripts/bootstrap_gcp.sh`** (all `.googleapis.com`):
+**27 GCP APIs Enabled Automatically by `infra/scripts/bootstrap_gcp.sh`** (all `.googleapis.com`):
 
 ```text
 aiplatform  modelarmor  dlp  compute  run  sqladmin  redis  secretmanager
-cloudkms  bigquery  pubsub  cloudtrace  logging  servicenetworking
-artifactregistry  cloudscheduler  cloudbuild  iap  cloudidentity  dns
-iam  cloudresourcemanager
+cloudkms  bigquery  pubsub  cloudtrace  logging  monitoring  servicenetworking
+serviceusage  cloudquotas  artifactregistry  cloudscheduler  cloudbuild  iap
+cloudidentity  dns  iam  cloudresourcemanager  certificatemanager  networksecurity
 ```
 
 **Regional Quotas & APAC Model Armor Auto-Mapping:**
 
-Verify Vertex AI Global access for the four default Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`). Also confirm Cloud Run (`>= 8 vCPU` for `pilot`), Cloud SQL, and Memorystore Redis quotas in your target region.
+Verify Vertex AI access for the five default first-party Google Gemini models (`gemini-4-hydrogen`, `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`). Also confirm Cloud Run (`>= 8 vCPU` for `pilot`), Cloud SQL, and Memorystore Redis quotas in your target region.
 
 **Model Armor quota and sizing:** The default Model Armor API quota is **1,200 checks per minute (`RequestsPerMinute`) per project** (fail-closed by default, returning HTTP `503` when exhausted). With Release 1 (~4 checks/call over an 8-hour day, ~2.4x peak burst):
 
@@ -236,7 +238,7 @@ Wait 20–40 seconds on the first run while `pnpm install` finishes. Once Vite p
    make deploy ENV=pilot
    ```
 
-   `make deploy` runs `infra/scripts/deploy.sh`. It enables the 22 APIs, configures Cloud DLP and Model Armor templates, seeds 10 Secret Manager secrets, builds the container images in Cloud Build, pins `@sha256:` digests, and applies Terraform in an isolated workspace.
+   `make deploy` runs `infra/scripts/deploy.sh`. It enables the 27 GCP APIs, configures Cloud DLP and Model Armor templates, seeds 11 Secret Manager secret shells (plus 4 runtime secrets in Terraform), builds the container images in Cloud Build, pins `@sha256:` digests, and applies Terraform in an isolated workspace.
 
    *(Google Workspace / Cloud Identity only)* After `make deploy` prints `Control Plane SA`, assign that service account the **Groups Reader** admin role in `https://admin.google.com` so directory sync can read security groups.
 
@@ -308,7 +310,7 @@ make destroy ENV=pilot
 
 `make destroy` removes all Terraform-managed `agy-*` resources while keeping the GCP project intact. Two notes before destroying:
 
-- `SIZING=ha_prod` turns on `pg_deletion_protection = true`. Set it to `false` in `overrides.tfvars` before running `make destroy`.
+- `SIZING=ha_prod` turns on `pg_deletion_protection = true` and `cloud_run_deletion_protection = true`. Set both to `false` in `overrides.tfvars` and apply before running `make destroy`.
 - GCP reserves deleted Cloud SQL instance names for 7 days. Use a fresh name like `ENV=pilot2` if you redeploy immediately in the same project.
 
 ---
@@ -474,7 +476,7 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 - **What to Do (Click Sequence):**
   1. Click **Models → Test a model** (`/models/test`) in the left sidebar.
   2. Pick **Alex Rivera (`alex.rivera@acme-fin.internal`)**, currently at **89.6%** (`$89.60 / $100`).
-  3. Choose **`gemini-4-neon`** (or **`claude-opus-5-5`** in local mode), paste the prompt below, and click **Send**.
+  3. Choose **`gemini-4-neon`** (or **`gemini-4-carbon`**), paste the prompt below, and click **Send**.
   4. Point to the response headers and badge: **`X-AGY-Budget-Action: downgraded`** and served model **`gemini-4-hydrogen`**.
   5. Trigger a burst (or lower the test user's cap to current spend in **People** on live GCP), then run one more turn to trigger **`HTTP 429 — Hard Budget Stop Enforced`** with the `/?mode=portal&action=topup` link.
   6. Open **Inbox** (`/inbox`), click **Approve** on Jordan Kim's (or Alex's) budget request, return to **Models → Test a model**, and re-run to show instant unlock.
@@ -513,18 +515,14 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
   > *"Here are the two checks every CISO asks to see live. First, if someone pastes an SSN into a prompt, Model Armor masks it in flight—the model never sees the raw number, and the engineer still gets a useful reply. Second, when a prompt tries to override system instructions, the gateway blocks it with HTTP 400 before Vertex AI bills a single token, and writes the event straight to SOC Audit."*
 - **Why Google Cloud:** Model Armor runs both Cloud DLP de-identification and prompt-injection checks in one regional API call, and teams can add custom InfoTypes in Cloud DLP without redeploying the gateway.
 
-#### Scene 7: Zero-Redeploy Enterprise Model Onboarding & Credential Vault (~2.5 minutes)
+#### Scene 7: Zero-Redeploy Model Garden MaaS, Optional Provider Keys, and Evaluations (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
   1. Click **Models** (`/models`).
-  2. Show **Catalog** (11 models with Vertex AI badges, per-1M token rates, and 90% fallback targets), **Provider keys** (`/models/credentials`, Secret Manager + encrypted LiteLLM vault), and the readiness banner at the top.
-  3. Click **`+ Add model`** and walk through the 5 wizard stages (you do not need to publish a duplicate model):
-     - **Step 1: Source & Boundary** — In-Perimeter Vertex AI Model Garden vs. External Provider API.
-     - **Step 2: Endpoint & Credential Configuration** — Keyless GCP ADC or vaulted credential binding.
-     - **Step 3: Pricing & Guardrails** — Input, output, cached, and thinking rates per 1M tokens plus 90% downgrade target.
-     - **Step 4: Pre-Flight Verification Gate** — Live test probe that issues a signed token required before Pilot or Active publish.
-     - **Step 5: Rollout, Compliance & Publish** — Save Draft, Pilot to selected teams, or Active GA rollout.
-  4. Close the wizard and open **`...` → Test** beside `Gemini 4 Hydrogen` to run a live probe.
+  2. By default (`model_garden_maas_only = true`), `/models` shows **Active catalog**, **Model Garden MaaS** (live wildcard discovery with 1-click **Enable in Vertex AI** and **Test & Activate**), **Test**, and **Evaluations**.
+  3. Open **Evaluations** (`/models/evaluations`) to show how teams benchmark candidate models and effort levels on coding tasks inside the optional sandboxed `eval-runner` Cloud Run job before rolling a model out.
+  4. *(Optional, when `model_garden_maas_only = false`)* Show **Provider keys** (`/models/credentials`, Secret Manager + encrypted LiteLLM vault) and click **`+ Add model`** to walk through the 5 wizard stages (Source & Boundary, Endpoint & Credential, Pricing & Guardrails, Pre-Flight Verification Gate, Rollout & Publish). Note that these are hidden by default to keep the console streamlined for keyless Vertex AI MaaS.
+  5. Close the wizard and open **`...` → Test** beside `Gemini 4 Hydrogen` to run a live probe.
 - **Expected Visual Outcome:** New routes cannot go live without passing a credential and probe check, and published routes sync straight to Redis and LiteLLM without Terraform or container rebuilds. Clicking **`Test`** displays a green latency badge.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"When a new Gemini release or partner model ships in Model Garden, platform teams shouldn't wait two weeks for an infra deployment—or risk pushing an untested route to 1,000 engineers. Here admins pick a keyless Vertex AI model or a vaulted external provider, enter pricing and fallback rules, pass a live Step 4 verification probe, and pilot the route with one team before rolling out to everyone—all without redeploying."*
@@ -549,14 +547,14 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 
 | # | Customer Question | Grounded Answer |
 | :--- | :--- | :--- |
-| 1 | **"Do we have to patch or fork Antigravity IDE or CLI binaries?"** | No. Antigravity App, `agy` CLI, VS Code, and Visual Studio read standard config (`~/.gemini/config/config.json` or MDM `admin_settings.json`). `agy-connect` sets the base URL to `http://127.0.0.1:8787` automatically and backs up the original config for 1-click revert. |
+| 1 | **"Do we have to patch or fork IDE or CLI binaries?"** | No. Antigravity App, `agy` CLI, VS Code, GitHub Copilot (VS Code Chat and CLI), Claude Code, and OpenAI Codex read standard config files (`~/.gemini/config/config.json`, `~/.claude/settings.json`, `~/.codex/config.toml`, or MDM `admin_settings.json` and `managed_extension_settings.json`). `agy-connect` sets the local proxy endpoint (`http://127.0.0.1:8787`) automatically and backs up the original config for 1-click revert. |
 | 2 | **"How much latency do Redis and Model Armor add?"** | The 5-scope Redis Lua check runs in `<5ms` inside the VPC. Model Armor inline prompt scanning adds roughly `25–40ms` once per turn (visible in **System health**), which is tiny compared to multi-second generation. |
 | 3 | **"What if Redis goes down—could spend run unchecked?"** | No. By default, budget enforcement blocks requests when Redis is unreachable (`BUDGET_FAIL_OPEN=false`, configurable in **Guardrails**). In `ha_prod`, Memorystore Redis runs as a 4 GiB Regional `STANDARD_HA` instance with automatic failover. |
 | 4 | **"Our developers use Entra ID or Okta—do they need Google accounts or GCP IAM?"** | No. Only the gateway service account (`agy-gateway-sa`) holds `roles/aiplatform.user`. Developers sign in through Entra ID, Okta, Ping, or ThaID via OIDC Auth Code + PKCE—no per-user GCP IAM or WIF pools needed. |
 | 5 | **"InfoSec bans static keys on laptops and bans `curl \| bash` installs."** | Both are off by design. `agy-connect` keeps a P-256 key in the OS Keychain and uses 15-minute RAM-only DPoP tokens (or corporate mTLS certs). Pipe-to-shell routes return `HTTP 403 PIPE_TO_SHELL_DISABLED` by default, and admins flip `allowPhase1StaticKeys` off before GA. |
 | 6 | **"Some teams already use direct GCP PAYG / WIF—will this double-count spend?"** | No. Link your Vertex AI Request-Response or Data Access Audit BigQuery table in **Settings → Usage data**. The dashboard excludes `agy-gateway-sa` automatically so Gateway and Direct Pay-As-You-Go combine without double-counting. |
 | 7 | **"Can this run strictly inside a private VPC with no public URLs?"** | Yes. Set `MODE=internal_vpc` in `environments/<env>/deploy.env`. Terraform locks both Cloud Run services to `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`*.corp.internal`) reachable only over Cloud VPN or Interconnect. |
-| 8 | **"What does the gateway infrastructure cost per month?"** | Roughly `~$450–$650/month` for a `pilot` zonal stack or `~$1,200–$1,800/month` for `ha_prod` regional HA, excluding Vertex AI tokens. Prompt caching and 90% auto-downgrades often cover that cost in the first week. See the monthly cost breakdown in [Customer Handoff](docs/customer-handoff.md). |
+| 8 | **"What does the gateway infrastructure cost per month?"** | Roughly `~$450-$650/month` for a `pilot` zonal stack or `~$1,300-$1,850+/month` for a baseline `ha_prod` regional HA stack (`~$1,410-$2,200/month` at 500 devs, `~$2,720-$4,650/month` at 2,000 devs, `~$6,810-$13,980/month` at 10,000 devs), excluding Vertex AI tokens and variable Model Armor inspection. See [Customer Handoff](docs/customer-handoff.md) and [Capacity & TCO](docs/capacity-and-tco.md). |
 
 ---
 
@@ -588,4 +586,6 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 - [Day-2 Operations](docs/operations.md): Budget tuning, device revocation, secret rotation, and BigQuery SQL queries.
 - [Infrastructure & Security](docs/infrastructure.md): Terraform modules, IAM boundaries, threat model, IAP relay, and signed releases.
 - [Customer Handoff & APAC Replication](docs/customer-handoff.md): Pay-As-You-Go vs. WIF FAQ, APAC residency, monthly costs, IT checklist, and 15-minute POV.
+- [GitHub Copilot](docs/github-copilot.md), [Claude Code](docs/claude-code.md), and [OpenAI Codex](docs/codex.md): Multi-tool routing and MDM lock-down guides.
+- [Compliance Matrix](docs/compliance-matrix.md), [Capacity & TCO](docs/capacity-and-tco.md), [Disaster Recovery](docs/disaster-recovery.md), [Incident Response](docs/incident-response.md), [VPC-SC & Air-Gap](docs/vpc-sc-and-airgap.md), and [Pentest & Trust Boundaries](docs/pentest-and-trust-boundaries.md): Enterprise architecture, security, and risk-review documentation.
 - [Local Development](docs/local-development.md): Local SQLite server, Docker Compose stack, test suites, and code layout.

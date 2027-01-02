@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { IsolationError, killUser, namespaceLauncher, processesOf, removeLeftovers, SHARED_DIRS } from '../lib/sandbox.mjs';
-import { canUnshare, localSandbox } from './helpers.mjs';
+import {
+  buildPrlimitArgs,
+  DEFAULT_RLIMITS,
+  IsolationError,
+  killUser,
+  MQUEUE_ISOLATE_CMD,
+  namespaceLauncher,
+  parseProcLimits,
+  processesOf,
+  readRlimitsFromEnv,
+  removeLeftovers,
+  SHARED_DIRS,
+} from '../lib/sandbox.mjs';
+import { canUnshare, localSandbox, RUNNER_ROOT } from './helpers.mjs';
 
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-'));
@@ -176,5 +189,157 @@ print('LEAKED' if visible else 'CLEAN')
   if (m1.exitCode === 0) {
     const m2 = await localSandbox().run({ user: 'tester', command: 'python3', args: ['-c', readMq], cwd: temp(t), timeoutMs: 20_000 });
     assert.equal(m2.stdout.trim(), 'CLEAN');
+  }
+});
+
+test('OPS-08: namespaceLauncher enforces all 5 prlimit caps and clamps to hard limits', () => {
+  const [, args] = namespaceLauncher(10001, '/opt/eval-child/child.mjs', { hardLimits: null });
+  const script = args[args.indexOf('-c') + 1];
+  for (const flag of ['--nproc=', '--as=', '--fsize=', '--nofile=', '--cpu=']) {
+    assert.ok(script.includes(flag), `missing ${flag} in ${script}`);
+  }
+  assert.equal(script.includes('|| true'), false, 'must not silence /dev/mqueue errors');
+  assert.equal(MQUEUE_ISOLATE_CMD.includes('|| true'), false);
+  assert.throws(() => namespaceLauncher(0, '/opt/eval-child/child.mjs'), IsolationError);
+
+  const clamped = buildPrlimitArgs(DEFAULT_RLIMITS, { nofile: 128, nproc: Infinity, as: 1024 });
+  assert.ok(clamped.includes('--nofile=128:128'));
+  assert.ok(clamped.includes(`--nproc=${DEFAULT_RLIMITS.nproc}:${DEFAULT_RLIMITS.nproc}`));
+  assert.ok(clamped.includes('--as=1024:1024'));
+
+  const parsed = parseProcLimits(
+    'Limit                     Soft Limit           Hard Limit           Units\n' +
+      'Max open files            512                  2048                 files\n' +
+      'Max address space         unlimited            unlimited            bytes\n',
+  );
+  assert.equal(parsed.nofile, 2048);
+  assert.equal(parsed.as, Infinity);
+
+  const envLimits = readRlimitsFromEnv({ EVAL_RLIMIT_NPROC: '64', EVAL_RLIMIT_CPU_SEC: '120' });
+  assert.equal(envLimits.nproc, 64);
+  assert.equal(envLimits.cpu, 120);
+  assert.equal(envLimits.nofile, DEFAULT_RLIMITS.nofile);
+  assert.throws(() => readRlimitsFromEnv({ EVAL_RLIMIT_NPROC: '0' }), /Invalid EVAL_RLIMIT_NPROC/);
+});
+
+test('OPS-08: real sandbox enforces prlimit and fails closed when prlimit is required but missing', real, async (t) => {
+  const run = await localSandbox({
+    rlimits: { nproc: null, as: 3 * 1024 * 1024 * 1024, fsize: 8 * 1024 * 1024, nofile: 256, cpu: 30 },
+  }).run({
+    user: 'agent',
+    command: 'cat',
+    args: ['/proc/self/limits'],
+    cwd: temp(t),
+    timeoutMs: 20_000,
+  });
+  assert.equal(run.exitCode, 0);
+  const hard = parseProcLimits(run.stdout);
+  assert.ok(hard.fsize <= 8 * 1024 * 1024, `expected fsize <= 8MiB, got ${hard.fsize}`);
+  assert.ok(hard.nofile <= 256, `expected nofile <= 256, got ${hard.nofile}`);
+  assert.ok(hard.cpu <= 30, `expected cpu <= 30, got ${hard.cpu}`);
+  assert.ok(hard.as <= 3 * 1024 * 1024 * 1024, `expected as <= 3GiB, got ${hard.as}`);
+
+  await assert.rejects(
+    localSandbox({ findPrlimit: () => null, requirePrlimit: true }).run({
+      user: 'agent',
+      command: '/bin/true',
+      cwd: temp(t),
+      timeoutMs: 5_000,
+    }),
+    /prlimit is required/,
+  );
+
+  // Gracefully continues when requirePrlimit is false and prlimit is absent.
+  const noPrlimit = await localSandbox({ findPrlimit: () => null, requirePrlimit: false }).run({
+    user: 'agent',
+    command: '/bin/true',
+    cwd: temp(t),
+    timeoutMs: 20_000,
+  });
+  assert.equal(noPrlimit.exitCode, 0);
+});
+
+test('OPS-08: fails closed when host or child IPC namespace cannot be read', async (t) => {
+  await assert.rejects(
+    localSandbox({ readHostIpcNs: () => { throw new Error('EACCES'); } }).run({
+      user: 'agent',
+      command: 'true',
+      cwd: temp(t),
+      timeoutMs: 5_000,
+    }),
+    /Could not read host IPC namespace/,
+  );
+  await assert.rejects(
+    localSandbox({ readHostIpcNs: () => null }).run({
+      user: 'agent',
+      command: 'true',
+      cwd: temp(t),
+      timeoutMs: 5_000,
+    }),
+    /missing or invalid/,
+  );
+
+  const childScript = path.join(RUNNER_ROOT, 'child.mjs');
+  const missingHost = spawnSync(process.execPath, [childScript], {
+    input: JSON.stringify({ uid: process.getuid(), hostIpcNs: null, command: 'true', args: [], cwd: '/', env: {} }),
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  assert.equal(missingHost.status, 97);
+  assert.match(missingHost.stderr, /missing host IPC namespace/);
+
+  const unreadableOwn = spawnSync(process.execPath, [childScript], {
+    input: JSON.stringify({
+      uid: process.getuid(),
+      hostIpcNs: 'ipc:[12345]',
+      ipcNsPath: '/nonexistent/ns/ipc',
+      command: 'true',
+      args: [],
+      cwd: '/',
+      env: {},
+    }),
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  assert.equal(unreadableOwn.status, 97);
+  assert.match(unreadableOwn.stderr, /cannot verify IPC namespace/);
+});
+
+test('OPS-21: removeLeftovers ignores ENOENT and fails loudly on EACCES in strict mode', (t) => {
+  const dir = temp(t);
+  const locked = path.join(dir, 'locked');
+  fs.mkdirSync(locked, { mode: 0o000 });
+  try {
+    if (process.getuid() !== 0) {
+      assert.throws(() => removeLeftovers([process.getuid()], ['/no/such/dir', locked], { strict: true }), IsolationError);
+      assert.doesNotThrow(() => removeLeftovers([process.getuid()], ['/no/such/dir', locked], { strict: false }));
+    }
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+});
+
+test('OPS-21: child.mjs rejects un-isolated /dev/mqueue when verifyMqueue is enabled', real, async (t) => {
+  const ok = await localSandbox({ verifyMqueue: true }).run({
+    user: 'agent',
+    command: 'true',
+    cwd: temp(t),
+    timeoutMs: 20_000,
+  });
+  assert.equal(ok.exitCode, 0);
+
+  if (fs.existsSync('/dev/mqueue')) {
+    const noMqueueIsolate = localSandbox({
+      verifyMqueue: true,
+      readHostMqueue: () => String(fs.statSync('/dev/mqueue', { bigint: true }).dev),
+      launcher: (_u, c) => [
+        'unshare',
+        ['-rn', '--ipc', '--pid', '--fork', '--kill-child', '--mount-proc', '--', 'sh', '-c', 'ip link set lo up && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"', c],
+      ],
+    });
+    await assert.rejects(
+      noMqueueIsolate.run({ user: 'agent', command: 'true', cwd: temp(t), timeoutMs: 20_000 }),
+      /shares \/dev\/mqueue/,
+    );
   }
 });

@@ -1,3 +1,14 @@
+terraform {
+  required_version = ">= 1.11.0"
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 7.20.0, < 9.0.0"
+    }
+  }
+}
+
 # ------------------------------------------------------------------------------
 # Cloud SQL PostgreSQL 16 (Private IP Only, SSL Enforced, PITR, Query Insights)
 # ------------------------------------------------------------------------------
@@ -30,6 +41,8 @@ resource "google_sql_database_instance" "agy_pg" {
 
     backup_configuration {
       enabled                        = true
+      location                       = var.sql_backup_location != "" ? var.sql_backup_location : null
+      start_time                     = var.sql_backup_start_time
       point_in_time_recovery_enabled = true
       transaction_log_retention_days = var.sql_transaction_log_retention_days
 
@@ -70,6 +83,7 @@ resource "google_sql_database_instance" "control_plane_dr_replica" {
   region               = var.sql_dr_replica_region
   master_instance_name = google_sql_database_instance.agy_pg.name
   deletion_protection  = var.deletion_protection
+  encryption_key_name  = var.sql_dr_encryption_key_name != "" ? var.sql_dr_encryption_key_name : null
 
   settings {
     edition               = "ENTERPRISE"
@@ -119,30 +133,23 @@ resource "google_sql_database" "control_plane_db" {
 }
 
 # NOTE (Terraform state hygiene & credential rotation):
-# In production, store Terraform state in a CMEK-encrypted remote GCS backend.
-# Application DB password rotation is managed out-of-band via Secret Manager
-# rotation workflows or Cloud SQL IAM authentication (protected by
-# `lifecycle.ignore_changes = [password]` on `google_sql_user.agy_app`).
-# CI currently pins Terraform 1.10.5 (pre-ephemeral/password_wo); once upgraded
-# to Terraform >= 1.11 and google provider >= 6.23, migrate to an
-# `ephemeral "google_secret_manager_secret_version"` with `password_wo` /
-# `password_wo_version` so DB passwords never persist in terraform.tfstate.
-data "google_secret_manager_secret_version" "pg_password" {
-  project = var.project_id
-  secret  = var.pg_password_secret_id
-}
-
+# Uses an ephemeral input variable (`var.pg_password`, supplied in-memory via
+# `TF_VAR_pg_password` from Secret Manager by `infra/scripts/deploy.sh`) paired
+# with Terraform 1.11 write-only `password_wo` / `password_wo_version` so the
+# PostgreSQL password never persists in `terraform.tfstate` or plan files.
+# An `ephemeral = true` variable is used instead of an
+# `ephemeral "google_secret_manager_secret_version"` block so offline
+# `terraform test` suites using `mock_provider` remain compatible with
+# Terraform 1.11.x (provider mocking for ephemeral resources landed in 1.17.0).
+# For password rotation, update Secret Manager and increment `pg_password_wo_version`
+# (or set `manage_pg_user_password = false` to rotate strictly out-of-band / via
+# Cloud SQL IAM authentication).
 resource "google_sql_user" "agy_app" {
-  project  = var.project_id
-  name     = var.pg_user
-  instance = google_sql_database_instance.agy_pg.name
-  password = data.google_secret_manager_secret_version.pg_password.secret_data
-
-  # Rotate passwords via Secret Manager / Cloud SQL IAM out-of-band so Terraform
-  # applies never overwrite rotated credentials or introduce secret drift.
-  lifecycle {
-    ignore_changes = [password]
-  }
+  project             = var.project_id
+  name                = var.pg_user
+  instance            = google_sql_database_instance.agy_pg.name
+  password_wo         = var.manage_pg_user_password ? var.pg_password : null
+  password_wo_version = var.manage_pg_user_password ? var.pg_password_wo_version : null
 }
 
 # ------------------------------------------------------------------------------

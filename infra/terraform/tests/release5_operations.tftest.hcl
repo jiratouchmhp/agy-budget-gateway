@@ -70,22 +70,25 @@ mock_provider "google-beta" {
 mock_provider "tls" {}
 
 variables {
-  project_id             = "example-project"
-  region                 = "us-central1"
-  environment            = "prod"
-  gateway_image          = "us-central1-docker.pkg.dev/example-project/agy/gateway:1"
-  control_plane_image    = "us-central1-docker.pkg.dev/example-project/agy/control-plane:1"
-  gateway_sa_email       = "agy-gateway-sa-prod@example-project.iam.gserviceaccount.com"
-  control_plane_sa_email = "agy-control-plane-sa-prod@example-project.iam.gserviceaccount.com"
-  soc_audit_cmek_key_id  = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
-  alert_push_base_url    = "https://example-abc123-uc.a.run.app"
-  alert_push_sa_email    = "agy-alerts-sa-prod@example-project.iam.gserviceaccount.com"
-  maintenance_job_name   = "agy-maintenance-job-prod"
-  psa_network_id         = "projects/example-project/global/networks/agy-vpc-prod"
-  pg_password_secret_id  = "agy-pg-password-prod"
+  project_id               = "example-project"
+  region                   = "us-central1"
+  environment              = "prod"
+  pg_password              = "mock-ephemeral-pg-password"
+  alert_notification_email = "ops@example.com"
+  gateway_image            = "us-central1-docker.pkg.dev/example-project/agy/gateway:1"
+  control_plane_image      = "us-central1-docker.pkg.dev/example-project/agy/control-plane:1"
+  gateway_sa_email         = "agy-gateway-sa-prod@example-project.iam.gserviceaccount.com"
+  control_plane_sa_email   = "agy-control-plane-sa-prod@example-project.iam.gserviceaccount.com"
+  soc_audit_cmek_key_id    = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
+  alert_push_base_url      = "https://example-abc123-uc.a.run.app"
+  alert_push_sa_email      = "agy-alerts-sa-prod@example-project.iam.gserviceaccount.com"
+  maintenance_job_name     = "agy-maintenance-job-prod"
+  psa_network_id           = "projects/example-project/global/networks/agy-vpc-prod"
+  pg_password_secret_id    = "agy-pg-password-prod"
 }
 
 run "observability_configures_release5_alarms_when_enabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -180,6 +183,7 @@ run "observability_configures_release5_alarms_when_enabled" {
 }
 
 run "observability_omits_release5_alarms_when_disabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -202,6 +206,7 @@ run "observability_omits_release5_alarms_when_disabled" {
 }
 
 run "data_sets_max_connections_flag_on_primary_and_dr_replica" {
+  command = plan
   module {
     source = "./modules/data"
   }
@@ -261,7 +266,7 @@ run "root_rejects_one_below_exact_connection_floor" {
     gateway_max_instances       = 20
     litellm_workers             = 2
     control_plane_max_instances = 5
-    cloud_sql_max_connections   = 299
+    cloud_sql_max_connections   = 417
   }
   expect_failures = [terraform_data.cloud_sql_connection_budget]
 }
@@ -272,12 +277,12 @@ run "root_accepts_exact_connection_floor" {
     gateway_max_instances       = 20
     litellm_workers             = 2
     control_plane_max_instances = 5
-    cloud_sql_max_connections   = 300
+    cloud_sql_max_connections   = 418
   }
 
   assert {
-    condition     = var.cloud_sql_max_connections == 300
-    error_message = "Exact 300-connection floor (20 * 2 * 5 + 5 * 20) must pass."
+    condition     = var.cloud_sql_max_connections == 418
+    error_message = "Exact 418-connection floor (ceil(300 * 1.25) + 40 jobs + 3 reserved) must pass."
   }
 }
 
@@ -285,6 +290,7 @@ run "root_accepts_pilot_preset_connection_budget" {
   command = plan
   variables {
     environment                 = "pilot"
+    deployment_profile          = "pilot"
     pg_tier                     = "db-custom-2-7680"
     pg_availability_type        = "ZONAL"
     gateway_min_instances       = 1
@@ -292,16 +298,17 @@ run "root_accepts_pilot_preset_connection_budget" {
     gateway_max_instances       = 20
     litellm_workers             = 2
     control_plane_max_instances = 5
-    cloud_sql_max_connections   = 400
+    cloud_sql_max_connections   = 450
   }
 
   assert {
-    condition     = var.cloud_sql_max_connections == 400
-    error_message = "Pilot preset (400 max_connections) must satisfy the 300-connection default steady-state requirement."
+    condition     = var.cloud_sql_max_connections == 450
+    error_message = "Pilot preset (450 max_connections) must satisfy the 418-connection surge + job pool floor."
   }
 }
 
 run "observability_omits_idp_sync_alerts_when_job_disabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -314,9 +321,11 @@ run "observability_omits_idp_sync_alerts_when_job_disabled" {
     condition = (
       length(google_monitoring_alert_policy.idp_sync_job_failure) == 0 &&
       length(google_monitoring_alert_policy.idp_sync_job_missing) == 0 &&
+      length(google_monitoring_alert_policy.idp_sync_scheduler_failure) == 1 &&
+      length(google_monitoring_alert_policy.idp_sync_scheduler_missing) == 1 &&
       length(google_monitoring_alert_policy.maintenance_job_missing) == 1
     )
-    error_message = "IdP sync job failure and missing alerts must be omitted when enable_idp_sync_job is false, while maintenance alerts remain enabled."
+    error_message = "When enable_idp_sync_job is false, IdP sync job alerts must be omitted while Cloud Scheduler IdP sync and maintenance alerts remain enabled."
   }
 }
 

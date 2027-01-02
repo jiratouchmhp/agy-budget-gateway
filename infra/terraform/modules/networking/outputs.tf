@@ -58,3 +58,18 @@ output "mtls_external_gateway_ip" {
   description = "Global static IPv4 address of the External mTLS HTTPS ALB (empty unless enable_gateway_mtls = true and mtls_alb_scheme = 'external')."
   value       = try(google_compute_global_address.mtls_external_gateway_ip[0].address, "")
 }
+
+output "external_alb_ip" {
+  description = "Global static IPv4 address of the standalone External HTTPS ALB covering Gateway and Control Plane (empty when enable_external_alb is false)."
+  value       = try(google_compute_global_address.external_alb_ip[0].address, "")
+}
+
+output "internal_alb_control_plane_ip" {
+  description = "Dedicated private IPv4 address of the non-mTLS Control Plane Internal HTTPS ALB forwarding rule when internal mTLS is enabled (empty otherwise)."
+  value       = try(google_compute_address.internal_alb_control_plane_ip[0].address, "")
+}
+
+output "cloud_armor_security_policy_id" {
+  description = "Cloud Armor WAF security policy ID attached to external backend services (empty when WAF is disabled)."
+  value       = try(google_compute_security_policy.gateway_waf[0].id, "")
+}

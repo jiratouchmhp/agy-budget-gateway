@@ -1,5 +1,6 @@
 // Client for the three runner routes on the Gateway relay.
 import { setTimeout as sleep } from 'node:timers/promises';
+import { createTlsFetch } from './tls.mjs';
 
 export class RunOverError extends Error {}
 
@@ -12,7 +13,8 @@ export function createProtocolClient({
   token,
   workerId,
   harnessVersion = null,
-  fetchImpl = fetch,
+  tlsConfig = null,
+  fetchImpl = tlsConfig?.enabled ? createTlsFetch(tlsConfig) : fetch,
   retryDelaysMs = [1000, 2000, 5000, 10_000, 20_000, 30_000, 60_000],
 }) {
   const base = gatewayUrl.replace(/\/+$/, '');

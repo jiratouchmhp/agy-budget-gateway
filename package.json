@@ -2,8 +2,13 @@
   "name": "agy-budget-gateway",
   "version": "1.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
-  "description": "Antigravity Enterprise Hierarchical Budget & IdP Governance Platform",
+  "description": "AI Enterprise Gateway hierarchical budget, guardrail, and identity governance platform",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway.git"
+  },
   "engines": {
     "node": ">=24.0.0",
     "pnpm": ">=10.0.0"
@@ -21,5 +26,13 @@
   "devDependencies": {
     "concurrently": "^9.1.2",
     "typescript": "^5.8.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "@isaacs/nonrecursive-glob-match": ">=1.1.14",
+      "glob": ">=15.0.14",
+      "minimatch": ">=11.0.31",
+      "tar": ">=8.2.3"
+    }
   }
 }

@@ -1,3 +1,14 @@
+terraform {
+  required_version = ">= 1.11.0"
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 7.20.0, < 9.0.0"
+    }
+  }
+}
+
 # ------------------------------------------------------------------------------
 # Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP, Shielded)
 # ------------------------------------------------------------------------------
@@ -117,17 +128,30 @@ resource "google_compute_instance" "agy_test_vm" {
       MDM_EOF
       chmod 0644 /etc/antigravity/admin_settings.json.template
 
-      # Install agy CLI directly into /usr/local/bin with explicit HOME=/root and fail loudly if absent.
+      # Install agy CLI only when an explicit installer SHA-256 checksum is pinned
+      # (never pipe an unverified remote script directly into bash as root).
       if [ ! -x /usr/local/bin/agy ]; then
-        HOME=/root curl -fsSL https://antigravity.google/cli/install.sh | HOME=/root bash -s -- --dir /usr/local/bin
+        if [ -n "${var.agy_installer_sha256}" ]; then
+          AGY_INSTALLER="$(mktemp /tmp/agy-install-XXXXXX.sh)"
+          trap 'rm -f "$AGY_INSTALLER"' EXIT
+          curl -fsSL https://antigravity.google/cli/install.sh -o "$AGY_INSTALLER"
+          printf '%s  %s\n' "${var.agy_installer_sha256}" "$AGY_INSTALLER" | sha256sum -c -
+          HOME=/root bash "$AGY_INSTALLER" --dir /usr/local/bin
+          rm -f "$AGY_INSTALLER"
+          trap - EXIT
+          chmod 0755 /usr/local/bin/agy
+          test -x /usr/local/bin/agy
+        else
+          echo "[INFO] Skipping automatic agy CLI install: set agy_installer_sha256 to a verified SHA-256 digest before enabling unattended install." >&2
+        fi
       fi
-      chmod 0755 /usr/local/bin/agy
-      test -x /usr/local/bin/agy
 
       if [ ! -x /opt/agy-helper/.venv/bin/uvicorn ]; then
         python3 -m venv /opt/agy-helper/.venv
-        /opt/agy-helper/.venv/bin/pip install --no-cache-dir --upgrade pip
-        /opt/agy-helper/.venv/bin/pip install --no-cache-dir fastapi uvicorn httpx
+        /opt/agy-helper/.venv/bin/pip install --no-cache-dir \
+          "fastapi==0.115.6" \
+          "uvicorn==0.34.0" \
+          "httpx==0.28.1"
       fi
 
       cat <<'ENV_EOF' > /etc/agy-helper/env

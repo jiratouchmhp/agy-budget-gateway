@@ -55,7 +55,7 @@ describe('Wave 3 (W3-C): Immutable VSIX, MDM Kits, Packaging, Static MDM, Workfl
   it('CLI-01 & CLI-29: bumps defaults to 2.0.0, upgrades Dockerfile Go to 1.25, serves immutable VSIX + verbatim SHA256SUMS + Ed25519 signature', async () => {
     expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('2.0.0');
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'apps/api/Dockerfile'), 'utf8');
-    expect(dockerfile).toContain('FROM golang:1.25-alpine AS agy-connect-builder');
+    expect(dockerfile).toMatch(/FROM golang:1\.25-alpine(?:@sha256:[0-9a-f]{64})? AS agy-connect-builder/);
     expect(dockerfile).not.toContain('golang:1.24');
     expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=2\.0\.0/g)).toHaveLength(2);
 

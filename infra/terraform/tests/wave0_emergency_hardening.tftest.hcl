@@ -38,20 +38,23 @@ mock_provider "google-beta" {
 mock_provider "tls" {}
 
 variables {
-  project_id             = "example-project"
-  region                 = "us-central1"
-  environment            = "pilot"
-  gateway_sa_email       = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
-  control_plane_sa_email = "agy-control-plane-sa-pilot@example-project.iam.gserviceaccount.com"
-  soc_audit_cmek_key_id  = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
-  alert_push_base_url    = "https://example-abc123-uc.a.run.app"
-  alert_push_sa_email    = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
-  maintenance_job_name   = "agy-maintenance-job-pilot"
-  psa_network_id         = "projects/example-project/global/networks/agy-vpc-pilot"
-  pg_password_secret_id  = "agy-pg-password-pilot"
+  project_id               = "example-project"
+  region                   = "us-central1"
+  environment              = "pilot"
+  pg_password              = "mock-ephemeral-pg-password"
+  alert_notification_email = "ops@example.com"
+  gateway_sa_email         = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
+  control_plane_sa_email   = "agy-control-plane-sa-pilot@example-project.iam.gserviceaccount.com"
+  soc_audit_cmek_key_id    = "projects/example-project/locations/us-central1/keyRings/agy/cryptoKeys/agy"
+  alert_push_base_url      = "https://example-abc123-uc.a.run.app"
+  alert_push_sa_email      = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
+  maintenance_job_name     = "agy-maintenance-job-pilot"
+  psa_network_id           = "projects/example-project/global/networks/agy-vpc-pilot"
+  pg_password_secret_id    = "agy-pg-password-pilot"
 }
 
 run "observability_uses_partition_expiration_and_provisions_redis_eviction_alert" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -90,6 +93,7 @@ run "observability_uses_partition_expiration_and_provisions_redis_eviction_alert
 }
 
 run "observability_omits_redis_eviction_alert_when_disabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -104,6 +108,7 @@ run "observability_omits_redis_eviction_alert_when_disabled" {
 }
 
 run "data_enforces_redis_noeviction_policy" {
+  command = plan
   module {
     source = "./modules/data"
   }

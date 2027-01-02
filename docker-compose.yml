@@ -1,3 +1,16 @@
+# Local-development Docker Compose stack.
+# All published ports bind strictly to 127.0.0.1 and all secrets must be supplied via
+# environment variables or a local `.env` file (never committed). Example `.env`:
+#   POSTGRES_PASSWORD=$(openssl rand -hex 24)
+#   REDIS_PASSWORD=$(openssl rand -hex 24)
+#   LITELLM_MASTER_KEY=sk-local-$(openssl rand -hex 24)
+#   LITELLM_SALT_KEY=salt-$(openssl rand -hex 24)
+#   BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -base64 18)
+#   SESSION_SECRET=$(openssl rand -hex 32)
+#
+# LiteLLM uses a separate database (`LITELLM_DB`, default `litellm`) from the Control Plane
+# (`POSTGRES_DB`, default `agy_control_plane`) to match the production Cloud SQL layout.
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -5,10 +18,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agy}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agy_local_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}
       POSTGRES_DB: ${POSTGRES_DB:-agy_control_plane}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
@@ -18,22 +31,55 @@ services:
       timeout: 5s
       retries: 10
 
+  # Idempotently create the dedicated LiteLLM database so LiteLLM Prisma tables stay
+  # isolated from `agy_control_plane` on both fresh and existing `pg_data` volumes.
+  postgres-init:
+    image: postgres:16-alpine
+    container_name: agy-postgres-init
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-agy}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}
+      PGDATABASE: ${POSTGRES_DB:-agy_control_plane}
+      LITELLM_DB: ${LITELLM_DB:-litellm}
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        case "$${LITELLM_DB}" in
+          *[!A-Za-z0-9_]*|""|[0-9]*)
+            echo "ERROR: LITELLM_DB must be a simple SQL identifier (got '$${LITELLM_DB}')" >&2
+            exit 1
+            ;;
+        esac
+        if ! psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$${LITELLM_DB}'" | grep -qx 1; then
+          psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$${LITELLM_DB}\";"
+        fi
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   redis:
     image: redis:7-alpine
     container_name: agy-redis
     restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}
     command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - "${REDIS_PASSWORD:-agy_redis_local_dev}"
+      - sh
+      - -eu
+      - -c
+      - 'exec redis-server --appendonly yes --requirepass "$${REDISCLI_AUTH}"'
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-agy_redis_local_dev}\" ping | grep -q PONG"]
+      # REDISCLI_AUTH is read from the container environment instead of passing `-a` in argv.
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -45,26 +91,29 @@ services:
     container_name: agy-litellm-gateway
     restart: unless-stopped
     ports:
-      - "${GATEWAY_PORT:-4000}:8080"
+      - "127.0.0.1:${GATEWAY_PORT:-4000}:8080"
     environment:
       PORT: "8080"
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-agy-local-master-key}
-      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:-salt-agy-local-dev}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:-agy_local_dev_password}@postgres:5432/${POSTGRES_DB:-agy_control_plane}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env or environment (e.g. sk-local- + openssl rand -hex 24)}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?Set LITELLM_SALT_KEY in .env or environment (e.g. openssl rand -hex 24)}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}@postgres:5432/${LITELLM_DB:-litellm}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-agy_redis_local_dev}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}
       REDIS_SSL: "false"
       GCP_PROJECT_ID: "${GCP_PROJECT_ID:-local-dev-project}"
       GCP_REGION: "${GCP_REGION:-us-central1}"
       # Disabled by default for local Docker mode without GCP ADC; set MODEL_ARMOR_ENABLED=true with ADC mounted to test inline SDP.
       MODEL_ARMOR_ENABLED: "${MODEL_ARMOR_ENABLED:-false}"
       MODEL_ARMOR_TEMPLATE_ID: "${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
+      GATEWAY_PUBLIC_HOST: "${GATEWAY_PUBLIC_HOST:-http://localhost:4000}"
       CONTROL_PLANE_PORTAL_URL: "${CONTROL_PLANE_PORTAL_URL:-http://localhost:8080}"
       BUDGET_FAIL_OPEN: "${BUDGET_FAIL_OPEN:-false}"
     depends_on:
       postgres:
         condition: service_healthy
+      postgres-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:
@@ -81,25 +130,25 @@ services:
     container_name: agy-control-plane
     restart: unless-stopped
     ports:
-      - "${CONTROL_PLANE_PORT:-8080}:8080"
+      - "127.0.0.1:${CONTROL_PLANE_PORT:-8080}:8080"
     environment:
       NODE_ENV: production
       PORT: "8080"
       HOST: "0.0.0.0"
-      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:-agy_local_dev_password}@postgres:5432/${POSTGRES_DB:-agy_control_plane}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-agy_redis_local_dev}@redis:6379
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}@postgres:5432/${POSTGRES_DB:-agy_control_plane}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}@redis:6379
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-agy_redis_local_dev}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env or environment (e.g. openssl rand -hex 24)}
       REDIS_SSL: "false"
       LITELLM_INTERNAL_URL: http://gateway:8080
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-agy-local-master-key}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env or environment (e.g. sk-local- + openssl rand -hex 24)}
       AUTH_MODE: "${AUTH_MODE:-local_pilot}"
       IDP_PROVIDER: "${IDP_PROVIDER:-standalone_local}"
       SEED_MODE: "${SEED_MODE:-bootstrap}"
       BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:-admin@local.dev}"
-      BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:-local-admin-password-change-me}"
-      SESSION_SECRET: "${SESSION_SECRET:-local-dev-session-secret-0123456789abcdef}"
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD in .env or environment (min 12 chars)}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env or environment (e.g. openssl rand -hex 32)}
       GATEWAY_PUBLIC_HOST: "${GATEWAY_PUBLIC_HOST:-http://localhost:4000}"
       CONTROL_PLANE_HOST: "${CONTROL_PLANE_HOST:-http://localhost:8080}"
       CORP_CA_CERT_PATH: "${CORP_CA_CERT_PATH:-}"

@@ -70,3 +70,41 @@ variable "enable_eval_runner" {
   type        = bool
   default     = false
 }
+
+variable "secret_replication_locations" {
+  description = "GCP regions for user-managed Secret Manager replication (defaults to [var.region] for data residency). Pass [] to opt into legacy global automatic replication."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "secret_cmek_key_id" {
+  description = "Optional Cloud KMS CryptoKey resource ID for Secret Manager CMEK encryption at rest (use with a single-region secret_replication_locations entry; leave empty for Google-managed encryption)."
+  type        = string
+  default     = ""
+}
+
+variable "kms_protection_level" {
+  description = "Cloud KMS protection level for the SOC prompt audit CMEK key ('SOFTWARE' or 'HSM')."
+  type        = string
+  default     = "SOFTWARE"
+
+  validation {
+    condition     = contains(["SOFTWARE", "HSM"], var.kms_protection_level)
+    error_message = "kms_protection_level must be 'SOFTWARE' or 'HSM'."
+  }
+}
+
+variable "custom_control_plane_secret_ids" {
+  description = "Optional list of custom-override Secret Manager secret IDs (strictly prefixed with 'agy-') granted roles/secretmanager.secretAccessor to control_plane_sa."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for secret_id in var.custom_control_plane_secret_ids :
+      can(regex("^agy-[A-Za-z0-9_-]+$", secret_id))
+    ])
+    error_message = "Every entry in custom_control_plane_secret_ids must start with 'agy-' and contain only letters, digits, underscores, or hyphens."
+  }
+}

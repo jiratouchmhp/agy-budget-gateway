@@ -42,6 +42,8 @@ variables {
   project_number             = "123456789012"
   region                     = "us-central1"
   environment                = "pilot"
+  pg_password                = "mock-ephemeral-pg-password"
+  alert_notification_email   = "ops@example.com"
   alert_push_sa_email        = "agy-alerts-sa-pilot@example-project.iam.gserviceaccount.com"
   gateway_sa_email           = "agy-gateway-sa-pilot@example-project.iam.gserviceaccount.com"
   control_plane_sa_email     = "agy-control-plane-sa-pilot@example-project.iam.gserviceaccount.com"
@@ -161,6 +163,7 @@ run "cloud_run_multi_device_custom_trusted_proxy_hops_respects_override" {
 }
 
 run "observability_provisions_model_armor_quota_alert_when_enabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
@@ -185,6 +188,7 @@ run "observability_provisions_model_armor_quota_alert_when_enabled" {
 }
 
 run "observability_omits_model_armor_quota_alert_when_disabled" {
+  command = plan
   module {
     source = "./modules/observability"
   }
