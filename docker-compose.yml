@@ -63,7 +63,7 @@ services:
         condition: service_healthy
 
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     container_name: agy-redis
     restart: unless-stopped
     environment:
