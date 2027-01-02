@@ -19,6 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { BRAND_NAME } = require('./brand');
 const {
+  buildWindowsDerivedKeyExecArgs,
   parseJsonObjectOrNull,
   readFileOrNull,
   stableJsonStringify,
@@ -64,11 +65,6 @@ const EFFORT_DESCRIPTIONS = Object.freeze({
 
 const POSIX_AUTH_SCRIPT =
   'printf \'%s.%s\\n\' "$(cat "$1")" "$(printf \'%s\' "$(pwd)" | base64 | tr \'+/\' \'-_\' | tr -d \'=\\n\')"';
-const WINDOWS_AUTH_SCRIPT_PREFIX = "$k=(Get-Content -LiteralPath '";
-const WINDOWS_AUTH_SCRIPT_SUFFIX =
-  "' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)";
-// PowerShell treats U+2018-U+201B as single-quote delimiters alongside ASCII `'`.
-const UNSAFE_POWERSHELL_KEY_PATH_RE = /[\0\r\n\u2018\u2019\u201A\u201B]/;
 
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
@@ -148,31 +144,21 @@ function formatTomlString(value) {
 /**
  * Returns the exact `[model_providers.company_gateway.auth]` executable and argv.
  * On POSIX, passes `keyPath` as a separate argv element to `/bin/sh -c`.
- * On Windows, embeds `keyPath` inside a single-quoted PowerShell `-LiteralPath` literal
- * (doubling `'`) because Windows PowerShell 5.1 `-Command` joins trailing arguments with
- * spaces instead of populating `$args[0]`. Rejects control/Unicode-quote characters that
- * cannot be safely enclosed in a PowerShell single-quoted string.
+ * On Windows, uses `process.execPath` (or `agy-connect print-key`) with zero inline
+ * PowerShell so PowerShell Constrained Language Mode (CLM) never breaks derived keys.
  *
  * @param {string} keyPath
  * @param {string} [platform]
+ * @param {{ nodeExecPath?: string, agyConnectPath?: string, env?: Record<string, string | undefined> }} [options]
  * @returns {{ command: string, args: string[] }}
  */
-function getCodexAuthCommand(keyPath, platform = process.platform) {
+function getCodexAuthCommand(keyPath, platform = process.platform, options = {}) {
   const key = String(keyPath);
   if (platform === 'win32') {
-    if (UNSAFE_POWERSHELL_KEY_PATH_RE.test(key)) {
-      throw new Error('Codex key path contains characters unsafe for PowerShell quoting');
-    }
-    const escapedKeyPath = key.replace(/'/g, "''");
-    return {
-      command: 'powershell.exe',
-      args: [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `${WINDOWS_AUTH_SCRIPT_PREFIX}${escapedKeyPath}${WINDOWS_AUTH_SCRIPT_SUFFIX}`,
-      ],
-    };
+    return buildWindowsDerivedKeyExecArgs(key, {
+      ...options,
+      surface: CODEX_SURFACE,
+    });
   }
   return {
     command: '/bin/sh',

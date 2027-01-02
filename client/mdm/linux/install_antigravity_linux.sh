@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Linux Fleet MDM Installer
+# AI Enterprise Gateway - Linux Fleet MDM Installer
 # ==============================================================================
 # Root-level installer for Debian/Ubuntu/RHEL/Fedora/Arch developer workstations:
 #   - `broker` mode (default, Zero-Key-Exposure ES256 + RFC 9449 DPoP):
@@ -36,9 +36,10 @@ LOCAL_BINARY=""
 CA_CERT_PATH=""
 CLIENT_CERT_PATH=""
 CLIENT_KEY_PATH=""
-KEY_OWNER="root"
+KEY_OWNER=""
 KEY_GROUP="root"
 KEY_MODE="0600"
+ALLOW_INSECURE_LOCALHOST="false"
 UNINSTALL="false"
 
 usage() {
@@ -47,7 +48,7 @@ Usage: sudo bash client/mdm/linux/install_antigravity_linux.sh --gateway-url <UR
        sudo bash client/mdm/linux/install_antigravity_linux.sh --uninstall
 
 Required (unless --uninstall is specified):
-  --gateway-url <URL>       HTTPS URL of the Antigravity Enterprise Gateway
+  --gateway-url <URL>       HTTPS URL of the AI Enterprise Gateway
                             (e.g. https://agy-gateway.company.com)
 
 Options:
@@ -60,9 +61,11 @@ Options:
   --cert <PATH>             Workstation client certificate PEM file (required in `mtls` mode).
   --key <PATH>              Workstation client private key PEM file (required in `mtls` mode).
   --key-owner <USER>        Owner username for `/etc/antigravity/certs/client.key` in `mtls` mode
-                            (defaults to SUDO_USER if set, else root).
+                            (defaults to SUDO_USER if set; required when running unattended as root).
   --key-group <GROUP>       Group for `/etc/antigravity/certs/client.key` in `mtls` mode (default: root).
   --key-mode <OCTAL>        File mode for `/etc/antigravity/certs/client.key` (default: 0600; use 0640 with --key-group).
+  --allow-insecure-localhost
+                            Permit http:// only for localhost/127.0.0.1/[::1] during local tests.
   --uninstall               Disable global systemd user service and remove managed files cleanly.
   -h, --help                Show this help message.
 EOF
@@ -110,6 +113,10 @@ while [[ $# -gt 0 ]]; do
       KEY_MODE="${2:?Missing value for --key-mode}"
       shift 2
       ;;
+    --allow-insecure-localhost)
+      ALLOW_INSECURE_LOCALHOST="true"
+      shift
+      ;;
     --uninstall)
       UNINSTALL="true"
       shift
@@ -143,7 +150,7 @@ PROFILE_OTEL_PATH="/etc/profile.d/antigravity-otel.sh"
 ENVD_OTEL_PATH="/etc/environment.d/60-antigravity-otel.conf"
 
 if [[ "${UNINSTALL}" == "true" ]]; then
-  echo "==> Uninstalling Antigravity Enterprise Gateway Linux MDM configuration..."
+  echo "==> Uninstalling AI Enterprise Gateway Linux MDM configuration..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --global disable agy-connect.service >/dev/null 2>&1 || true
   fi
@@ -152,13 +159,17 @@ if [[ "${UNINSTALL}" == "true" ]]; then
     update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
   fi
   echo "[OK] Removed ${SYSTEMD_UNIT_PATH}, ${DESKTOP_HANDLER_PATH}, ${PROFILE_OTEL_PATH}, ${ENVD_OTEL_PATH}, ${INSTALLED_BIN}, and ${MDM_SETTINGS}."
-  echo "     Note: individual users can restore their personal ~/.gemini/config/config.json backup via setup_laptop_unix.sh --reset."
+  echo "     Note: individual users can restore their personal ~/.gemini/config/config.json backup via agy-connect revert --yes."
   exit 0
 fi
 
 GATEWAY_URL="${GATEWAY_URL%/}"
-if [[ -z "${GATEWAY_URL}" || ! "${GATEWAY_URL}" =~ ^https?:// ]]; then
-  echo "ERROR: --gateway-url is required and must start with https:// or http://." >&2
+IS_LOOPBACK_HTTP="false"
+if printf '%s' "${GATEWAY_URL}" | grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)'; then
+  IS_LOOPBACK_HTTP="true"
+fi
+if [[ -z "${GATEWAY_URL}" ]] || { ! printf '%s' "${GATEWAY_URL}" | grep -Eq '^https://' && [[ "${ALLOW_INSECURE_LOCALHOST}" != "true" || "${IS_LOOPBACK_HTTP}" != "true" ]]; }; then
+  echo "ERROR: --gateway-url is required and must start with https:// (use --allow-insecure-localhost only for local loopback testing)." >&2
   usage >&2
   exit 1
 fi
@@ -281,16 +292,19 @@ if [[ "${MODE}" == "broker" ]]; then
     CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
     BIN_TMP="${TMP_DIR}/agy-connect-linux-${BIN_ARCH}"
 
-    CURL_CA=()
+    CURL_OPTS=(-fsSL)
+    if printf '%s' "${GATEWAY_URL}" | grep -Eq '^https://'; then
+      CURL_OPTS+=(--proto '=https' --tlsv1.2)
+    fi
     if [[ -n "${INSTALLED_CA}" ]]; then
-      CURL_CA=(--cacert "${INSTALLED_CA}")
+      CURL_OPTS+=(--cacert "${INSTALLED_CA}")
     fi
 
     echo "==> Downloading checksums from ${CHECKSUMS_URL}..."
-    curl -fsSL --max-time 30 ${CURL_CA[@]+"${CURL_CA[@]}"} "${CHECKSUMS_URL}" -o "${CHECKSUMS_FILE}"
+    curl "${CURL_OPTS[@]}" --max-time 30 "${CHECKSUMS_URL}" -o "${CHECKSUMS_FILE}"
 
     echo "==> Downloading agy-connect (linux/${BIN_ARCH}) from ${BINARY_URL}..."
-    curl -fsSL --max-time 120 ${CURL_CA[@]+"${CURL_CA[@]}"} "${BINARY_URL}" -o "${BIN_TMP}"
+    curl "${CURL_OPTS[@]}" --max-time 120 "${BINARY_URL}" -o "${BIN_TMP}"
 
     EXPECTED_SHA="$(awk -v arch="${BIN_ARCH}" '
       {
@@ -473,9 +487,18 @@ else
   INSTALLED_KEY="${CERT_DIR}/client.key"
 
   EFFECTIVE_KEY_OWNER="${KEY_OWNER}"
-  if [[ "${EFFECTIVE_KEY_OWNER}" == "root" && -n "${SUDO_USER:-}" ]]; then
+  if [[ -z "${EFFECTIVE_KEY_OWNER}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
     EFFECTIVE_KEY_OWNER="${SUDO_USER}"
   fi
+  if [[ -z "${EFFECTIVE_KEY_OWNER}" ]]; then
+    echo "ERROR: --key-owner <USER> is required in 'mtls' mode when running unattended without SUDO_USER so client.key is not left owned by root (0600)." >&2
+    exit 1
+  fi
+
+  command -v python3 >/dev/null 2>&1 || {
+    echo "ERROR: python3 is required in 'mtls' mode to render admin_settings.json safely." >&2
+    exit 1
+  }
 
   install -m 0644 -o root -g root "${CLIENT_CERT_PATH}" "${INSTALLED_CERT}"
   install -m "${KEY_MODE}" -o "${EFFECTIVE_KEY_OWNER}" -g "${KEY_GROUP}" "${CLIENT_KEY_PATH}" "${INSTALLED_KEY}"

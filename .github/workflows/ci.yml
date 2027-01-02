@@ -29,6 +29,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -60,10 +62,12 @@ jobs:
         run: pnpm --filter @agy/api test
 
   python:
-    name: Python Gateway & Loopback Helper Tests
+    name: Python Gateway Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -73,19 +77,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblua5.2-0
 
       - name: Install Python test dependencies
-        run: python3 -m pip install --upgrade pip pyyaml cryptography -r client/loopback_helper/requirements.txt
+        run: python3 -m pip install --upgrade pip pyyaml cryptography
 
       - name: Run Gateway callback & budget tests
         run: python3 -m unittest discover -s gateway/tests -v
-
-      - name: Run Loopback Helper tests
-        run: python3 -m unittest discover -s client/loopback_helper/tests -v
 
   eval_runner:
     name: Evaluation Runner Tests & Tasks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -114,10 +117,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - name: Verify zero external Go dependencies
@@ -151,6 +156,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -275,6 +282,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -282,15 +291,17 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Run IDE extension unit tests
-        run: node --test client/agy-connect-vscode/test/extension.test.mjs client/agy-connect-vscode/test/copilot.test.mjs client/agy-connect-vscode/test/copilotCli.test.mjs
+      - name: Run IDE extension unit tests & JS conformance suite
+        run: |
+          npm --prefix client/agy-connect-vscode test
+          node client/conformance/run_js.mjs
 
       - name: Build and verify .vsix archive
         run: |
@@ -383,6 +394,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Validate Dockerfile non-root defaults & local COPY targets
         run: |

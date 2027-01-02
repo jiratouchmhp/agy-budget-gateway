@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Microsoft Intune Win32 App Custom Detection Script for Antigravity Enterprise Gateway.
+    Microsoft Intune Win32 App Custom Detection Script for AI Enterprise Gateway.
 
 .DESCRIPTION
     Intune marks a Win32 App as "Detected" ONLY when this script exits with code 0 AND

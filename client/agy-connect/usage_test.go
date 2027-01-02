@@ -228,15 +228,15 @@ func TestUsageEndpointAuthAndPassiveSSETap(t *testing.T) {
 	clockRef = clock
 	client := proxySrv.Client()
 
-	// 1. /_agy_connect/usage MUST reject missing or wrong X-AGY-Local-Secret (401) and non-loopback Host (403).
+	// 1. /_agy_connect/usage MUST reject missing or wrong X-AGY-Local-Secret (403) and non-loopback Host (403).
 	req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/usage", nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("usage missing secret req: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without X-AGY-Local-Secret, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-AGY-Local-Secret, got %d", resp.StatusCode)
 	}
 
 	req, _ = http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/usage", nil)
@@ -246,8 +246,8 @@ func TestUsageEndpointAuthAndPassiveSSETap(t *testing.T) {
 		t.Fatalf("usage wrong secret req: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 with wrong X-AGY-Local-Secret, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 with wrong X-AGY-Local-Secret, got %d", resp.StatusCode)
 	}
 
 	req, _ = http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/usage", nil)

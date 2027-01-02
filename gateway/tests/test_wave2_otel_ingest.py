@@ -1279,5 +1279,81 @@ class TestWave2FixSharedStateFallbacks(unittest.IsolatedAsyncioTestCase):
                 sys.modules["custom_auth"] = saved_ca_mod
 
 
+class TestWave3SetupSignatureRelay(unittest.IsolatedAsyncioTestCase):
+    async def test_setup_checksums_signature_routes_relayed_verbatim(self) -> None:
+        raw_sig = bytes((i * 7 + 128) & 0xFF for i in range(64))
+        calls: List[Dict[str, Any]] = []
+
+        class _FakeHttpClient:
+            async def request(
+                self,
+                method: str,
+                url: str,
+                headers: Optional[Dict[str, str]] = None,
+                **_kw: Any,
+            ) -> Any:
+                calls.append({"method": method, "url": url, "headers": dict(headers or {})})
+                return SimpleNamespace(
+                    status_code=200,
+                    content=b"" if method == "HEAD" else raw_sig,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(len(raw_sig)),
+                        "Cache-Control": "private, no-store",
+                        "Vary": "X-AGY-Broker-Relay",
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Internal-Leak": "drop-me",
+                    },
+                )
+
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=_FakeHttpClient(),
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
+
+        cases = (
+            ("/agy-broker/setup/checksums.txt.sig", "/api/v1/setup/checksums.txt.sig"),
+            ("/agy-broker/setup/SHA256SUMS.sig", "/api/v1/setup/SHA256SUMS.sig"),
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"AGY_BROKER_RELAY_SECRET": "relay-secret-wave3-test", "CONTROL_PLANE_IAP_SIGNED_JWT": ""},
+            clear=False,
+        ):
+            for public_path, upstream_path in cases:
+                self.assertFalse(otel_ingest.is_blocked_public_admin_path(public_path))
+                self.assertTrue(otel_ingest.is_allowed_gateway_path(public_path))
+                for method in ("GET", "HEAD"):
+                    self.assertIn((public_path, method), route_map)
+                    req = _FakeRequest(
+                        method=method,
+                        path=public_path,
+                        headers={"Cookie": "must-not-forward=1"},
+                    )
+                    req.url = f"https://gw.example.com{public_path}"  # type: ignore[attr-defined]
+                    req.client = SimpleNamespace(host="198.51.100.77")  # type: ignore[attr-defined]
+                    resp = await route_map[(public_path, method)](req)
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(resp.media_type, "application/octet-stream")
+                    resp_headers = {k.lower(): v for k, v in (resp.headers or {}).items()}
+                    self.assertEqual(resp_headers.get("cache-control"), "private, no-store")
+                    self.assertEqual(resp_headers.get("vary"), "X-AGY-Broker-Relay")
+                    self.assertEqual(resp_headers.get("x-content-type-options"), "nosniff")
+                    self.assertNotIn("x-internal-leak", resp_headers)
+                    if "content-type" in resp_headers:
+                        self.assertEqual(resp_headers["content-type"], "application/octet-stream")
+                    self.assertEqual(_resp_bytes(resp), b"" if method == "HEAD" else raw_sig)
+
+                    last = calls[-1]
+                    self.assertEqual(last["method"], method)
+                    self.assertEqual(last["url"], f"https://control-plane.internal{upstream_path}")
+                    self.assertIn(last["headers"].get("X-AGY-Broker-Relay"), ("true", "1"))
+                    self.assertEqual(last["headers"].get("X-AGY-Relay-Secret"), "relay-secret-wave3-test")
+                    self.assertNotIn("Cookie", last["headers"])
+
+
 if __name__ == "__main__":
     unittest.main()

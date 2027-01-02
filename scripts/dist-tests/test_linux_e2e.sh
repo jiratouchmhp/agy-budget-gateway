@@ -20,7 +20,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE="root"
-VERSION="1.1.0"
+VERSION="2.0.0"
 
 usage() {
   cat <<'EOF'
@@ -215,7 +215,7 @@ node "${REPO_ROOT}/client/agy-connect-vscode/scripts/build_vsix.mjs" --out "${VS
 # 2. Verify .deb metadata/unpack & .vsix zip + uninstallHook.js
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [User-Space 1/6] Verifying .deb package structure & dpkg-deb unpack..."
+echo "==> [User-Space 1/5] Verifying .deb package structure & dpkg-deb unpack..."
 dpkg-deb -I "${DEB_FILE}"
 DEB_CONTENTS="$(dpkg-deb -c "${DEB_FILE}")"
 printf '%s\n' "${DEB_CONTENTS}"
@@ -234,7 +234,7 @@ sh -n "${DEB_CTRL}/prerm"
 echo "[PASS] .deb dpkg-deb metadata, unpack, desktop handler & maintainer scripts verified"
 
 echo ""
-echo "==> [User-Space 2/6] Verifying .vsix zip archive & uninstallHook.js clean restore..."
+echo "==> [User-Space 2/5] Verifying .vsix zip archive & uninstallHook.js clean restore..."
 python3 - "${VSIX_FILE}" <<'PYEOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "r") as zf:
@@ -319,7 +319,7 @@ echo "[OK] Local CP=${CP_URL} Gateway=${GATEWAY_URL}"
 # 4. Real enroll-uri + loopback serve + DPoP inference + doctor + usage + revert
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [User-Space 3/6] Real enroll-uri -> serve -> DPoP proxy -> doctor -> usage --once -> revert..."
+echo "==> [User-Space 3/5] Real enroll-uri -> serve -> DPoP proxy -> doctor -> usage --once -> revert..."
 USER_HOME="${WORK_DIR}/user-home"
 mkdir -p "${USER_HOME}/.gemini/config"
 cat > "${USER_HOME}/.gemini/config/config.json" <<'EOF'
@@ -332,6 +332,24 @@ USER_ORIG_SHA="$(sha256_file "${USER_HOME}/.gemini/config/config.json")"
 
 PROXY_PORT="$(pick_free_port)"
 DEEP_LINK="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field desktopApp)"
+
+# Headless Linux runners have no libsecret keyring; verify fail-closed default when
+# D-Bus/secret-tool is unavailable, then opt in explicitly for the rest of the suite.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] || ! command -v secret-tool >/dev/null 2>&1; then
+  FAIL_CLOSED_HOME="${WORK_DIR}/fail-closed-home"
+  mkdir -p "${FAIL_CLOSED_HOME}"
+  FAIL_CLOSED_LINK="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field desktopApp)"
+  set +e
+  AGY_ALLOW_FILE_STORE="" HOME="${FAIL_CLOSED_HOME}" "${AGY_BIN}" enroll-uri --yes --allow-insecure-localhost --no-service --port "${PROXY_PORT}" "${FAIL_CLOSED_LINK}" >/dev/null 2>&1
+  FAIL_CLOSED_RC=$?
+  set -e
+  if [ "${FAIL_CLOSED_RC}" -eq 0 ]; then
+    echo "ERROR: Expected enroll-uri to fail closed without AGY_ALLOW_FILE_STORE=1 on headless Linux!" >&2
+    exit 1
+  fi
+  echo "[PASS] Confirmed enroll-uri fails closed without AGY_ALLOW_FILE_STORE=1 on headless Linux"
+fi
+export AGY_ALLOW_FILE_STORE=1
 
 HOME="${USER_HOME}" "${AGY_BIN}" enroll-uri --yes --allow-insecure-localhost --no-service --port "${PROXY_PORT}" "${DEEP_LINK}"
 
@@ -403,84 +421,21 @@ fi
 echo "[PASS] agy-connect revert --yes restored exact pre-install config.json (${USER_RESTORED_SHA})"
 
 # ------------------------------------------------------------------------------
-# 5. setup_laptop_unix.sh (env, broker, --reset)
+# 5. Hosted /api/v1/setup/install.sh + /uninstall.sh (including post-delete fallback restore)
+#    (Legacy client/setup/setup_laptop_unix.sh was retired in v2.0.0.)
 # ------------------------------------------------------------------------------
-echo ""
-echo "==> [User-Space 4/6] Testing setup_laptop_unix.sh (env, broker, --reset)..."
-# Provide an offline `agy` stub only when `agy` is absent so setup_laptop_unix.sh does not hit network
 STUB_PATH_PREFIX=""
 if ! command -v agy >/dev/null 2>&1; then
   cat > "${STUB_BIN}/agy" <<'EOF'
 #!/bin/sh
-echo "agy 1.0.0-e2e-stub"
+echo "agy 2.0.0-e2e-stub"
 EOF
   chmod 0755 "${STUB_BIN}/agy"
   STUB_PATH_PREFIX="${STUB_BIN}:"
 fi
 
-SETUP_HOME="${WORK_DIR}/setup-home"
-mkdir -p "${SETUP_HOME}/.gemini/config"
-cat > "${SETUP_HOME}/.gemini/config/config.json" <<'EOF'
-{
-  "theme": "solarized",
-  "userPreference": "preserve-setup-laptop"
-}
-EOF
-SETUP_ORIG_SHA="$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")"
-
-# 5a. env mode + reset
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --mode env \
-  --gateway-url "${GATEWAY_URL}" \
-  --api-key "sk-e2e-test-key-001" \
-  --profile "${SETUP_HOME}/.bashrc" \
-  --skip-test
-
-test -f "${SETUP_HOME}/.config/antigravity/gateway.env"
-grep -Fq 'AGY_LLM_GATEWAY_URL' "${SETUP_HOME}/.config/antigravity/gateway.env"
-grep -Fq '.config/antigravity/gateway.env' "${SETUP_HOME}/.bashrc"
-
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --reset --profile "${SETUP_HOME}/.bashrc"
-
-SETUP_RESTORED_ENV_SHA="$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")"
-test "${SETUP_RESTORED_ENV_SHA}" = "${SETUP_ORIG_SHA}"
-test ! -f "${SETUP_HOME}/.config/antigravity/gateway.env"
-! grep -Fq '.config/antigravity/gateway.env' "${SETUP_HOME}/.bashrc"
-echo "[PASS] setup_laptop_unix.sh --mode env + --reset verified"
-
-# 5b. broker mode + reset
-BROKER_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field bootstrapCode)"
-SETUP_PROXY_PORT="$(pick_free_port)"
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --mode broker \
-  --gateway-url "${GATEWAY_URL}" \
-  --broker-url "${BROKER_URL}" \
-  --control-plane-url "${CP_URL}" \
-  --code "${BROKER_CODE}" \
-  --port "${SETUP_PROXY_PORT}" \
-  --no-browser \
-  --no-service \
-  --skip-test
-
-test -x "${SETUP_HOME}/.local/bin/agy-connect"
-grep -Fq "http://127.0.0.1:${SETUP_PROXY_PORT}" "${SETUP_HOME}/.gemini/config/config.json"
-
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" --reset
-
-SETUP_RESTORED_BROKER_SHA="$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")"
-test "${SETUP_RESTORED_BROKER_SHA}" = "${SETUP_ORIG_SHA}"
-echo "[PASS] setup_laptop_unix.sh --mode broker + --reset verified"
-
-# ------------------------------------------------------------------------------
-# 6. Hosted /api/v1/setup/install.sh + /uninstall.sh (including post-delete fallback restore)
-# ------------------------------------------------------------------------------
 echo ""
-echo "==> [User-Space 5/6] Testing hosted /setup/install.sh + /uninstall.sh fallback restore..."
+echo "==> [User-Space 4/5] Testing hosted /setup/install.sh + /uninstall.sh fallback restore..."
 # Confirm default kill-switch returns HTTP 403
 KILL_CODE="$(curl -sSL -o /dev/null -w '%{http_code}' "${SETUP_BASE_URL}/install.sh")"
 if [ "${KILL_CODE}" != "403" ]; then
@@ -503,7 +458,7 @@ HOSTED_ORIG_SHA="$(sha256_file "${HOSTED_HOME}/.gemini/config/config.json")"
 HOSTED_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field bootstrapCode)"
 curl -fsSL "${SETUP_BASE_URL}/install.sh?code=${HOSTED_CODE}" -o "${WORK_DIR}/hosted-install.sh"
 bash -n "${WORK_DIR}/hosted-install.sh"
-HOME="${HOSTED_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" bash "${WORK_DIR}/hosted-install.sh"
+HOME="${HOSTED_HOME}" AGY_ALLOW_INSECURE_LOCALHOST=1 PATH="${STUB_PATH_PREFIX}${PATH}" bash "${WORK_DIR}/hosted-install.sh"
 
 test -x "${HOSTED_HOME}/.local/bin/agy-connect"
 grep -Fq 'local-broker-managed' "${HOSTED_HOME}/.gemini/config/config.json"
@@ -534,7 +489,7 @@ test "${KILL_CODE_AFTER}" = "403"
 # 7. Server-generated MDM bundles (JSON + syntax + broker customHeaders check)
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [User-Space 6/6] Validating server-generated Linux MDM bundles (broker, mtls, direct_paygo)..."
+echo "==> [User-Space 5/5] Validating server-generated Linux MDM bundles (broker, mtls, direct_paygo)..."
 for BMODE in broker mtls direct_paygo; do
   QUERY="mode=${BMODE}"
   if [ "${BMODE}" = "direct_paygo" ]; then
@@ -648,6 +603,7 @@ echo ""
 echo "==> [Root 2/5] Real install_antigravity_linux.sh --mode broker + MDM coexistence..."
 run_root bash "${REPO_ROOT}/client/mdm/linux/install_antigravity_linux.sh" \
   --mode broker \
+  --allow-insecure-localhost \
   --gateway-url "${GATEWAY_URL}"
 
 test -f /etc/antigravity/admin_settings.json
@@ -673,6 +629,7 @@ MDM_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${
   --broker-url "${BROKER_URL}" \
   --gateway-url "${GATEWAY_URL}" \
   --code "${MDM_CODE}" \
+  --allow-insecure-localhost \
   --no-browser
 
 if [ -e "${ORIG_REAL_HOME}/.config/systemd/user/agy-connect.service" ]; then
@@ -704,9 +661,11 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 
 run_root bash "${REPO_ROOT}/client/mdm/linux/install_antigravity_linux.sh" \
   --mode mtls \
+  --allow-insecure-localhost \
   --gateway-url "${GATEWAY_URL}" \
   --cert "${CERTS_DIR}/client.pem" \
   --key "${CERTS_DIR}/client.key" \
+  --key-owner "$(id -un)" \
   --ca-cert "${CERTS_DIR}/ca.pem"
 
 KEY_MODE="$(stat -c '%a' /etc/antigravity/certs/client.key)"
@@ -736,6 +695,7 @@ command -v ansible-playbook >/dev/null 2>&1 || {
 ansible-playbook -i localhost, -c local \
   "${REPO_ROOT}/client/mdm/linux/ansible/antigravity_playbook.yml" \
   -e agy_mode=broker \
+  -e agy_allow_insecure_localhost=true \
   -e "agy_gateway_url=${GATEWAY_URL}"
 
 test -x /usr/local/bin/agy-connect
@@ -747,6 +707,7 @@ ANSIBLE_RUN2_OUT="${WORK_DIR}/ansible-run2.log"
 ansible-playbook -i localhost, -c local \
   "${REPO_ROOT}/client/mdm/linux/ansible/antigravity_playbook.yml" \
   -e agy_mode=broker \
+  -e agy_allow_insecure_localhost=true \
   -e "agy_gateway_url=${GATEWAY_URL}" | tee "${ANSIBLE_RUN2_OUT}"
 
 grep -Eq 'changed=0[[:space:]]+unreachable=0[[:space:]]+failed=0' "${ANSIBLE_RUN2_OUT}" || {
@@ -758,9 +719,11 @@ echo "[PASS] Ansible broker mode idempotency verified (changed=0 on second run)"
 ansible-playbook -i localhost, -c local \
   "${REPO_ROOT}/client/mdm/linux/ansible/antigravity_playbook.yml" \
   -e agy_mode=mtls \
+  -e agy_allow_insecure_localhost=true \
   -e "agy_gateway_url=${GATEWAY_URL}" \
   -e "agy_mtls_client_cert_src=${CERTS_DIR}/client.pem" \
   -e "agy_mtls_client_key_src=${CERTS_DIR}/client.key" \
+  -e "agy_mtls_key_owner=$(id -un)" \
   -e "agy_ca_cert_src=${CERTS_DIR}/ca.pem"
 
 test "$(stat -c '%a' /etc/antigravity/certs/client.key)" = "600"

@@ -4,7 +4,7 @@
     "enabled": true,
     "url": "http://127.0.0.1:8787",
     "wireProtocol": "genai",
-    "apiKey": "local-loopback-managed-by-agy-auth-helper",
+    "apiKey": "local-broker-managed",
     "routeWebFetch": false
   },
   "models": {

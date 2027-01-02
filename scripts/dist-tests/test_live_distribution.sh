@@ -14,7 +14,7 @@
 #   5. When `--control-plane-url` is provided, fetches all 9 server-generated
 #      `/api/v1/ops/mdm-bundle/{macos,windows,linux}?mode={broker,mtls,direct_paygo}`
 #      bundles and validates JSON, broker-mode absence of `customHeaders`,
-#      `ProgramFiles` path + `Users:(RX)` on Windows, and gateway relay URLs.
+#      `ProgramFiles` path + `*S-1-5-32-545:(RX)` on Windows, and gateway relay URLs.
 #
 # Portability: Bash 3.2 safe (no Bash 4+ parameter case ops or GNU in-place sed).
 #
@@ -322,8 +322,8 @@ if target_mode == "broker":
         assert "ProgramFiles" in install_script, (
             "windows/broker install script must install agy-connect.exe under ProgramFiles"
         )
-        assert "Users:(RX)" in install_script, (
-            "windows/broker install script must grant Users:(RX) on agy-connect.exe"
+        assert "*S-1-5-32-545:(RX)" in install_script, (
+            "windows/broker install script must grant *S-1-5-32-545:(RX) on agy-connect.exe"
         )
 elif target_mode == "mtls":
     assert gw.get("enabled") is True, f"{target_os}/mtls gateway.enabled must be true"

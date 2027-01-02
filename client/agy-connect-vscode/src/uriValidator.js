@@ -216,6 +216,10 @@ function validateTrustedExternalUrl(rawUrl, fieldName, options = {}) {
       errorCode = 'UNTRUSTED_CONTROL_PLANE_HOST';
     } else if (fieldName === 'broker' || fieldName === 'brokerUrl') {
       errorCode = 'UNTRUSTED_BROKER_HOST';
+    } else if (fieldName === 'portal' || fieldName === 'portalUrl') {
+      errorCode = 'UNTRUSTED_PORTAL_HOST';
+    } else if (fieldName === 'topUpUrl') {
+      errorCode = 'UNTRUSTED_TOPUP_HOST';
     }
     throw new UriValidationError(
       `${fieldName} host "${validated.hostname}" is not in agyConnect.trustedBrokerHosts`,

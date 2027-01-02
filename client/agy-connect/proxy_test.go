@@ -211,8 +211,8 @@ func TestProxySecurityGates_HostCSRFTraversalAndLocalSecret(t *testing.T) {
 		t.Fatalf("missing secret request error: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 when X-AGY-Local-Secret missing, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-AGY-Local-Secret missing, got %d", resp.StatusCode)
 	}
 
 	req, _ = http.NewRequest(http.MethodPost, proxySrv.URL+"/v1beta/models/g:generateContent", strings.NewReader("{}"))
@@ -222,8 +222,8 @@ func TestProxySecurityGates_HostCSRFTraversalAndLocalSecret(t *testing.T) {
 		t.Fatalf("wrong secret request error: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 when X-AGY-Local-Secret wrong, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-AGY-Local-Secret wrong, got %d", resp.StatusCode)
 	}
 
 	// 6. Health endpoints return only {"ok": true} without X-AGY-Local-Secret (and full snapshot with it).
@@ -666,7 +666,7 @@ func TestInteractiveDeviceEnrollmentWireContract(t *testing.T) {
 
 	// Ensure private key pointer matches type
 	var _ *ecdsa.PrivateKey = priv
-	res, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "bob-laptop", true)
+	res, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "bob-laptop", true, nil, true)
 	if err != nil {
 		t.Fatalf("runInteractiveDeviceEnrollment failed: %v", err)
 	}

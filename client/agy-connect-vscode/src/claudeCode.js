@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  buildWindowsDerivedKeyShellCommand,
   parseJsonObjectOrNull,
   readFileOrNull,
   stableJsonStringify,
@@ -66,13 +67,20 @@ function deriveClaudeCodeKey(localSecret) {
 }
 
 /** Runs with `sh` on POSIX or `cmd.exe` on Windows. Appends base64url(cwd) for attribution. */
-function getApiKeyHelperCommand(keyPath, platform) {
+function getApiKeyHelperCommand(keyPath, platform, options = {}) {
   if (platform === 'win32') {
-    const psQuoted = String(keyPath).replaceAll("'", "''");
-    return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '${psQuoted}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`;
+    return buildWindowsDerivedKeyShellCommand(keyPath, {
+      ...options,
+      surface: CLAUDE_CODE_SURFACE,
+    });
   }
   const shQuoted = String(keyPath).replaceAll("'", "'\\''");
   return `sh -c 'printf "%s.%s\\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\\n")"' _ '${shQuoted}'`;
+}
+
+function getLegacyWindowsApiKeyHelperCommand(keyPath) {
+  const psQuoted = String(keyPath).replaceAll("'", "''");
+  return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '${psQuoted}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`;
 }
 
 /**
@@ -230,10 +238,13 @@ const LOOPBACK_BASE_URL_RE = /^http:\/\/127\.0\.0\.1:\d+$/;
 
 function isOurApiKeyHelper(value, keyPath) {
   if (typeof value !== 'string' || !value.trim()) return false;
-  return (
-    value === getApiKeyHelperCommand(keyPath, 'linux') ||
-    value === getApiKeyHelperCommand(keyPath, 'win32')
-  );
+  if (value === getApiKeyHelperCommand(keyPath, 'linux')) return true;
+  if (value === getLegacyWindowsApiKeyHelperCommand(keyPath)) return true;
+  try {
+    return value === getApiKeyHelperCommand(keyPath, 'win32');
+  } catch {
+    return false;
+  }
 }
 
 function isLocalhostBaseUrl(value) {
@@ -385,8 +396,14 @@ function syncClaudeCodeConfig({
   const opusModelId = trimOrNull(settings.opusModelId);
   const sonnetModelId = trimOrNull(settings.sonnetModelId);
 
+  let helperCmd;
+  try {
+    helperCmd = getApiKeyHelperCommand(files.key, platform);
+  } catch {
+    return { status: 'skipped_invalid', path: settingsPath };
+  }
   const desiredTop = {
-    apiKeyHelper: getApiKeyHelperCommand(files.key, platform),
+    apiKeyHelper: helperCmd,
   };
   const desiredEnv = {
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,

@@ -1,8 +1,8 @@
 # nFPM v2 package definition for agy-connect (.deb and .rpm)
 # Usage in Release CI:
-#   ARCH=amd64 VERSION=1.1.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
+#   ARCH=amd64 VERSION=2.0.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
 #     nfpm package --config packaging/linux/nfpm.yaml --packager deb --target ./dist/
-#   ARCH=amd64 VERSION=1.1.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
+#   ARCH=amd64 VERSION=2.0.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
 #     nfpm package --config packaging/linux/nfpm.yaml --packager rpm --target ./dist/
 name: "agy-connect"
 arch: "${ARCH}"
@@ -11,12 +11,12 @@ version: "${VERSION}"
 release: "1"
 section: "utils"
 priority: "optional"
-maintainer: "Antigravity Enterprise Platform <antigravity-platform@example.org>"
+maintainer: "AI Enterprise Gateway Maintainers <maintainers@users.noreply.github.com>"
 description: |
-  Antigravity Connect zero-key-exposure DPoP broker.
+  AI Enterprise Gateway (agy-connect) zero-key-exposure DPoP broker.
   Provides a hardened 127.0.0.1 loopback proxy and agy-connect:// URL protocol
   handler with OS Keychain credential storage and automatic config backup/revert.
-vendor: "Antigravity Enterprise Platform"
+vendor: "AI Enterprise Gateway"
 homepage: "https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway"
 license: "Apache-2.0"
 recommends: ["zenity | kdialog"]

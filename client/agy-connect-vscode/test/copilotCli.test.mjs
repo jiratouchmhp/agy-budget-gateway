@@ -117,10 +117,11 @@ describe('models in the Copilot CLI', () => {
       /^sh -c 'printf "%s\.%s\\n" "\$\(cat "\$1"\)" "\$\(printf "%s" "\$\(pwd\)" \| base64 \| tr "\+\/" "-_" \| tr -d "=\\n"\)"' _ '.*agy cli'\\''s home .*copilot-cli\.key'$/,
     );
     add({ platform: 'win32' });
-    assert.match(
-      read().providers[0].apiKeyCommand,
-      /^powershell -NoProfile -NonInteractive -Command "\$k=\(Get-Content -LiteralPath '.*agy cli''s home .*copilot-cli\.key' -Raw\)\.Trim\(\); \$b=\[Convert\]::ToBase64String\(\[Text\.Encoding\]::UTF8\.GetBytes\(\(Get-Location\)\.Path\)\)\.TrimEnd\('='\)\.Replace\('\+','-'\)\.Replace\('\/','_'\); Write-Output \(\$k\+'\.'\+\$b\)"$/,
-    );
+    const winCmd = read().providers[0].apiKeyCommand;
+    assert.ok(winCmd.includes('ELECTRON_RUN_AS_NODE=1'));
+    assert.ok(winCmd.includes(process.execPath));
+    assert.ok(winCmd.includes(`"${files.key}"`));
+    assert.equal(/powershell/i.test(winCmd), false);
   });
 
   it('changes nothing on disk when nothing changed', () => {

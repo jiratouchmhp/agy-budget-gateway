@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,13 +10,104 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
-// Cold PowerShell + CLR + System.Security startup on Windows laptops with
-// endpoint AV or freshly booted CI runners can exceed the 5s POSIX keychain timeout.
-const windowsDPAPICmdTimeout = 20 * time.Second
+const (
+	windowsACLTimeout       = 15 * time.Second
+	winCryptProtectUIForbid = 0x01
+)
+
+var (
+	winCrypt32             = syscall.NewLazyDLL("crypt32.dll")
+	procCryptProtectData   = winCrypt32.NewProc("CryptProtectData")
+	procCryptUnprotectData = winCrypt32.NewProc("CryptUnprotectData")
+)
+
+type winDataBlob struct {
+	cbData uint32
+	pbData *byte
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func dpapiProtectCurrentUser(plain []byte) ([]byte, error) {
+	if len(plain) == 0 {
+		return nil, errors.New("Windows DPAPI protect called with empty plaintext")
+	}
+	inBlob := winDataBlob{
+		cbData: uint32(len(plain)),
+		pbData: &plain[0],
+	}
+	var outBlob winDataBlob
+	r1, _, e1 := procCryptProtectData.Call(
+		uintptr(unsafe.Pointer(&inBlob)),
+		0,
+		0,
+		0,
+		0,
+		uintptr(winCryptProtectUIForbid),
+		uintptr(unsafe.Pointer(&outBlob)),
+	)
+	runtime.KeepAlive(plain)
+	if r1 == 0 {
+		return nil, fmt.Errorf("CryptProtectData failed: %w", e1)
+	}
+	if outBlob.pbData == nil || outBlob.cbData == 0 {
+		return nil, errors.New("CryptProtectData returned empty blob")
+	}
+	defer func() {
+		raw := unsafe.Slice(outBlob.pbData, outBlob.cbData)
+		zeroBytes(raw)
+		_, _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(outBlob.pbData))))
+	}()
+	out := make([]byte, outBlob.cbData)
+	copy(out, unsafe.Slice(outBlob.pbData, outBlob.cbData))
+	return out, nil
+}
+
+func dpapiUnprotectCurrentUser(protected []byte) ([]byte, error) {
+	if len(protected) == 0 {
+		return nil, errors.New("Windows DPAPI unprotect called with empty ciphertext")
+	}
+	inBlob := winDataBlob{
+		cbData: uint32(len(protected)),
+		pbData: &protected[0],
+	}
+	var outBlob winDataBlob
+	r1, _, e1 := procCryptUnprotectData.Call(
+		uintptr(unsafe.Pointer(&inBlob)),
+		0,
+		0,
+		0,
+		0,
+		uintptr(winCryptProtectUIForbid),
+		uintptr(unsafe.Pointer(&outBlob)),
+	)
+	runtime.KeepAlive(protected)
+	if r1 == 0 {
+		return nil, fmt.Errorf("CryptUnprotectData failed: %w", e1)
+	}
+	if outBlob.pbData == nil || outBlob.cbData == 0 {
+		return nil, errors.New("CryptUnprotectData returned empty plaintext")
+	}
+	defer func() {
+		raw := unsafe.Slice(outBlob.pbData, outBlob.cbData)
+		zeroBytes(raw)
+		_, _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(outBlob.pbData))))
+	}()
+	out := make([]byte, outBlob.cbData)
+	copy(out, unsafe.Slice(outBlob.pbData, outBlob.cbData))
+	return out, nil
+}
 
 type windowsDPAPIStore struct {
 	homeDir  string
@@ -55,17 +145,7 @@ func (s *windowsDPAPIStore) refreshLockPath() string {
 }
 
 func (s *windowsDPAPIStore) BackendName() string {
-	return "windows-dpapi (CurrentUser)"
-}
-
-func findPowerShell() string {
-	if p, err := exec.LookPath("powershell.exe"); err == nil {
-		return p
-	}
-	if p, err := exec.LookPath("pwsh.exe"); err == nil {
-		return p
-	}
-	return "powershell.exe"
+	return "windows-dpapi (CurrentUser, OS-encrypted)"
 }
 
 func (s *windowsDPAPIStore) Save(creds *StoredCredentials) error {
@@ -73,37 +153,16 @@ func (s *windowsDPAPIStore) Save(creds *StoredCredentials) error {
 	if err != nil {
 		return err
 	}
-	plainB64 := base64.StdEncoding.EncodeToString(raw)
+	defer zeroBytes(raw)
 
-	// Pass plaintext via stdin (never CLI args) and encrypt with CurrentUser DPAPI scope.
-	psScript := strings.Join([]string{
-		"$ErrorActionPreference = 'Stop'",
-		"Add-Type -AssemblyName System.Security",
-		"$inB64 = [Console]::In.ReadToEnd().Trim()",
-		"$plain = [Convert]::FromBase64String($inB64)",
-		"$protected = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
-		"[Console]::Out.Write([Convert]::ToBase64String($protected))",
-	}, "; ")
-
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
-	cmd.Stdin = strings.NewReader(plainB64)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("Windows DPAPI protect failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	protected, err := dpapiProtectCurrentUser(raw)
+	if err != nil {
+		return fmt.Errorf("Windows DPAPI protect failed: %w", err)
 	}
-
-	protectedB64 := strings.TrimSpace(stdout.String())
-	if protectedB64 == "" {
-		return errors.New("Windows DPAPI protect returned empty output")
-	}
+	protectedB64 := base64.StdEncoding.EncodeToString(protected)
 	if err := writeFileAtomic(s.filePath, []byte(protectedB64+"\n"), 0o600, 0o700); err != nil {
 		return err
 	}
-	lockWindowsFileOwnerACL(s.filePath)
 	return nil
 }
 
@@ -119,32 +178,16 @@ func (s *windowsDPAPIStore) Load() (*StoredCredentials, error) {
 	if protectedB64 == "" {
 		return nil, ErrCredentialsNotFound
 	}
-
-	psScript := strings.Join([]string{
-		"$ErrorActionPreference = 'Stop'",
-		"Add-Type -AssemblyName System.Security",
-		"$inB64 = [Console]::In.ReadToEnd().Trim()",
-		"$protected = [Convert]::FromBase64String($inB64)",
-		"$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
-		"[Console]::Out.Write([Convert]::ToBase64String($plain))",
-	}, "; ")
-
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
-	cmd.Stdin = strings.NewReader(protectedB64)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("Windows DPAPI unprotect failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(stdout.String()))
+	protected, err := base64.StdEncoding.DecodeString(protectedB64)
 	if err != nil {
-		return nil, fmt.Errorf("decode DPAPI plaintext: %w", err)
+		return nil, fmt.Errorf("decode DPAPI ciphertext: %w", err)
 	}
-	return unmarshalCredentials(decoded)
+	plain, err := dpapiUnprotectCurrentUser(protected)
+	if err != nil {
+		return nil, fmt.Errorf("Windows DPAPI unprotect failed: %w", err)
+	}
+	defer zeroBytes(plain)
+	return unmarshalCredentials(plain)
 }
 
 func (s *windowsDPAPIStore) Delete() error {
@@ -155,17 +198,25 @@ func (s *windowsDPAPIStore) Delete() error {
 	return nil
 }
 
-func lockWindowsFileOwnerACL(path string) {
-	user := os.Getenv("USERNAME")
-	domain := os.Getenv("USERDOMAIN")
-	if strings.TrimSpace(user) == "" {
-		return
+// lockWindowsFileOwnerACL restricts path using language-neutral SIDs (SYSTEM, Administrators,
+// and the current user SID) via %SystemRoot%\System32\icacls.exe and returns any failure.
+func lockWindowsFileOwnerACL(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("ACL target path is empty")
 	}
-	principal := user
-	if strings.TrimSpace(domain) != "" {
-		principal = domain + `\` + user
+	userSID := currentWindowsUserSID()
+	if userSID == "" {
+		return errors.New("could not resolve current Windows user SID for ACL restriction")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
+	args, err := buildWindowsOwnerACLArgs(path, userSID)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), windowsACLTimeout)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "icacls", path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", principal+":(F)").Run()
+	out, err := exec.CommandContext(ctx, windowsSystem32Exe("icacls.exe"), args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("icacls failed for %s: %w (%s)", path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

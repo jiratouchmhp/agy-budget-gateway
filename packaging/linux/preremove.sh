@@ -52,28 +52,50 @@ resolve_home_owner() {
   printf '%s' "${owner}"
 }
 
+run_as_user_env() {
+  rau_user="$1"
+  rau_home="$2"
+  rau_xdg="$3"
+  rau_dbus="$4"
+  shift 4
+  if command -v runuser >/dev/null 2>&1; then
+    if [ -n "${rau_xdg}" ] && [ -n "${rau_dbus}" ]; then
+      runuser -u "${rau_user}" -- env "HOME=${rau_home}" "XDG_RUNTIME_DIR=${rau_xdg}" "DBUS_SESSION_BUS_ADDRESS=${rau_dbus}" "$@" >/dev/null 2>&1 || true
+    elif [ -n "${rau_xdg}" ]; then
+      runuser -u "${rau_user}" -- env "HOME=${rau_home}" "XDG_RUNTIME_DIR=${rau_xdg}" "$@" >/dev/null 2>&1 || true
+    else
+      runuser -u "${rau_user}" -- env "HOME=${rau_home}" "$@" >/dev/null 2>&1 || true
+    fi
+  else
+    su -s /bin/sh -c '
+      h="$1"; x="$2"; d="$3"; shift 3
+      export HOME="$h"
+      [ -n "$x" ] && export XDG_RUNTIME_DIR="$x"
+      [ -n "$d" ] && export DBUS_SESSION_BUS_ADDRESS="$d"
+      exec "$@"
+    ' "${rau_user}" -- _ "${rau_home}" "${rau_xdg}" "${rau_dbus}" "$@" >/dev/null 2>&1 || true
+  fi
+}
+
 revert_user_account() {
   target_user="$1"
   target_home="$2"
   [ -n "${target_user}" ] && [ -n "${target_home}" ] || return 0
   has_enrolled_config "${target_home}" || return 0
   target_uid="$(id -u "${target_user}" 2>/dev/null || true)"
-  runtime_exports=""
+  xdg_dir=""
+  dbus_addr=""
   if [ -n "${target_uid}" ] && [ -d "/run/user/${target_uid}" ]; then
-    runtime_exports="XDG_RUNTIME_DIR=/run/user/${target_uid}"
+    xdg_dir="/run/user/${target_uid}"
     if [ -S "/run/user/${target_uid}/bus" ]; then
-      runtime_exports="${runtime_exports} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${target_uid}/bus"
+      dbus_addr="unix:path=/run/user/${target_uid}/bus"
     fi
   fi
   if [ -n "${AGY_BIN}" ]; then
-    su -s /bin/sh "${target_user}" -c \
-      "HOME=\"${target_home}\" ${runtime_exports} \"${AGY_BIN}\" revert --yes" \
-      >/dev/null 2>&1 || true
+    run_as_user_env "${target_user}" "${target_home}" "${xdg_dir}" "${dbus_addr}" "${AGY_BIN}" revert --yes
   fi
-  if command -v systemctl >/dev/null 2>&1 && [ -n "${target_uid}" ] && [ -d "/run/user/${target_uid}" ]; then
-    su -s /bin/sh "${target_user}" -c \
-      "XDG_RUNTIME_DIR=/run/user/${target_uid} systemctl --user disable --now agy-connect.service" \
-      >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1 && [ -n "${xdg_dir}" ]; then
+    run_as_user_env "${target_user}" "${target_home}" "${xdg_dir}" "${dbus_addr}" systemctl --user disable --now agy-connect.service
   fi
 }
 
@@ -85,19 +107,25 @@ elif command -v agy-connect >/dev/null 2>&1; then
 fi
 
 # 1. Cleanly revert Antigravity config, Keychain credentials, device enrollment,
-#    and user systemd service before removing the binary.
-if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  TARGET_HOME="$(resolve_user_home "${SUDO_USER}")"
-  revert_user_account "${SUDO_USER}" "${TARGET_HOME}"
-elif [ "$(id -u)" -eq 0 ]; then
-  # Unattended root package removal (e.g. apt/dnf/Ansible/MDM without SUDO_USER):
-  # safely revert real user homes under /home/* that contain enrolled Antigravity configs.
+#    and user systemd service for all enrolled users before removing the binary.
+if [ "$(id -u)" -eq 0 ]; then
+  REVERTED_USERS=":"
+  if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    TARGET_HOME="$(resolve_user_home "${SUDO_USER}")"
+    revert_user_account "${SUDO_USER}" "${TARGET_HOME}"
+    REVERTED_USERS="${REVERTED_USERS}${SUDO_USER}:"
+  fi
+  # Also revert any other enrolled real user homes under /home/* (multi-user or unattended MDM removal).
   for user_home in /home/*; do
     [ -d "${user_home}" ] && [ ! -L "${user_home}" ] || continue
     if has_enrolled_config "${user_home}"; then
       target_user="$(resolve_home_owner "${user_home}")"
       if [ -n "${target_user}" ] && [ "${target_user}" != "root" ] && [ "${target_user}" != "UNKNOWN" ] && id "${target_user}" >/dev/null 2>&1; then
+        case "${REVERTED_USERS}" in
+          *":${target_user}:"*) continue ;;
+        esac
         revert_user_account "${target_user}" "${user_home}"
+        REVERTED_USERS="${REVERTED_USERS}${target_user}:"
       fi
     fi
   done

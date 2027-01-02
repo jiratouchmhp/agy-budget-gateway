@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency Node.js (>= 20) offline builder for Linux .deb and .rpm packages.
+ * Linux .deb and .rpm package builder for AI Enterprise Gateway (agy-connect).
+ *
+ * Delegates to `nfpm` (using `packaging/linux/nfpm.yaml`) whenever `nfpm` is installed
+ * on PATH and no custom script/desktop overrides are given (CLI-32 consolidation).
+ * Retains the deprecated zero-dependency Node.js (>= 20) offline fallback strictly for
+ * minimal build containers (such as `apps/api/Dockerfile` `node:24-slim`) where `nfpm`
+ * is unavailable, or when `--no-nfpm` is passed explicitly.
  *
  * Produces:
  *   - <out-dir>/agy-connect-linux-<arch>.deb (ar + control.tar.gz + data.tar.gz)
@@ -10,25 +16,32 @@
  *   node packaging/linux/build_linux_pkgs.mjs \
  *     --binary /path/to/agy-connect-linux-amd64 \
  *     --arch amd64 \
- *     --version 1.1.0 \
+ *     --version 2.0.0 \
  *     --out-dir /path/to/out
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
+const DEFAULT_NFPM_YAML = path.join(SCRIPT_DIR, 'nfpm.yaml');
+const DEFAULT_DESKTOP = path.join(SCRIPT_DIR, 'agy-connect-url-handler.desktop');
+const DEFAULT_POSTINST = path.join(SCRIPT_DIR, 'postinstall.sh');
+const DEFAULT_PRERM = path.join(SCRIPT_DIR, 'preremove.sh');
 const PKG_NAME = 'agy-connect';
 const PKG_RELEASE = '1';
-const PKG_VENDOR = 'Antigravity Enterprise Platform';
+const PKG_VENDOR = 'AI Enterprise Gateway';
 const PKG_HOMEPAGE = 'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway';
-const PKG_MAINTAINER = 'Antigravity Enterprise Platform <antigravity-platform@example.org>';
-const PKG_SUMMARY = 'Antigravity Connect zero-key-exposure DPoP broker';
+const PKG_MAINTAINER = 'AI Enterprise Gateway Maintainers <maintainers@users.noreply.github.com>';
+const PKG_SUMMARY = 'AI Enterprise Gateway (agy-connect) zero-key-exposure DPoP broker';
 const PKG_DESCRIPTION =
-  'Antigravity Connect provides a hardened 127.0.0.1 loopback DPoP proxy and ' +
+  'AI Enterprise Gateway (agy-connect) provides a hardened 127.0.0.1 loopback DPoP proxy and ' +
   'agy-connect:// URL protocol handler with OS Keychain credential storage and ' +
   'automatic pre-install config backup and clean revert.';
 const PKG_LICENSE = 'Apache-2.0';
@@ -37,20 +50,25 @@ function parseArgs(argv) {
   const opts = {
     binary: '',
     arch: '',
-    version: '1.1.0',
+    version: '2.0.0',
     outDir: '',
-    desktop: path.join(SCRIPT_DIR, 'agy-connect-url-handler.desktop'),
-    postinst: path.join(SCRIPT_DIR, 'postinstall.sh'),
-    prerm: path.join(SCRIPT_DIR, 'preremove.sh'),
+    desktop: DEFAULT_DESKTOP,
+    postinst: DEFAULT_POSTINST,
+    prerm: DEFAULT_PRERM,
+    noNfpm: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node build_linux_pkgs.mjs --binary <path> --arch <amd64|arm64> --version <1.1.0> --out-dir <dir>',
+        'Usage: node build_linux_pkgs.mjs --binary <path> --arch <amd64|arm64> --version <2.0.0> --out-dir <dir> [--no-nfpm]',
       );
       process.exit(0);
+    }
+    if (arg === '--no-nfpm') {
+      opts.noNfpm = true;
+      continue;
     }
     const next = argv[i + 1];
     switch (arg) {
@@ -196,7 +214,7 @@ function buildDebPackage({ binaryData, desktopData, postinstData, prermData, arc
     'Recommends: zenity | kdialog',
     `Description: ${PKG_SUMMARY}`,
     ' Local loopback DPoP broker and agy-connect:// URL protocol handler',
-    ' for Antigravity Enterprise and Citizen workstations.',
+    ' for AI Enterprise Gateway developer workstations.',
     '',
   ].join('\n');
 
@@ -613,17 +631,67 @@ function buildRpmPackage({ binaryData, desktopData, postinstData, prermData, arc
   return Buffer.concat([lead, sigHeader, mainHeader, compressedPayload]);
 }
 
+function tryBuildWithNfpm(opts, debPath, rpmPath) {
+  if (opts.noNfpm || !fs.existsSync(DEFAULT_NFPM_YAML)) return false;
+  const usingDefaults =
+    path.resolve(opts.desktop) === path.resolve(DEFAULT_DESKTOP) &&
+    path.resolve(opts.postinst) === path.resolve(DEFAULT_POSTINST) &&
+    path.resolve(opts.prerm) === path.resolve(DEFAULT_PRERM);
+  if (!usingDefaults) return false;
+  try {
+    execFileSync('nfpm', ['--version'], { stdio: 'ignore' });
+  } catch {
+    return false;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-nfpm-'));
+  try {
+    const cfgPath = path.join(tmpDir, `nfpm-${opts.arch}.yaml`);
+    const rendered = fs
+      .readFileSync(DEFAULT_NFPM_YAML, 'utf8')
+      .replaceAll('${ARCH}', opts.arch)
+      .replaceAll('${VERSION}', opts.version)
+      .replaceAll('${BINARY_PATH}', path.resolve(opts.binary))
+      .replaceAll('${GPG_KEY_FILE}', process.env.GPG_KEY_FILE || '');
+    fs.writeFileSync(cfgPath, rendered, 'utf8');
+    execFileSync('nfpm', ['package', '--config', cfgPath, '--packager', 'deb', '--target', debPath], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit',
+    });
+    execFileSync('nfpm', ['package', '--config', cfgPath, '--packager', 'rpm', '--target', rpmPath], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit',
+    });
+    return true;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+  fs.mkdirSync(opts.outDir, { recursive: true });
+  const debPath = path.join(opts.outDir, `${PKG_NAME}-linux-${opts.arch}.deb`);
+  const rpmPath = path.join(opts.outDir, `${PKG_NAME}-linux-${opts.arch}.rpm`);
+
+  if (tryBuildWithNfpm(opts, debPath, rpmPath)) {
+    const debBuf = fs.readFileSync(debPath);
+    const rpmBuf = fs.readFileSync(rpmPath);
+    const debSha = crypto.createHash('sha256').update(debBuf).digest('hex');
+    const rpmSha = crypto.createHash('sha256').update(rpmBuf).digest('hex');
+    console.log(`[OK] Built ${debPath} via nfpm (${debBuf.length} bytes, sha256=${debSha})`);
+    console.log(`[OK] Built ${rpmPath} via nfpm (${rpmBuf.length} bytes, sha256=${rpmSha})`);
+    return;
+  }
+
+  console.warn(
+    '[WARN] nfpm not available on PATH (or --no-nfpm/custom overrides passed); using deprecated offline Node package builder fallback.',
+  );
   const binaryData = fs.readFileSync(opts.binary);
   const desktopData = readLF(opts.desktop);
   const postinstData = readLF(opts.postinst);
   const prermData = readLF(opts.prerm);
   const mtime = Math.floor(Date.now() / 1000);
 
-  fs.mkdirSync(opts.outDir, { recursive: true });
-
-  const debPath = path.join(opts.outDir, `${PKG_NAME}-linux-${opts.arch}.deb`);
   const debBuf = buildDebPackage({
     binaryData,
     desktopData,
@@ -635,7 +703,6 @@ function main() {
   });
   fs.writeFileSync(debPath, debBuf);
 
-  const rpmPath = path.join(opts.outDir, `${PKG_NAME}-linux-${opts.arch}.rpm`);
   const rpmBuf = buildRpmPackage({
     binaryData,
     desktopData,

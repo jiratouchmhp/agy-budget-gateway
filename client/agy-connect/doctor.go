@@ -305,7 +305,8 @@ func doctorCheckLocalProxy(port int, creds *StoredCredentials, fetchHealth func(
 	}
 	if health.LastErrorCode != "" {
 		switch strings.ToUpper(health.LastErrorCode) {
-		case "DEVICE_REVOKED", "COHORT_EXPIRED", "USER_INACTIVE", "TOKEN_REUSE_DETECTED", "BROKER_DISABLED",
+		case "DEVICE_REVOKED", "COHORT_EXPIRED", "USER_INACTIVE", "TOKEN_REUSE_DETECTED", "REFRESH_TOKEN_REUSE",
+			"INVALID_REFRESH_TOKEN", "DEVICE_REAUTH_REQUIRED", "BROKER_DISABLED",
 			"LOCAL_AUTH_DISABLED", "TEAM_INACTIVE", "DEVICE_NOT_FOUND",
 			"CLIENT_VERSION_UNSUPPORTED", "CLIENT_UPGRADE_REQUIRED":
 			check.Status = DoctorStatusFail
@@ -682,8 +683,9 @@ func verifyLocalServiceGatewayConnectivity(
 ) error {
 	localBase := fmt.Sprintf("http://127.0.0.1:%d", port)
 	localClient := &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: &http.Transport{Proxy: nil},
+		Timeout:       8 * time.Second,
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer localClient.CloseIdleConnections()
 
@@ -1215,7 +1217,7 @@ func loadEnvExportData(homeDir string, store SecretStore) (*envExportData, error
 			if hdr := envMap["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"]; hdr != "" {
 				data.OTLPHeaders = hdr
 			} else {
-				data.OTLPHeaders = LocalSecretHeaderName + "=" + secret
+				data.OTLPHeaders = LocalSecretHeaderName + "=" + deriveOtlpKey(secret)
 			}
 		}
 		if stdEp, ok := envMap["OTEL_EXPORTER_OTLP_ENDPOINT"]; ok && stdEp != "" {
@@ -1229,14 +1231,14 @@ func loadEnvExportData(homeDir string, store SecretStore) (*envExportData, error
 			if hdr := envMap["OTEL_EXPORTER_OTLP_HEADERS"]; hdr != "" {
 				data.StandardOTLPHeaders = hdr
 			} else {
-				data.StandardOTLPHeaders = LocalSecretHeaderName + "=" + secret
+				data.StandardOTLPHeaders = LocalSecretHeaderName + "=" + deriveOtlpKey(secret)
 			}
 		}
 	} else if creds != nil && strings.TrimSpace(creds.OTLPEndpoint) != "" {
 		data.OTLPIncluded = true
 		data.OTLPEndpoint = localBaseURL + "/agy-otel"
 		data.OTLPProtocol = "http/protobuf"
-		data.OTLPHeaders = LocalSecretHeaderName + "=" + secret
+		data.OTLPHeaders = LocalSecretHeaderName + "=" + deriveOtlpKey(secret)
 	}
 
 	return data, nil

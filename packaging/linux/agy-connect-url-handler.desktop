@@ -1,7 +1,7 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Antigravity Connect URL Handler
+Name=AI Enterprise Gateway URL Handler
 Comment=Enroll workstation via agy-connect:// deep link
 Exec=/usr/bin/agy-connect enroll-uri %u
 Terminal=false

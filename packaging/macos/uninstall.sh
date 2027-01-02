@@ -33,12 +33,33 @@ has_enrolled_config() {
   return 1
 }
 
+run_revert_as_user() {
+  local target_user="$1"
+  local user_home="${2:-}"
+  local target_uid=""
+  target_uid="$(id -u "${target_user}" 2>/dev/null || true)"
+  if [ -n "${user_home}" ]; then
+    if [ -n "${target_uid}" ] && command -v launchctl >/dev/null 2>&1; then
+      launchctl asuser "${target_uid}" sudo -Hu "${target_user}" env HOME="${user_home}" "${AGY_BIN}" revert --yes && return 0 || true
+    fi
+    sudo -Hu "${target_user}" env HOME="${user_home}" "${AGY_BIN}" revert --yes || true
+  else
+    if [ -n "${target_uid}" ] && command -v launchctl >/dev/null 2>&1; then
+      launchctl asuser "${target_uid}" sudo -Hu "${target_user}" "${AGY_BIN}" revert --yes && return 0 || true
+    fi
+    sudo -Hu "${target_user}" "${AGY_BIN}" revert --yes || true
+  fi
+}
+
 if [ -n "${AGY_BIN}" ]; then
   echo "==> Running agy-connect revert --yes..."
-  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-    sudo -u "${SUDO_USER}" "${AGY_BIN}" revert --yes || true
-  elif [ "$(id -u)" -eq 0 ]; then
-    # Unattended root/MDM uninstall without SUDO_USER: safely revert real user homes under /Users/*
+  if [ "$(id -u)" -eq 0 ]; then
+    REVERTED_SUDO_USER=""
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+      run_revert_as_user "${SUDO_USER}"
+      REVERTED_SUDO_USER="${SUDO_USER}"
+    fi
+    # Safely revert all other enrolled real user homes under /Users/*
     for user_home in /Users/*; do
       [ -d "${user_home}" ] && [ ! -L "${user_home}" ] || continue
       base_name="$(basename "${user_home}")"
@@ -49,13 +70,13 @@ if [ -n "${AGY_BIN}" ]; then
       esac
       if has_enrolled_config "${user_home}"; then
         target_user="$(stat -f '%Su' "${user_home}" 2>/dev/null || printf '%s' "${base_name}")"
-        if [ -n "${target_user}" ] && [ "${target_user}" != "root" ] && id "${target_user}" >/dev/null 2>&1; then
+        if [ -n "${target_user}" ] && [ "${target_user}" != "root" ] && [ "${target_user}" != "${REVERTED_SUDO_USER}" ] && id "${target_user}" >/dev/null 2>&1; then
           echo "==> Reverting Antigravity config for user ${target_user} (${user_home})..."
-          sudo -u "${target_user}" env HOME="${user_home}" "${AGY_BIN}" revert --yes || true
+          run_revert_as_user "${target_user}" "${user_home}"
         fi
       fi
     done
-    if [ -n "${HOME:-}" ] && has_enrolled_config "${HOME}"; then
+    if [ -z "${REVERTED_SUDO_USER}" ] && [ -n "${HOME:-}" ] && has_enrolled_config "${HOME}"; then
       "${AGY_BIN}" revert --yes || true
     fi
   else

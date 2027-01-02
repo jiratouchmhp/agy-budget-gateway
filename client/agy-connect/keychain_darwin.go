@@ -12,11 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 type darwinKeychainStore struct {
-	homeDir  string
-	fallback *EncryptedFileStore
+	homeDir            string
+	fallback           *EncryptedFileStore
+	mu                 sync.Mutex
+	loadedFromKeychain bool
 }
 
 func newPlatformSecretStore(homeDir string) SecretStore {
@@ -50,6 +53,10 @@ func (s *darwinKeychainStore) Save(creds *StoredCredentials) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	fromKeychain := s.loadedFromKeychain
+	s.mu.Unlock()
+
 	if s.hasKeychainDir() {
 		// Base64-encode JSON to pure ASCII [A-Za-z0-9+/=] and pass via `security -i` stdin
 		// so secret material never appears in OS process arguments (`ps`).
@@ -64,12 +71,27 @@ func (s *darwinKeychainStore) Save(creds *StoredCredentials) error {
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err == nil {
+			s.mu.Lock()
+			s.loadedFromKeychain = true
+			s.mu.Unlock()
 			_ = s.fallback.Delete()
 			return nil
+		} else if fromKeychain {
+			// Never silently downgrade credentials loaded from macOS Keychain during refresh;
+			// splitting rotated refresh tokens across stores causes TOKEN_REUSE_DETECTED.
+			return fmt.Errorf("macOS Keychain save failed (refusing silent downgrade): %w (%s)", err, strings.TrimSpace(stderr.String()))
+		} else if !isEncryptedFileStoreAllowed() {
+			return fmt.Errorf("macOS Keychain unavailable (%v: %s); %w", err, strings.TrimSpace(stderr.String()), ErrFileStoreDisabled)
 		}
-		// Locked keychain, headless SSH session, or timeout: fall back cleanly to
-		// 0600 AES-256-GCM encrypted file store instead of hanging or failing login.
+	} else {
+		if fromKeychain {
+			return errors.New("macOS Keychain directory unavailable (refusing silent downgrade)")
+		}
+		if !isEncryptedFileStoreAllowed() {
+			return ErrFileStoreDisabled
+		}
 	}
+	warnEncryptedFileStoreFallbackOnce("macOS Keychain unavailable")
 	return s.fallback.Save(creds)
 }
 
@@ -88,18 +110,26 @@ func (s *darwinKeychainStore) Load() (*StoredCredentials, error) {
 		if err := cmd.Run(); err == nil {
 			payload := strings.TrimSpace(stdout.String())
 			if payload != "" {
+				var creds *StoredCredentials
 				if strings.HasPrefix(payload, "{") {
-					return unmarshalCredentials([]byte(payload))
+					creds, err = unmarshalCredentials([]byte(payload))
+				} else {
+					decoded, decErr := base64.StdEncoding.DecodeString(payload)
+					if decErr != nil {
+						return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
+					}
+					creds, err = unmarshalCredentials(decoded)
 				}
-				decoded, decErr := base64.StdEncoding.DecodeString(payload)
-				if decErr != nil {
-					return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
+				if err == nil {
+					s.mu.Lock()
+					s.loadedFromKeychain = true
+					s.mu.Unlock()
 				}
-				return unmarshalCredentials(decoded)
+				return creds, err
 			}
 		}
 	}
-	return s.fallback.Load()
+	return loadFallbackIfAllowed(s.fallback)
 }
 
 func (s *darwinKeychainStore) Delete() error {
@@ -111,6 +141,9 @@ func (s *darwinKeychainStore) Delete() error {
 			"-a", keychainAccountName,
 		).Run()
 	}
+	s.mu.Lock()
+	s.loadedFromKeychain = false
+	s.mu.Unlock()
 	err := s.fallback.Delete()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

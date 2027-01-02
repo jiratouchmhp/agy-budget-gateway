@@ -138,7 +138,7 @@ func TestCopilotKeyCommand(t *testing.T) {
 		{
 			"windows",
 			`C:\Users\Ann O'Neil\k`,
-			`powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath 'C:\Users\Ann O''Neil\k' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`,
+			`"` + defaultWindowsAgyExePath + `" print-key --surface copilot-cli`,
 		},
 	}
 	for _, tc := range cases {
@@ -982,7 +982,7 @@ func TestProxyOpensOnlyTheChatForTheCopilotCLI(t *testing.T) {
 	seen = nil
 	for name, tc := range refused {
 		resp, body := callProxy(t, tc.method, proxySrv.URL+tc.path, "{}", tc.headers)
-		if resp.StatusCode != http.StatusUnauthorized || resp.StatusCode != wrongKey.StatusCode || body != wrongBody {
+		if resp.StatusCode != http.StatusForbidden || resp.StatusCode != wrongKey.StatusCode || body != wrongBody {
 			t.Errorf("%s: HTTP %d %s, want the same as for a wrong key", name, resp.StatusCode, body)
 		}
 	}
@@ -1517,6 +1517,7 @@ func setTestHome(t *testing.T) *ConfigManager {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv(AllowFileStoreEnvVar, "1")
 	return NewConfigManager(home)
 }
 

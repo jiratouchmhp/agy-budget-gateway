@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -39,9 +41,23 @@ const (
 	maxCopilotJSONRewriteBytes       = 16 * 1024 * 1024
 	maxCopilotCLISSELineBytes        = 512 * 1024
 	maxDowngradeNoticedConversations = 500
+	maxLocalProxyConnections         = 64
+	maxDPoPClockSkewCorrectionSec    = 3600
 	copilotVSCodeSurface             = "copilot-vscode"
 	MinClientVersionHeader           = "X-AGY-Min-Client-Version"
 )
+
+var (
+	proxyStreamIdleTimeout   = 5 * time.Minute
+	proxyBodyReadIdleTimeout = 60 * time.Second
+	caReloadEpoch            atomic.Int64
+)
+
+// TriggerCAReload signals all reloading corporate CA transports to refresh their RootCAs
+// pool on the next outbound request (e.g. after receiving SIGHUP).
+func TriggerCAReload() {
+	caReloadEpoch.Add(1)
+}
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
 type TokenRefreshResponse struct {
@@ -65,6 +81,7 @@ type HealthResponse struct {
 	UserEmail          string `json:"userEmail"`
 	GatewayURL         string `json:"gatewayUrl"`
 	TokenExpiresInSec  int64  `json:"tokenExpiresInSec"`
+	ClockSkewSec       int64  `json:"clockSkewSec,omitempty"`
 	LastErrorCode      string `json:"lastErrorCode,omitempty"`
 	LastErrorMessage   string `json:"lastErrorMessage,omitempty"`
 	MinClientVersion   string `json:"minClientVersion,omitempty"`
@@ -114,6 +131,7 @@ type TokenManager struct {
 	permanentBackoff     time.Duration
 	configMgr            *ConfigManager
 	lockPath             string
+	useFileLock          bool
 	onClaudeCodeSettings func(*BrokerClaudeCodeSettings)
 	onCodexSettings      func(*BrokerCodexSettings)
 
@@ -129,6 +147,9 @@ type TokenManager struct {
 	upgradeRequired      bool
 	upgradeHint          string
 	lastLoggedMinVer     string
+	clockSkewSec         int64
+	loggedExcessiveSkew  bool
+	revocationCleanedUp  bool
 }
 
 type refreshLockPathProvider interface {
@@ -159,6 +180,7 @@ func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *ht
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
+	_, isMemStore := store.(*MemorySecretStore)
 	return &TokenManager{
 		store:            store,
 		creds:            creds.Clone(),
@@ -169,6 +191,7 @@ func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *ht
 		expiryGrace:      DefaultTokenExpiryGrace,
 		permanentBackoff: DefaultPermanentErrorBackoff,
 		lockPath:         resolveTokenManagerLockPath(store),
+		useFileLock:      store != nil && !isMemStore,
 	}, nil
 }
 
@@ -184,6 +207,62 @@ func (m *TokenManager) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now().UTC()
+}
+
+// dpopNow returns the current UTC time adjusted by the bounded server clock skew
+// so workstations with moderate local drift still emit DPoP `iat` claims within tolerance.
+func (m *TokenManager) dpopNow() time.Time {
+	base := m.now()
+	m.mu.Lock()
+	skew := m.clockSkewSec
+	m.mu.Unlock()
+	if skew == 0 {
+		return base
+	}
+	return base.Add(-time.Duration(skew) * time.Second)
+}
+
+// RecordServerDateFromResponse updates bounded local-vs-server clock skew from the Date header
+// of an authenticated HTTPS response (CLI-23). Plaintext HTTP responses are ignored so an
+// unauthenticated local/network peer (or loopback test server auto-emitting wall-clock Date)
+// cannot bias DPoP `iat` timestamps.
+func (m *TokenManager) RecordServerDateFromResponse(resp *http.Response) {
+	if m == nil || resp == nil {
+		return
+	}
+	if resp.Request != nil && resp.Request.URL != nil {
+		if !strings.EqualFold(resp.Request.URL.Scheme, "https") {
+			return
+		}
+	}
+	rawDate := strings.TrimSpace(resp.Header.Get("Date"))
+	if rawDate == "" {
+		return
+	}
+	serverTime, err := http.ParseTime(rawDate)
+	if err != nil {
+		return
+	}
+	rawSkew := int64(math.Round(m.now().Sub(serverTime).Seconds()))
+	clamped := rawSkew
+	excessive := false
+	if clamped > maxDPoPClockSkewCorrectionSec {
+		clamped = maxDPoPClockSkewCorrectionSec
+		excessive = true
+	} else if clamped < -maxDPoPClockSkewCorrectionSec {
+		clamped = -maxDPoPClockSkewCorrectionSec
+		excessive = true
+	}
+	m.mu.Lock()
+	m.clockSkewSec = clamped
+	shouldLog := excessive && !m.loggedExcessiveSkew
+	if shouldLog {
+		m.loggedExcessiveSkew = true
+	}
+	m.mu.Unlock()
+	if shouldLog {
+		fmt.Fprintf(os.Stderr, "[WARN] Local clock differs from server Date header by %ds (clamped to ±%ds for DPoP proofs); check NTP sync.\n", rawSkew, maxDPoPClockSkewCorrectionSec)
+	}
 }
 
 // PrivateKey returns the device P-256 signing key.
@@ -375,6 +454,7 @@ func (m *TokenManager) SnapshotHealth() HealthResponse {
 		UserEmail:         m.creds.UserEmail,
 		GatewayURL:        m.creds.GatewayURL,
 		TokenExpiresInSec: rem,
+		ClockSkewSec:      m.clockSkewSec,
 		LastErrorCode:     m.lastErrorCode,
 		LastErrorMessage:  m.lastErrorMessage,
 		MinClientVersion:  m.minClientVersion,
@@ -522,14 +602,57 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	}
 }
 
+func isTerminalRevocationCode(code string) bool {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "DEVICE_REVOKED", "DEVICE_NOT_FOUND", "INVALID_REFRESH_TOKEN",
+		"REFRESH_TOKEN_REUSE", "TOKEN_REUSE_DETECTED", "USER_INACTIVE",
+		"DEVICE_REAUTH_REQUIRED", "COHORT_EXPIRED", "TEAM_INACTIVE",
+		"LOCAL_AUTH_DISABLED", "BROKER_DISABLED":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return isLoopbackLocalhostName(host) || host == "::1"
+}
+
+func validateRuntimeEndpointURL(fieldName, candidate, currentBrokerURL, currentGatewayURL string) (string, error) {
+	policy, err := loadEffectiveHostPolicy("", nil, nil)
+	if err != nil {
+		return "", err
+	}
+	return validateRuntimeEndpointURLWithPolicy(fieldName, candidate, currentBrokerURL, currentGatewayURL, policy)
+}
+
+func validateRuntimeEndpointURLWithPolicy(fieldName, candidate, currentBrokerURL, currentGatewayURL string, policy *effectiveHostPolicy) (string, error) {
+	allowLocalHTTP := isLoopbackHTTPURL(currentBrokerURL) || isLoopbackHTTPURL(currentGatewayURL)
+	if policy == nil {
+		return "", fmt.Errorf("%s URL rejected: host policy unavailable", fieldName)
+	}
+	if policy.RequirePinned && len(policy.Patterns) == 0 {
+		return "", fmt.Errorf("%s URL rejected: pinned broker host policy allows zero hosts", fieldName)
+	}
+	var patterns []string
+	if policy.RequirePinned {
+		patterns = policy.Patterns
+	}
+	norm, _, err := validateEnrollEndpointURL(fieldName, candidate, patterns, allowLocalHTTP)
+	return norm, err
+}
+
 func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 	brokerURL := params.brokerURL
 	deviceID := params.deviceID
 	refreshToken := params.refreshToken
 	portalURL := params.portalURL
 	lockPath := params.lockPath
-	refreshLead := params.refreshLead
-	invalidatedTok := params.invalidatedTok
 
 	// Run refresh with bounded context so one cancelled caller cannot starve waiting callers.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -538,95 +661,75 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 	// Acquire cross-process OS file lock (~/.config/antigravity/refresh.lock) BEFORE checking
 	// persisted credentials and calling POST /token so concurrent CLI/daemon processes never
 	// race single-use refresh-token rotation and trigger TOKEN_REUSE_DETECTED.
-	unlockFile, lockErr := AcquireRefreshFileLock(refreshCtx, lockPath)
-	if lockErr != nil {
-		m.mu.Lock()
-		m.lastErrorCode = "REFRESH_LOCK_FAILED"
-		m.lastErrorMessage = lockErr.Error()
-		call.err = lockErr
-		m.inFlight = nil
-		close(call.done)
-		m.mu.Unlock()
-		return
+	if m.useFileLock {
+		unlockFile, lockErr := AcquireRefreshFileLock(refreshCtx, lockPath)
+		if lockErr != nil {
+			m.mu.Lock()
+			m.lastErrorCode = "REFRESH_LOCK_FAILED"
+			m.lastErrorMessage = lockErr.Error()
+			call.err = lockErr
+			m.inFlight = nil
+			close(call.done)
+			m.mu.Unlock()
+			return
+		}
+		defer unlockFile()
 	}
-	defer unlockFile()
 
-	// Always reload credentials from secure storage under the lock first:
-	// 1. If another process already refreshed a valid access token, reuse it without calling /token.
-	// 2. Even when expired or invalidated, always send the latest rotated refreshToken.
+	// Reload durable credentials from secure storage under the lock so we always send the
+	// latest rotated refreshToken (short-lived access tokens are kept strictly in RAM).
 	if m.store != nil {
 		if fresh, loadErr := m.store.Load(); loadErr == nil && fresh != nil &&
 			(fresh.DeviceID == "" || fresh.DeviceID == deviceID) {
 			if strings.TrimSpace(fresh.RefreshToken) != "" {
 				refreshToken = strings.TrimSpace(fresh.RefreshToken)
 			}
-			if strings.TrimSpace(fresh.BrokerURL) != "" {
-				brokerURL = strings.TrimSpace(fresh.BrokerURL)
+			freshBrokerRaw := strings.TrimSpace(fresh.BrokerURL)
+			freshGatewayRaw := strings.TrimSpace(fresh.GatewayURL)
+			freshOTLPRaw := strings.TrimSpace(fresh.OTLPEndpoint)
+			freshControlPlaneRaw := strings.TrimSpace(fresh.ControlPlaneURL)
+			var hostPolicy *effectiveHostPolicy
+			var hostPolicyErr error
+			if freshBrokerRaw != "" || freshGatewayRaw != "" || freshOTLPRaw != "" || freshControlPlaneRaw != "" {
+				hostPolicy, hostPolicyErr = loadEffectiveHostPolicy("", nil, nil)
 			}
-			if strings.TrimSpace(fresh.ControlPlaneURL) != "" {
-				portalURL = strings.TrimRight(strings.TrimSpace(fresh.ControlPlaneURL), "/")
-			}
-
-			nowCheck := m.now()
-			trimmedAccess := strings.TrimSpace(fresh.AccessToken)
-			unexpired := trimmedAccess != "" && !fresh.AccessTokenExpired(refreshLead, nowCheck)
 
 			m.mu.Lock()
 			if fresh.RefreshToken != "" {
 				m.creds.RefreshToken = fresh.RefreshToken
 			}
-			if fresh.BrokerURL != "" {
-				m.creds.BrokerURL = fresh.BrokerURL
+			if hostPolicyErr == nil {
+				if freshBrokerRaw != "" {
+					if norm, vErr := validateRuntimeEndpointURLWithPolicy("broker", freshBrokerRaw, m.creds.BrokerURL, m.creds.GatewayURL, hostPolicy); vErr == nil {
+						m.creds.BrokerURL = norm
+						brokerURL = norm
+					}
+				}
+				if freshGatewayRaw != "" {
+					if norm, vErr := validateRuntimeEndpointURLWithPolicy("gateway", freshGatewayRaw, m.creds.BrokerURL, m.creds.GatewayURL, hostPolicy); vErr == nil {
+						m.creds.GatewayURL = norm
+					}
+				}
+				if freshOTLPRaw != "" {
+					if norm, vErr := validateRuntimeEndpointURLWithPolicy("otlpEndpoint", freshOTLPRaw, m.creds.BrokerURL, m.creds.GatewayURL, hostPolicy); vErr == nil {
+						m.creds.OTLPEndpoint = norm
+					}
+				}
+				if freshControlPlaneRaw != "" {
+					if norm, vErr := validateRuntimeEndpointURLWithPolicy("controlPlane", freshControlPlaneRaw, m.creds.BrokerURL, m.creds.GatewayURL, hostPolicy); vErr == nil {
+						m.creds.ControlPlaneURL = norm
+						portalURL = strings.TrimRight(norm, "/")
+					}
+				}
 			}
-			if fresh.GatewayURL != "" {
-				m.creds.GatewayURL = strings.TrimRight(fresh.GatewayURL, "/")
-			}
-			if fresh.OTLPEndpoint != "" {
-				m.creds.OTLPEndpoint = fresh.OTLPEndpoint
-			}
-			if fresh.ControlPlaneURL != "" {
-				m.creds.ControlPlaneURL = fresh.ControlPlaneURL
-			}
-			if fresh.AccessToken != "" {
-				m.creds.AccessToken = fresh.AccessToken
-				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
-			}
-			var reloadedClaudeSettings *BrokerClaudeCodeSettings
-			var reloadedCodexSettings *BrokerCodexSettings
 			if fresh.CopilotSettings != nil {
 				m.creds.CopilotSettings = cloneCopilotSettings(fresh.CopilotSettings)
 			}
 			if fresh.ClaudeCodeSettings != nil {
 				m.creds.ClaudeCodeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
-				reloadedClaudeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
 			}
 			if fresh.CodexSettings != nil {
 				m.creds.CodexSettings = cloneCodexSettings(fresh.CodexSettings)
-				reloadedCodexSettings = cloneCodexSettings(fresh.CodexSettings)
-			}
-			handler := m.onClaudeCodeSettings
-			codexHandler := m.onCodexSettings
-			reusable := unexpired && trimmedAccess != invalidatedTok && trimmedAccess != m.lastInvalidatedToken
-			if reusable {
-				exp, _ := fresh.ResolvedAccessTokenExpiry()
-				m.accessToken = trimmedAccess
-				m.expiresAt = exp
-				m.lastInvalidatedToken = ""
-				m.lastErrorCode = ""
-				m.lastErrorMessage = ""
-				m.permanentErr = nil
-				m.permanentErrUntil = time.Time{}
-				call.token = m.accessToken
-				m.inFlight = nil
-				close(call.done)
-				m.mu.Unlock()
-				if reloadedClaudeSettings != nil && handler != nil {
-					handler(reloadedClaudeSettings)
-				}
-				if reloadedCodexSettings != nil && codexHandler != nil {
-					codexHandler(reloadedCodexSettings)
-				}
-				return
 			}
 			m.mu.Unlock()
 		}
@@ -645,6 +748,12 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 			exp = jwtExp
 		}
 
+		var respPolicy *effectiveHostPolicy
+		var respPolicyErr error
+		if resp.GatewayURL != "" || resp.OTLPEndpoint != "" {
+			respPolicy, respPolicyErr = loadEffectiveHostPolicy("", nil, nil)
+		}
+
 		m.mu.Lock()
 		m.accessToken = resp.AccessToken
 		m.expiresAt = exp
@@ -653,17 +762,37 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		m.lastErrorMessage = ""
 		m.permanentErr = nil
 		m.permanentErrUntil = time.Time{}
+		m.revocationCleanedUp = false
 
-		m.creds.AccessToken = resp.AccessToken
-		m.creds.AccessTokenExpiresAt = exp.UTC().Format(time.RFC3339)
+		// Strictly never persist AccessToken / AccessTokenExpiresAt into StoredCredentials.
+		m.creds.AccessToken = ""
+		m.creds.AccessTokenExpiresAt = ""
 		if resp.RefreshToken != "" && resp.RefreshToken != m.creds.RefreshToken {
 			m.creds.RefreshToken = resp.RefreshToken
 		}
-		if resp.GatewayURL != "" && strings.TrimRight(resp.GatewayURL, "/") != strings.TrimRight(m.creds.GatewayURL, "/") {
-			m.creds.GatewayURL = strings.TrimRight(resp.GatewayURL, "/")
+		if resp.GatewayURL != "" {
+			vErr := respPolicyErr
+			var norm string
+			if vErr == nil {
+				norm, vErr = validateRuntimeEndpointURLWithPolicy("gateway", resp.GatewayURL, m.creds.BrokerURL, m.creds.GatewayURL, respPolicy)
+			}
+			if vErr != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] Ignoring server-returned gatewayUrl from /token: %v\n", vErr)
+			} else if norm != strings.TrimRight(m.creds.GatewayURL, "/") {
+				m.creds.GatewayURL = norm
+			}
 		}
-		if resp.OTLPEndpoint != "" && resp.OTLPEndpoint != m.creds.OTLPEndpoint {
-			m.creds.OTLPEndpoint = resp.OTLPEndpoint
+		if resp.OTLPEndpoint != "" {
+			vErr := respPolicyErr
+			var norm string
+			if vErr == nil {
+				norm, vErr = validateRuntimeEndpointURLWithPolicy("otlpEndpoint", resp.OTLPEndpoint, m.creds.BrokerURL, m.creds.GatewayURL, respPolicy)
+			}
+			if vErr != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] Ignoring server-returned otlpEndpoint from /token: %v\n", vErr)
+			} else if norm != m.creds.OTLPEndpoint {
+				m.creds.OTLPEndpoint = norm
+			}
 		}
 		if len(resp.AllowedModels) > 0 {
 			m.creds.AllowedModels = normalizeAllowedModels(resp.AllowedModels)
@@ -686,6 +815,8 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		if m.store != nil {
 			m.creds.UpdatedAt = now.Format(time.RFC3339)
 			credsToPersist = m.creds.Clone()
+			credsToPersist.AccessToken = ""
+			credsToPersist.AccessTokenExpiresAt = ""
 		}
 		cfgMgr := m.configMgr
 		allowedModels := resp.AllowedModels
@@ -693,10 +824,25 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		codexHandler := m.onCodexSettings
 		m.mu.Unlock()
 
-		// Persist rotated refresh token & fresh access token while STILL holding the
-		// cross-process file lock so waiting processes immediately read the rotated state.
+		// Persist rotated refresh token while STILL holding the cross-process file lock so
+		// waiting processes immediately read the rotated state. Surface persistence failures
+		// instead of silently dropping the rotated refresh token.
+		var persistErr error
 		if credsToPersist != nil {
-			_ = m.store.Save(credsToPersist)
+			if saveErr := m.store.Save(credsToPersist); saveErr != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] Failed to persist rotated credentials to %s: %v\n", m.store.BackendName(), saveErr)
+				persistErr = fmt.Errorf("persist rotated credentials to %s: %w", m.store.BackendName(), saveErr)
+			}
+		}
+		if persistErr != nil {
+			m.mu.Lock()
+			m.lastErrorCode = "CREDENTIAL_SAVE_FAILED"
+			m.lastErrorMessage = persistErr.Error()
+			call.err = persistErr
+			m.inFlight = nil
+			close(call.done)
+			m.mu.Unlock()
+			return
 		}
 		if len(allowedModels) > 0 && cfgMgr != nil {
 			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
@@ -720,6 +866,7 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		return
 	}
 
+	var cleanupCfgMgr *ConfigManager
 	m.mu.Lock()
 	var brokerErr *BrokerRefreshError
 	if errors.As(err, &brokerErr) {
@@ -732,6 +879,10 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 			}
 			m.permanentErr = brokerErr
 			m.permanentErrUntil = m.now().Add(backoff)
+			if isTerminalRevocationCode(brokerErr.Code) && m.configMgr != nil && !m.revocationCleanedUp {
+				m.revocationCleanedUp = true
+				cleanupCfgMgr = m.configMgr
+			}
 		}
 	} else {
 		m.lastErrorCode = "TOKEN_REFRESH_FAILED"
@@ -742,6 +893,12 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 	m.inFlight = nil
 	close(call.done)
 	m.mu.Unlock()
+
+	if cleanupCfgMgr != nil && isDaemonSessionOwner(cleanupCfgMgr, m) {
+		_, _ = cleanupCfgMgr.RemoveCopilotCLI()
+		_, _ = cleanupCfgMgr.RemoveClaudeCodeConfig()
+		_, _ = cleanupCfgMgr.RemoveCodexConfig()
+	}
 }
 
 func (m *TokenManager) executeTokenRefresh(
@@ -753,7 +910,7 @@ func (m *TokenManager) executeTokenRefresh(
 ) (*TokenRefreshResponse, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/token"
 	// Per wire contract: `ath` MUST be omitted on /token.
-	dpopProof, err := SignDPoPProof(m.privKey, http.MethodPost, endpoint, "", m.now())
+	dpopProof, err := SignDPoPProof(m.privKey, http.MethodPost, endpoint, "", m.dpopNow())
 	if err != nil {
 		return nil, fmt.Errorf("sign DPoP proof for /token: %w", err)
 	}
@@ -780,6 +937,7 @@ func (m *TokenManager) executeTokenRefresh(
 		return nil, fmt.Errorf("broker /token request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	m.RecordServerDateFromResponse(resp)
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -928,12 +1086,21 @@ func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string
 			ControlPlaneURL: portalURL,
 			Permanent:       true,
 		}
-	case "TOKEN_REUSE_DETECTED":
+	case "TOKEN_REUSE_DETECTED", "REFRESH_TOKEN_REUSE":
 		return &BrokerRefreshError{
 			HTTPStatus:      http.StatusUnauthorized,
 			GRPCStatus:      "UNAUTHENTICATED",
 			Code:            code,
 			Message:         "Refresh token reuse was detected and this workstation session was revoked for your security. Run 'agy-connect login' to re-authenticate." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "INVALID_REFRESH_TOKEN":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusUnauthorized,
+			GRPCStatus:      "UNAUTHENTICATED",
+			Code:            code,
+			Message:         "Your saved sign-in is no longer valid. Run 'agy-connect login' to sign in again." + portalHint,
 			ControlPlaneURL: portalURL,
 			Permanent:       true,
 		}
@@ -1169,24 +1336,74 @@ func loadCorporateRootCAsFromPaths(envBundlePath string, adminSettingsPaths []st
 	return pool, nil
 }
 
-func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
+type idleTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *idleTimeoutConn) Write(p []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(p)
+}
+
+type idleDeadlineReader struct {
+	r       io.Reader
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (r *idleDeadlineReader) Read(p []byte) (int, error) {
+	if r.rc != nil && r.timeout > 0 {
+		_ = r.rc.SetReadDeadline(time.Now().Add(r.timeout))
+	}
+	n, err := r.r.Read(p)
+	if err == io.EOF {
+		r.clear()
+	}
+	return n, err
+}
+
+func (r *idleDeadlineReader) clear() {
+	if r.rc != nil {
+		_ = r.rc.SetReadDeadline(time.Time{})
+	}
+}
+
+func newUpstreamTransportWithPool(responseHeaderTimeout time.Duration, pool *x509.CertPool, streamIdleTimeout time.Duration) *http.Transport {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
 	}
-	if pool, err := loadCorporateRootCAsFromPaths(os.Getenv("AGY_CORP_CA_BUNDLE"), defaultAdminSettingsPaths()); err != nil {
-		fmt.Fprintf(os.Stderr, "[WARN] Corporate CA bundle ignored: %v\n", err)
-	} else if pool != nil {
-		tlsCfg.RootCAs = pool
+	baseDialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	dialFn := baseDialer.DialContext
+	if streamIdleTimeout > 0 {
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &idleTimeoutConn{Conn: conn, timeout: streamIdleTimeout}, nil
+		}
 	}
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialFn,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
+		MaxConnsPerHost:       maxLocalProxyConnections,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: responseHeaderTimeout,
@@ -1196,23 +1413,268 @@ func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
+func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	var pool *x509.CertPool
+	if loaded, err := loadCorporateRootCAsFromPaths(os.Getenv("AGY_CORP_CA_BUNDLE"), defaultAdminSettingsPaths()); err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] Corporate CA bundle ignored: %v\n", err)
+	} else {
+		pool = loaded
+	}
+	return newUpstreamTransportWithPool(responseHeaderTimeout, pool, 0)
+}
+
+type reloadingCATransport struct {
+	mu                    sync.Mutex
+	responseHeaderTimeout time.Duration
+	streamIdleTimeout     time.Duration
+	envBundleFn           func() string
+	adminPathsFn          func() []string
+	transport             *http.Transport
+	lastEpoch             int64
+	lastPath              string
+	lastModTime           time.Time
+	lastSize              int64
+	hasFile               bool
+	initialized           bool
+}
+
+func newReloadingCATransport(responseHeaderTimeout, streamIdleTimeout time.Duration) *reloadingCATransport {
+	return &reloadingCATransport{
+		responseHeaderTimeout: responseHeaderTimeout,
+		streamIdleTimeout:     streamIdleTimeout,
+		envBundleFn:           func() string { return os.Getenv("AGY_CORP_CA_BUNDLE") },
+		adminPathsFn:          defaultAdminSettingsPaths,
+	}
+}
+
+func (rt *reloadingCATransport) currentTransport() *http.Transport {
+	epoch := caReloadEpoch.Load()
+	envBundle := ""
+	if rt.envBundleFn != nil {
+		envBundle = rt.envBundleFn()
+	}
+	var adminPaths []string
+	if rt.adminPathsFn != nil {
+		adminPaths = rt.adminPathsFn()
+	}
+	caPath := resolveCorporateCACertPath(envBundle, adminPaths)
+	var modTime time.Time
+	var size int64
+	hasFile := false
+	if caPath != "" {
+		if info, err := os.Stat(caPath); err == nil && !info.IsDir() {
+			modTime = info.ModTime()
+			size = info.Size()
+			hasFile = true
+		}
+	}
+
+	rt.mu.Lock()
+	unchanged := rt.initialized &&
+		rt.lastEpoch == epoch &&
+		rt.lastPath == caPath &&
+		rt.hasFile == hasFile &&
+		(!hasFile || (rt.lastModTime.Equal(modTime) && rt.lastSize == size))
+	if unchanged && rt.transport != nil {
+		tr := rt.transport
+		rt.mu.Unlock()
+		return tr
+	}
+	old := rt.transport
+	rt.mu.Unlock()
+
+	var pool *x509.CertPool
+	if loaded, err := loadCorporateRootCAsFromPaths(envBundle, adminPaths); err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] Corporate CA bundle reload ignored: %v\n", err)
+	} else {
+		pool = loaded
+	}
+	next := newUpstreamTransportWithPool(rt.responseHeaderTimeout, pool, rt.streamIdleTimeout)
+
+	rt.mu.Lock()
+	rt.transport = next
+	rt.lastEpoch = epoch
+	rt.lastPath = caPath
+	rt.lastModTime = modTime
+	rt.lastSize = size
+	rt.hasFile = hasFile
+	rt.initialized = true
+	rt.mu.Unlock()
+
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return next
+}
+
+func (rt *reloadingCATransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt.currentTransport().RoundTrip(req)
+}
+
+func (rt *reloadingCATransport) CloseIdleConnections() {
+	rt.mu.Lock()
+	tr := rt.transport
+	rt.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func restrictedUpstreamRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 2 {
+		return errors.New("stopped after 2 redirects")
+	}
+	orig := via[0].URL
+	next := req.URL
+	if orig == nil || next == nil || next.Host == "" {
+		return errors.New("refusing redirect to invalid URL")
+	}
+	if next.User != nil {
+		return errors.New("refusing redirect containing userinfo")
+	}
+	origScheme := strings.ToLower(orig.Scheme)
+	nextScheme := strings.ToLower(next.Scheme)
+	origHost := strings.ToLower(strings.TrimSuffix(orig.Hostname(), "."))
+	nextHost := strings.ToLower(strings.TrimSuffix(next.Hostname(), "."))
+	origPort := orig.Port()
+	if origPort == "" {
+		if origScheme == "https" {
+			origPort = "443"
+		} else {
+			origPort = "80"
+		}
+	}
+	nextPort := next.Port()
+	if nextPort == "" {
+		if nextScheme == "https" {
+			nextPort = "443"
+		} else {
+			nextPort = "80"
+		}
+	}
+
+	if origScheme == "https" && nextScheme != "https" {
+		return fmt.Errorf("refusing insecure redirect downgrade from https to %s", nextScheme)
+	}
+	if nextScheme != "https" && !(nextScheme == "http" && (isLoopbackLocalhostName(origHost) || origHost == "::1")) {
+		return fmt.Errorf("refusing redirect to unsupported scheme %s", nextScheme)
+	}
+	// Never pivot from a non-loopback origin into loopback/link-local addresses.
+	if !isLoopbackLocalhostName(origHost) && origHost != "::1" {
+		if isLoopbackLocalhostName(nextHost) || nextHost == "::1" {
+			return fmt.Errorf("refusing redirect to loopback host %s", nextHost)
+		}
+		if ip := net.ParseIP(nextHost); ip != nil && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate()) {
+			return fmt.Errorf("refusing redirect to private/link-local IP %s", nextHost)
+		}
+	}
+	sameOrigin := origScheme == nextScheme && origHost == nextHost && origPort == nextPort
+	if !sameOrigin {
+		policy, err := loadEffectiveHostPolicy("", nil, nil)
+		if err != nil || policy == nil || !policy.RequirePinned || policy.checkHost("redirect", nextHost) != nil {
+			return fmt.Errorf("refusing cross-origin redirect to %s://%s", nextScheme, next.Host)
+		}
+		// Strip bound auth/custom headers on cross-host redirects.
+		req.Header.Del("Authorization")
+		req.Header.Del("DPoP")
+	}
+	return nil
+}
+
 func newUpstreamHTTPClient() *http.Client {
-	// Bounded response-header timeout for broker sign-in, refresh, doctor, and control-plane calls.
-	return &http.Client{Transport: newUpstreamTransport(120 * time.Second)}
+	// Bounded response-header timeout for broker sign-in, refresh, doctor, and control-plane calls,
+	// with automatic CA bundle reload and strict same-origin/pinned-host redirect checks (max 2).
+	return &http.Client{
+		Transport:     newReloadingCATransport(120*time.Second, 0),
+		CheckRedirect: restrictedUpstreamRedirect,
+	}
 }
 
 func newProxyHTTPClient() *http.Client {
-	// No ResponseHeaderTimeout or total Timeout so long-thinking models and SSE inference streams never time out.
-	return &http.Client{Transport: newUpstreamTransport(0)}
+	// No total ResponseHeaderTimeout so long-thinking models and SSE inference streams remain
+	// unbounded in total duration, while enforcing per-read/write idle socket timeouts, CA reload,
+	// and never following upstream redirects (prevents SSRF pivoting).
+	return &http.Client{
+		Transport: newReloadingCATransport(0, proxyStreamIdleTimeout),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+type boundedListener struct {
+	net.Listener
+	sem       chan struct{}
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+type boundedConn struct {
+	net.Conn
+	releaseOnce sync.Once
+	release     func()
+}
+
+func (c *boundedConn) Close() error {
+	err := c.Conn.Close()
+	c.releaseOnce.Do(c.release)
+	return err
+}
+
+// limitListener caps simultaneous accepted TCP connections without external dependencies.
+func limitListener(l net.Listener, n int) net.Listener {
+	if n <= 0 {
+		return l
+	}
+	return &boundedListener{
+		Listener: l,
+		sem:      make(chan struct{}, n),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *boundedListener) acquire() bool {
+	select {
+	case <-l.done:
+		return false
+	case l.sem <- struct{}{}:
+		return true
+	}
+}
+
+func (l *boundedListener) release() { <-l.sem }
+
+func (l *boundedListener) Accept() (net.Conn, error) {
+	if !l.acquire() {
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		l.release()
+		return nil, err
+	}
+	return &boundedConn{Conn: c, release: l.release}, nil
+}
+
+func (l *boundedListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
 }
 
 // ServeHTTP enforces loopback DNS-rebinding, CSRF, path-traversal, and X-AGY-Local-Secret checks
 // before signing per-request RFC 9449 DPoP proofs and streaming upstream responses unbuffered.
 func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. DNS-rebinding protection: strictly enforce loopback Host header.
+	// 1. DNS-rebinding protection: strictly enforce loopback Host header (and exact bound port).
 	reqHost, reqPort, ok := parseLoopbackHost(r.Host)
 	if !ok {
 		writeJSONError(w, http.StatusForbidden, "Forbidden Host header")
+		return
+	}
+	if localAddr, okAddr := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); okAddr && localAddr != nil && localAddr.Port > 0 && reqPort != localAddr.Port {
+		writeJSONError(w, http.StatusForbidden, "Forbidden Host header port")
 		return
 	}
 
@@ -1228,10 +1690,14 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. Path-traversal protection on raw request URI, RawPath, and decoded Path.
+	// 3. Path-traversal & encoded delimiter protection on raw request URI, RawPath, and decoded Path.
 	rawPathPart := r.RequestURI
 	if idx := strings.IndexByte(rawPathPart, '?'); idx >= 0 {
 		rawPathPart = rawPathPart[:idx]
+	}
+	if hasForbiddenEncodedPathChars(rawPathPart) || hasForbiddenEncodedPathChars(r.URL.RawPath) {
+		writeJSONError(w, http.StatusBadRequest, "Invalid encoded path delimiter")
+		return
 	}
 	if hasPathTraversal(r.URL.Path) || hasPathTraversal(r.URL.RawPath) || hasPathTraversal(rawPathPart) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid path traversal segment")
@@ -1240,6 +1706,8 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Loopback health endpoints (requires loopback Host + CSRF check).
 	// Without a valid X-AGY-Local-Secret, return only {"ok": true|false} with no identity/URL metadata.
+	// When X-AGY-Health-Nonce (16-128 chars) is provided, return X-AGY-Health-Proof = HMAC-SHA256(localSecret, nonce)
+	// so callers can prove listener ownership without ever transmitting the raw secret first.
 	if r.URL.Path == "/healthz" || r.URL.Path == "/_agy_connect/health" {
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -1249,20 +1717,32 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.tokens != nil {
 			_, _, _, localSecret, _ = p.tokens.SnapshotMetadata()
 		}
-		if derived := parseDerivedToolRequest(r, localSecret); !derived.routeAllowed {
-			switch derived.surface {
-			case claudeCodeSurface:
-				writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
-				return
-			case codexSurface:
-				writeJSONError(w, http.StatusForbidden, "Route not allowed for Codex")
-				return
-			}
-		}
 		providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
 		hasValidSecret := localSecret != "" && subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) == 1
+		if !hasValidSecret {
+			if isOTLPDerivedKeyRequest(r, localSecret) {
+				writeJSONError(w, http.StatusForbidden, "Route not allowed for OTLP key")
+				return
+			}
+			if derived := parseDerivedToolRequest(r, localSecret); derived.surface != "" && !derived.routeAllowed {
+				switch derived.surface {
+				case copilotCLISurface:
+					writeJSONError(w, http.StatusForbidden, "Route not allowed for Copilot CLI")
+					return
+				case claudeCodeSurface:
+					writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
+					return
+				case codexSurface:
+					writeJSONError(w, http.StatusForbidden, "Route not allowed for Codex")
+					return
+				}
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		if nonce := strings.TrimSpace(r.Header.Get(healthNonceHeaderName)); nonce != "" && localSecret != "" && isValidHealthNonce(nonce) {
+			w.Header().Set(healthProofHeaderName, computeHealthProof(localSecret, nonce))
+		}
 		w.WriteHeader(http.StatusOK)
 		if !hasValidSecret {
 			healthy := p.tokens != nil && p.tokens.SnapshotHealth().Status == "ok"
@@ -1278,8 +1758,19 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). Derived tool keys
-	//    (Copilot CLI, Claude Code, and Codex) are strictly scoped to their own route allowlists.
+	//    (Copilot CLI, Claude Code, Codex, and OTLP-only) are strictly scoped to their own route allowlists.
 	_, _, gatewayURL, localSecret, _ := p.tokens.SnapshotMetadata()
+	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
+	hasValidMasterSecret := localSecret != "" && subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) == 1
+	escapedPath := strings.TrimPrefix(r.URL.EscapedPath(), "/")
+	isOTLPKey := false
+	if !hasValidMasterSecret && isOTLPDerivedKeyRequest(r, localSecret) {
+		if r.Method != http.MethodPost || !strings.HasPrefix(escapedPath, "agy-otel/") {
+			writeJSONError(w, http.StatusForbidden, "Route not allowed for OTLP key")
+			return
+		}
+		isOTLPKey = true
+	}
 	derived := parseDerivedToolRequest(r, localSecret)
 	if derived.surface == claudeCodeSurface && !derived.routeAllowed {
 		writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
@@ -1300,12 +1791,11 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isCodex := derived.surface == codexSurface && derived.routeAllowed
 	isDerivedTool := isCopilotCLI || isClaudeCode || isCodex
 	derivedCWD := derived.cwd
-	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
-	if !isDerivedTool && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
-		writeJSONError(w, http.StatusUnauthorized, "Invalid or missing X-AGY-Local-Secret")
+	if !isDerivedTool && !isOTLPKey && !hasValidMasterSecret {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid or missing X-AGY-Local-Secret")
 		return
 	}
-	if !isDerivedTool && isWebSocketUpgradeRequest(r) && (r.URL.Path == "/v1/responses" || r.URL.Path == "/responses") {
+	if !isDerivedTool && !isOTLPKey && isWebSocketUpgradeRequest(r) && (r.URL.Path == "/v1/responses" || r.URL.Path == "/responses") {
 		writeCodexWebSocketRejected(w)
 		return
 	}
@@ -1329,7 +1819,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanPath := rewriteBareOTLPPath(strings.TrimPrefix(r.URL.Path, "/"))
+	cleanPath := rewriteBareOTLPPath(escapedPath)
 
 	// 6. Immediately acknowledge Antigravity /v1internal:* & /v1beta:* telemetry endpoints.
 	if strings.HasPrefix(cleanPath, "v1internal:") || strings.HasPrefix(cleanPath, "v1beta:") {
@@ -1397,21 +1887,32 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetURL = targetWithoutQuery + "?" + r.URL.RawQuery
 	}
 
-	dpopProof, err := SignDPoPProof(p.tokens.PrivateKey(), r.Method, targetWithoutQuery, accessToken, p.tokens.now())
+	dpopProof, err := SignDPoPProof(p.tokens.PrivateKey(), r.Method, targetWithoutQuery, accessToken, p.tokens.dpopNow())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to sign DPoP proof")
 		return
 	}
 
-	isCopilotVSCode := !isDerivedTool && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
+	isCopilotVSCode := !isDerivedTool && !isOTLPKey && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
 	isCopilotChat := (isCopilotCLI || isCopilotVSCode) && r.Method == http.MethodPost && cleanPath == "v1/chat/completions"
 	isCodexResponses := isCodex && r.Method == http.MethodPost && cleanPath == "v1/responses"
 
 	var reqBody io.Reader
 	var requestedModel string
 	contentLength := r.ContentLength
+	var bodyIdleReader *idleDeadlineReader
 	if r.Body != nil && r.Body != http.NoBody {
-		limited := http.MaxBytesReader(w, r.Body, p.maxBody)
+		srcBody := io.Reader(r.Body)
+		if proxyBodyReadIdleTimeout > 0 {
+			bodyIdleReader = &idleDeadlineReader{
+				r:       r.Body,
+				rc:      http.NewResponseController(w),
+				timeout: proxyBodyReadIdleTimeout,
+			}
+			defer bodyIdleReader.clear()
+			srcBody = bodyIdleReader
+		}
+		limited := http.MaxBytesReader(w, io.NopCloser(srcBody), p.maxBody)
 		if isCopilotChat || isCodexResponses {
 			peek, readErr := io.ReadAll(io.LimitReader(limited, maxCopilotModelPeekBytes+1))
 			if readErr != nil {
@@ -1445,7 +1946,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upReq.ContentLength = contentLength
 	}
 
-	copySanitizedRequestHeaders(upReq.Header, r.Header)
+	copySanitizedRequestHeaders(upReq.Header, r.Header, isDerivedTool || isOTLPKey)
 	upReq.Header.Set("Authorization", "Bearer "+accessToken)
 	upReq.Header.Set("DPoP", dpopProof)
 	upReq.Header.Set("X-AGY-Client-Version", Version)
@@ -1510,12 +2011,36 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, "Upstream gateway request failed: "+err.Error())
 		return
 	}
-	defer upResp.Body.Close()
+	p.tokens.RecordServerDateFromResponse(upResp)
 
-	// 11. Auto-invalidate RAM token immediately on upstream HTTP 401 so the next request refreshes.
+	// 11. Auto-invalidate RAM token immediately on upstream HTTP 401; retry idempotent body-less
+	//     GET/HEAD requests once with a fresh token (matching JS loopbackProxy.js).
 	if upResp.StatusCode == http.StatusUnauthorized {
 		p.tokens.Invalidate(accessToken)
+		isRetryableRead := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0)
+		if isRetryableRead {
+			if freshTok, tokErr := p.tokens.GetToken(r.Context()); tokErr == nil && freshTok != "" && freshTok != accessToken {
+				if freshDPoP, dpopErr := SignDPoPProof(p.tokens.PrivateKey(), r.Method, targetWithoutQuery, freshTok, p.tokens.dpopNow()); dpopErr == nil {
+					if retryReq, rErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil); rErr == nil {
+						retryReq.Header = upReq.Header.Clone()
+						retryReq.Header.Set("Authorization", "Bearer "+freshTok)
+						retryReq.Header.Set("DPoP", freshDPoP)
+						if retryResp, doErr := p.httpClient.Do(retryReq); doErr == nil {
+							_ = upResp.Body.Close()
+							upResp = retryResp
+							accessToken = freshTok
+							p.tokens.RecordServerDateFromResponse(upResp)
+							if upResp.StatusCode == http.StatusUnauthorized {
+								p.tokens.Invalidate(accessToken)
+							}
+						}
+					}
+				}
+			}
+		}
 	}
+	defer upResp.Body.Close()
 	if minVer := strings.TrimSpace(upResp.Header.Get(MinClientVersionHeader)); minVer != "" || upResp.StatusCode == http.StatusUpgradeRequired {
 		p.tokens.RecordMinClientVersion(minVer, upResp.StatusCode == http.StatusUpgradeRequired)
 	}
@@ -1566,7 +2091,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isCodexResponses && upResp.StatusCode == http.StatusOK {
-		conversationID := strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader))
+		conversationID := sanitizeInlineLabel(firstText(upReq.Header.Get(AttributionConversationHeader), r.Header.Get(AttributionConversationHeader)), 128)
 		if requestedModel == "" {
 			requestedModel = strings.TrimSpace(upResp.Header.Get("X-AGY-Requested-Model"))
 		}
@@ -1598,7 +2123,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isCopilotChat && upResp.StatusCode == http.StatusOK {
-		conversationID := strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader))
+		conversationID := sanitizeInlineLabel(firstText(upReq.Header.Get(AttributionConversationHeader), r.Header.Get(AttributionConversationHeader)), 128)
 		if requestedModel == "" {
 			requestedModel = strings.TrimSpace(upResp.Header.Get("X-AGY-Requested-Model"))
 		}
@@ -1733,6 +2258,32 @@ func resolveCodexClientSurface(userAgent string) string {
 	return codexCLISurface
 }
 
+func isOTLPDerivedKeyRequest(r *http.Request, localSecret string) bool {
+	if localSecret == "" || r == nil {
+		return false
+	}
+	otlpKey := deriveOtlpKey(localSecret)
+	check := func(candidate string) bool {
+		c := strings.TrimSpace(candidate)
+		return c != "" && hmac.Equal([]byte(c), []byte(otlpKey))
+	}
+	if check(r.Header.Get(LocalSecretHeaderName)) {
+		return true
+	}
+	if len(r.Header.Values(LocalSecretHeaderName)) > 0 {
+		return false
+	}
+	if check(r.Header.Get(otlpKeyHeaderName)) {
+		return true
+	}
+	if scheme, token, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		if check(token) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseDerivedToolRequest validates derived keys for Copilot CLI (Authorization: Bearer),
 // Claude Code (X-Api-Key or Authorization: Bearer), and Codex (Authorization: Bearer) in
 // constant time. It rejects derived-key auth whenever X-AGY-Local-Secret is present.
@@ -1748,10 +2299,8 @@ func parseDerivedToolRequest(r *http.Request, localSecret string) derivedToolAut
 
 	route := r.Method + " " + r.URL.Path
 	if ok, cwd := matchDerivedToolKey(bearerToken, deriveCopilotCLIKey(localSecret)); ok {
-		if route != "POST /v1/chat/completions" && route != "GET /v1/models" {
-			return derivedToolAuth{}
-		}
-		return derivedToolAuth{surface: copilotCLISurface, cwd: cwd, routeAllowed: true}
+		allowed := route == "POST /v1/chat/completions" || route == "GET /v1/models"
+		return derivedToolAuth{surface: copilotCLISurface, cwd: cwd, routeAllowed: allowed}
 	}
 
 	claudeKey := deriveClaudeCodeKey(localSecret)
@@ -1799,6 +2348,11 @@ func decodeCopilotCLICWD(encoded string) string {
 		return ""
 	}
 	cwd := strings.TrimRight(string(raw), "\r\n")
+	// Reject Windows UNC (\\server\share, //server/share) and device (\\?\, \\.\) paths
+	// before calling os.Stat so derived keys cannot trigger outbound SMB/NTLM auth.
+	if strings.HasPrefix(cwd, `\\`) || strings.HasPrefix(cwd, `//`) {
+		return ""
+	}
 	if cwd == "" || len(cwd) > maxCopilotCLICWDBytes || containsControlChars(cwd) || !filepath.IsAbs(cwd) {
 		return ""
 	}
@@ -1922,8 +2476,8 @@ func (p *LoopbackProxy) portalURLForRefusal() string {
 			link = strings.TrimRight(strings.TrimSpace(p.usage.cloud.Links.PortalURL), "/")
 		}
 		p.usage.mu.Unlock()
-		if link != "" {
-			return link
+		if safe := sanitizeSafeHTTPURL(link); safe != "" {
+			return safe
 		}
 	}
 	if p.tokens != nil {
@@ -1933,8 +2487,8 @@ func (p *LoopbackProxy) portalURLForRefusal() string {
 			cp = strings.TrimRight(strings.TrimSpace(p.tokens.creds.ControlPlaneURL), "/")
 		}
 		p.tokens.mu.Unlock()
-		if cp != "" {
-			return cp
+		if safe := sanitizeSafeHTTPURL(cp); safe != "" {
+			return safe
 		}
 	}
 	return ""
@@ -2539,7 +3093,30 @@ var strippedInboundHeaders = map[string]struct{}{
 	"x-litellm-api-key":          {},
 	"dpop":                       {},
 	"x-agy-local-secret":         {},
+	"x-agy-otlp-key":             {},
+	"x-agy-health-nonce":         {},
 	"x-serverless-authorization": {},
+	"cookie":                     {},
+	"forwarded":                  {},
+	"x-real-ip":                  {},
+}
+
+func isStrippedInboundHeader(lowerName string, stripAllAgy bool) bool {
+	if _, drop := hopByHopHeaders[lowerName]; drop {
+		return true
+	}
+	if _, drop := strippedInboundHeaders[lowerName]; drop {
+		return true
+	}
+	if strings.HasPrefix(lowerName, "x-forwarded-") ||
+		strings.HasPrefix(lowerName, "x-goog-iap-") ||
+		strings.HasPrefix(lowerName, "x-goog-authenticated-") {
+		return true
+	}
+	if stripAllAgy && strings.HasPrefix(lowerName, "x-agy-") {
+		return true
+	}
+	return false
 }
 
 func parseConnectionTokens(h http.Header) map[string]struct{} {
@@ -2554,17 +3131,14 @@ func parseConnectionTokens(h http.Header) map[string]struct{} {
 	return out
 }
 
-func copySanitizedRequestHeaders(dst, src http.Header) {
+func copySanitizedRequestHeaders(dst, src http.Header, stripAllAgy bool) {
 	connTokens := parseConnectionTokens(src)
 	for k, vals := range src {
 		lk := strings.ToLower(k)
-		if _, drop := hopByHopHeaders[lk]; drop {
-			continue
-		}
 		if _, drop := connTokens[lk]; drop {
 			continue
 		}
-		if _, drop := strippedInboundHeaders[lk]; drop {
+		if isStrippedInboundHeader(lk, stripAllAgy) {
 			continue
 		}
 		for _, v := range vals {
@@ -2623,7 +3197,7 @@ func parseLoopbackHost(hostHeader string) (host string, port int, ok bool) {
 	return host, p, true
 }
 
-func isAllowedLoopbackOrigin(originHeader, _ string, reqPort int) bool {
+func isAllowedLoopbackOrigin(originHeader, reqHost string, reqPort int) bool {
 	raw := strings.TrimSpace(originHeader)
 	if raw == "" || strings.EqualFold(raw, "null") {
 		return false
@@ -2638,11 +3212,27 @@ func isAllowedLoopbackOrigin(originHeader, _ string, reqPort int) bool {
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return false
 	}
-	_, originPort, ok := parseLoopbackHost(u.Host)
+	originHost, originPort, ok := parseLoopbackHost(u.Host)
 	if !ok {
 		return false
 	}
+	normReqHost := strings.ToLower(strings.TrimSpace(reqHost))
+	if normReqHost != "" && originHost != normReqHost {
+		return false
+	}
 	return originPort == reqPort
+}
+
+// hasForbiddenEncodedPathChars rejects percent-encoded path/query/fragment delimiters
+// (%2f, %5c, %3f, %23, %00) in raw request paths before constructing upstream URLs.
+func hasForbiddenEncodedPathChars(rawPath string) bool {
+	lower := strings.ToLower(rawPath)
+	for _, seq := range []string{"%2f", "%5c", "%3f", "%23", "%00"} {
+		if strings.Contains(lower, seq) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasPathTraversal(rawPath string) bool {
@@ -2719,7 +3309,6 @@ func isAllowedProxyPath(cleanPath string) bool {
 		"v1/",
 		"agy-otel/",
 		"chat/",
-		"key/",
 	} {
 		if strings.HasPrefix(cleanPath, prefix) {
 			return true
@@ -2867,7 +3456,7 @@ func (p *LoopbackProxy) handleVerifyRouteEndpoint(w http.ResponseWriter, r *http
 				}
 				code := strings.ToUpper(strings.TrimSpace(brokerErr.Code))
 				upgradeRequired := status == http.StatusUpgradeRequired || code == "CLIENT_UPGRADE_REQUIRED" || code == "CLIENT_VERSION_UNSUPPORTED"
-				reEnrollRequired := code == "DEVICE_REVOKED" || code == "DEVICE_REAUTH_REQUIRED" || code == "TOKEN_REUSE_DETECTED" || code == "DEVICE_NOT_FOUND" || code == "LOCAL_AUTH_DISABLED"
+				reEnrollRequired := code == "DEVICE_REVOKED" || code == "DEVICE_REAUTH_REQUIRED" || code == "TOKEN_REUSE_DETECTED" || code == "REFRESH_TOKEN_REUSE" || code == "INVALID_REFRESH_TOKEN" || code == "DEVICE_NOT_FOUND" || code == "LOCAL_AUTH_DISABLED"
 				payload := map[string]any{
 					"ok":               false,
 					"verifiedAt":       verifiedAt,
@@ -2899,7 +3488,7 @@ func (p *LoopbackProxy) handleVerifyRouteEndpoint(w http.ResponseWriter, r *http
 			return
 		}
 
-		dpopProof, err := SignDPoPProof(p.tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, p.tokens.now())
+		dpopProof, err := SignDPoPProof(p.tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, p.tokens.dpopNow())
 		if err != nil {
 			endedAt := p.tokens.now()
 			writeVerify(http.StatusInternalServerError, map[string]any{
@@ -2945,6 +3534,7 @@ func (p *LoopbackProxy) handleVerifyRouteEndpoint(w http.ResponseWriter, r *http
 			}, 0)
 			return
 		}
+		p.tokens.RecordServerDateFromResponse(upResp)
 		respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, 4<<20))
 		_ = upResp.Body.Close()
 		if readErr != nil {

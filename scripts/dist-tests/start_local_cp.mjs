@@ -265,7 +265,9 @@ function createGatewayShimServer({ getContext }) {
             lk === 'connection' ||
             lk === 'content-length' ||
             lk === 'transfer-encoding' ||
-            lk === 'accept-encoding'
+            lk === 'accept-encoding' ||
+            lk === 'x-agy-broker-relay' ||
+            lk === 'x-agy-relay-secret'
           ) {
             continue;
           }

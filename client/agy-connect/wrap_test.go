@@ -477,7 +477,7 @@ printf 'PARENT_KEEP=%s\n' "$PARENT_KEEP"
 		}
 	}
 	for _, want := range []string{
-		"X-AGY-Local-Secret=wrap-local-secret",
+		"X-AGY-Local-Secret=" + deriveOtlpKey("wrap-local-secret"),
 		"X-AGY-Repo=acme-org/cli-wrapped-repo",
 		"X-AGY-Project=proj-wrap-42",
 		"X-AGY-Workflow=interactive_ide",
@@ -490,6 +490,9 @@ printf 'PARENT_KEEP=%s\n' "$PARENT_KEEP"
 		if !strings.Contains(res1["STD_OTLP_HDRS"], want) {
 			t.Errorf("OTEL_EXPORTER_OTLP_HEADERS missing %q: %q", want, res1["STD_OTLP_HDRS"])
 		}
+	}
+	if strings.Contains(res1["OTLP_HDRS"], "wrap-local-secret") || strings.Contains(res1["STD_OTLP_HDRS"], "wrap-local-secret") {
+		t.Fatalf("OTLP headers must not expose raw master secret: %q / %q", res1["OTLP_HDRS"], res1["STD_OTLP_HDRS"])
 	}
 
 	// NoAttribution=true still overlays gateway.env but omits attribution vars/headers.

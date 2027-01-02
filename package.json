@@ -15,7 +15,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @agy/shared build && pnpm -r typecheck",
     "test": "pnpm -r --if-present test",
-    "test:py": "python3 -m unittest discover -s gateway/tests -v && python3 -m unittest discover -s client/loopback_helper/tests -v",
+    "test:py": "python3 -m unittest discover -s gateway/tests -v",
     "clean": "pnpm -r --if-present clean && rm -rf .data"
   },
   "devDependencies": {

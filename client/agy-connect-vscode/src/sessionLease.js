@@ -1,9 +1,68 @@
 'use strict';
 
+const childProcess = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+const DEFAULT_LEASE_HEARTBEAT_TTL_MS = 5 * 60 * 1000;
+let cachedBootId = undefined;
+
+/**
+ * Reads an OS boot identifier stable across NTP clock jumps:
+ * - Linux: `/proc/sys/kernel/random/boot_id`
+ * - macOS: `sysctl -n kern.bootsessionuuid` (falls back to `kern.boottime`)
+ * - Other platforms (e.g. Windows): `null` (caller falls back to heartbeat TTL + hostname)
+ *
+ * @param {{ platform?: string, readFileSyncFn?: typeof fs.readFileSync, execFileSyncFn?: typeof childProcess.execFileSync }} [options]
+ * @returns {string | null}
+ */
+function getHostBootId(options = null) {
+  const isDefault = !options || Object.keys(options).length === 0;
+  if (isDefault && cachedBootId !== undefined) {
+    return cachedBootId;
+  }
+  const platform = (options && options.platform) || process.platform;
+  const readFileSyncFn = (options && options.readFileSyncFn) || fs.readFileSync;
+  const execFileSyncFn = (options && options.execFileSyncFn) || childProcess.execFileSync;
+  let bootId = null;
+  try {
+    if (platform === 'linux') {
+      const raw = String(readFileSyncFn('/proc/sys/kernel/random/boot_id', 'utf8') || '').trim();
+      if (raw) bootId = raw.toLowerCase();
+    } else if (platform === 'darwin') {
+      try {
+        const uuid = String(
+          execFileSyncFn('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+            encoding: 'utf8',
+            timeout: 2000,
+          }) || '',
+        ).trim();
+        if (uuid) bootId = uuid.toLowerCase();
+      } catch {
+        const bt = String(
+          execFileSyncFn('/usr/sbin/sysctl', ['-n', 'kern.boottime'], {
+            encoding: 'utf8',
+            timeout: 2000,
+          }) || '',
+        ).trim();
+        const match = bt.match(/sec\s*=\s*(\d+)/);
+        if (match) bootId = `boottime:${match[1]}`;
+      }
+    }
+  } catch {
+    bootId = null;
+  }
+  if (isDefault) {
+    cachedBootId = bootId;
+  }
+  return bootId;
+}
+
+function resetHostBootIdCacheForTests() {
+  cachedBootId = undefined;
+}
 
 /**
  * Returns the directory storing per-window VS Code session lease files:
@@ -140,15 +199,33 @@ function rmdirIfEmptySilent(dirPath) {
   }
 }
 
+function parseLeaseTimestampMs(parsed) {
+  const rawTs = parsed.heartbeatAt ?? parsed.updatedAt ?? parsed.startedAt ?? parsed.createdAt ?? parsed.acquiredAt;
+  if (typeof rawTs === 'string' && rawTs.trim()) {
+    const ms = Date.parse(rawTs);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    return rawTs;
+  }
+  return NaN;
+}
+
 /**
- * Reads all `*.json` lease files in the lease directory, deletes corrupted or dead-PID
- * lease files synchronously, and returns the array of currently alive lease objects.
+ * Reads all `*.json` lease files in the lease directory, deletes corrupted, prior-boot,
+ * stale-heartbeat (for cross-host or boot-ID-less leases), or dead-PID lease files
+ * synchronously, and returns the array of currently alive lease objects.
+ *
+ * Uses OS boot ID + hostname/heartbeat instead of `now - os.uptime()` so NTP forward
+ * clock jumps never prune live leases and shared NFS `$HOME` PIDs are not mischecked.
  *
  * @param {{
  *   homeDir?: string,
  *   isPidAliveFn?: (pid: number) => boolean,
  *   nowFn?: () => number,
- *   uptimeFn?: () => number
+ *   bootId?: string | null,
+ *   hostname?: string,
+ *   heartbeatTtlMs?: number
  * }} [options={}]
  * @returns {Array<{
  *   pid: number,
@@ -156,6 +233,9 @@ function rmdirIfEmptySilent(dirPath) {
  *   port: number | null,
  *   deviceId: string,
  *   ownsProxy: boolean,
+ *   hostname: string | null,
+ *   bootId: string | null,
+ *   heartbeatAt: string | null,
  *   acquiredAt: string | null
  * }>}
  */
@@ -163,16 +243,20 @@ function pruneDeadLeases({
   homeDir = os.homedir(),
   isPidAliveFn = isPidAlive,
   nowFn = Date.now,
-  uptimeFn = os.uptime,
+  bootId = undefined,
+  hostname = undefined,
+  heartbeatTtlMs = DEFAULT_LEASE_HEARTBEAT_TTL_MS,
 } = {}) {
   const leaseDir = getLeaseDir(homeDir);
   const checkPid = typeof isPidAliveFn === 'function' ? isPidAliveFn : isPidAlive;
   const nowMs = typeof nowFn === 'function' ? Number(nowFn()) : Date.now();
-  const uptimeSec = typeof uptimeFn === 'function' ? Number(uptimeFn()) : os.uptime();
-  const bootCutoffMs =
-    Number.isFinite(nowMs) && Number.isFinite(uptimeSec) && uptimeSec >= 0
-      ? nowMs - uptimeSec * 1000 - 5000
-      : null;
+  const currentBootId = bootId !== undefined ? bootId : getHostBootId();
+  const currentHostname =
+    typeof hostname === 'string' && hostname.trim() ? hostname.trim() : os.hostname();
+  const ttlMs =
+    typeof heartbeatTtlMs === 'number' && Number.isFinite(heartbeatTtlMs) && heartbeatTtlMs > 0
+      ? heartbeatTtlMs
+      : DEFAULT_LEASE_HEARTBEAT_TTL_MS;
 
   let entries;
   try {
@@ -220,31 +304,47 @@ function pruneDeadLeases({
       continue;
     }
 
-    // Ignore leases written before the current system boot so reused PIDs never keep stale leases alive.
-    if (bootCutoffMs !== null) {
-      const rawTs = parsed.updatedAt ?? parsed.startedAt ?? parsed.createdAt ?? parsed.acquiredAt;
-      let leaseTsMs = NaN;
-      if (typeof rawTs === 'string' && rawTs.trim()) {
-        leaseTsMs = Date.parse(rawTs);
-      } else if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
-        leaseTsMs = rawTs;
-      }
-      if (Number.isFinite(leaseTsMs) && leaseTsMs < bootCutoffMs) {
+    const leaseHostname =
+      typeof parsed.hostname === 'string' && parsed.hostname.trim() ? parsed.hostname.trim() : null;
+    const leaseBootId =
+      typeof parsed.bootId === 'string' && parsed.bootId.trim()
+        ? parsed.bootId.trim().toLowerCase()
+        : null;
+    const sameHost = !leaseHostname || !currentHostname || leaseHostname === currentHostname;
+
+    if (!sameHost) {
+      // Different host (e.g. shared NFS $HOME): local PID is meaningless; rely on heartbeat TTL.
+      const leaseTsMs = parseLeaseTimestampMs(parsed);
+      if (!Number.isFinite(leaseTsMs) || !Number.isFinite(nowMs) || nowMs - leaseTsMs > ttlMs) {
         unlinkSilent(fullPath);
         continue;
       }
-    }
+    } else {
+      // Same host: prune leases from a previous OS boot using immutable boot ID (immune to NTP jumps).
+      if (leaseBootId && currentBootId && leaseBootId !== String(currentBootId).toLowerCase()) {
+        unlinkSilent(fullPath);
+        continue;
+      }
+      // Without a host boot ID (e.g. Windows), fall back to heartbeat TTL when recorded.
+      if (!currentBootId && (parsed.heartbeatAt !== undefined || parsed.updatedAt !== undefined)) {
+        const leaseTsMs = parseLeaseTimestampMs(parsed);
+        if (Number.isFinite(leaseTsMs) && Number.isFinite(nowMs) && nowMs - leaseTsMs > ttlMs) {
+          unlinkSilent(fullPath);
+          continue;
+        }
+      }
 
-    let alive = false;
-    try {
-      alive = Boolean(checkPid(parsed.pid));
-    } catch {
-      alive = false;
-    }
+      let alive = false;
+      try {
+        alive = Boolean(checkPid(parsed.pid));
+      } catch {
+        alive = false;
+      }
 
-    if (!alive) {
-      unlinkSilent(fullPath);
-      continue;
+      if (!alive) {
+        unlinkSilent(fullPath);
+        continue;
+      }
     }
 
     liveLeases.push({
@@ -256,6 +356,9 @@ function pruneDeadLeases({
           : null,
       deviceId: typeof parsed.deviceId === 'string' ? parsed.deviceId : '',
       ownsProxy: Boolean(parsed.ownsProxy),
+      hostname: leaseHostname,
+      bootId: leaseBootId,
+      heartbeatAt: typeof parsed.heartbeatAt === 'string' ? parsed.heartbeatAt : null,
       acquiredAt: typeof parsed.acquiredAt === 'string' ? parsed.acquiredAt : null,
     });
   }
@@ -288,6 +391,9 @@ function acquireSessionLease({
   port = null,
   deviceId = '',
   ownsProxy = false,
+  hostname = undefined,
+  bootId = undefined,
+  nowFn = Date.now,
   isPidAliveFn = isPidAlive,
 } = {}) {
   const validPid = assertValidPid(pid);
@@ -295,6 +401,10 @@ function acquireSessionLease({
   const leasePath = getLeaseFilePath(homeDir, validPid, normalizedWindowId);
   const normalizedPort =
     Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+  const nowIso = new Date(typeof nowFn === 'function' ? nowFn() : Date.now()).toISOString();
+  const resolvedHost =
+    typeof hostname === 'string' && hostname.trim() ? hostname.trim() : os.hostname();
+  const resolvedBootId = bootId !== undefined ? bootId : getHostBootId();
 
   const leaseRecord = {
     pid: validPid,
@@ -302,12 +412,22 @@ function acquireSessionLease({
     port: normalizedPort,
     deviceId: typeof deviceId === 'string' ? deviceId : String(deviceId || ''),
     ownsProxy: Boolean(ownsProxy),
-    acquiredAt: new Date().toISOString(),
+    hostname: resolvedHost,
+    ...(resolvedBootId ? { bootId: resolvedBootId } : {}),
+    heartbeatAt: nowIso,
+    updatedAt: nowIso,
+    acquiredAt: nowIso,
   };
 
   writeLeaseFileAtomic(leasePath, `${JSON.stringify(leaseRecord, null, 2)}\n`);
 
-  const activeLeases = pruneDeadLeases({ homeDir, isPidAliveFn });
+  const activeLeases = pruneDeadLeases({
+    homeDir,
+    isPidAliveFn,
+    nowFn,
+    bootId: resolvedBootId,
+    hostname: resolvedHost,
+  });
   const activeProxyOwners = activeLeases.filter((lease) => lease.ownsProxy);
 
   return {
@@ -315,6 +435,32 @@ function acquireSessionLease({
     activeLeases,
     activeProxyOwners,
   };
+}
+
+/**
+ * Updates `heartbeatAt` / `updatedAt` on an existing session lease file.
+ */
+function refreshSessionLeaseHeartbeat({
+  homeDir = os.homedir(),
+  windowId,
+  pid = process.pid,
+  nowFn = Date.now,
+} = {}) {
+  const validPid = assertValidPid(pid);
+  const normalizedWindowId = String(windowId ?? '').trim() || sanitizeWindowId(windowId);
+  const leasePath = getLeaseFilePath(homeDir, validPid, normalizedWindowId);
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const nowIso = new Date(typeof nowFn === 'function' ? nowFn() : Date.now()).toISOString();
+  parsed.heartbeatAt = nowIso;
+  parsed.updatedAt = nowIso;
+  writeLeaseFileAtomic(leasePath, `${JSON.stringify(parsed, null, 2)}\n`);
+  return true;
 }
 
 /**
@@ -400,12 +546,16 @@ function clearAllSessionLeases({ homeDir = os.homedir() } = {}) {
 }
 
 module.exports = {
+  DEFAULT_LEASE_HEARTBEAT_TTL_MS,
+  getHostBootId,
+  resetHostBootIdCacheForTests,
   getLeaseDir,
   sanitizeWindowId,
   getLeaseFilePath,
   isPidAlive,
   pruneDeadLeases,
   acquireSessionLease,
+  refreshSessionLeaseHeartbeat,
   releaseSessionLease,
   clearAllSessionLeases,
 };

@@ -63,9 +63,7 @@ const (
 	codexRemoved    = "Removed AI Enterprise Gateway settings from Codex"
 	codexNotRemoved = "Could not remove AI Enterprise Gateway settings from Codex"
 
-	codexPOSIXAuthScript         = `printf '%s.%s\n' "$(cat "$1")" "$(printf '%s' "$(pwd)" | base64 | tr '+/' '-_' | tr -d '=\n')"`
-	codexWindowsAuthScriptPrefix = `$k=(Get-Content -LiteralPath '`
-	codexWindowsAuthScriptSuffix = `' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)`
+	codexPOSIXAuthScript = `printf '%s.%s\n' "$(cat "$1")" "$(printf '%s' "$(pwd)" | base64 | tr '+/' '-_' | tr -d '=\n')"`
 )
 
 var (
@@ -271,15 +269,17 @@ func containsUnsafePowerShellKeyPathChar(s string) bool {
 
 func codexAuthCommandAndArgs(goos, keyPath string) (string, []string, error) {
 	if goos == "windows" {
-		if containsUnsafePowerShellKeyPathChar(keyPath) {
-			return "", nil, errors.New("codex key path contains characters unsafe for PowerShell quoting")
+		if containsUnsafePowerShellKeyPathChar(keyPath) || strings.ContainsRune(keyPath, '%') {
+			return "", nil, errors.New("codex key path contains characters unsafe for Windows quoting")
 		}
-		escaped := strings.ReplaceAll(keyPath, "'", "''")
-		return "powershell.exe", []string{
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			codexWindowsAuthScriptPrefix + escaped + codexWindowsAuthScriptSuffix,
+		exe := resolveAgyConnectExeForKeyHelper("windows")
+		if strings.TrimSpace(exe) == "" || containsUnsafeWindowsCmdExeChar(exe) {
+			exe = defaultWindowsAgyExePath
+		}
+		return exe, []string{
+			"print-key",
+			"--surface",
+			codexSurface,
 		}, nil
 	}
 	return "/bin/sh", []string{
@@ -1085,7 +1085,6 @@ func (m *ConfigManager) SyncCodexConfig(port int, localSecret string, settings *
 		if err := writeFileAtomic(catalogPath, []byte(catalogContent), 0o600, 0o700); err != nil {
 			return CodexSyncResult{}, err
 		}
-		lockWindowsFileOwnerACL(catalogPath)
 	}
 
 	// Write config.toml before codex.key and codex.json so a write failure never marks Codex ready.
@@ -1113,7 +1112,6 @@ func (m *ConfigManager) SyncCodexConfig(port int, localSecret string, settings *
 		if err := writeFileAtomic(keyPath, []byte(keyContent), 0o600, 0o700); err != nil {
 			return CodexSyncResult{}, err
 		}
-		lockWindowsFileOwnerACL(keyPath)
 	}
 
 	var stateCatalogPtr *string
@@ -1143,7 +1141,6 @@ func (m *ConfigManager) SyncCodexConfig(port int, localSecret string, settings *
 		if err := writeFileAtomic(statePath, []byte(stateContent), 0o600, 0o700); err != nil {
 			return CodexSyncResult{}, err
 		}
-		lockWindowsFileOwnerACL(statePath)
 	}
 
 	return CodexSyncResult{

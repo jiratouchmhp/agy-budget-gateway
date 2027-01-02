@@ -17,10 +17,10 @@
 #      cleans up.
 #   4. Fetches & executes all 3 server-generated `/api/v1/ops/mdm-bundle/macos`
 #      scripts (`broker`, `mtls`, `direct_paygo`) + detect scripts.
-#   5. Runs `setup_laptop_unix.sh` (`env`, `broker`, `--reset`) and hosted
-#      `/api/v1/setup/install.sh` + `/uninstall.sh` (fallback restore after
-#      binary deletion) under stock `/bin/bash` (Bash 3.2).
-#   6. Verifies `ruby -c packaging/homebrew/agy-connect.rb`.
+#   5. Runs hosted `/api/v1/setup/install.sh` + `/uninstall.sh` (fallback
+#      restore after binary deletion) under stock `/bin/bash` (Bash 3.2), and
+#      verifies `ruby -c packaging/homebrew/agy-connect.rb`.
+#      (Legacy `setup_laptop_unix.sh` was retired in v2.0.0.)
 #
 # Portability: Strictly macOS Bash 3.2 safe (no Bash 4+ features or GNU in-place sed).
 # ==============================================================================
@@ -30,7 +30,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-VERSION="1.1.0"
+VERSION="2.0.0"
 WORK_DIR="$(mktemp -d /tmp/agy-macos-e2e-XXXXXX)"
 DIST_DIR="${WORK_DIR}/dist"
 STATE_FILE="${WORK_DIR}/cp-state.json"
@@ -59,7 +59,8 @@ cleanup() {
 
   # Best-effort cleanup of system-level macOS test installations
   sudo launchctl bootout "gui/$(id -u)" /Library/LaunchAgents/com.antigravity.connect.plist >/dev/null 2>&1 || true
-  sudo rm -f /Library/LaunchAgents/com.antigravity.connect.plist >/dev/null 2>&1 || true
+  sudo launchctl bootout "gui/$(id -u)" /Library/LaunchAgents/com.antigravity.otel-env.plist >/dev/null 2>&1 || true
+  sudo rm -f /Library/LaunchAgents/com.antigravity.connect.plist /Library/LaunchAgents/com.antigravity.otel-env.plist >/dev/null 2>&1 || true
   sudo rm -rf "/Applications/AgyConnect.app" /usr/local/bin/agy-connect "/Library/Application Support/Antigravity" >/dev/null 2>&1 || true
 
   if [ -n "${SAVED_REAL_CONFIG}" ] && [ -f "${SAVED_REAL_CONFIG}" ]; then
@@ -143,6 +144,12 @@ fi
 security default-keychain -d user -s "${TEST_KEYCHAIN}"
 KEYCHAIN_CREATED="true"
 echo "[OK] Prepared unlocked ephemeral macOS Keychain for headless CI"
+if [ ! -d "${ORIG_REAL_HOME}/Library/Keychains" ] || ! printf 'add-generic-password -U -s com.antigravity.connect.e2e-probe -a probe -w ok\n' | /usr/bin/security -i >/dev/null 2>&1; then
+  echo "[INFO] Headless macOS Keychain unavailable for writes; enabling AGY_ALLOW_FILE_STORE=1"
+  export AGY_ALLOW_FILE_STORE=1
+else
+  /usr/bin/security delete-generic-password -s com.antigravity.connect.e2e-probe -a probe >/dev/null 2>&1 || true
+fi
 
 # ------------------------------------------------------------------------------
 # 1. Build Control Plane (if needed), cross-compile darwin binaries & start CP
@@ -202,7 +209,7 @@ echo "[OK] Local CP=${CP_URL} Gateway=${GATEWAY_URL}"
 # 2. Universal .pkg build, plutil, expand-full, sudo installer, lipo, enroll-uri, uninstall
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [macOS 1/6] Building & testing universal AgyConnect.app .pkg..."
+echo "==> [macOS 1/5] Building & testing universal AgyConnect.app .pkg..."
 plutil -lint "${REPO_ROOT}/packaging/macos/Info.plist"
 
 UNIVERSAL_PKG="${WORK_DIR}/agy-connect-macos-universal.pkg"
@@ -284,12 +291,13 @@ echo "[PASS] Universal .pkg install -> enroll-uri -> status/doctor -> uninstall 
 # 3. Jamf MDM .pkg (broker + MDM coexistence, and mtls)
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [macOS 2/6] Building & installing Jamf MDM .pkg (broker + MDM coexistence + mtls)..."
+echo "==> [macOS 2/5] Building & installing Jamf MDM .pkg (broker + MDM coexistence + mtls)..."
 plutil -lint "${REPO_ROOT}/client/mdm/jamf/com.antigravity.connect.plist"
 
 JAMF_BROKER_PKG="${WORK_DIR}/jamf-broker.pkg"
 /bin/bash "${REPO_ROOT}/client/mdm/jamf/build_macos_pkg.sh" \
   --gateway-url "${GATEWAY_URL}" \
+  --allow-insecure-localhost \
   --mode broker \
   --version "${VERSION}" \
   --out "${JAMF_BROKER_PKG}"
@@ -316,6 +324,7 @@ JAMF_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "$
   --broker-url "${BROKER_URL}" \
   --gateway-url "${GATEWAY_URL}" \
   --code "${JAMF_CODE}" \
+  --allow-insecure-localhost \
   --no-browser
 
 if [ -e "${ORIG_REAL_HOME}/Library/LaunchAgents/com.antigravity.connect.plist" ]; then
@@ -332,6 +341,7 @@ sudo rm -f /Library/LaunchAgents/com.antigravity.connect.plist /usr/local/bin/ag
 JAMF_MTLS_PKG="${WORK_DIR}/jamf-mtls.pkg"
 /bin/bash "${REPO_ROOT}/client/mdm/jamf/build_macos_pkg.sh" \
   --gateway-url "${GATEWAY_URL}" \
+  --allow-insecure-localhost \
   --mode mtls \
   --version "${VERSION}" \
   --out "${JAMF_MTLS_PKG}"
@@ -352,7 +362,7 @@ echo "[PASS] Jamf MDM .pkg (broker + mtls) verified & cleaned up"
 # 4. Server-generated /api/v1/ops/mdm-bundle/macos (broker, mtls, direct_paygo)
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [macOS 3/6] Executing all 3 server-generated macOS MDM bundles..."
+echo "==> [macOS 3/5] Executing all 3 server-generated macOS MDM bundles..."
 for BMODE in broker mtls direct_paygo; do
   QUERY="mode=${BMODE}"
   if [ "${BMODE}" = "direct_paygo" ]; then
@@ -399,79 +409,28 @@ PYEOF
   fi
 
   sudo launchctl bootout "gui/$(id -u)" /Library/LaunchAgents/com.antigravity.connect.plist >/dev/null 2>&1 || true
-  sudo rm -f /Library/LaunchAgents/com.antigravity.connect.plist /usr/local/bin/agy-connect
+  sudo launchctl bootout "gui/$(id -u)" /Library/LaunchAgents/com.antigravity.otel-env.plist >/dev/null 2>&1 || true
+  sudo rm -f /Library/LaunchAgents/com.antigravity.connect.plist /Library/LaunchAgents/com.antigravity.otel-env.plist /usr/local/bin/agy-connect
   sudo rm -rf "/Library/Application Support/Antigravity"
   echo "[PASS] Executed & verified server-generated macOS MDM bundle (${BMODE})"
 done
 
 # ------------------------------------------------------------------------------
-# 5. setup_laptop_unix.sh (env, broker, --reset) under stock /bin/bash (Bash 3.2)
+# 5. Hosted /api/v1/setup/install.sh + /uninstall.sh fallback restore (Bash 3.2)
+#    (Legacy client/setup/setup_laptop_unix.sh was retired in v2.0.0.)
 # ------------------------------------------------------------------------------
-echo ""
-echo "==> [macOS 4/6] Testing setup_laptop_unix.sh under stock /bin/bash (Bash 3.2)..."
 STUB_PATH_PREFIX=""
 if ! command -v agy >/dev/null 2>&1; then
   cat > "${STUB_BIN}/agy" <<'EOF'
 #!/bin/sh
-echo "agy 1.0.0-e2e-stub"
+echo "agy 2.0.0-e2e-stub"
 EOF
   chmod 0755 "${STUB_BIN}/agy"
   STUB_PATH_PREFIX="${STUB_BIN}:"
 fi
 
-SETUP_HOME="${WORK_DIR}/setup-home"
-mkdir -p "${SETUP_HOME}/.gemini/config"
-cat > "${SETUP_HOME}/.gemini/config/config.json" <<'EOF'
-{
-  "theme": "macos-light",
-  "userPreference": "preserve-macos-setup-laptop"
-}
-EOF
-SETUP_ORIG_SHA="$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")"
-
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  /bin/bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --mode env \
-  --gateway-url "${GATEWAY_URL}" \
-  --api-key "sk-e2e-macos-key" \
-  --profile "${SETUP_HOME}/.zshrc" \
-  --skip-test
-
-test -f "${SETUP_HOME}/.config/antigravity/gateway.env"
-grep -Fq '.config/antigravity/gateway.env' "${SETUP_HOME}/.zshrc"
-
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  /bin/bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --reset --profile "${SETUP_HOME}/.zshrc"
-
-test "$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")" = "${SETUP_ORIG_SHA}"
-test ! -f "${SETUP_HOME}/.config/antigravity/gateway.env"
-
-BROKER_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field bootstrapCode)"
-SETUP_PROXY_PORT="$(pick_free_port)"
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  /bin/bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" \
-  --mode broker \
-  --gateway-url "${GATEWAY_URL}" \
-  --broker-url "${BROKER_URL}" \
-  --control-plane-url "${CP_URL}" \
-  --code "${BROKER_CODE}" \
-  --port "${SETUP_PROXY_PORT}" \
-  --no-browser \
-  --no-service \
-  --skip-test
-
-test -x "${SETUP_HOME}/.local/bin/agy-connect"
-HOME="${SETUP_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" \
-  /bin/bash "${REPO_ROOT}/client/setup/setup_laptop_unix.sh" --reset
-test "$(sha256_file "${SETUP_HOME}/.gemini/config/config.json")" = "${SETUP_ORIG_SHA}"
-echo "[PASS] setup_laptop_unix.sh (env, broker, --reset) passed under Bash 3.2"
-
-# ------------------------------------------------------------------------------
-# 6. Hosted /api/v1/setup/install.sh + /uninstall.sh fallback restore (Bash 3.2)
-# ------------------------------------------------------------------------------
 echo ""
-echo "==> [macOS 5/6] Testing hosted /setup/install.sh + post-delete /uninstall.sh fallback..."
+echo "==> [macOS 4/5] Testing hosted /setup/install.sh + post-delete /uninstall.sh fallback..."
 node "${SCRIPT_DIR}/start_local_cp.mjs" --set-pipe-to-shell true --state-file "${STATE_FILE}" >/dev/null
 
 HOSTED_HOME="${WORK_DIR}/hosted-home"
@@ -487,7 +446,7 @@ HOSTED_ORIG_SHA="$(sha256_file "${HOSTED_HOME}/.gemini/config/config.json")"
 HOSTED_CODE="$(node "${SCRIPT_DIR}/start_local_cp.mjs" --mint-code --state-file "${STATE_FILE}" --relay --field bootstrapCode)"
 curl -fsSL "${SETUP_BASE_URL}/install.sh?code=${HOSTED_CODE}" -o "${WORK_DIR}/hosted-install.sh"
 /bin/bash -n "${WORK_DIR}/hosted-install.sh"
-HOME="${HOSTED_HOME}" PATH="${STUB_PATH_PREFIX}${PATH}" /bin/bash "${WORK_DIR}/hosted-install.sh"
+HOME="${HOSTED_HOME}" AGY_ALLOW_FILE_STORE=1 AGY_ALLOW_INSECURE_LOCALHOST=1 PATH="${STUB_PATH_PREFIX}${PATH}" /bin/bash "${WORK_DIR}/hosted-install.sh"
 
 test -x "${HOSTED_HOME}/.local/bin/agy-connect"
 grep -Fq 'local-broker-managed' "${HOSTED_HOME}/.gemini/config/config.json"
@@ -496,7 +455,7 @@ grep -Fq 'local-broker-managed' "${HOSTED_HOME}/.gemini/config/config.json"
 rm -f "${HOSTED_HOME}/.local/bin/agy-connect"
 curl -fsSL "${SETUP_BASE_URL}/uninstall.sh" -o "${WORK_DIR}/hosted-uninstall.sh"
 /bin/bash -n "${WORK_DIR}/hosted-uninstall.sh"
-HOME="${HOSTED_HOME}" PATH="/usr/bin:/bin" /bin/bash "${WORK_DIR}/hosted-uninstall.sh"
+HOME="${HOSTED_HOME}" AGY_ALLOW_FILE_STORE=1 PATH="/usr/bin:/bin" /bin/bash "${WORK_DIR}/hosted-uninstall.sh"
 
 HOSTED_RESTORED_SHA="$(sha256_file "${HOSTED_HOME}/.gemini/config/config.json")"
 if [ "${HOSTED_RESTORED_SHA}" != "${HOSTED_ORIG_SHA}" ]; then
@@ -510,7 +469,7 @@ echo "[PASS] Hosted install.sh + post-delete uninstall.sh fallback verified unde
 # 7. Homebrew formula syntax check
 # ------------------------------------------------------------------------------
 echo ""
-echo "==> [macOS 6/6] Validating Homebrew formula Ruby syntax..."
+echo "==> [macOS 5/5] Validating Homebrew formula Ruby syntax..."
 ruby -c "${REPO_ROOT}/packaging/homebrew/agy-connect.rb"
 echo "[PASS] Homebrew formula syntax check passed"
 

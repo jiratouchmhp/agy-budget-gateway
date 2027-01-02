@@ -93,15 +93,13 @@ func TestCodexAuthCommandParityAndExecution(t *testing.T) {
 
 	winKey := `C:\Users\Ann "O'Neil"\.config\antigravity\codex.key`
 	winCmd, winArgs, err := codexAuthCommandAndArgs("windows", winKey)
-	wantWinScript := `$k=(Get-Content -LiteralPath 'C:\Users\Ann "O''Neil"\.config\antigravity\codex.key' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)`
 	wantWinArgs := []string{
-		"-NoProfile",
-		"-NonInteractive",
-		"-Command",
-		wantWinScript,
+		"print-key",
+		"--surface",
+		"codex",
 	}
-	if err != nil || winCmd != "powershell.exe" || !slices.Equal(winArgs, wantWinArgs) {
-		t.Fatalf("Windows auth = (%q, %#v, %v), want (powershell.exe, %#v, nil)", winCmd, winArgs, err, wantWinArgs)
+	if err != nil || winCmd != defaultWindowsAgyExePath || !slices.Equal(winArgs, wantWinArgs) {
+		t.Fatalf("Windows auth = (%q, %#v, %v), want (%q, %#v, nil)", winCmd, winArgs, err, defaultWindowsAgyExePath, wantWinArgs)
 	}
 
 	// Reject NUL, CR, LF, and PowerShell Unicode single-quote delimiters on Windows.
@@ -130,9 +128,13 @@ func TestCodexAuthCommandParityAndExecution(t *testing.T) {
 		t.Fatalf("buildCodexProviderBlock: %v", err)
 	}
 	winBlock := strings.Join(winBlockLines, "\n")
-	wantArgsLine := `args = ["-NoProfile", "-NonInteractive", "-Command", ` + tomlEscapeBasicString(wantWinScript) + `]`
-	if !strings.Contains(winBlock, wantArgsLine) {
-		t.Fatalf("Windows args line mismatch:\ngot:\n%s\nwant substring:\n%s", winBlock, wantArgsLine)
+	wantCmdLine := `command = ` + tomlEscapeBasicString(defaultWindowsAgyExePath)
+	wantArgsLine := `args = ["print-key", "--surface", "codex"]`
+	if !strings.Contains(winBlock, wantCmdLine) || !strings.Contains(winBlock, wantArgsLine) {
+		t.Fatalf("Windows auth block mismatch:\ngot:\n%s\nwant substrings:\n%s\n%s", winBlock, wantCmdLine, wantArgsLine)
+	}
+	if strings.Contains(strings.ToLower(winBlock), "powershell") {
+		t.Fatalf("Windows provider block must not invoke PowerShell:\n%s", winBlock)
 	}
 	if strings.Contains(winBlock, `$args[0]`) {
 		t.Fatalf("Windows provider block must not reference $args[0]:\n%s", winBlock)
@@ -922,12 +924,12 @@ func TestProxyCodexAuthRoutesWebSocketAndAttribution(t *testing.T) {
 			t.Errorf("WS GET %s with local secret: HTTP %d cc=%q %s, want 426 no-store JSON", p, resp.StatusCode, resp.Header.Get("Cache-Control"), body)
 		}
 	}
-	// Invalid X-AGY-Local-Secret WS upgrade returns 401.
+	// Invalid X-AGY-Local-Secret WS upgrade returns 403 (CLI-24 canonical status).
 	if resp, body := callProxy(t, "GET", proxySrv.URL+"/v1/responses", ``, map[string]string{
 		LocalSecretHeaderName: "wrong",
 		"Upgrade":             "websocket",
-	}); resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("WS GET /v1/responses with wrong secret: HTTP %d %s, want 401", resp.StatusCode, body)
+	}); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("WS GET /v1/responses with wrong secret: HTTP %d %s, want 403", resp.StatusCode, body)
 	}
 	if len(seen) != 0 {
 		t.Fatalf("WebSocket requests reached upstream: %d", len(seen))
@@ -974,8 +976,8 @@ func TestProxyCodexAuthRoutesWebSocketAndAttribution(t *testing.T) {
 	}
 	for name, hdrs := range unauthorized {
 		resp, body := callProxy(t, "POST", proxySrv.URL+"/v1/responses", `{}`, hdrs)
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("%s: HTTP %d %s, want 401", name, resp.StatusCode, body)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: HTTP %d %s, want 403", name, resp.StatusCode, body)
 		}
 	}
 	// Claude key on /v1/responses gets 403 from Claude Code's route allowlist.
@@ -1366,8 +1368,8 @@ func TestCodexServiceEnvDoctorAndGatewayProblem(t *testing.T) {
 }
 
 func TestCodexVersionAndCrossProcessParity(t *testing.T) {
-	if Version != "1.9.0" {
-		t.Fatalf("Version = %q, want 1.9.0", Version)
+	if Version != "2.0.0" {
+		t.Fatalf("Version = %q, want 2.0.0", Version)
 	}
 	// Verify permanent broker refresh failure maps to OpenAI 400 error envelope for Codex.
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

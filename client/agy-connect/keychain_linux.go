@@ -11,11 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 type linuxSecretStore struct {
-	homeDir  string
-	fallback *EncryptedFileStore
+	homeDir            string
+	fallback           *EncryptedFileStore
+	mu                 sync.Mutex
+	loadedFromKeychain bool
 }
 
 func newPlatformSecretStore(homeDir string) SecretStore {
@@ -39,7 +42,7 @@ func hasSecretTool() bool {
 
 func (s *linuxSecretStore) BackendName() string {
 	if hasSecretTool() {
-		return "linux-libsecret (secret-tool, encrypted-file fallback)"
+		return "linux-libsecret (secret-tool)"
 	}
 	return s.fallback.BackendName()
 }
@@ -49,12 +52,16 @@ func (s *linuxSecretStore) Save(creds *StoredCredentials) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	fromKeychain := s.loadedFromKeychain
+	s.mu.Unlock()
+
 	if hasSecretTool() {
 		encoded := base64.StdEncoding.EncodeToString(raw)
 		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "secret-tool", "store",
-			"--label=Antigravity Connect Credentials",
+			"--label=AI Enterprise Gateway Credentials",
 			"application", keychainServiceName,
 			"account", keychainAccountName,
 		)
@@ -62,11 +69,27 @@ func (s *linuxSecretStore) Save(creds *StoredCredentials) error {
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err == nil {
+			s.mu.Lock()
+			s.loadedFromKeychain = true
+			s.mu.Unlock()
 			// Remove any stale fallback file so there is a single source of truth.
 			_ = s.fallback.Delete()
 			return nil
+		} else if fromKeychain {
+			// Never silently downgrade credentials loaded from libsecret during refresh.
+			return fmt.Errorf("linux-libsecret save failed (refusing silent downgrade): %w (%s)", err, strings.TrimSpace(stderr.String()))
+		} else if !isEncryptedFileStoreAllowed() {
+			return fmt.Errorf("linux-libsecret unavailable (%v: %s); %w", err, strings.TrimSpace(stderr.String()), ErrFileStoreDisabled)
+		}
+	} else {
+		if fromKeychain {
+			return errors.New("linux-libsecret unavailable (refusing silent downgrade)")
+		}
+		if !isEncryptedFileStoreAllowed() {
+			return ErrFileStoreDisabled
 		}
 	}
+	warnEncryptedFileStoreFallbackOnce("linux-libsecret unavailable")
 	return s.fallback.Save(creds)
 }
 
@@ -83,18 +106,26 @@ func (s *linuxSecretStore) Load() (*StoredCredentials, error) {
 		if err := cmd.Run(); err == nil {
 			payload := strings.TrimSpace(stdout.String())
 			if payload != "" {
+				var creds *StoredCredentials
 				if strings.HasPrefix(payload, "{") {
-					return unmarshalCredentials([]byte(payload))
+					creds, err = unmarshalCredentials([]byte(payload))
+				} else {
+					decoded, decErr := base64.StdEncoding.DecodeString(payload)
+					if decErr != nil {
+						return nil, fmt.Errorf("decode secret-tool payload: %w", decErr)
+					}
+					creds, err = unmarshalCredentials(decoded)
 				}
-				decoded, decErr := base64.StdEncoding.DecodeString(payload)
-				if decErr != nil {
-					return nil, fmt.Errorf("decode secret-tool payload: %w", decErr)
+				if err == nil {
+					s.mu.Lock()
+					s.loadedFromKeychain = true
+					s.mu.Unlock()
 				}
-				return unmarshalCredentials(decoded)
+				return creds, err
 			}
 		}
 	}
-	return s.fallback.Load()
+	return loadFallbackIfAllowed(s.fallback)
 }
 
 func (s *linuxSecretStore) Delete() error {
@@ -106,6 +137,9 @@ func (s *linuxSecretStore) Delete() error {
 			"account", keychainAccountName,
 		).Run()
 	}
+	s.mu.Lock()
+	s.loadedFromKeychain = false
+	s.mu.Unlock()
 	err := s.fallback.Delete()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

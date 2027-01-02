@@ -26,25 +26,96 @@ import (
 )
 
 const (
-	keychainServiceName = "com.antigravity.connect"
-	keychainAccountName = "credentials"
-	encFileAAD          = "com.antigravity.connect:credentials:v1"
-	encFilePBKDF2Iter   = 100000
+	keychainServiceName  = "com.antigravity.connect"
+	keychainAccountName  = "credentials"
+	encFileAAD           = "com.antigravity.connect:credentials:v1"
+	encFilePBKDF2Iter    = 100000
+	minEncFilePBKDF2Iter = 10000
+	maxEncFilePBKDF2Iter = 1_000_000
 
-	DefaultProfileName = "default"
-	ProfileEnvVar      = "AGY_CONNECT_PROFILE"
+	DefaultProfileName   = "default"
+	ProfileEnvVar        = "AGY_CONNECT_PROFILE"
+	AllowFileStoreEnvVar = "AGY_ALLOW_FILE_STORE"
 
 	// Bound OS keychain CLI calls so headless SSH / locked keychain environments
 	// never hang indefinitely waiting on an interactive GUI unlock dialog.
 	keychainCmdTimeout = 5 * time.Second
 )
 
-var profileNameRE = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+var (
+	profileNameRE = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+	windowsSIDRE  = regexp.MustCompile(`^S-1-\d+(?:-\d+)+$`)
+)
 
 var (
-	activeProfileOverrideMu sync.RWMutex
-	activeProfileOverride   string
+	activeProfileOverrideMu  sync.RWMutex
+	activeProfileOverride    string
+	allowFileStoreOverrideMu sync.RWMutex
+	allowFileStoreOverride   bool
+	fileStoreWarnOnce        sync.Once
 )
+
+// ErrFileStoreDisabled is returned when the OS keychain is unavailable and the user has not
+// explicitly opted into the obfuscation-only EncryptedFileStore fallback.
+var ErrFileStoreDisabled = errors.New("refusing to use obfuscation-only EncryptedFileStore without explicit opt-in (pass --allow-file-store or set AGY_ALLOW_FILE_STORE=1 on headless systems)")
+
+// SetAllowFileStoreOverride enables or disables the process-wide --allow-file-store flag override.
+func SetAllowFileStoreOverride(allow bool) {
+	allowFileStoreOverrideMu.Lock()
+	allowFileStoreOverride = allow
+	allowFileStoreOverrideMu.Unlock()
+}
+
+func isEncryptedFileStoreAllowed() bool {
+	allowFileStoreOverrideMu.RLock()
+	override := allowFileStoreOverride
+	allowFileStoreOverrideMu.RUnlock()
+	if override {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(AllowFileStoreEnvVar)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func warnEncryptedFileStoreFallbackOnce(reason string) {
+	fileStoreWarnOnce.Do(func() {
+		fmt.Fprintf(os.Stderr, "[WARN] Using obfuscation-only EncryptedFileStore (%s; --allow-file-store / %s=1). Credentials rely on OS 0600 file permissions and are not protected by a hardware/OS keychain.\n", reason, AllowFileStoreEnvVar)
+	})
+}
+
+func loadFallbackIfAllowed(fb *EncryptedFileStore) (*StoredCredentials, error) {
+	if fb == nil {
+		return nil, ErrCredentialsNotFound
+	}
+	if _, err := os.Stat(fb.FilePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrCredentialsNotFound
+		}
+		return nil, err
+	}
+	if !isEncryptedFileStoreAllowed() {
+		return nil, ErrFileStoreDisabled
+	}
+	warnEncryptedFileStoreFallbackOnce("loading fallback credentials file")
+	return fb.Load()
+}
+
+// buildWindowsOwnerACLArgs constructs language-neutral icacls.exe arguments using well-known
+// SIDs (*S-1-5-18 SYSTEM, *S-1-5-32-544 Administrators) plus the current user SID.
+func buildWindowsOwnerACLArgs(path, userSID string) ([]string, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("ACL target path is empty")
+	}
+	sid := strings.TrimSpace(userSID)
+	if !windowsSIDRE.MatchString(sid) {
+		return nil, fmt.Errorf("invalid Windows SID %q", userSID)
+	}
+	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"}
+	if !strings.EqualFold(sid, "S-1-5-18") && !strings.EqualFold(sid, "S-1-5-32-544") {
+		args = append(args, "*"+sid+":(F)")
+	}
+	return args, nil
+}
 
 // ErrInvalidProfileName is returned when a profile name does not match [a-z0-9_-]{1,32}.
 var ErrInvalidProfileName = errors.New("invalid profile name")
@@ -454,11 +525,9 @@ func ListProfiles(homeDir string) ([]ProfileInfo, error) {
 // ErrCredentialsNotFound is returned when no agy-connect credentials are stored in the OS keychain.
 var ErrCredentialsNotFound = errors.New("agy-connect credentials not found")
 
-// StoredCredentials holds device enrollment state saved in OS secure storage
-// (OS Keychain / Windows DPAPI / 0600 AES-256-GCM encrypted file).
-// AccessToken / AccessTokenExpiresAt are optional short-lived cache entries written
-// strictly inside the encrypted credential store under the cross-process refresh lock
-// so concurrent CLI processes reuse a fresh token instead of racing single-use refresh rotation.
+// StoredCredentials holds durable device enrollment state saved in OS secure storage
+// (OS Keychain / Windows DPAPI / libsecret, or opt-in 0600 obfuscation-only encrypted file).
+// AccessToken / AccessTokenExpiresAt are kept strictly in RAM and stripped before persistence.
 type StoredCredentials struct {
 	DevicePrivateKeyPKCS8 string                    `json:"devicePrivateKeyPkcs8"`
 	DeviceID              string                    `json:"deviceId"`
@@ -613,11 +682,13 @@ func NewEncryptedFileStoreForProfile(homeDir, profile string) (*EncryptedFileSto
 // (`%LOCALAPPDATA%\Antigravity\agy-connect\credentials.<profile>.dpapi`), and
 // `~/.config/antigravity/credentials.<profile>.enc`.
 type namedProfileSecretStore struct {
-	homeDir     string
-	profile     string
-	serviceName string
-	winStore    SecretStore
-	fallback    *EncryptedFileStore
+	homeDir            string
+	profile            string
+	serviceName        string
+	winStore           SecretStore
+	fallback           *EncryptedFileStore
+	mu                 sync.Mutex
+	loadedFromKeychain bool
 }
 
 func newNamedProfileSecretStore(homeDir, profile string) (SecretStore, error) {
@@ -688,6 +759,11 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	fromKeychain := s.loadedFromKeychain
+	s.mu.Unlock()
+
+	var keychainErr error
 	switch runtime.GOOS {
 	case "darwin":
 		if s.hasMacOSKeychainDir() {
@@ -701,19 +777,27 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err == nil {
+				s.mu.Lock()
+				s.loadedFromKeychain = true
+				s.mu.Unlock()
 				_ = s.fallback.Delete()
 				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
 				return nil
+			} else {
+				keychainErr = fmt.Errorf("macOS Keychain save failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 			}
 		}
-		// Headless SSH, locked keychain, or isolated HOME without a login keychain:
-		// fall back cleanly to 0600 AES-256-GCM encrypted file store instead of hanging.
 	case "windows":
 		if s.winStore != nil {
 			if err := s.winStore.Save(creds); err == nil {
+				s.mu.Lock()
+				s.loadedFromKeychain = true
+				s.mu.Unlock()
 				_ = s.fallback.Delete()
 				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
 				return nil
+			} else {
+				keychainErr = err
 			}
 		}
 	case "linux":
@@ -722,18 +806,38 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "secret-tool", "store",
-				fmt.Sprintf("--label=Antigravity Connect Credentials (%s)", s.profile),
+				fmt.Sprintf("--label=AI Enterprise Gateway Credentials (%s)", s.profile),
 				"application", s.serviceName,
 				"account", keychainAccountName,
 			)
 			cmd.Stdin = strings.NewReader(encoded)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
 			if err := cmd.Run(); err == nil {
+				s.mu.Lock()
+				s.loadedFromKeychain = true
+				s.mu.Unlock()
 				_ = s.fallback.Delete()
 				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
 				return nil
+			} else {
+				keychainErr = fmt.Errorf("linux-libsecret save failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 			}
 		}
 	}
+	if fromKeychain {
+		if keychainErr != nil {
+			return fmt.Errorf("%w (refusing silent downgrade)", keychainErr)
+		}
+		return errors.New("OS keychain unavailable (refusing silent downgrade)")
+	}
+	if !isEncryptedFileStoreAllowed() {
+		if keychainErr != nil {
+			return fmt.Errorf("%v; %w", keychainErr, ErrFileStoreDisabled)
+		}
+		return ErrFileStoreDisabled
+	}
+	warnEncryptedFileStoreFallbackOnce("OS keychain unavailable for profile " + s.profile)
 	if err := s.fallback.Save(creds); err != nil {
 		return err
 	}
@@ -742,6 +846,14 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 }
 
 func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
+	markKeychain := func(creds *StoredCredentials, err error) (*StoredCredentials, error) {
+		if err == nil && creds != nil {
+			s.mu.Lock()
+			s.loadedFromKeychain = true
+			s.mu.Unlock()
+		}
+		return creds, err
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		if s.hasMacOSKeychainDir() {
@@ -759,24 +871,22 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 				payload := strings.TrimSpace(stdout.String())
 				if payload != "" {
 					if strings.HasPrefix(payload, "{") {
-						return unmarshalCredentials([]byte(payload))
+						return markKeychain(unmarshalCredentials([]byte(payload)))
 					}
 					decoded, decErr := base64.StdEncoding.DecodeString(payload)
 					if decErr != nil {
 						return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
 					}
-					return unmarshalCredentials(decoded)
+					return markKeychain(unmarshalCredentials(decoded))
 				}
 			}
 		}
 	case "windows":
 		if s.winStore != nil {
 			if creds, err := s.winStore.Load(); err == nil && creds != nil {
-				return creds, nil
+				return markKeychain(creds, nil)
 			} else if err != nil && !errors.Is(err, ErrCredentialsNotFound) {
-				// Fall back to encrypted file store only if DPAPI file doesn't exist;
-				// surface real DPAPI decryption errors unless fallback exists.
-				if fbCreds, fbErr := s.fallback.Load(); fbErr == nil && fbCreds != nil {
+				if fbCreds, fbErr := loadFallbackIfAllowed(s.fallback); fbErr == nil && fbCreds != nil {
 					return fbCreds, nil
 				}
 				return nil, err
@@ -796,18 +906,18 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 				payload := strings.TrimSpace(stdout.String())
 				if payload != "" {
 					if strings.HasPrefix(payload, "{") {
-						return unmarshalCredentials([]byte(payload))
+						return markKeychain(unmarshalCredentials([]byte(payload)))
 					}
 					decoded, decErr := base64.StdEncoding.DecodeString(payload)
 					if decErr != nil {
 						return nil, fmt.Errorf("decode secret-tool payload: %w", decErr)
 					}
-					return unmarshalCredentials(decoded)
+					return markKeychain(unmarshalCredentials(decoded))
 				}
 			}
 		}
 	}
-	return s.fallback.Load()
+	return loadFallbackIfAllowed(s.fallback)
 }
 
 func (s *namedProfileSecretStore) Delete() error {
@@ -835,6 +945,9 @@ func (s *namedProfileSecretStore) Delete() error {
 			).Run()
 		}
 	}
+	s.mu.Lock()
+	s.loadedFromKeychain = false
+	s.mu.Unlock()
 	_ = RemoveProfileMetadata(s.homeDir, s.profile)
 	err := s.fallback.Delete()
 	if errors.Is(err, os.ErrNotExist) {
@@ -848,6 +961,9 @@ func marshalCredentials(creds *StoredCredentials) ([]byte, error) {
 		return nil, errors.New("cannot save nil credentials")
 	}
 	cp := creds.Clone()
+	// Strictly persist only durable device credentials — never persist short-lived access tokens.
+	cp.AccessToken = ""
+	cp.AccessTokenExpiresAt = ""
 	if cp.UpdatedAt == "" {
 		cp.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -907,8 +1023,9 @@ func (m *MemorySecretStore) BackendName() string {
 	return "memory"
 }
 
-// EncryptedFileStore encrypts StoredCredentials with AES-256-GCM using a key derived from
-// machine-id + user identity via PBKDF2-HMAC-SHA256, stored with owner-only 0600 permissions.
+// EncryptedFileStore is an opt-in, obfuscation-only fallback store (AES-256-GCM with a key
+// deterministically derived from machine-id + UID via PBKDF2-HMAC-SHA256). Confidentiality
+// relies on OS owner-only 0600 file permissions, not a hardware or OS keychain.
 type EncryptedFileStore struct {
 	FilePath  string
 	MachineID string // optional override for deterministic unit testing
@@ -930,7 +1047,7 @@ func NewEncryptedFileStore(homeDir string) *EncryptedFileStore {
 }
 
 func (s *EncryptedFileStore) BackendName() string {
-	return "encrypted-file (AES-256-GCM)"
+	return "encrypted-file (obfuscation-only AES-256-GCM)"
 }
 
 func (s *EncryptedFileStore) refreshLockPath() string {
@@ -1001,7 +1118,7 @@ func (s *EncryptedFileStore) Load() (*StoredCredentials, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("parse encrypted credentials envelope: %w", err)
 	}
-	if env.Version != 1 || env.KDF != "pbkdf2-hmac-sha256" || env.Iterations < 10000 {
+	if env.Version != 1 || env.KDF != "pbkdf2-hmac-sha256" || env.Iterations < minEncFilePBKDF2Iter || env.Iterations > maxEncFilePBKDF2Iter {
 		return nil, errors.New("unsupported encrypted credentials envelope format")
 	}
 	salt, err := base64.StdEncoding.DecodeString(env.Salt)
@@ -1087,13 +1204,54 @@ func pbkdf2HMACSHA256(password, salt []byte, iter, keyLen int) []byte {
 	return dk[:keyLen]
 }
 
+func isUserHomeDir(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	dirInfo, dirErr := os.Stat(cleaned)
+	check := func(candidate string) bool {
+		c := strings.TrimSpace(candidate)
+		if c == "" {
+			return false
+		}
+		if filepath.Clean(c) == cleaned {
+			return true
+		}
+		if dirErr == nil {
+			if cInfo, err := os.Stat(c); err == nil && os.SameFile(dirInfo, cInfo) {
+				return true
+			}
+		}
+		return false
+	}
+	if h, err := os.UserHomeDir(); err == nil && check(h) {
+		return true
+	}
+	if check(os.Getenv("HOME")) {
+		return true
+	}
+	return false
+}
+
 // writeFileAtomic writes content to a sibling temp file with strict permissions before renaming.
+// It NEVER chmods a pre-existing home directory and never loosens any pre-existing parent directory.
 func writeFileAtomic(targetPath string, content []byte, fileMode, dirMode os.FileMode) error {
 	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
+	dirInfoBefore, statErr := os.Stat(dir)
+	existedBefore := statErr == nil
+	if err := os.MkdirAll(dir, dirMode.Perm()); err != nil {
 		return fmt.Errorf("create directory %s: %w", dir, err)
 	}
-	_ = os.Chmod(dir, dirMode)
+	if runtime.GOOS != "windows" {
+		if !existedBefore {
+			_ = os.Chmod(dir, dirMode.Perm())
+		} else if dirInfoBefore != nil && !isUserHomeDir(dir) {
+			// Only tighten (never loosen) a pre-existing non-HOME parent directory.
+			curPerm := dirInfoBefore.Mode().Perm()
+			wantPerm := dirMode.Perm()
+			if curPerm&^wantPerm != 0 && wantPerm&^curPerm == 0 {
+				_ = os.Chmod(dir, wantPerm)
+			}
+		}
+	}
 
 	tmpFile, err := os.CreateTemp(dir, ".agy-tmp-*")
 	if err != nil {
@@ -1122,10 +1280,17 @@ func writeFileAtomic(targetPath string, content []byte, fileMode, dirMode os.Fil
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
+	if runtime.GOOS == "windows" && fileMode.Perm()&0o077 == 0 {
+		if aclErr := lockWindowsFileOwnerACL(tmpPath); aclErr != nil {
+			return fmt.Errorf("restrict Windows ACL on temp file: %w", aclErr)
+		}
+	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return fmt.Errorf("rename temp file to %s: %w", targetPath, err)
 	}
 	cleanup = false
-	_ = os.Chmod(targetPath, fileMode)
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(targetPath, fileMode)
+	}
 	return nil
 }

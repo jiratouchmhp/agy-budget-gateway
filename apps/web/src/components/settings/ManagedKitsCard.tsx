@@ -27,6 +27,10 @@ import { ToggleSwitch, downloadTextFile } from './SettingsShared';
 import { useSettings, useSettingsCard } from './settingsStore';
 
 type RolloutKitMode = 'extension_only' | 'extension_and_agent';
+type MdmBundleWithUserScript = MdmBundleResponse & {
+  userInstallScriptFilename?: string;
+  userInstallScriptContent?: string;
+};
 
 const POLICY_TOOL_LABELS: Record<MdmManagedToolPolicyFile['tool'], string> = {
   'claude-code': 'Claude Code',
@@ -40,13 +44,19 @@ const SYSTEMS: ReadonlyArray<{ os: WorkstationOs; name: string; tool: string; ic
 ];
 
 /** Hands the browser several files, one after the other so that none is dropped. */
-function downloadKit(kit: MdmBundleResponse, timers: number[]) {
+function downloadKit(kit: MdmBundleWithUserScript, timers: number[]) {
   const files: Array<[string, string, string?]> = [
     [kit.installScriptFilename, kit.installScriptContent],
     [`admin_settings.${kit.os}.${kit.mode}.json`, kit.adminSettingsJson, 'application/json;charset=utf-8'],
   ];
   if (kit.detectOrServiceFilename && kit.detectOrServiceContent) {
     files.push([kit.detectOrServiceFilename, kit.detectOrServiceContent]);
+  }
+  if (kit.userInstallScriptContent) {
+    files.push([
+      kit.userInstallScriptFilename || 'install-user-extension.ps1',
+      kit.userInstallScriptContent,
+    ]);
   }
   files.forEach((file, i) => {
     timers.push(window.setTimeout(() => downloadTextFile(...file), i * 150));
@@ -73,7 +83,7 @@ export function ManagedKitsCard() {
   const [scope, setScope] = useState('');
   const [includeToolPolicies, setIncludeToolPolicies] = useState(false);
   const [busy, setBusy] = useState<WorkstationOs | 'preview' | null>(null);
-  const [kit, setKit] = useState<MdmBundleResponse | null>(null);
+  const [kit, setKit] = useState<MdmBundleWithUserScript | null>(null);
   const [activePolicyKey, setActivePolicyKey] = useState<string>('');
 
   const scopes = useMemo(
@@ -127,6 +137,8 @@ export function ManagedKitsCard() {
   }
 
   const shown = SYSTEMS.find((s) => s.os === kit?.os);
+  const userInstallScriptContent = kit?.userInstallScriptContent;
+  const userInstallScriptFilename = kit?.userInstallScriptFilename || 'install-user-extension.ps1';
   const managedPolicies = kit?.managedToolPolicies ?? [];
   const activePolicy =
     managedPolicies.find((file) => `${file.tool}:${file.filename}` === activePolicyKey) ??
@@ -148,7 +160,7 @@ export function ManagedKitsCard() {
             ? `Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension, the verified agy-connect binary, and pinned-host policy across managed laptops.`
             : `Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops, with no extra background agent required.`
         }
-        info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked pinned-host JSON policy. Choose Extension and background agent to also install and verify the agy-connect binary with pinned-host policy. On macOS, it runs agy-connect service install for a signed-in console user when present (best effort). On Windows and Linux, each developer runs agy-connect login once to register their user background service."
+        info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked pinned-host JSON policy. Choose Extension and background agent to also install and verify the agy-connect binary and run agy-connect service install in user context when a developer is signed in (best effort). For Windows Intune, deploy the user-context install script for each developer or let Active Setup run it at sign-in. Developers without an active session can run agy-connect service install or agy-connect login once after signing in."
         action={
           <div className="flex flex-wrap items-center gap-2">
             {card.dirty ? (
@@ -209,7 +221,7 @@ export function ManagedKitsCard() {
             <div className="space-y-0.5">
               <p className="font-semibold text-ink">Replace older Mac and Windows rollout kits</p>
               <p className="text-caption text-mid">
-                Do not hand out any Mac or Windows rollout kit downloaded before 1 January 2027. Older copies can clear a developer's Antigravity or VS Code settings. Fresh kits downloaded here leave that file alone. Per-user Windows Intune extension installation and enforced managed host-pinning require the upcoming 2.0.0 client release.
+                Do not hand out any Mac or Windows rollout kit downloaded before 1 January 2027. Older copies can clear a developer's Antigravity or VS Code settings. Fresh kits downloaded here leave that file alone. Client 2.0.0 includes per-user Windows Intune extension installation and enforced managed host pinning. Run the bundled Windows user script in user context, or let Active Setup run it when each developer signs in.
               </p>
             </div>
           </div>
@@ -347,7 +359,7 @@ export function ManagedKitsCard() {
               </div>
               {includesAgent ? (
                 <p data-testid="mdm-kit-agent-service-note" className="text-caption text-mid">
-                  This kit installs the <code className="font-code">agy-connect</code> binary. On macOS, Windows, and Linux, each developer runs <code className="font-code">agy-connect login</code> once to register their user background service.
+                  This kit installs the <code className="font-code">agy-connect</code> binary and runs <code className="font-code">agy-connect service install</code> in user context when a developer is signed in (best effort). For Windows Intune, run the user-context kit for each signed-in developer or have them run <code className="font-code">agy-connect login</code> once after sign-in.
                 </p>
               ) : null}
 
@@ -357,7 +369,22 @@ export function ManagedKitsCard() {
                     <p className="text-small font-semibold text-ink">
                       Managed policy JSON for {shown.name} ({shown.tool})
                     </p>
-                    <CopyButton text={kit.adminSettingsJson} label="Copy policy JSON" />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {userInstallScriptContent ? (
+                        <button
+                          type="button"
+                          data-testid="btn-download-mdm-user-script"
+                          onClick={() =>
+                            downloadTextFile(userInstallScriptFilename, userInstallScriptContent)
+                          }
+                          className="ledger-btn-secondary ledger-btn-sm inline-flex items-center gap-1.5"
+                        >
+                          <Download className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                          Download user install script
+                        </button>
+                      ) : null}
+                      <CopyButton text={kit.adminSettingsJson} label="Copy policy JSON" />
+                    </div>
                   </div>
                   <pre
                     data-testid="mdm-json-preview"

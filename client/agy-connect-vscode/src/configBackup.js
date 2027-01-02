@@ -48,34 +48,119 @@ const MANAGED_OTEL_ENV_KEYS = Object.freeze([
   ...STANDARD_OTEL_ENV_KEYS,
 ]);
 
-function resolveConfigWriteTarget(configPath) {
-  let current = configPath;
-  const seen = new Set();
-  for (let depth = 0; depth < 16; depth += 1) {
-    if (seen.has(current)) return configPath;
-    seen.add(current);
-    let stat;
-    try {
-      stat = fs.lstatSync(current);
-    } catch {
-      return current;
-    }
-    if (!stat.isSymbolicLink()) return current;
-    let linkTarget;
-    try {
-      linkTarget = fs.readlinkSync(current);
-    } catch {
-      return current;
-    }
-    current = path.isAbsolute(linkTarget)
-      ? linkTarget
-      : path.resolve(path.dirname(current), linkTarget);
+const GO_PROFILE_MARKER_START = '# >>> agy-connect initialize >>>';
+const GO_PROFILE_MARKER_END = '# <<< agy-connect initialize <<<';
+const GO_LEGACY_PROFILE_NOTE = '# Antigravity Enterprise Budget Gateway';
+
+/**
+ * Derives an OTLP-only key (`HMAC-SHA256(localSecret, "otlp")`) restricted strictly to
+ * `POST /agy-otel/*` so terminal `environmentVariableCollection` and GUI env vars never
+ * expose the master `X-AGY-Local-Secret`.
+ * @param {string} localSecret
+ * @returns {string}
+ */
+function deriveOtlpKey(localSecret) {
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    throw new Error('localSecret must be a non-empty string');
   }
-  return configPath;
+  return crypto.createHmac('sha256', localSecret.trim()).update('otlp').digest('hex');
 }
 
+function assertNotSymlink(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) {
+      throw Object.assign(
+        new Error(`Refusing to follow symlink when writing secret-bearing config: ${filePath}`),
+        { code: 'SYMLINK_FORBIDDEN' },
+      );
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
+/**
+ * Writes secret-bearing `config.json` atomically without ever following symlinks (`O_NOFOLLOW` / `lstat`).
+ */
 function writeConfigFileAtomic(configPath, content, fileMode = 0o600, dirMode = 0o700) {
-  writeFileAtomic(resolveConfigWriteTarget(configPath), content, fileMode, dirMode);
+  assertNotSymlink(path.dirname(configPath));
+  assertNotSymlink(configPath);
+  writeFileAtomic(configPath, content, fileMode, dirMode, { noFollow: true });
+}
+
+/**
+ * Strips Go `agy-connect` shell profile marker block (`# >>> agy-connect initialize >>>` ..
+ * `# <<< agy-connect initialize <<<`) and any legacy `.config/antigravity/gateway.env` source
+ * line from a shell profile file without following symlinks or modifying `$HOME` permissions.
+ *
+ * @param {string} profilePath
+ * @returns {boolean}
+ */
+function removeGoShellProfileMarker(profilePath) {
+  if (typeof profilePath !== 'string' || !profilePath.trim() || !path.isAbsolute(profilePath)) {
+    return false;
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(profilePath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    return false;
+  }
+  const text = fs.readFileSync(profilePath, 'utf8');
+  if (
+    !text.includes(GO_PROFILE_MARKER_START) &&
+    !text.includes('.config/antigravity/gateway.env')
+  ) {
+    return false;
+  }
+  const hadTrailingNewline = text.endsWith('\n');
+  const trimmedText = hadTrailingNewline ? text.slice(0, -1) : text;
+  const lines = trimmedText.split('\n');
+  const out = [];
+  let inBlock = false;
+  let changed = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed === GO_PROFILE_MARKER_START) {
+      inBlock = true;
+      changed = true;
+      if (out.length > 0 && out[out.length - 1].trim() === '') {
+        out.pop();
+      }
+      continue;
+    }
+    if (inBlock) {
+      if (trimmed === GO_PROFILE_MARKER_END) {
+        inBlock = false;
+      }
+      continue;
+    }
+    if (trimmed.includes('.config/antigravity/gateway.env')) {
+      changed = true;
+      if (out.length > 0 && out[out.length - 1].trim() === GO_LEGACY_PROFILE_NOTE) {
+        out.pop();
+        if (out.length > 0 && out[out.length - 1].trim() === '') {
+          out.pop();
+        }
+      }
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  if (!changed) return false;
+  const rebuilt = out.length > 0 && hadTrailingNewline ? `${out.join('\n')}\n` : out.join('\n');
+  const perm = (stat.mode & 0o777) || 0o644;
+  // Pass dirMode=0o755 so writeFileAtomic never chmods a parent directory like $HOME.
+  writeFileAtomic(profilePath, rebuilt, perm, 0o755, { noFollow: true });
+  return true;
 }
 
 /**
@@ -143,7 +228,8 @@ function buildOtlpEnvVars({
   }
 
   const endpoint = `http://127.0.0.1:${port}/agy-otel`;
-  const headersValue = `${LOCAL_SECRET_HEADER_NAME}=${localSecret.trim()}`;
+  const otlpKey = deriveOtlpKey(localSecret);
+  const headersValue = `${LOCAL_SECRET_HEADER_NAME}=${otlpKey}`;
   const envVars = {
     ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT: endpoint,
     ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
@@ -1403,6 +1489,7 @@ function applyGatewayConfig({
 function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
   const paths = getBackupPaths(homeDir);
   const manifest = loadManifest(paths);
+  const goMetadata = parseJsonObjectOrNull(readFileOrNull(paths.goMetadataPath));
   const origBytes = readFileOrNull(paths.originalConfigBackup);
   const hasOrigBackup = origBytes !== null;
   const currBytes = readFileOrNull(paths.configPath);
@@ -1455,6 +1542,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     }
   } else if (manifest && !manifest.existedBefore) {
     if (currExists) {
+      assertNotSymlink(paths.configPath);
       fs.unlinkSync(paths.configPath);
       action = 'removed_created_config';
       description = `Removed config.json (did not exist before ${BRAND_NAME} enrollment)`;
@@ -1526,6 +1614,33 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     codexWarning = err instanceof Error ? err.message : String(err);
   }
 
+  // Strip Go `agy-connect` shell profile markers before removing metadata.json (`CLI-19`).
+  const shellProfileCandidates = new Set();
+  for (const source of [manifest, goMetadata]) {
+    if (source && Array.isArray(source.modifiedShellProfiles)) {
+      for (const p of source.modifiedShellProfiles) {
+        if (typeof p === 'string' && p.trim() && path.isAbsolute(p.trim())) {
+          shellProfileCandidates.add(p.trim());
+        }
+      }
+    }
+  }
+  if (goMetadata) {
+    for (const rel of ['.zshrc', '.bashrc', '.bash_profile']) {
+      shellProfileCandidates.add(path.join(homeDir, rel));
+    }
+  }
+  const cleanedShellProfiles = [];
+  for (const profPath of shellProfileCandidates) {
+    try {
+      if (removeGoShellProfileMarker(profPath)) {
+        cleanedShellProfiles.push(profPath);
+      }
+    } catch {
+      // Best-effort shell profile cleanup
+    }
+  }
+
   let clearedBackup = false;
   for (const p of [
     paths.manifestPath,
@@ -1552,6 +1667,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     removedGatewayEnv,
     restoredGatewayEnv,
     clearedBackup,
+    ...(cleanedShellProfiles.length > 0 ? { cleanedShellProfiles } : {}),
     ...(copilotCliWarning ? { copilotCliWarning } : {}),
     ...(claudeCodeWarning ? { claudeCodeWarning } : {}),
     ...(codexWarning ? { codexWarning } : {}),
@@ -1566,6 +1682,10 @@ module.exports = {
   EFFORT_SUFFIX_RE,
   STANDARD_OTEL_ENV_KEYS,
   MANAGED_OTEL_ENV_KEYS,
+  GO_PROFILE_MARKER_START,
+  GO_PROFILE_MARKER_END,
+  deriveOtlpKey,
+  removeGoShellProfileMarker,
   getBackupPaths,
   posixShellQuote,
   buildOtlpEnvVars,

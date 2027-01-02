@@ -1,6 +1,6 @@
 # Jamf Pro Deployment Kit (macOS)
 
-Build, sign, and deploy a macOS `.pkg` installer to configure Antigravity Enterprise Budget Gateway across Jamf-managed Macs.
+Build, sign, and deploy a macOS `.pkg` installer to configure AI Enterprise Gateway across Jamf-managed Macs.
 
 ## Choose an authentication profile
 
@@ -20,7 +20,8 @@ Run `build_macos_pkg.sh` on a Mac with Xcode Command Line Tools (`pkgbuild` and 
 bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode broker \
-  --version "1.1.0" \
+  --version "2.0.0" \
+  --sign-app "Developer ID Application: Example Corp (TEAMID1234)" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 
 # Or bundle a pre-built local binary (for air-gapped build hosts):
@@ -28,7 +29,8 @@ bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode broker \
   --binary ./dist/agy-connect-darwin-universal \
-  --version "1.1.0" \
+  --version "2.0.0" \
+  --sign-app "Developer ID Application: Example Corp (TEAMID1234)" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 
 # Corporate mTLS mode:
@@ -36,7 +38,8 @@ bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode mtls \
   --ca-cert ./certs/corp-root-ca.pem \
-  --version "1.1.0" \
+  --version "2.0.0" \
+  --sign-app "Developer ID Application: Example Corp (TEAMID1234)" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 ```
 
@@ -46,11 +49,11 @@ To inspect the staged directory tree on Linux CI without running `pkgbuild`, add
 
 ```bash
 xcrun notarytool submit \
-  dist/AntigravityEnterpriseGateway-broker-1.1.0.pkg \
+  dist/AntigravityEnterpriseGateway-broker-2.0.0.pkg \
   --keychain-profile "AC_NOTARY_PROFILE" \
   --wait
 
-xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-1.1.0.pkg
+xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-2.0.0.pkg
 ```
 
 ## 3. Upload and scope in Jamf Pro
@@ -58,12 +61,13 @@ xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-1.1.0.pkg
 1. Open **Settings** > **Computer Management** > **Packages** and upload the signed `.pkg`.
 2. Create a **Policy** under **Computers** > **Policies**:
    - **General:** Trigger on `Recurring Check-in` (or `Enrollment Complete`), Execution Frequency `Once per computer`.
-   - **Packages:** Attach `AntigravityEnterpriseGateway-broker-1.1.0.pkg` (`Install`).
+   - **Packages:** Attach `AntigravityEnterpriseGateway-broker-2.0.0.pkg` (`Install`).
    - **Scope:** Start with a pilot Smart Computer Group, then expand to engineering groups.
 3. Optional **Self Service** enrollment action (Broker mode): add a one-click Self Service script that runs as the logged-in console user:
    ```bash
    CONSOLE_USER="$(stat -f%Su /dev/console)"
-   sudo -u "${CONSOLE_USER}" /usr/local/bin/agy-connect login --gateway-url "https://agy-gateway.company.com"
+   CONSOLE_UID="$(id -u "${CONSOLE_USER}")"
+   launchctl asuser "${CONSOLE_UID}" sudo -Hu "${CONSOLE_USER}" /usr/local/bin/agy-connect login --gateway-url "https://agy-gateway.company.com"
    ```
    The developer approves the device once in their corporate SSO browser. `agy-connect` then saves the P-256 key and rotating refresh token in macOS Keychain (`com.antigravity.connect`) and starts serving on `http://127.0.0.1:8787`.
 

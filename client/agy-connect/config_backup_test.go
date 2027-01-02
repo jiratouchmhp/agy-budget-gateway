@@ -106,7 +106,7 @@ func TestConfigBackupApplyAndExactRevert(t *testing.T) {
 		`AGY_LLM_GATEWAY_HEADERS='X-AGY-Local-Secret:secret-abc-123'`,
 		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'`,
 		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'`,
-		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=secret-abc-123'`,
+		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=` + deriveOtlpKey("secret-abc-123") + `'`,
 	} {
 		if !strings.Contains(envStr, want) {
 			t.Fatalf("gateway.env missing %q:\n%s", want, envStr)
@@ -411,7 +411,7 @@ func TestConfigExportStandardOtelLinuxEnvDFishAndBashProfile(t *testing.T) {
 		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'`,
 		`OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'`,
 		`OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'`,
-		`OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-std-otel-123'`,
+		`OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=` + deriveOtlpKey("sec-std-otel-123") + `'`,
 	} {
 		if !strings.Contains(envStr, want) {
 			t.Fatalf("gateway.env missing %q:\n%s", want, envStr)
@@ -433,7 +433,7 @@ func TestConfigExportStandardOtelLinuxEnvDFishAndBashProfile(t *testing.T) {
 	for _, want := range []string{
 		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel",
 		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
-		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=X-AGY-Local-Secret=sec-std-otel-123",
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=X-AGY-Local-Secret=" + deriveOtlpKey("sec-std-otel-123"),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel",
 	} {
 		if !strings.Contains(string(envDBytes), want) {
@@ -526,7 +526,7 @@ func TestConfigMacOSLaunchctlSetenvAndUnsetenv(t *testing.T) {
 
 	if !hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:8787/agy-otel") ||
 		!hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf") ||
-		!hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", "X-AGY-Local-Secret=mac-secret-99") ||
+		!hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", "X-AGY-Local-Secret="+deriveOtlpKey("mac-secret-99")) ||
 		!hasCall("setenv", "OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:8787/agy-otel") {
 		t.Fatalf("expected launchctl setenv calls for OTLP vars, got: %v", calls)
 	}

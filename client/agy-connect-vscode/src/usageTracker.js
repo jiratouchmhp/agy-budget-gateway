@@ -20,6 +20,23 @@ const MAX_HEAD_BYTES = 4 * 1024; // 4 KiB head capture (Anthropic message_start)
 const MAX_TAIL_BYTES = 64 * 1024; // 64 KiB rolling tail capture (GenAI/OpenAI/Anthropic end usage)
 const STALE_AFTER_MS = 10 * 60 * 1000; // 10 minutes
 const TRANSIENT_RATE_LIMIT_TTL_MS = 15 * 1000; // 15 seconds auto-clear for transient 429 rate limits
+const POLL_JITTER_RATIO = 0.15; // ±15% randomized jitter to prevent fleet polling thundering herds
+
+/**
+ * Applies symmetric randomized jitter (`±ratio`, default `±15%`) to a poll delay.
+ * @param {number} delayMs
+ * @param {() => number} [randomFn=Math.random]
+ * @param {number} [ratio=POLL_JITTER_RATIO]
+ * @returns {number}
+ */
+function applyPollJitter(delayMs, randomFn = Math.random, ratio = POLL_JITTER_RATIO) {
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return 0;
+  const rRaw = typeof randomFn === 'function' ? Number(randomFn()) : Math.random();
+  const r = Number.isFinite(rRaw) ? Math.max(0, Math.min(0.999999999, rRaw)) : 0.5;
+  const clampedRatio = Number.isFinite(ratio) ? Math.max(0, Math.min(0.5, ratio)) : POLL_JITTER_RATIO;
+  const factor = 1 - clampedRatio + r * clampedRatio * 2;
+  return Math.max(1000, Math.round(delayMs * factor));
+}
 const ALERT_THRESHOLDS = Object.freeze([70, 85, 90, 100]);
 const VALID_BLOCK_CATEGORIES = new Set([
   'budget',
@@ -1972,6 +1989,11 @@ function createUsageTracker(options) {
       ? options.onUnauthorizedAccessToken
       : null;
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  const getDpopNowSec =
+    typeof options.getDpopNowSec === 'function'
+      ? options.getDpopNowSec
+      : () => Math.floor(nowFn() / 1000);
+  const randomFn = typeof options.randomFn === 'function' ? options.randomFn : Math.random;
   const rateLimitTtlMs =
     typeof options.rateLimitTtlMs === 'number' &&
     Number.isFinite(options.rateLimitTtlMs) &&
@@ -2201,7 +2223,11 @@ function createUsageTracker(options) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    const delayMs = resolveNextPollDelayMs(delayOverrideMs);
+    const baseDelayMs = resolveNextPollDelayMs(delayOverrideMs);
+    const delayMs =
+      delayOverrideMs === null || delayOverrideMs === undefined
+        ? applyPollJitter(baseDelayMs, randomFn, POLL_JITTER_RATIO)
+        : baseDelayMs;
     pollTimer = setTimeout(() => {
       pollTimer = null;
       if (!pollingActive || stopped) return;
@@ -2327,7 +2353,7 @@ function createUsageTracker(options) {
       method: 'GET',
       url: baseEndpoint,
       accessToken,
-      nowSec: Math.floor(nowFn() / 1000),
+      nowSec: getDpopNowSec(),
     });
 
     return fetchJson(
@@ -2997,6 +3023,8 @@ module.exports = {
   MAX_RECENT_CALLS,
   MAX_TAIL_BYTES,
   TRANSIENT_RATE_LIMIT_TTL_MS,
+  POLL_JITTER_RATIO,
+  applyPollJitter,
   ALERT_THRESHOLDS,
   MIN_CACHED_PROMPT_TOKENS,
   getJsonBuiltin,

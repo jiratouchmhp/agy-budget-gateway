@@ -1,10 +1,10 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.9.0",
+  "version": "2.0.0",
   "displayName": "AI Enterprise Gateway",
   "icon": "assets/icon.png",
-  "description": "Connect Antigravity, GitHub Copilot, Claude Code, Codex, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
+  "description": "Connect Antigravity, GitHub Copilot (requires VS Code 1.147+), Claude Code, Codex, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -31,6 +31,9 @@
     "onWebviewPanel:antigravity.editor"
   ],
   "main": "./src/extension.js",
+  "extensionKind": [
+    "ui"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
@@ -42,7 +45,7 @@
   },
   "scripts": {
     "vscode:uninstall": "node ./src/uninstallHook.js",
-    "test": "node --test test/extension.test.mjs test/copilot.test.mjs test/copilotCli.test.mjs test/claudeCode.test.mjs test/codexCli.test.mjs",
+    "test": "node --test --import=./test/own_home.mjs test/extension.test.mjs test/copilot.test.mjs test/copilotCli.test.mjs test/claudeCode.test.mjs test/codexCli.test.mjs test/wave3Security.test.mjs",
     "package": "node scripts/build_vsix.mjs"
   },
   "contributes": {
@@ -240,8 +243,8 @@
             "notify",
             "off"
           ],
-          "default": "auto",
-          "description": "Automatically check for, SHA-256 verify, and install newer AI Enterprise Gateway extension releases from your pinned organization server."
+          "default": "notify",
+          "description": "Check for newer AI Enterprise Gateway extension releases from your pinned organization server. Automatic installation requires a build-time pinned Ed25519 signing key and a valid signature over SHA256SUMS; defaults to 'notify'."
         }
       }
     }

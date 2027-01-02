@@ -67,15 +67,17 @@ func TestClaudeCodeKeyCommandParity(t *testing.T) {
 		{
 			`C:\Users\Ann O'Neil\claude-code.key`,
 			"windows",
-			`powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath 'C:\Users\Ann O''Neil\claude-code.key' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`,
+			`"` + defaultWindowsAgyExePath + `" print-key --surface claude-code`,
 		},
 	}
 	for _, tc := range cases {
 		if got := claudeCodeKeyCommand(tc.path, tc.goos); got != tc.want {
 			t.Errorf("claudeCodeKeyCommand(%q, %q) = %s, want %s", tc.path, tc.goos, got, tc.want)
 		}
-		if got := copilotKeyCommand(tc.goos, tc.path); got != claudeCodeKeyCommand(tc.path, tc.goos) {
-			t.Errorf("claudeCodeKeyCommand drifted from copilotKeyCommand for %s", tc.goos)
+		if tc.goos != "windows" {
+			if got := copilotKeyCommand(tc.goos, tc.path); got != claudeCodeKeyCommand(tc.path, tc.goos) {
+				t.Errorf("claudeCodeKeyCommand drifted from copilotKeyCommand for %s", tc.goos)
+			}
 		}
 	}
 
@@ -975,8 +977,8 @@ func TestProxyClaudeCodeAuthRoutesAndAttribution(t *testing.T) {
 	}
 	for name, hdrs := range unauthorized {
 		resp, body := callProxy(t, "POST", proxySrv.URL+"/v1/messages", `{}`, hdrs)
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Errorf("%s: HTTP %d %s, want 401", name, resp.StatusCode, body)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: HTTP %d %s, want 403", name, resp.StatusCode, body)
 		}
 	}
 

@@ -474,7 +474,7 @@ describe('Wave 0 WEB-01: GuardrailsPage posture and ManagedKitsCard warning', ()
     expect(html).toContain('data-testid="mdm-kit-settings-remark"');
     expect(html).toContain('1 January 2027');
     expect(html).toContain(
-      'Per-user Windows Intune extension installation and enforced managed host-pinning require the upcoming 2.0.0 client release.',
+      'Client 2.0.0 includes per-user Windows Intune extension installation and enforced managed host pinning.',
     );
     expect(html).not.toContain('\u2014');
   });

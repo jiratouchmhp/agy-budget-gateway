@@ -1,15 +1,38 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <?ifndef Scope?>
+    <?define Scope = "perUser"?>
+  <?endif?>
+  <?if $(var.Scope) = perMachine?>
+    <?define InstallScope = "perMachine"?>
+    <?define InstallRootDir = "ProgramFiles6432Folder"?>
+    <?define RegRoot = "HKLM"?>
+    <?define EnvSystem = "yes"?>
+    <?define UpgradeCode = "C2A41E98-7D3B-4A61-B912-6E4F03C8D517"?>
+    <?define BinCompGuid = "9F3E7B12-4A85-4D0C-81E6-2B7D9A54C308"?>
+    <?define ProtoCompGuid = "5D8C1F43-2E69-4B1A-93A7-8C1E6F20B492"?>
+    <?define RevertCondition = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT ALLUSERS'?>
+  <?else?>
+    <?define InstallScope = "perUser"?>
+    <?define InstallRootDir = "LocalAppDataFolder"?>
+    <?define RegRoot = "HKCU"?>
+    <?define EnvSystem = "no"?>
+    <?define UpgradeCode = "7E9C4B2A-61B4-4F8C-9E3A-1D5B8F02A941"?>
+    <?define BinCompGuid = "4B17A218-0C43-4F2A-8C53-B9E5C0F98211"?>
+    <?define ProtoCompGuid = "A931F6C4-8D2B-4E12-B10E-7C2F5A8E9104"?>
+    <?define RevertCondition = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'?>
+  <?endif?>
+
   <Package
     Name="AI Enterprise Gateway"
-    Manufacturer="Antigravity Enterprise Platform"
+    Manufacturer="AI Enterprise Gateway"
     Version="$(var.Version)"
-    UpgradeCode="7E9C4B2A-61B4-4F8C-9E3A-1D5B8F02A941"
-    Scope="perUser">
+    UpgradeCode="$(var.UpgradeCode)"
+    Scope="$(var.InstallScope)">
 
     <SummaryInformation
       Description="AI Enterprise Gateway Local Broker and URL Handler"
-      Manufacturer="Antigravity Enterprise Platform" />
+      Manufacturer="AI Enterprise Gateway" />
 
     <MajorUpgrade
       DowngradeErrorMessage="A newer version of [ProductName] is already installed."
@@ -17,16 +40,24 @@
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <StandardDirectory Id="LocalAppDataFolder">
+    <!-- Gracefully close a running agy-connect.exe before upgrade or uninstall to avoid FilesInUse -->
+    <util:CloseApplication
+      Id="CloseAgyConnect"
+      Target="agy-connect.exe"
+      CloseMessage="yes"
+      RebootPrompt="no"
+      TerminateProcess="1" />
+
+    <StandardDirectory Id="$(var.InstallRootDir)">
       <Directory Id="AntigravityRootFolder" Name="Antigravity">
         <Directory Id="INSTALLFOLDER" Name="bin" />
       </Directory>
     </StandardDirectory>
 
     <ComponentGroup Id="AgyConnectComponents" Directory="INSTALLFOLDER">
-      <Component Id="AgyConnectBinaryComponent" Guid="4B17A218-0C43-4F2A-8C53-B9E5C0F98211">
+      <Component Id="AgyConnectBinaryComponent" Guid="$(var.BinCompGuid)">
         <RegistryValue
-          Root="HKCU"
+          Root="$(var.RegRoot)"
           Key="Software\Antigravity\Connect"
           Name="Installed"
           Type="integer"
@@ -37,20 +68,20 @@
           Name="agy-connect.exe"
           Source="$(var.BinaryPath)" />
         <Environment
-          Id="AgyConnectUserPath"
+          Id="AgyConnectPath"
           Name="PATH"
           Value="[INSTALLFOLDER]"
           Permanent="no"
           Part="last"
           Action="set"
-          System="no" />
+          System="$(var.EnvSystem)" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveAntigravityRootFolder" Directory="AntigravityRootFolder" On="uninstall" />
       </Component>
 
-      <Component Id="AgyConnectUrlProtocolComponent" Guid="A931F6C4-8D2B-4E12-B10E-7C2F5A8E9104">
-        <RegistryKey Root="HKCU" Key="Software\Classes\agy-connect">
-          <RegistryValue Type="string" Value="URL:Antigravity Connect Protocol" KeyPath="yes" />
+      <Component Id="AgyConnectUrlProtocolComponent" Guid="$(var.ProtoCompGuid)">
+        <RegistryKey Root="$(var.RegRoot)" Key="Software\Classes\agy-connect">
+          <RegistryValue Type="string" Value="URL:AI Enterprise Gateway Protocol" KeyPath="yes" />
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
           <RegistryKey Key="DefaultIcon">
             <RegistryValue Type="string" Value="[#AgyConnectExe],0" />
@@ -62,11 +93,11 @@
       </Component>
     </ComponentGroup>
 
-    <Feature Id="MainFeature" Title="Antigravity Connect" Level="1">
+    <Feature Id="MainFeature" Title="AI Enterprise Gateway" Level="1">
       <ComponentGroupRef Id="AgyConnectComponents" />
     </Feature>
 
-    <!-- Cleanly revoke device, stop Scheduled Task, clear DPAPI store, and restore user config on full uninstall -->
+    <!-- Cleanly revoke device, stop Scheduled Task, clear DPAPI store, and restore user config on full per-user uninstall -->
     <CustomAction
       Id="RunAgyConnectRevertOnUninstall"
       FileRef="AgyConnectExe"
@@ -79,7 +110,7 @@
       <Custom
         Action="RunAgyConnectRevertOnUninstall"
         Before="RemoveFiles"
-        Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+        Condition='$(var.RevertCondition)' />
     </InstallExecuteSequence>
   </Package>
 </Wix>

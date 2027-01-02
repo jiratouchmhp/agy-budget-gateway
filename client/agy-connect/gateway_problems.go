@@ -102,7 +102,20 @@ func sanitizeSafeHTTPURL(raw string) string {
 	if err != nil || u.Host == "" || u.User != nil {
 		return ""
 	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return ""
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		if !isLoopbackLocalhostName(host) {
+			return ""
+		}
+	} else if !strings.EqualFold(u.Scheme, "https") {
+		return ""
+	}
+	if policy, pErr := loadEffectiveHostPolicy("", nil, nil); pErr != nil {
+		return ""
+	} else if policy != nil && policy.RequirePinned && policy.checkHost("url", host) != nil {
 		return ""
 	}
 	return strings.TrimRight(trimmed, "/")
@@ -211,6 +224,8 @@ func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 		return problemUpdate
 	case r.status == http.StatusUnauthorized, r.is("LOCAL_AUTH_DISABLED"):
 		return problemSignedOut
+	case r.is("TEAM_MEMBERSHIP_REQUIRED"), r.is("COHORT_EXPIRED"), r.is("TEAM_INACTIVE"):
+		return problemProjectTeam
 	case r.is("MODEL_ARMOR_RESPONSE_BLOCKED"):
 		return problemAnswerStopped
 	case r.is("MODEL_ARMOR_UNAVAILABLE"), r.is("MODEL_ARMOR_RATE_LIMITED"), modelArmorTempRE.MatchString(r.message), r.category == "guardrail" && r.status >= 500:
@@ -235,8 +250,6 @@ func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 		return problemToolBlocked
 	case r.category == "model_policy", r.status == http.StatusNotFound:
 		return problemWrongModel
-	case r.is("TEAM_MEMBERSHIP_REQUIRED"), r.is("COHORT_EXPIRED"), r.is("TEAM_INACTIVE"):
-		return problemProjectTeam
 	case r.status == http.StatusForbidden:
 		return problemNoAccess
 	case r.status < http.StatusBadRequest, r.status == http.StatusTooManyRequests, r.status == http.StatusRequestTimeout, r.status == http.StatusConflict, r.status >= 500:

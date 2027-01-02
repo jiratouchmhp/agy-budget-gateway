@@ -125,11 +125,7 @@ func deriveCopilotCLIKey(localSecret string) string {
 // copilotKeyCommand prints "<hmacHex>.<base64urlNoPad(utf8(cwd))>" so the local proxy can attribute
 // each request to the directory the CLI ran in. The CLI runs it with sh, or with cmd.exe on Windows.
 func copilotKeyCommand(goos, keyPath string) string {
-	if goos == "windows" {
-		escaped := strings.ReplaceAll(keyPath, "'", "''")
-		return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '` + escaped + `' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`
-	}
-	return `sh -c 'printf "%s.%s\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\n")"' _ ` + posixShellQuote(keyPath)
+	return derivedKeyCommand(goos, copilotCLISurface, keyPath)
 }
 
 func (m *ConfigManager) CopilotCLIKeyPath() string {
@@ -269,8 +265,41 @@ func (m *ConfigManager) RemoveCopilotCLI() (bool, error) {
 		if removed, err = m.restoreCopilotProviders(state); err != nil {
 			return false, errors.Join(keyErr, err)
 		}
+	} else {
+		// Fallback when copilot-cli.json is missing or corrupt: strip our managed provider
+		// entry from providers.json so Copilot CLI is not left pointing at a dead localhost port.
+		if removed, err = m.stripCopilotProvidersWithoutState(); err != nil {
+			return false, errors.Join(keyErr, err)
+		}
 	}
 	return removed, errors.Join(keyErr, removeIfThere(m.CopilotCLIStatePath()))
+}
+
+func (m *ConfigManager) stripCopilotProvidersWithoutState() (bool, error) {
+	path := m.copilotProvidersPath()
+	text, err := readTextFile(path)
+	if err != nil || text == nil {
+		return false, err
+	}
+	current, err := parseCopilotProviders(text)
+	if err != nil {
+		return false, nil
+	}
+	rest, hadOurs := current.withoutOurs()
+	if !hadOurs {
+		return false, nil
+	}
+	if rest.textOrNil() != nil {
+		return true, writeCopilotProviders(path, rest.render())
+	}
+	if err := removeIfThere(followLink(path)); err != nil {
+		return false, err
+	}
+	dir := filepath.Join(m.HomeDir, ".copilot")
+	if info, err := os.Lstat(dir); err == nil && info.IsDir() && filepath.Dir(path) == dir {
+		_ = os.Remove(dir)
+	}
+	return true, nil
 }
 
 func (m *ConfigManager) restoreCopilotProviders(state *copilotCLIState) (bool, error) {
@@ -732,13 +761,7 @@ func (s *copilotCLISync) update(ctx context.Context) {
 // isSignedIn is false after a revert, a sign-out or a switch to the extension. This service may still be running
 // then, but the files are not ours any more.
 func (s *copilotCLISync) isSignedIn() bool {
-	deviceID, _, _, localSecret, _ := s.tokens.SnapshotMetadata()
-	_, configSecret, err := readLocalGatewayConfig(s.cfgMgr.GeminiConfigPath())
-	if err != nil || configSecret == "" || configSecret != localSecret {
-		return false
-	}
-	saved, err := s.tokens.store.Load()
-	return err == nil && saved != nil && saved.DeviceID == deviceID
+	return isDaemonSessionOwner(s.cfgMgr, s.tokens)
 }
 
 // report writes a problem to the log once, not again every few minutes.

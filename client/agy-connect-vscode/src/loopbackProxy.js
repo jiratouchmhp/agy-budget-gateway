@@ -1,13 +1,23 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { BRAND_NAME } = require('./brand');
 const { CLAUDE_CODE_SURFACE, deriveClaudeCodeKey } = require('./claudeCode');
-const { deriveCodexKey, isCodexSurface, resolveCodexSurface } = require('./codexCli');
+const {
+  CODEX_CLI_SURFACE,
+  CODEX_SURFACE,
+  CODEX_VSCODE_SURFACE,
+  deriveCodexKey,
+  isCodexSurface,
+  resolveCodexSurface,
+} = require('./codexCli');
+const { deriveOtlpKey } = require('./configBackup');
 const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
+const { getRefreshLockPath, withRefreshFileLock } = require('./jsonFiles');
 const {
   BROKER_TOKEN_PREFIX,
   createDpopProof,
@@ -32,7 +42,7 @@ const {
   findProjectConfigUpward,
 } = require('./workspaceAttribution');
 
-let PACKAGE_VERSION = '1.9.0';
+let PACKAGE_VERSION = '2.0.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -47,9 +57,27 @@ const DEFAULT_CLIENT_VERSION = PACKAGE_VERSION;
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 const DEFAULT_EXPIRY_SAFETY_MARGIN_MS = 5 * 1000; // 5 seconds before exp
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
+const DEFAULT_MAX_CONNECTIONS = 64;
+const DEFAULT_BODY_IDLE_TIMEOUT_MS = 60 * 1000; // 60 seconds between request body chunks
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes idle between upstream chunks
+const MAX_CLOCK_SKEW_ADJUST_SEC = 3600; // ±1 hour clamp for DPoP iat adjustment
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
+const HEALTH_NONCE_HEADER = 'x-agy-health-nonce';
+const HEALTH_PROOF_HEADER = 'X-AGY-Health-Proof';
+const HEALTH_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const FORBIDDEN_ENCODED_PATH_RE = /%(?:2f|5c|3f|23|00)/i;
+const OTLP_SURFACE = 'otlp';
+// Reserved derived-key surface labels rejected as /healthz challenge nonces (matches Go print_key.go).
+const HEALTH_NONCE_DENYLIST = new Set([
+  COPILOT_CLI_SURFACE,
+  CLAUDE_CODE_SURFACE,
+  CODEX_SURFACE,
+  CODEX_CLI_SURFACE,
+  CODEX_VSCODE_SURFACE,
+  OTLP_SURFACE,
+]);
 const CLIENT_SURFACE_HEADER = 'x-agy-client-surface';
 const COPILOT_CLI_ROUTES = new Set(['POST /v1/chat/completions', 'GET /v1/models']);
 const CLAUDE_CODE_ROUTES = new Set([
@@ -470,7 +498,18 @@ const STRIPPED_INBOUND_HEADERS = new Set([
   'x-litellm-api-key',
   'dpop',
   'x-agy-local-secret',
+  'x-agy-health-nonce',
   'x-serverless-authorization',
+  'cookie',
+  'forwarded',
+  'x-real-ip',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'x-goog-iap-jwt-assertion',
+  'x-goog-authenticated-user-email',
+  'x-goog-authenticated-user-id',
 ]);
 
 const BROKER_DOMAIN_404_CODES = new Set([
@@ -518,12 +557,13 @@ function parseLoopbackHost(hostHeader) {
 }
 
 /**
- * Validates Origin header for loopback CSRF protection.
+ * Validates Origin header for loopback CSRF protection (checking exact host & port when supplied).
  * @param {string} originHeader
  * @param {number} reqPort
+ * @param {string | null} [reqHost=null]
  * @returns {boolean}
  */
-function isAllowedLoopbackOrigin(originHeader, reqPort) {
+function isAllowedLoopbackOrigin(originHeader, reqPort, reqHost = null) {
   const raw = String(originHeader || '').trim();
   if (!raw || raw.toLowerCase() === 'null') return false;
   let parsed;
@@ -538,7 +578,50 @@ function isAllowedLoopbackOrigin(originHeader, reqPort) {
   }
   if (parsed.username || parsed.password) return false;
   const hostInfo = parseLoopbackHost(parsed.host);
-  return Boolean(hostInfo && hostInfo.port === reqPort);
+  if (!hostInfo || hostInfo.port !== reqPort) return false;
+  if (typeof reqHost === 'string' && reqHost.trim()) {
+    return hostInfo.host === reqHost.trim().toLowerCase();
+  }
+  return true;
+}
+
+/**
+ * Returns true if `nonce` matches `HEALTH_NONCE_RE` (16-128 URL-safe chars) and is not a
+ * reserved derived-key surface label (matching Go `print_key.go:isValidHealthNonce`).
+ * @param {string} nonce
+ * @returns {boolean}
+ */
+function isValidHealthNonce(nonce) {
+  if (typeof nonce !== 'string' || !HEALTH_NONCE_RE.test(nonce)) {
+    return false;
+  }
+  return !HEALTH_NONCE_DENYLIST.has(nonce.toLowerCase());
+}
+
+/**
+ * Computes the HMAC-SHA256 challenge-response proof for `GET /healthz` and `/_agy_connect/health`.
+ * Rejects reserved derived-key surface labels without altering the HMAC-SHA256(localSecret, nonce)
+ * wire formula shared with Go and `client/conformance/fixtures.json`.
+ * @param {string} localSecret
+ * @param {string} nonce
+ * @returns {string}
+ */
+function computeHealthProof(localSecret, nonce) {
+  const value = String(nonce ?? '');
+  if (HEALTH_NONCE_DENYLIST.has(value.trim().toLowerCase())) {
+    throw new Error(`Refusing to compute health proof for reserved surface label "${value}"`);
+  }
+  return crypto.createHmac('sha256', localSecret).update(value).digest('hex');
+}
+
+/**
+ * Returns true if a raw URL path contains forbidden percent-encoded delimiters (`%2f`, `%5c`,
+ * `%3f`, `%23`, `%00`) that could alter path segmentation, query, or fragment after decoding.
+ * @param {string} rawPath
+ * @returns {boolean}
+ */
+function hasForbiddenEncodedPath(rawPath) {
+  return FORBIDDEN_ENCODED_PATH_RE.test(String(rawPath || ''));
 }
 
 /**
@@ -670,7 +753,7 @@ function isAllowedProxyPath(cleanPath) {
   if (cleanPath === 'models' || cleanPath.startsWith('models/')) {
     return true;
   }
-  for (const prefix of ['v1beta/', 'v1beta1/', 'v1/', 'agy-otel/', 'chat/', 'key/']) {
+  for (const prefix of ['v1beta/', 'v1beta1/', 'v1/', 'agy-otel/', 'chat/']) {
     if (cleanPath.startsWith(prefix)) {
       return true;
     }
@@ -775,13 +858,21 @@ function parseConnectionTokens(headers) {
  * @param {http.IncomingHttpHeaders} src
  * @returns {Record<string, string | string[]>}
  */
-function sanitizeRequestHeaders(src) {
+function sanitizeRequestHeaders(src, { stripAllXAgy = false } = {}) {
   const connTokens = parseConnectionTokens(src);
   const out = {};
   for (const [key, val] of Object.entries(src)) {
     if (val === undefined) continue;
     const lk = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lk) || connTokens.has(lk) || STRIPPED_INBOUND_HEADERS.has(lk)) {
+    if (
+      HOP_BY_HOP_HEADERS.has(lk) ||
+      connTokens.has(lk) ||
+      STRIPPED_INBOUND_HEADERS.has(lk) ||
+      lk.startsWith('x-forwarded-') ||
+      lk.startsWith('x-goog-iap-') ||
+      lk.startsWith('x-goog-authenticated-') ||
+      (stripAllXAgy && lk.startsWith('x-agy-'))
+    ) {
       continue;
     }
     out[key] = val;
@@ -969,7 +1060,17 @@ const MAX_COPILOT_CLI_SSE_BUFFER_CHARS = 512 * 1024;
 const MAX_DOWNGRADE_NOTICE_CONVERSATIONS = 500;
 const MAX_NON_STREAM_DOWNGRADE_BYTES = 16 * 1024 * 1024;
 
-function decodeCopilotCliCwd(encoded) {
+const CWD_STAT_CACHE_MAX_ENTRIES = 256;
+const CWD_STAT_CACHE_TTL_MS = 30 * 1000;
+const CWD_STAT_TIMEOUT_MS = 2000;
+const cwdStatCache = new Map();
+
+function isUncOrDevicePath(p) {
+  if (typeof p !== 'string') return false;
+  return p.startsWith('\\\\') || p.startsWith('//') || /^\\(?:\?|\.)\\/.test(p);
+}
+
+function decodeCopilotCliCwdRaw(encoded) {
   if (
     typeof encoded !== 'string' ||
     !encoded ||
@@ -1005,18 +1106,47 @@ function decodeCopilotCliCwd(encoded) {
     !decoded ||
     decoded.includes('\0') ||
     HEADER_CONTROL_CHAR_RE.test(decoded) ||
+    isUncOrDevicePath(decoded) ||
     !path.isAbsolute(decoded)
   ) {
     return null;
   }
-  try {
-    if (!fs.statSync(decoded).isDirectory()) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
   return decoded;
+}
+
+async function decodeCopilotCliCwd(encoded) {
+  const decoded = decodeCopilotCliCwdRaw(encoded);
+  if (!decoded) return null;
+
+  const now = Date.now();
+  const cached = cwdStatCache.get(decoded);
+  if (cached && cached.expiresAt > now) {
+    return cached.isDir ? decoded : null;
+  }
+
+  let isDir = false;
+  let timer = null;
+  try {
+    const stat = await Promise.race([
+      fs.promises.stat(decoded),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('cwd stat timeout')), CWD_STAT_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    isDir = Boolean(stat && stat.isDirectory());
+  } catch {
+    isDir = false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (cwdStatCache.size >= CWD_STAT_CACHE_MAX_ENTRIES) {
+    const oldestKey = cwdStatCache.keys().next().value;
+    if (oldestKey !== undefined) cwdStatCache.delete(oldestKey);
+  }
+  cwdStatCache.set(decoded, { isDir, expiresAt: now + CWD_STAT_CACHE_TTL_MS });
+  return isDir ? decoded : null;
 }
 
 function resolveCopilotCliCwdHeaders(cwd) {
@@ -1239,6 +1369,7 @@ class LoopbackProxy {
     this._copilotCliKey = deriveCopilotCliKey(this._localSecret);
     this._claudeCodeKey = deriveClaudeCodeKey(this._localSecret);
     this._codexKey = deriveCodexKey(this._localSecret);
+    this._otlpKey = deriveOtlpKey(this._localSecret);
     this._deviceId = String(options.deviceId || '');
     this._privateJwk = options.privateJwk;
     this._publicJwk = options.publicJwk;
@@ -1250,7 +1381,34 @@ class LoopbackProxy {
       options.allowInsecureLocalhost !== undefined
         ? Boolean(options.allowInsecureLocalhost)
         : /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(this._brokerUrl);
-    this._portalUrl = resolvePortalUrl(options.portalUrl || options.controlPlaneUrl, this._brokerUrl);
+    validateTrustedExternalUrl(this._brokerUrl, 'brokerUrl', {
+      trustedBrokerHosts: this._trustedBrokerHosts,
+      requirePinnedHost: this._requirePinnedHost,
+      allowInsecureLocalhost: this._allowInsecureLocalhost,
+    });
+    validateTrustedExternalUrl(this._gatewayUrl, 'gatewayUrl', {
+      trustedBrokerHosts: this._trustedBrokerHosts,
+      requirePinnedHost: this._requirePinnedHost,
+      allowInsecureLocalhost: this._allowInsecureLocalhost,
+    });
+    const rawExplicitPortal = options.portalUrl || options.controlPlaneUrl;
+    let validatedExplicitPortal = null;
+    if (typeof rawExplicitPortal === 'string' && rawExplicitPortal.trim()) {
+      try {
+        validatedExplicitPortal = validateTrustedExternalUrl(
+          rawExplicitPortal.trim(),
+          'portalUrl',
+          {
+            trustedBrokerHosts: this._trustedBrokerHosts,
+            requirePinnedHost: this._requirePinnedHost,
+            allowInsecureLocalhost: this._allowInsecureLocalhost,
+          },
+        ).url;
+      } catch {
+        validatedExplicitPortal = null;
+      }
+    }
+    this._portalUrl = resolvePortalUrl(validatedExplicitPortal, this._brokerUrl);
     this._refreshToken = String(options.refreshToken || '');
     this._userEmail = String(options.userEmail || '');
     this._teamName = String(options.teamName || '');
@@ -1278,6 +1436,18 @@ class LoopbackProxy {
     this._onUpstreamAlert =
       typeof options.onUpstreamAlert === 'function' ? options.onUpstreamAlert : null;
     this._attributionProvider = options.attributionProvider || null;
+    this._shouldSendWorkspaceAttribution =
+      typeof options.shouldSendWorkspaceAttribution === 'function'
+        ? options.shouldSendWorkspaceAttribution
+        : () => options.sendWorkspaceAttribution !== false;
+    this._homeDir =
+      typeof options.homeDir === 'string' && options.homeDir.trim() ? options.homeDir.trim() : null;
+    this._refreshLockPath =
+      typeof options.refreshLockPath === 'string' && options.refreshLockPath.trim()
+        ? options.refreshLockPath.trim()
+        : this._homeDir
+          ? getRefreshLockPath(this._homeDir)
+          : null;
     this._caCertPath = options.caCertPath || null;
     this._adminSettingsPaths = Array.isArray(options.adminSettingsPaths)
       ? options.adminSettingsPaths
@@ -1297,6 +1467,24 @@ class LoopbackProxy {
         ? options.permanentErrorBackoffMs
         : DEFAULT_PERMANENT_ERROR_BACKOFF_MS;
     this._maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
+    this._maxConnections =
+      typeof options.maxConnections === 'number' &&
+      Number.isInteger(options.maxConnections) &&
+      options.maxConnections > 0
+        ? options.maxConnections
+        : DEFAULT_MAX_CONNECTIONS;
+    this._bodyIdleTimeoutMs =
+      typeof options.bodyIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.bodyIdleTimeoutMs) &&
+      options.bodyIdleTimeoutMs > 0
+        ? options.bodyIdleTimeoutMs
+        : DEFAULT_BODY_IDLE_TIMEOUT_MS;
+    this._streamIdleTimeoutMs =
+      typeof options.streamIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.streamIdleTimeoutMs) &&
+      options.streamIdleTimeoutMs > 0
+        ? options.streamIdleTimeoutMs
+        : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
     this._brokerTimeoutMs = options.brokerTimeoutMs || DEFAULT_BROKER_TIMEOUT_MS;
     this._nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
     this._logger = options.logger || null;
@@ -1345,6 +1533,7 @@ class LoopbackProxy {
         }),
         onUnauthorizedAccessToken: (failedTok) => this.invalidateAccessToken(failedTok),
         onResponseHeaders: (hdrs) => this._recordServerDate(hdrs),
+        getDpopNowSec: () => this._dpopNowSec(),
         nowFn: this._nowFn,
         logger: this._logger,
         ...(options.usageTrackerOptions && typeof options.usageTrackerOptions === 'object'
@@ -1452,6 +1641,21 @@ class LoopbackProxy {
     this._clockSkewSec = Math.round((this._nowFn() - serverDateMs) / 1000);
   }
 
+  /**
+   * Returns current Unix epoch seconds adjusted by bounded `_clockSkewSec` (`±1h`) for DPoP `iat`.
+   */
+  _dpopNowSec() {
+    const rawSec = Math.floor(this._nowFn() / 1000);
+    if (typeof this._clockSkewSec !== 'number' || !Number.isFinite(this._clockSkewSec)) {
+      return rawSec;
+    }
+    const boundedSkew = Math.max(
+      -MAX_CLOCK_SKEW_ADJUST_SEC,
+      Math.min(MAX_CLOCK_SKEW_ADJUST_SEC, Math.trunc(this._clockSkewSec)),
+    );
+    return rawSec - boundedSkew;
+  }
+
   _recordRefreshFailure({ message, statusCode = 0 }) {
     const nowMs = this._nowFn();
     const hasValidToken = Boolean(this._accessToken && this._tokenExpiresAtMs > nowMs);
@@ -1556,7 +1760,7 @@ class LoopbackProxy {
         method: 'GET',
         url: endpoint,
         accessToken,
-        nowSec: Math.floor(this._nowFn() / 1000),
+        nowSec: this._dpopNowSec(),
       });
 
       let resp;
@@ -1821,6 +2025,16 @@ class LoopbackProxy {
   }
 
   async _executeTokenRefresh() {
+    const run = async () => this._executeTokenRefreshUnlocked();
+    if (this._refreshLockPath) {
+      return withRefreshFileLock(this._refreshLockPath, run, {
+        timeoutMs: Math.max(5000, this._brokerTimeoutMs),
+      });
+    }
+    return run();
+  }
+
+  async _executeTokenRefreshUnlocked() {
     if (this._secretStore && typeof this._secretStore.loadLatest === 'function') {
       const saved = await Promise.resolve(this._secretStore.loadLatest()).catch(() => null);
       if (saved && saved.deviceId === this._deviceId && saved.refreshToken) {
@@ -1845,7 +2059,7 @@ class LoopbackProxy {
         publicJwk: this._publicJwk,
         method: 'POST',
         url: endpoint,
-        nowSec: Math.floor(this._nowFn() / 1000),
+        nowSec: this._dpopNowSec(),
       });
 
       let resp;
@@ -1894,10 +2108,19 @@ class LoopbackProxy {
           resp.bodyText,
           resp.statusCode,
         );
-        const respPortalUrl =
-          resp.json && typeof resp.json.portalUrl === 'string' && resp.json.portalUrl.trim()
-            ? resp.json.portalUrl.trim().replace(/\/+$/, '')
-            : this._portalUrl;
+        let respPortalUrl = this._portalUrl;
+        if (resp.json && typeof resp.json.portalUrl === 'string' && resp.json.portalUrl.trim()) {
+          const candidatePortal = resp.json.portalUrl.trim().replace(/\/+$/, '');
+          try {
+            respPortalUrl = validateTrustedExternalUrl(candidatePortal, 'portalUrl', {
+              trustedBrokerHosts: this._trustedBrokerHosts,
+              requirePinnedHost: this._requirePinnedHost,
+              allowInsecureLocalhost: this._allowInsecureLocalhost,
+            }).url;
+          } catch {
+            // Keep existing validated portalUrl
+          }
+        }
         const permErr = mapPermanentBrokerError(
           extracted.code,
           extracted.message,
@@ -2025,10 +2248,31 @@ class LoopbackProxy {
           }
         }
       }
-      if (typeof data.portalUrl === 'string' && data.portalUrl.trim()) {
-        this._portalUrl = data.portalUrl.trim().replace(/\/+$/, '');
-      } else if (typeof data.controlPlaneUrl === 'string' && data.controlPlaneUrl.trim()) {
-        this._portalUrl = data.controlPlaneUrl.trim().replace(/\/+$/, '');
+      const rawUpdatedPortal =
+        typeof data.portalUrl === 'string' && data.portalUrl.trim()
+          ? { url: data.portalUrl.trim().replace(/\/+$/, ''), field: 'portalUrl' }
+          : typeof data.controlPlaneUrl === 'string' && data.controlPlaneUrl.trim()
+            ? { url: data.controlPlaneUrl.trim().replace(/\/+$/, ''), field: 'controlPlaneUrl' }
+            : null;
+      if (rawUpdatedPortal) {
+        try {
+          const validatedPortal = validateTrustedExternalUrl(
+            rawUpdatedPortal.url,
+            rawUpdatedPortal.field,
+            {
+              trustedBrokerHosts: this._trustedBrokerHosts,
+              requirePinnedHost: this._requirePinnedHost,
+              allowInsecureLocalhost: this._allowInsecureLocalhost,
+            },
+          );
+          this._portalUrl = validatedPortal.url;
+        } catch (portalErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `[SECURITY] Ignored untrusted ${rawUpdatedPortal.field} returned by /token refresh (${rawUpdatedPortal.url}): ${portalErr instanceof Error ? portalErr.message : String(portalErr)}`,
+            );
+          }
+        }
       }
 
       if (rotated) {
@@ -2131,7 +2375,7 @@ class LoopbackProxy {
 
       server.on('upgrade', (req, socket) => {
         const hostInfo = parseLoopbackHost(req.headers.host);
-        if (!hostInfo) {
+        if (!hostInfo || (this._boundPort && hostInfo.port !== this._boundPort)) {
           writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Forbidden Host header' });
           return;
         }
@@ -2141,15 +2385,15 @@ class LoopbackProxy {
           return;
         }
         const origin = String(req.headers.origin || '').trim();
-        if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port)) {
+        if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port, hostInfo.host)) {
           writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Cross-origin request blocked' });
           return;
         }
         const rawReqUrl = String(req.url || '/');
         const qIdx = rawReqUrl.indexOf('?');
         const rawPathPart = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
-        if (hasPathTraversal(rawPathPart)) {
-          writeRawHttpJson(socket, 400, 'Bad Request', { error: 'Invalid path traversal segment' });
+        if (hasForbiddenEncodedPath(rawPathPart) || hasPathTraversal(rawPathPart)) {
+          writeRawHttpJson(socket, 400, 'Bad Request', { error: 'Invalid path segment or encoding' });
           return;
         }
         let decodedPath;
@@ -2182,9 +2426,15 @@ class LoopbackProxy {
         writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Forbidden: upgrade not allowed' });
       });
 
-      server.requestTimeout = 0; // Never cut off long-running SSE inference streams
+      server.requestTimeout = 0; // Never cut off long-running SSE inference streams (idle socket timeout enforced per stream)
       server.headersTimeout = 30 * 1000;
       server.keepAliveTimeout = 60 * 1000;
+      server.maxConnections = this._maxConnections;
+      server.on('connection', (socket) => {
+        if (socket && typeof socket.setKeepAlive === 'function') {
+          socket.setKeepAlive(true, 30 * 1000);
+        }
+      });
 
       const onError = (err) => {
         server.removeListener('listening', onListening);
@@ -2294,7 +2544,7 @@ class LoopbackProxy {
     return null;
   }
 
-  _parseDerivedToolRequest(req, decodedPath) {
+  async _parseDerivedToolRequest(req, decodedPath) {
     const identified = this._identifyDerivedTool(req);
     if (!identified) return null;
     const route = `${(req.method || 'GET').toUpperCase()} ${decodedPath}`;
@@ -2307,12 +2557,12 @@ class LoopbackProxy {
     if (!allowed) return null;
     return {
       surface: identified.surface,
-      cwd: identified.cwdPart !== null ? decodeCopilotCliCwd(identified.cwdPart) : null,
+      cwd: identified.cwdPart !== null ? await decodeCopilotCliCwd(identified.cwdPart) : null,
     };
   }
 
-  _parseCopilotCliRequest(req, decodedPath) {
-    const parsed = this._parseDerivedToolRequest(req, decodedPath);
+  async _parseCopilotCliRequest(req, decodedPath) {
+    const parsed = await this._parseDerivedToolRequest(req, decodedPath);
     return parsed && parsed.surface === COPILOT_CLI_SURFACE ? { cwd: parsed.cwd } : null;
   }
 
@@ -2321,30 +2571,34 @@ class LoopbackProxy {
    * @param {http.ServerResponse} res
    */
   async _handleRequest(req, res) {
-    // 1. DNS-rebinding guard: strictly enforce loopback Host header
+    // 1. DNS-rebinding guard: strictly enforce loopback Host header (host + bound port)
     const hostInfo = parseLoopbackHost(req.headers.host);
-    if (!hostInfo) {
+    if (!hostInfo || (this._boundPort && hostInfo.port !== this._boundPort)) {
       writeJson(res, 403, { error: 'Forbidden Host header' });
       return;
     }
 
-    // 2. CSRF protection: block cross-site Sec-Fetch-Site and non-loopback Origin
+    // 2. CSRF protection: block cross-site Sec-Fetch-Site and cross-host/port loopback Origin
     const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
     if (secFetchSite === 'cross-site') {
       writeJson(res, 403, { error: 'Cross-site request blocked' });
       return;
     }
     const origin = String(req.headers.origin || '').trim();
-    if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port)) {
+    if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port, hostInfo.host)) {
       writeJson(res, 403, { error: 'Cross-origin request blocked' });
       return;
     }
 
-    // 3. Path traversal guard on raw URL path
+    // 3. Path traversal & forbidden percent-encoding guard on raw URL path
     const rawReqUrl = String(req.url || '/');
     const qIdx = rawReqUrl.indexOf('?');
     const rawPathPart = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
     const rawQueryPart = qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : '';
+    if (hasForbiddenEncodedPath(rawPathPart)) {
+      writeJson(res, 400, { error: 'Forbidden percent-encoded path character' });
+      return;
+    }
     if (hasPathTraversal(rawPathPart)) {
       writeJson(res, 400, { error: 'Invalid path traversal segment' });
       return;
@@ -2362,23 +2616,36 @@ class LoopbackProxy {
       return;
     }
 
-    // 4. Health endpoints: return `{ ok }` only unless a valid X-AGY-Local-Secret is supplied.
+    // 4. Health endpoints: support HMAC-SHA256 challenge-response (`X-AGY-Health-Nonce` ->
+    //    `X-AGY-Health-Proof`) so probes prove server ownership before sending `X-AGY-Local-Secret`.
+    //    Return `{ ok }` only unless a valid `X-AGY-Local-Secret` is supplied.
     if (decodedPath === '/healthz' || decodedPath === '/_agy_connect/health') {
       if ((req.method || 'GET').toUpperCase() !== 'GET') {
         writeJson(res, 405, { error: 'Method not allowed' });
         return;
       }
       const rawHealthSecret = req.headers[LOCAL_SECRET_HEADER];
-      if (rawHealthSecret === undefined && this._identifyDerivedTool(req)) {
-        writeJson(res, 403, { error: 'Forbidden: route not allowed for derived tool key' });
-        return;
-      }
       const providedHealthSecret = (
         Array.isArray(rawHealthSecret) ? rawHealthSecret[0] : rawHealthSecret || ''
       ).trim();
+      const isOtlpHealthKey = Boolean(
+        providedHealthSecret &&
+          this._otlpKey &&
+          timingSafeEqualStrings(providedHealthSecret, this._otlpKey),
+      );
+      if (isOtlpHealthKey || (rawHealthSecret === undefined && this._identifyDerivedTool(req))) {
+        writeJson(res, 403, { error: 'Forbidden: route not allowed for derived tool key' });
+        return;
+      }
+      const rawNonce = req.headers[HEALTH_NONCE_HEADER];
+      const nonce = (Array.isArray(rawNonce) ? rawNonce[0] : rawNonce || '').trim();
+      const healthHeaders = { 'Cache-Control': 'no-store' };
+      if (nonce && isValidHealthNonce(nonce) && this._localSecret) {
+        healthHeaders[HEALTH_PROOF_HEADER] = computeHealthProof(this._localSecret, nonce);
+      }
       const snap = this.getHealthSnapshot();
       if (!timingSafeEqualStrings(providedHealthSecret, this._localSecret)) {
-        writeJson(res, 200, { ok: Boolean(snap.ok) }, { 'Cache-Control': 'no-store' });
+        writeJson(res, 200, { ok: Boolean(snap.ok) }, healthHeaders);
         return;
       }
       const body =
@@ -2430,16 +2697,31 @@ class LoopbackProxy {
               lastClientUserAgent: snap.lastClientUserAgent,
               lastVerifiedRoute: snap.lastVerifiedRoute,
             };
-      writeJson(res, 200, body, { 'Cache-Control': 'no-store' });
+      writeJson(res, 200, body, healthHeaders);
       return;
     }
 
     // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). Derived CLI
-    //    keys (Copilot CLI, Claude Code, and Codex) open only their allowlisted routes (optionally
-    //    carrying base64url(cwd)).
+    //    keys (Copilot CLI, Claude Code, and Codex) and the OTLP-only derived key open only their
+    //    allowlisted routes.
     const rawSecret = req.headers[LOCAL_SECRET_HEADER];
     const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
     const hasValidLocalSecret = timingSafeEqualStrings(providedSecret, this._localSecret);
+    const hasValidOtlpKey = Boolean(
+      !hasValidLocalSecret &&
+        providedSecret &&
+        this._otlpKey &&
+        timingSafeEqualStrings(providedSecret, this._otlpKey),
+    );
+    const isOtlpDerivedAllowed = Boolean(
+      hasValidOtlpKey &&
+        (req.method || 'GET').toUpperCase() === 'POST' &&
+        decodedPath.startsWith('/agy-otel/'),
+    );
+    if (hasValidOtlpKey && !isOtlpDerivedAllowed) {
+      writeJson(res, 403, { error: 'Forbidden: OTLP key is restricted to POST /agy-otel/*' });
+      return;
+    }
     const identifiedDerivedTool = rawSecret === undefined ? this._identifyDerivedTool(req) : null;
     const isCodexIdentified = Boolean(
       identifiedDerivedTool && isCodexSurface(identifiedDerivedTool.surface),
@@ -2453,12 +2735,13 @@ class LoopbackProxy {
       writeJson(res, 426, WEBSOCKET_REJECT_BODY, { 'Cache-Control': 'no-store' });
       return;
     }
-    const derivedTool = rawSecret === undefined ? this._parseDerivedToolRequest(req, decodedPath) : null;
+    const derivedTool =
+      rawSecret === undefined ? await this._parseDerivedToolRequest(req, decodedPath) : null;
     const isDerivedTool = Boolean(derivedTool);
     const isCopilotCli = Boolean(derivedTool && derivedTool.surface === COPILOT_CLI_SURFACE);
     const isClaudeCode = Boolean(derivedTool && derivedTool.surface === CLAUDE_CODE_SURFACE);
     const isCodex = Boolean(derivedTool && isCodexSurface(derivedTool.surface));
-    if (!isDerivedTool && !hasValidLocalSecret) {
+    if (!isDerivedTool && !isOtlpDerivedAllowed && !hasValidLocalSecret) {
       writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
       return;
     }
@@ -2517,6 +2800,7 @@ class LoopbackProxy {
     }
 
     const cleanPath = decodedPath.replace(/^\/+/, '');
+    const rawCleanPath = rawPathPart.replace(/^\/+/, '');
     if (isRoutedClientModelPath(cleanPath)) {
       this._recordClientRequest(decodedPath, req.headers);
     }
@@ -2533,8 +2817,10 @@ class LoopbackProxy {
       return;
     }
 
-    const upstreamCleanPath = rewriteUpstreamProxyPath(cleanPath);
-    const isOtlpRequest = isOtlpPath(upstreamCleanPath);
+    // Preserve raw percent-encoded path bytes when forwarding upstream (except bare OTLP rewrite).
+    const rewrittenCleanPath = rewriteUpstreamProxyPath(cleanPath);
+    const upstreamCleanPath = rewrittenCleanPath !== cleanPath ? rewrittenCleanPath : rawCleanPath;
+    const isOtlpRequest = isOtlpPath(rewrittenCleanPath);
 
     // 8. Validate Content-Length before streaming
     const contentLengthHeader = req.headers['content-length'];
@@ -2625,12 +2911,21 @@ class LoopbackProxy {
     let resolvedAttributionHeaders = null;
     if (isDerivedTool) {
       // Never leak the open VS Code window's repo, team, language, or conversation ID to derived CLI callers.
-      resolvedAttributionHeaders = resolveCopilotCliCwdHeaders(derivedTool.cwd);
+      // Honor sendWorkspaceAttribution = false (matching Go `proxy.go`).
+      let sendAttr = true;
+      try {
+        sendAttr = this._shouldSendWorkspaceAttribution() !== false;
+      } catch {
+        sendAttr = false;
+      }
+      resolvedAttributionHeaders = sendAttr ? resolveCopilotCliCwdHeaders(derivedTool.cwd) : {};
       const rawSessionId = req.headers['x-client-session-id'];
       const sessionId = (Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId || '').trim();
       if (sessionId && !HEADER_CONTROL_CHAR_RE.test(sessionId)) {
         resolvedAttributionHeaders['X-AGY-Conversation-Id'] = sessionId.slice(0, 128);
       }
+    } else if (isOtlpDerivedAllowed) {
+      resolvedAttributionHeaders = {};
     } else if (this._attributionProvider) {
       try {
         if (typeof this._attributionProvider === 'function') {
@@ -2654,10 +2949,12 @@ class LoopbackProxy {
         method,
         url: targetWithoutQuery,
         accessToken: currentToken,
-        nowSec: Math.floor(this._nowFn() / 1000),
+        nowSec: this._dpopNowSec(),
       });
 
-      const upstreamHeaders = sanitizeRequestHeaders(req.headers);
+      const upstreamHeaders = sanitizeRequestHeaders(req.headers, {
+        stripAllXAgy: isDerivedTool || isOtlpDerivedAllowed,
+      });
       if (resolvedAttributionHeaders) {
         applyAttributionHeaders(upstreamHeaders, resolvedAttributionHeaders);
       }
@@ -3243,7 +3540,28 @@ class LoopbackProxy {
           },
         );
 
+        // Enforce idle timeout between upstream stream events without capping active SSE duration.
+        if (this._streamIdleTimeoutMs > 0 && typeof upReq.setTimeout === 'function') {
+          upReq.setTimeout(this._streamIdleTimeoutMs, () => {
+            upReq.destroy(
+              Object.assign(
+                new Error(`Upstream stream idle timeout after ${this._streamIdleTimeoutMs}ms`),
+                { code: 'ETIMEDOUT' },
+              ),
+            );
+          });
+        }
+
+        let bodyIdleTimer = null;
+        const clearBodyIdleTimer = () => {
+          if (bodyIdleTimer) {
+            clearTimeout(bodyIdleTimer);
+            bodyIdleTimer = null;
+          }
+        };
+
         upReq.on('error', (err) => {
+          clearBodyIdleTimer();
           if (!res.headersSent) {
             writeJson(res, 502, {
               error: `Upstream gateway request failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -3255,6 +3573,7 @@ class LoopbackProxy {
         });
 
         res.on('close', () => {
+          clearBodyIdleTimer();
           if (!res.writableEnded) {
             upReq.destroy();
             done({ retry401: false });
@@ -3266,14 +3585,33 @@ class LoopbackProxy {
           return;
         }
 
-        // Stream inbound body while enforcing maxBodyBytes ceiling
+        // Stream inbound body while enforcing maxBodyBytes ceiling and idle read timeout
         let receivedBytes = 0;
         let abortedForSize = false;
+        let abortedForTimeout = false;
+        const armBodyIdleTimer = () => {
+          clearBodyIdleTimer();
+          bodyIdleTimer = setTimeout(() => {
+            if (abortedForSize || abortedForTimeout || req.complete) return;
+            abortedForTimeout = true;
+            upReq.destroy();
+            if (!res.headersSent) {
+              writeJson(res, 408, { error: 'Request body read timed out' });
+            }
+            if (!req.destroyed) req.destroy();
+            done({ retry401: false });
+          }, this._bodyIdleTimeoutMs);
+          if (typeof bodyIdleTimer.unref === 'function') bodyIdleTimer.unref();
+        };
+        armBodyIdleTimer();
+
         req.on('data', (chunk) => {
-          if (abortedForSize) return;
+          if (abortedForSize || abortedForTimeout) return;
+          armBodyIdleTimer();
           receivedBytes += chunk.length;
           if (receivedBytes > this._maxBodyBytes) {
             abortedForSize = true;
+            clearBodyIdleTimer();
             upReq.destroy();
             if (!res.headersSent) {
               writeJson(res, 413, { error: 'Request body too large' });
@@ -3287,11 +3625,13 @@ class LoopbackProxy {
           }
         });
         req.on('end', () => {
-          if (!abortedForSize) {
+          clearBodyIdleTimer();
+          if (!abortedForSize && !abortedForTimeout) {
             upReq.end();
           }
         });
         req.on('error', () => {
+          clearBodyIdleTimer();
           upReq.destroy();
           done({ retry401: false });
         });
@@ -3355,16 +3695,27 @@ class LoopbackProxy {
       bodyBuf = await new Promise((resolve, reject) => {
         const chunks = [];
         let total = 0;
+        const timer = setTimeout(() => {
+          reject(Object.assign(new Error('Top-up request body read timed out'), { statusCode: 408 }));
+        }, this._bodyIdleTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
         req.on('data', (c) => {
           total += c.length;
           if (total > maxTopUpBody) {
+            clearTimeout(timer);
             reject(Object.assign(new Error('Top-up request body too large'), { statusCode: 413 }));
             return;
           }
           chunks.push(c);
         });
-        req.on('end', () => resolve(Buffer.concat(chunks)));
-        req.on('error', reject);
+        req.on('end', () => {
+          clearTimeout(timer);
+          resolve(Buffer.concat(chunks));
+        });
+        req.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
       });
     } catch (err) {
       writeJson(res, err.statusCode || 400, { error: err.message || 'Failed to read request body' });
@@ -3455,7 +3806,7 @@ class LoopbackProxy {
         method: 'POST',
         url: endpoint,
         accessToken,
-        nowSec: Math.floor(this._nowFn() / 1000),
+        nowSec: this._dpopNowSec(),
       });
 
       let resp;
@@ -3538,6 +3889,14 @@ function createLoopbackProxy(options) {
 module.exports = {
   DEFAULT_PORT,
   DEFAULT_CLIENT_VERSION,
+  DEFAULT_MAX_CONNECTIONS,
+  DEFAULT_BODY_IDLE_TIMEOUT_MS,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  MAX_CLOCK_SKEW_ADJUST_SEC,
+  HEALTH_NONCE_HEADER,
+  HEALTH_PROOF_HEADER,
+  HEALTH_NONCE_DENYLIST,
+  OTLP_SURFACE,
   DEFAULT_REFRESH_LEAD_MS,
   DEFAULT_EXPIRY_SAFETY_MARGIN_MS,
   DEFAULT_PERMANENT_ERROR_BACKOFF_MS,
@@ -3546,11 +3905,19 @@ module.exports = {
   BrokerAuthError,
   resolvePortalUrl,
   mapPermanentBrokerError,
+  isValidHealthNonce,
+  computeHealthProof,
+  deriveOtlpKey,
   LoopbackProxy,
   createLoopbackProxy,
   parseLoopbackHost,
   isAllowedLoopbackOrigin,
+  hasForbiddenEncodedPath,
   hasPathTraversal,
+  isUncOrDevicePath,
+  decodeCopilotCliCwdRaw,
+  decodeCopilotCliCwd,
+  sanitizeRequestHeaders,
   isAllowedProxyPath,
   isRoutedClientModelPath,
   extractModelIdsFromResponse,

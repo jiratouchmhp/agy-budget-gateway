@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Jamf Pro macOS .pkg Builder
+# AI Enterprise Gateway - Jamf Pro macOS .pkg Builder
 # ==============================================================================
 # Builds a Jamf Pro-ready macOS component `.pkg` installer for managed Mac fleets:
 #   - `broker` mode (default, Zero-Key-Exposure ES256 + RFC 9449 DPoP):
@@ -21,7 +21,8 @@
 #   bash client/mdm/jamf/build_macos_pkg.sh \
 #     --gateway-url "https://agy-gateway.company.com" \
 #     --mode broker \
-#     --version "1.1.0" \
+#     --version "2.0.0" \
+#     [--sign-app "Developer ID Application: Example Corp (TEAMID1234)"] \
 #     [--sign "Developer ID Installer: Example Corp (TEAMID1234)"]
 # ==============================================================================
 set -euo pipefail
@@ -31,15 +32,17 @@ PLIST_TEMPLATE="${SCRIPT_DIR}/com.antigravity.connect.plist"
 
 GATEWAY_URL=""
 MODE="broker"
-PKG_VERSION="1.1.0"
-PKG_IDENTIFIER="com.antigravity.enterprise.gateway"
+PKG_VERSION="2.0.0"
+PKG_IDENTIFIER="com.antigravity.connect.pkg"
 TARGET_ARCH="universal"
 LOCAL_BINARY=""
 BROKER_PORT="8787"
 CA_CERT_PATH=""
 MTLS_CERT_PATH="/Library/Application Support/Antigravity/certs/client.pem"
 MTLS_KEY_PATH="/Library/Application Support/Antigravity/certs/client.key"
-SIGN_IDENTITY=""
+SIGN_APP_IDENTITY="${APPLE_DEV_ID_APP:-}"
+SIGN_IDENTITY="${APPLE_DEV_ID_INSTALLER:-}"
+ALLOW_INSECURE_LOCALHOST="false"
 OUT_PKG=""
 STAGE_ONLY="false"
 
@@ -48,13 +51,13 @@ usage() {
 Usage: bash client/mdm/jamf/build_macos_pkg.sh --gateway-url <URL> [OPTIONS]
 
 Required:
-  --gateway-url <URL>          HTTPS URL of the Antigravity Enterprise Gateway
+  --gateway-url <URL>          HTTPS URL of the AI Enterprise Gateway
                                (e.g. https://agy-gateway.company.com)
 
 Options:
   --mode <broker|mtls>         MDM authentication profile (default: broker).
-  --version <SEMVER>           macOS package version (default: 1.1.0).
-  --identifier <BUNDLE_ID>     macOS pkg identifier (default: com.antigravity.enterprise.gateway).
+  --version <SEMVER>           macOS package version (default: 2.0.0).
+  --identifier <BUNDLE_ID>     macOS pkg identifier (default: com.antigravity.connect.pkg).
   --arch <universal|arm64|amd64>
                                Target macOS binary architecture in `broker` mode (default: universal).
   --binary <PATH>              Optional pre-built `agy-connect` binary to bundle instead of
@@ -66,8 +69,13 @@ Options:
                                (default: /Library/Application Support/Antigravity/certs/client.pem).
   --client-key-path <PATH>     On-device client key path for `mtls` admin_settings.json
                                (default: /Library/Application Support/Antigravity/certs/client.key).
+  --sign-app <IDENTITY>        Optional Apple Developer ID Application certificate common name
+                               passed to `codesign --options runtime` for the staged Mach-O binary
+                               (required for Gatekeeper notarization; defaults to $APPLE_DEV_ID_APP).
   --sign <IDENTITY>            Optional Apple Developer ID Installer certificate common name
-                               passed to `pkgbuild --sign` for Jamf / Gatekeeper notarization.
+                               passed to `pkgbuild --sign` for Jamf / Gatekeeper notarization
+                               (defaults to $APPLE_DEV_ID_INSTALLER).
+  --allow-insecure-localhost   Permit http:// only for localhost/127.0.0.1/[::1] during local tests.
   --out <PATH>                 Output `.pkg` path (or staging directory when `--stage-only` is set).
   --stage-only                 Build the payload root + scripts directory without invoking `pkgbuild`
                                (useful on Linux CI or for inspecting staged files).
@@ -117,9 +125,17 @@ while [[ $# -gt 0 ]]; do
       MTLS_KEY_PATH="${2:?Missing value for --client-key-path}"
       shift 2
       ;;
+    --sign-app)
+      SIGN_APP_IDENTITY="${2:?Missing value for --sign-app}"
+      shift 2
+      ;;
     --sign)
       SIGN_IDENTITY="${2:?Missing value for --sign}"
       shift 2
+      ;;
+    --allow-insecure-localhost)
+      ALLOW_INSECURE_LOCALHOST="true"
+      shift
       ;;
     --out)
       OUT_PKG="${2:?Missing value for --out}"
@@ -142,8 +158,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 GATEWAY_URL="${GATEWAY_URL%/}"
-if [[ -z "${GATEWAY_URL}" || ! "${GATEWAY_URL}" =~ ^https?:// ]]; then
-  echo "ERROR: --gateway-url is required and must start with https:// or http://." >&2
+IS_LOOPBACK_HTTP="false"
+if printf '%s' "${GATEWAY_URL}" | grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)'; then
+  IS_LOOPBACK_HTTP="true"
+fi
+if [[ -z "${GATEWAY_URL}" ]] || { ! printf '%s' "${GATEWAY_URL}" | grep -Eq '^https://' && [[ "${ALLOW_INSECURE_LOCALHOST}" != "true" || "${IS_LOOPBACK_HTTP}" != "true" ]]; }; then
+  echo "ERROR: --gateway-url is required and must start with https:// (use --allow-insecure-localhost only for local loopback testing)." >&2
   usage >&2
   exit 1
 fi
@@ -234,12 +254,15 @@ download_darwin_binary() {
   local dest="$3"
   local url="${GATEWAY_URL}/agy-broker/setup/binary/darwin/${arch}"
 
-  echo "==> Downloading agy-connect (darwin/${arch}) from ${url}..."
-  if [[ -n "${CA_CERT_PATH}" ]]; then
-    curl -fsSL --max-time 120 --cacert "${CA_CERT_PATH}" "${url}" -o "${dest}"
-  else
-    curl -fsSL --max-time 120 "${url}" -o "${dest}"
+  local curl_opts=(-fsSL --max-time 120)
+  if printf '%s' "${url}" | grep -Eq '^https://'; then
+    curl_opts+=(--proto '=https' --tlsv1.2)
   fi
+  if [[ -n "${CA_CERT_PATH}" ]]; then
+    curl_opts+=(--cacert "${CA_CERT_PATH}")
+  fi
+  echo "==> Downloading agy-connect (darwin/${arch}) from ${url}..."
+  curl "${curl_opts[@]}" "${url}" -o "${dest}"
 
   local expected_sha=""
   expected_sha="$(awk -v arch="${arch}" '
@@ -281,11 +304,14 @@ if [[ "${MODE}" == "broker" ]]; then
     command -v curl >/dev/null 2>&1 || { echo "ERROR: curl is required to download agy-connect." >&2; exit 1; }
     CHECKSUMS_FILE="${WORK_DIR}/checksums.txt"
     echo "==> Downloading ${GATEWAY_URL}/agy-broker/setup/checksums.txt..."
-    if [[ -n "${CA_CERT_PATH}" ]]; then
-      curl -fsSL --max-time 30 --cacert "${CA_CERT_PATH}" "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
-    else
-      curl -fsSL --max-time 30 "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
+    SUMS_CURL_OPTS=(-fsSL --max-time 30)
+    if printf '%s' "${GATEWAY_URL}" | grep -Eq '^https://'; then
+      SUMS_CURL_OPTS+=(--proto '=https' --tlsv1.2)
     fi
+    if [[ -n "${CA_CERT_PATH}" ]]; then
+      SUMS_CURL_OPTS+=(--cacert "${CA_CERT_PATH}")
+    fi
+    curl "${SUMS_CURL_OPTS[@]}" "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
 
     if [[ "${TARGET_ARCH}" == "universal" ]]; then
       if ! command -v lipo >/dev/null 2>&1; then
@@ -300,6 +326,19 @@ if [[ "${MODE}" == "broker" ]]; then
     else
       download_darwin_binary "${TARGET_ARCH}" "${CHECKSUMS_FILE}" "${STAGED_BIN}"
     fi
+  fi
+
+  if [[ -n "${SIGN_APP_IDENTITY}" ]]; then
+    if ! command -v codesign >/dev/null 2>&1; then
+      echo "ERROR: 'codesign' is required when --sign-app / APPLE_DEV_ID_APP is set." >&2
+      exit 1
+    fi
+    echo "==> Signing staged Mach-O binary ${STAGED_BIN} with Hardened Runtime..."
+    codesign --force --options runtime --timestamp --sign "${SIGN_APP_IDENTITY}" "${STAGED_BIN}"
+    codesign --verify --strict --verbose=2 "${STAGED_BIN}"
+    echo "[OK] Signed and verified ${STAGED_BIN}"
+  elif [[ -n "${SIGN_IDENTITY}" ]]; then
+    echo "[WARN] --sign (Installer) set without --sign-app / APPLE_DEV_ID_APP; Apple notarization requires signing the Mach-O binary with a Developer ID Application identity." >&2
   fi
 
   # Render LaunchAgent plist portably via awk
@@ -378,17 +417,57 @@ if [[ -d "${MDM_DIR}/certs" ]]; then
   fi
 fi
 
-# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only)
-mkdir -p /etc/profile.d
+# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only).
+# macOS zsh and bash login shells do not read /etc/profile.d; source from /etc/zshrc and /etc/profile
+# and deploy a LaunchAgent so GUI sessions also receive the variables after reboot.
+OTEL_ENV_FILE="${MDM_DIR}/otel-env.sh"
 OTEL_TMP="$(mktemp)"
 OTEL_ENDPOINT_SQ="${OTEL_ENDPOINT//\'/\'\\\'\'}"
 {
-  printf '# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)\n'
+  printf '# AI Enterprise Gateway Native Client OTLP/HTTP Telemetry (metadata only)\n'
   printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='%s'\n" "${OTEL_ENDPOINT_SQ}"
   printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n"
 } >"${OTEL_TMP}"
-install -o root -g wheel -m 0644 "${OTEL_TMP}" /etc/profile.d/antigravity-otel.sh
+install -o root -g wheel -m 0644 "${OTEL_TMP}" "${OTEL_ENV_FILE}"
 rm -f "${OTEL_TMP}"
+for shell_rc in /etc/zshrc /etc/profile; do
+  if [[ -e "${shell_rc}" && ! -L "${shell_rc}" ]]; then
+    if ! grep -Fq '# >>> agy-otel >>>' "${shell_rc}" 2>/dev/null; then
+      printf '\n# >>> agy-otel >>>\n[ -r "%s" ] && . "%s"\n# <<< agy-otel <<<\n' "${OTEL_ENV_FILE}" "${OTEL_ENV_FILE}" >>"${shell_rc}"
+    fi
+  elif [[ ! -e "${shell_rc}" ]]; then
+    RC_TMP="$(mktemp)"
+    printf '# >>> agy-otel >>>\n[ -r "%s" ] && . "%s"\n# <<< agy-otel <<<\n' "${OTEL_ENV_FILE}" "${OTEL_ENV_FILE}" >"${RC_TMP}"
+    install -o root -g wheel -m 0644 "${RC_TMP}" "${shell_rc}"
+    rm -f "${RC_TMP}"
+  fi
+done
+mkdir -p /Library/LaunchAgents
+OTEL_PLIST_PATH="/Library/LaunchAgents/com.antigravity.otel-env.plist"
+OTEL_PLIST_TMP="$(mktemp)"
+OTEL_ENDPOINT_XML="$(printf '%s' "${OTEL_ENDPOINT_SQ}" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+cat <<PLTEOF >"${OTEL_PLIST_TMP}"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.antigravity.otel-env</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${OTEL_ENDPOINT_XML}' &amp;&amp; launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+PLTEOF
+install -o root -g wheel -m 0644 "${OTEL_PLIST_TMP}" "${OTEL_PLIST_PATH}"
+rm -f "${OTEL_PLIST_TMP}"
 
 # Bootstrap LaunchAgent & propagate OTLP env vars into the active GUI console user session (if any)
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
@@ -471,17 +550,57 @@ if [[ -f "${CERT_DIR}/corp-ca.pem" ]]; then
   chmod 0644 "${CERT_DIR}/corp-ca.pem"
 fi
 
-# Configure system-wide OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
-mkdir -p /etc/profile.d
+# Configure system-wide OTLP/HTTP tool telemetry (metadata only).
+# macOS zsh and bash login shells do not read /etc/profile.d; source from /etc/zshrc and /etc/profile
+# and deploy a LaunchAgent so GUI sessions also receive the variables after reboot.
+OTEL_ENV_FILE="${MDM_DIR}/otel-env.sh"
 OTEL_TMP="$(mktemp)"
 OTEL_ENDPOINT_SQ="${OTEL_ENDPOINT//\'/\'\\\'\'}"
 {
-  printf '# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)\n'
+  printf '# AI Enterprise Gateway Native Client OTLP/HTTP Telemetry (metadata only)\n'
   printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='%s'\n" "${OTEL_ENDPOINT_SQ}"
   printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n"
 } >"${OTEL_TMP}"
-install -o root -g wheel -m 0644 "${OTEL_TMP}" /etc/profile.d/antigravity-otel.sh
+install -o root -g wheel -m 0644 "${OTEL_TMP}" "${OTEL_ENV_FILE}"
 rm -f "${OTEL_TMP}"
+for shell_rc in /etc/zshrc /etc/profile; do
+  if [[ -e "${shell_rc}" && ! -L "${shell_rc}" ]]; then
+    if ! grep -Fq '# >>> agy-otel >>>' "${shell_rc}" 2>/dev/null; then
+      printf '\n# >>> agy-otel >>>\n[ -r "%s" ] && . "%s"\n# <<< agy-otel <<<\n' "${OTEL_ENV_FILE}" "${OTEL_ENV_FILE}" >>"${shell_rc}"
+    fi
+  elif [[ ! -e "${shell_rc}" ]]; then
+    RC_TMP="$(mktemp)"
+    printf '# >>> agy-otel >>>\n[ -r "%s" ] && . "%s"\n# <<< agy-otel <<<\n' "${OTEL_ENV_FILE}" "${OTEL_ENV_FILE}" >"${RC_TMP}"
+    install -o root -g wheel -m 0644 "${RC_TMP}" "${shell_rc}"
+    rm -f "${RC_TMP}"
+  fi
+done
+mkdir -p /Library/LaunchAgents
+OTEL_PLIST_PATH="/Library/LaunchAgents/com.antigravity.otel-env.plist"
+OTEL_PLIST_TMP="$(mktemp)"
+OTEL_ENDPOINT_XML="$(printf '%s' "${OTEL_ENDPOINT_SQ}" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+cat <<PLTEOF >"${OTEL_PLIST_TMP}"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.antigravity.otel-env</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${OTEL_ENDPOINT_XML}' &amp;&amp; launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+PLTEOF
+install -o root -g wheel -m 0644 "${OTEL_PLIST_TMP}" "${OTEL_PLIST_PATH}"
+rm -f "${OTEL_PLIST_TMP}"
 
 # Propagate OTLP env vars into the active GUI console user session (if any)
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"

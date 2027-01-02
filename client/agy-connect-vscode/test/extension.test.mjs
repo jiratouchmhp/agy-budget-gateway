@@ -99,6 +99,26 @@ function rawHttpRequest({ port, method = 'GET', path: reqPath = '/', headers = {
   });
 }
 
+/**
+ * Helper for local daemon `/healthz` stubs supporting Wave 3 HMAC challenge-response (`CLI-04`).
+ * Never leaks daemon metadata until `X-AGY-Local-Secret` matches `secret`.
+ */
+function writeHmacHealth(req, res, secret, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  const nonce = req.headers['x-agy-health-nonce'];
+  if (typeof nonce === 'string' && nonce && typeof secret === 'string' && secret) {
+    headers['X-AGY-Health-Proof'] = loopbackProxy.computeHealthProof(secret, nonce);
+  }
+  const supplied = req.headers['x-agy-local-secret'];
+  const authed =
+    typeof secret === 'string' &&
+    secret.length > 0 &&
+    typeof supplied === 'string' &&
+    supplied === secret;
+  res.writeHead(200, headers);
+  res.end(JSON.stringify(authed ? body : { ok: true }));
+}
+
 // ---------------------------------------------------------------------------
 // 1. ES256 Keygen, RFC 7638 Thumbprint & RFC 9449 DPoP Proof Tests
 // ---------------------------------------------------------------------------
@@ -491,13 +511,15 @@ describe('loopbackProxy end-to-end', () => {
       req.on('data', (c) => chunks.push(c));
       req.on('end', async () => {
         const bodyText = Buffer.concat(chunks).toString('utf8');
+        // Keep stub server Date header synchronized with simulated fakeNowMs clock
+        res.setHeader('Date', new Date(fakeNowMs).toUTCString());
 
         // Broker token refresh endpoint
         if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.9.0',
+            '2.0.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -856,7 +878,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.9.0');
+      assert.equal(result.version, '2.0.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -949,7 +971,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.9.0"'));
+      assert.ok(inspected.manifest.includes('Version="2.0.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -958,7 +980,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.9.0');
+      assert.equal(inspected.pkg.version, '2.0.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -1180,6 +1202,7 @@ function loadExtensionWithMockVscode({
   trustedBrokerHosts = [],
   defaultBrokerUrl = '',
   defaultGatewayUrl = '',
+  autoUpdate = undefined,
   localPort = 8787,
   inputResponses = [],
   onWarningModal = null,
@@ -1218,6 +1241,7 @@ function loadExtensionWithMockVscode({
           if (key === 'trustedBrokerHosts') return trustedBrokerHosts;
           if (key === 'defaultBrokerUrl') return defaultBrokerUrl;
           if (key === 'defaultGatewayUrl') return defaultGatewayUrl;
+          if (key === 'autoUpdate' && autoUpdate !== undefined) return autoUpdate;
           if (key === 'localPort') return localPort;
           return def;
         },
@@ -1538,18 +1562,16 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-eux07-'));
     const kp = dpopCrypto.generateDeviceKeypair();
     let stubDeviceId = 'dev-other-user-999';
+    let stubSecret = 'other-daemon-secret-must-not-be-reused';
 
     // Simulate an external standalone daemon already healthy on localPort
     const existingDaemon = http.createServer((req, res) => {
       if (req.url === '/healthz') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            mode: 'standalone_daemon',
-            deviceId: stubDeviceId,
-          }),
-        );
+        writeHmacHealth(req, res, stubSecret, {
+          ok: true,
+          mode: 'standalone_daemon',
+          deviceId: stubDeviceId,
+        });
         return;
       }
       res.writeHead(404);
@@ -1631,6 +1653,12 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
 
       // 2. Matching deviceId owns occupiedPort -> safely reuses external daemon
       stubDeviceId = 'dev-mine-001';
+      stubSecret = 'my-daemon-secret-001';
+      configBackup.applyGatewayConfig({
+        homeDir,
+        port: occupiedPort,
+        localSecret: stubSecret,
+      });
       const hReuse = loadExtensionWithMockVscode({ localPort: occupiedPort });
       try {
         await hReuse.ext.activate(hReuse.mockContext);
@@ -3188,14 +3216,11 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
     const daemonStub = http.createServer((req, res) => {
       const reqUrl = new URL(req.url, `http://${req.headers.host}`);
       if (reqUrl.pathname === '/healthz') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            mode: 'standalone_daemon',
-            deviceId: 'dev-daemon-match-1',
-          }),
-        );
+        writeHmacHealth(req, res, daemonSecret, {
+          ok: true,
+          mode: 'standalone_daemon',
+          deviceId: 'dev-daemon-match-1',
+        });
         return;
       }
       if (reqUrl.pathname === '/_agy_connect/usage') {
@@ -3862,7 +3887,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
     const openedUrls = [];
     let manifestHits = 0;
     let manifestBody = {
-      latestVersion: '1.10.0',
+      latestVersion: '2.1.0',
       minSupportedVersion: '1.0.0',
       controlPlaneUrl: 'https://portal.example.com',
       artifacts: [
@@ -3944,7 +3969,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
         secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
       };
 
-      // 2. First check: latestVersion (1.10.0) > EXTENSION_VERSION -> calm info toast
+      // 2. First check: latestVersion (2.1.0) > EXTENSION_VERSION -> calm info toast
       const firstCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
       assert.equal(firstCheck.skipped, false);
       assert.equal(firstCheck.status, 'available');
@@ -3952,7 +3977,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
       assert.equal(firstCheck.belowMinimum, false);
       assert.equal(manifestHits, 1);
       assert.equal(infoToasts.length, 1);
-      assert.ok(infoToasts[0].msg.includes('1.10.0'));
+      assert.ok(infoToasts[0].msg.includes('2.1.0'));
       assert.deepEqual(openedUrls, ['https://portal.example.com/api/v1/setup/extension.vsix']);
 
       // 3. Second check in same session -> skipped with ZERO extra HTTP hits or toasts!
@@ -3964,15 +3989,15 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
 
       // 4. Below minSupportedVersion -> warning toast!
       manifestBody = {
-        latestVersion: '2.1.0',
-        minSupportedVersion: '2.0.0',
+        latestVersion: '2.2.0',
+        minSupportedVersion: '2.1.0',
         controlPlaneUrl: 'https://portal.example.com',
       };
       const reqCheck = await ext.checkForUpdatesOnce(mockContext, { creds, force: true });
       assert.equal(reqCheck.status, 'required');
       assert.equal(reqCheck.belowMinimum, true);
       assert.equal(warnToasts.length, 1);
-      assert.ok(warnToasts[0].msg.includes('2.0.0') && warnToasts[0].msg.includes('2.1.0'));
+      assert.ok(warnToasts[0].msg.includes('2.1.0') && warnToasts[0].msg.includes('2.2.0'));
 
       // 5. Up to date -> zero extra toasts!
       manifestBody = {
@@ -4307,7 +4332,16 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
     const goDaemonStub = http.createServer((req, res) => {
       const reqUrl = new URL(req.url, `http://${req.headers.host}`);
       if (reqUrl.pathname === '/_agy_connect/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        const nonce = req.headers['x-agy-health-nonce'];
+        const hdrs = { 'Content-Type': 'application/json' };
+        if (typeof nonce === 'string' && nonce) {
+          hdrs['X-AGY-Health-Proof'] = loopbackProxy.computeHealthProof(cliSecret, nonce);
+        }
+        res.writeHead(200, hdrs);
+        if (req.headers['x-agy-local-secret'] !== cliSecret) {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         res.end(
           JSON.stringify({
             status: 'ok',
@@ -4769,9 +4803,11 @@ describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert 
       assert.ok(
         envDefault.includes("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'"),
       );
+      const expectedOtlpDefault = configBackup.deriveOtlpKey('sec-otlp-default');
       assert.ok(
-        envDefault.includes("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-otlp-default'"),
+        envDefault.includes(`export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=${expectedOtlpDefault}'`),
       );
+      assert.equal(envDefault.includes('X-AGY-Local-Secret=sec-otlp-default'), false);
       assert.equal(/^export OTEL_EXPORTER_OTLP_/m.test(envDefault), false);
 
       // 2. Opt-in exportStandardOtelEnv=true
@@ -4787,8 +4823,9 @@ describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert 
         envStd.includes("export OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:18787/agy-otel'"),
       );
       assert.ok(envStd.includes("export OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'"));
+      const expectedOtlpStd = configBackup.deriveOtlpKey('sec-otlp-std');
       assert.ok(
-        envStd.includes("export OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-otlp-std'"),
+        envStd.includes(`export OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=${expectedOtlpStd}'`),
       );
 
       // 3. uninstallHook removes gateway.env cleanly
@@ -4897,7 +4934,7 @@ describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert 
       const localSecret = ext.getActiveLocalSecret();
       assert.ok(localSecret && /^[a-f0-9]{64}$/.test(localSecret));
       const expectedEndpoint = `http://127.0.0.1:${started.port}/agy-otel`;
-      const expectedHeaders = `X-AGY-Local-Secret=${localSecret}`;
+      const expectedHeaders = `X-AGY-Local-Secret=${configBackup.deriveOtlpKey(localSecret)}`;
 
       // 1. Default OTLP active: ANTIGRAVITY_OTEL_* set in environmentVariableCollection, OTEL_* absent
       assert.equal(envCollectionMap.get('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'), expectedEndpoint);
@@ -5237,7 +5274,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.9.0');
+    assert.equal(pkg.version, '2.0.0');
     assert.equal(pkg.displayName, 'AI Enterprise Gateway');
     assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
     assert.equal(
@@ -5373,19 +5410,42 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.deepEqual(fromDefaults.trustedBrokerHosts, ['gw.acme.dev', 'portal.acme.dev']);
       assert.equal(fromDefaults.preconfiguredHost, 'portal.acme.dev');
 
-      // 2. Explicit VS Code / MDM settings override defaults.json
+      // 2. Explicit user VS Code settings cannot widen trustedBrokerHosts beyond defaults.json (CLI-03);
+      //    user narrowing (subset) and root/SYSTEM-owned managed_extension_settings.json override are honored.
       vsCodeSettings.trustedBrokerHosts = ['mdm.corp.internal'];
       vsCodeSettings.defaultBrokerUrl = 'https://mdm.corp.internal/api/v1/broker';
       vsCodeSettings.defaultGatewayUrl = 'https://gw-mdm.corp.internal';
       vsCodeSettings.defaultPortalUrl = 'https://portal-mdm.corp.internal/me';
-      const fromMdm = ext.getExtensionConfig({
+      const fromUserWiden = ext.getExtensionConfig({
         context: mockContext,
         defaultsPath: defaultsFile,
       });
+      assert.deepEqual(fromUserWiden.trustedBrokerHosts, ['gw.acme.dev', 'portal.acme.dev']);
+      assert.equal(fromUserWiden.defaultBrokerUrl, 'https://mdm.corp.internal/api/v1/broker');
+      assert.equal(fromUserWiden.defaultGatewayUrl, 'https://gw-mdm.corp.internal');
+      assert.equal(fromUserWiden.defaultPortalUrl, 'https://portal-mdm.corp.internal/me');
+
+      vsCodeSettings.trustedBrokerHosts = ['gw.acme.dev'];
+      const fromUserNarrow = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.deepEqual(fromUserNarrow.trustedBrokerHosts, ['gw.acme.dev']);
+
+      const managedFile = path.join(tmpDir, 'managed_extension_settings.json');
+      fs.writeFileSync(
+        managedFile,
+        JSON.stringify({ 'agyConnect.trustedBrokerHosts': ['mdm.corp.internal'] }),
+        { mode: 0o644 },
+      );
+      vsCodeSettings.trustedBrokerHosts = [];
+      const fromMdm = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+        managedSettingsPath: managedFile,
+        expectedOwnerUid: typeof process.getuid === 'function' ? process.getuid() : 0,
+      });
       assert.deepEqual(fromMdm.trustedBrokerHosts, ['mdm.corp.internal']);
-      assert.equal(fromMdm.defaultBrokerUrl, 'https://mdm.corp.internal/api/v1/broker');
-      assert.equal(fromMdm.defaultGatewayUrl, 'https://gw-mdm.corp.internal');
-      assert.equal(fromMdm.defaultPortalUrl, 'https://portal-mdm.corp.internal/me');
 
       // 3. No defaults.json + no VS Code setting -> falls back to globalState lastPortalUrl
       vsCodeSettings.trustedBrokerHosts = [];
@@ -6908,7 +6968,16 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       // --- 3. External Go daemon (metadata.json without VS Code manifest.json / externalDaemon: true) ---
       const goDaemonServer = http.createServer((req, res) => {
         if (req.url === '/healthz' || req.url === '/_agy_connect/health') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          const nonce = req.headers['x-agy-health-nonce'];
+          const hdrs = { 'Content-Type': 'application/json' };
+          if (typeof nonce === 'string' && nonce) {
+            hdrs['X-AGY-Health-Proof'] = loopbackProxy.computeHealthProof('go-daemon-secret-xyz', nonce);
+          }
+          res.writeHead(200, hdrs);
+          if (req.headers['x-agy-local-secret'] !== 'go-daemon-secret-xyz') {
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
           res.end(
             JSON.stringify({
               ok: true,
@@ -6963,6 +7032,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         await hGo.ext.activate(hGo.mockContext, {
           homeDir: homeGoDaemon,
           windowId: 'go-win-1',
+          allowInsecureLocalhost: true,
           backgroundVerifyDelayMs: 60_000,
         });
         assert.equal(hGo.statusBar.text, '$(shield) AI Gateway: Connected');
@@ -8257,13 +8327,21 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         fs.utimesSync(lock, at, at);
         const win = pc.window(`w${ageMs}`, { antigravityStarted: false });
         const opening = win.open();
-        assert.ok(pc.isGateway());
-        // An old lock is removed at once; a fresh one is respected, but only for a moment
-        assert.equal(fs.existsSync(lock), ageMs === 0);
-        await opening;
-        fs.rmSync(lock, { force: true });
-        await win.dispose();
-        assert.ok(pc.userConfigIsBack());
+        if (ageMs === 60_000) {
+          // A stale crash lock is broken immediately so startup proceeds
+          assert.ok(pc.isGateway());
+          assert.equal(fs.existsSync(lock), false);
+          await opening;
+          await win.dispose();
+          assert.ok(pc.userConfigIsBack());
+        } else {
+          // CLI-22: a fresh active lock fails closed instead of mutating config.json unlocked
+          assert.equal(pc.isGateway(), false);
+          assert.equal(fs.existsSync(lock), true);
+          fs.rmSync(lock, { force: true });
+          await opening.catch(() => {});
+          await win.dispose();
+        }
       }
     });
   });
@@ -8275,9 +8353,12 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       await seed.signIn();
       await seed.dispose();
 
-      const daemon = http.createServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-cli' }));
+      const daemon = http.createServer((req, res) => {
+        writeHmacHealth(req, res, 'cli-key', {
+          ok: true,
+          mode: 'standalone_daemon',
+          deviceId: 'dev-cli',
+        });
       });
       await new Promise((resolve) => daemon.listen(0, '127.0.0.1', resolve));
       try {
@@ -8891,9 +8972,12 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
   it('undoes its early settings when a CLI daemon runs for the same device', async () => {
     await withComputer({}, async (pc) => {
       await signedInBefore(pc);
-      const daemon = await listen((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-restart-1' }));
+      const daemon = await listen((req, res) => {
+        writeHmacHealth(req, res, configBackup.readConfiguredLocalSecret({ homeDir: pc.homeDir }), {
+          ok: true,
+          mode: 'standalone_daemon',
+          deviceId: 'dev-restart-1',
+        });
       }, pc.localPort);
       try {
         const win = pc.window('w', { antigravityStarted: false });
@@ -8964,11 +9048,12 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         const dir = fs.mkdtempSync(path.join(pc.homeDir, 'sync-'));
         const lock = path.join(pc.paths.antigravityConfigDir, 'vscode-routing.lock');
         const seen = (name) => fs.existsSync(path.join(dir, name));
-        const shared = await listen((_req, res) => {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({ ok: true, mode: 'vscode_extension_dpop', deviceId: 'dev-restart-1' }),
-          );
+        const shared = await listen((req, res) => {
+          writeHmacHealth(req, res, 'b'.repeat(64), {
+            ok: true,
+            mode: 'vscode_extension_dpop',
+            deviceId: 'dev-restart-1',
+          });
         });
         const squatter = await listen((_req, res) => res.end('another app'), pc.localPort);
         const publish = () => {
@@ -9477,13 +9562,22 @@ describe('PR48: neutral enterprise publisher, application-scoped security harden
         defaultsPath: defaultsFile,
       });
       assert.equal(cfgFromGlobal.defaultBrokerUrl, 'https://mdm.corp.internal/api/v1/broker');
-      assert.deepEqual(cfgFromGlobal.trustedBrokerHosts, ['mdm.corp.internal']);
+      // CLI-03: user globalValue cannot widen/replace bundled defaults.json trustedBrokerHosts
+      assert.deepEqual(cfgFromGlobal.trustedBrokerHosts, ['gw.trusted.corp', 'portal.trusted.corp']);
       assert.equal(cfgFromGlobal.defaultPortalUrl, 'https://mdm-portal.corp.internal/me');
       assert.equal(cfgFromGlobal.defaultGatewayUrl, 'https://mdm-gw.corp.internal');
       assert.equal(cfgFromGlobal.localPort, 18788);
       assert.equal(cfgFromGlobal.autoRestartAntigravity, false);
       assert.equal(cfgFromGlobal.enableOtlpTelemetry, false);
       assert.equal(cfgFromGlobal.exportStandardOtelEnv, true);
+
+      // Narrowing to a subset of defaults.json IS allowed; OS-managed policy can override
+      inspectedEntries.trustedBrokerHosts.globalValue = ['gw.trusted.corp'];
+      const cfgNarrow = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.deepEqual(cfgNarrow.trustedBrokerHosts, ['gw.trusted.corp']);
     } finally {
       if (ext) {
         await ext.deactivate();
@@ -10613,9 +10707,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.9.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 2.0.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.9.0');
+    assert.equal(pkg.version, '2.0.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -10646,7 +10740,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
     }
     assert.equal(props['agyConnect.requirePinnedHost'].type, 'boolean');
     assert.equal(props['agyConnect.requirePinnedHost'].default, false);
-    assert.equal(props['agyConnect.autoUpdate'].default, 'auto');
+    assert.equal(props['agyConnect.autoUpdate'].default, 'notify');
     assert.deepEqual(props['agyConnect.autoUpdate'].enum, ['auto', 'notify', 'off']);
 
     // Verify bundled defaults.json requirePinnedHost: true cannot be weakened by user or workspace settings
@@ -11096,11 +11190,19 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
     assert.equal(mandatoryVer.mandatory, true);
     assert.equal(mandatoryVer.reason, 'below_min_client_version');
 
-    const sameVerNewBuild = autoUpdater.shouldOfferUpdate({
+    // Arbitrary non-monotonic buildHash changes at the same semver must NOT trigger rollback/update.
+    const sameVerArbitraryHash = autoUpdater.shouldOfferUpdate({
       currentVersion: '1.2.0',
       currentBuildHash: 'hash_old',
       remoteVersion: '1.2.0',
       remoteBuildHash: 'hash_new',
+    });
+    assert.equal(sameVerArbitraryHash.available, false);
+    const sameVerNewBuild = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.2.0',
+      currentBuildHash: '100',
+      remoteVersion: '1.2.0',
+      remoteBuildHash: '101',
     });
     assert.equal(sameVerNewBuild.available, true);
     assert.equal(sameVerNewBuild.mandatory, false);
@@ -11228,7 +11330,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
     );
   });
 
-  it('autoUpdater.js end-to-end: downloads, SHA-256 verifies, installs in 0o700 temp dir, cleans up temp dir, refuses untrusted redirects, and wires 426 onUpgradeRequired + webview actions', async () => {
+  it('autoUpdater.js end-to-end: downloads, Ed25519 + SHA-256 verifies, installs in 0o700 temp dir, cleans up temp dir, refuses untrusted redirects, and wires 426 onUpgradeRequired + webview actions', async () => {
+    const edKp = crypto.generateKeyPairSync('ed25519');
+    const pinnedPubB64 = edKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
     const vsixBuf = createZipBuffer([
       {
         name: 'extension/package.json',
@@ -11236,7 +11340,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.10.0',
+            version: '2.1.0',
           }),
           'utf8',
         ),
@@ -11247,13 +11351,15 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             requirePinnedHost: true,
             trustedBrokerHosts: ['127.0.0.1'],
-            extensionBuildHash: 'build_123_verified',
+            extensionBuildHash: 'build_210_verified',
           }),
           'utf8',
         ),
       },
     ]);
     const vsixSha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
+    const checksumsBuf = Buffer.from(`${vsixSha256}  agy-connect.vsix\n`, 'utf8');
+    const checksumsSigBuf = crypto.sign(null, checksumsBuf, edKp.privateKey);
 
     let redirectToEvil = false;
     let manifestPayload = null;
@@ -11264,10 +11370,11 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.10.0',
-              extensionBuildHash: 'build_123_verified',
+              extensionVersion: '2.1.0',
+              extensionBuildHash: 'build_210_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
+              checksumsUrl: `http://127.0.0.1:${srvPort}/api/v1/setup/checksums.txt`,
               artifacts: [
                 {
                   id: 'extension-vsix',
@@ -11282,16 +11389,26 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         );
         return;
       }
+      if (reqUrl.pathname === '/api/v1/setup/checksums.txt' || reqUrl.pathname === '/api/v1/setup/SHA256SUMS') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(checksumsBuf);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/setup/checksums.txt.sig' || reqUrl.pathname === '/api/v1/setup/SHA256SUMS.sig') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(checksumsSigBuf);
+        return;
+      }
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.10.0',
+          'X-AGY-Min-Client-Version': '2.1.0',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.10.0 required',
-            minClientVersion: '1.10.0',
+            error: 'Upgrade to v2.1.0 required',
+            minClientVersion: '2.1.0',
           }),
         );
         return;
@@ -11319,13 +11436,14 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const installedNotifications = [];
 
       const updater = autoUpdater.createAutoUpdater({
-        currentVersion: '1.2.1',
-        currentBuildHash: 'build_121',
+        currentVersion: '2.0.0',
+        currentBuildHash: 'build_200',
         brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
         trustedBrokerHosts: ['127.0.0.1'],
         requirePinnedHost: true,
         allowInsecureLocalhost: true,
         autoUpdateMode: 'auto',
+        pinnedPublicKeyB64: pinnedPubB64,
         installExtensionFn: async (tmpPath, verified) => {
           assert.equal(fs.existsSync(tmpPath), true, 'Temp .vsix must exist during installExtensionFn');
           if (process.platform !== 'win32') {
@@ -11341,7 +11459,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.10.0');
+      assert.equal(updater.getState().installedVersion, '2.1.0');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11349,7 +11467,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.10.0');
+      assert.equal(installedNotifications[0].version, '2.1.0');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11358,12 +11476,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       // 2. Untrusted HTTP redirect during .vsix download is strictly blocked (UNTRUSTED_REDIRECT)
       redirectToEvil = true;
       const redirectUpdater = autoUpdater.createAutoUpdater({
-        currentVersion: '1.2.1',
+        currentVersion: '2.0.0',
         brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
         trustedBrokerHosts: ['127.0.0.1'],
         requirePinnedHost: true,
         allowInsecureLocalhost: true,
         autoUpdateMode: 'auto',
+        pinnedPublicKeyB64: pinnedPubB64,
         installExtensionFn: async () => {
           throw new Error('installExtensionFn must not run on untrusted redirect');
         },
@@ -11459,6 +11578,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await ext.activate(mockContext, {
           homeDir,
           allowInsecureLocalhost: true,
+          pinnedPublicKeyB64: pinnedPubB64,
           updateCheckDelayMs: 60_000,
           updateCheckIntervalMs: 60_000,
         });
@@ -11482,11 +11602,11 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.10.0'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v2.1.0'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => setTimeout(r, 80));
         assert.equal(ext.getAutoUpdateState().status, 'installed_reload_required');
         assert.ok(
           executedCommands.some((c) => c.id === 'workbench.extensions.installExtension'),
@@ -11495,7 +11615,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('AI Enterprise Gateway v1.10.0 installed. Reload window to activate.') &&
+              t.msg.includes('AI Enterprise Gateway v2.1.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11507,10 +11627,11 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.10.0',
-          extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.10.0',
+          extensionVersion: '2.1.0',
+          extensionBuildHash: 'build_210_verified',
+          minClientVersion: '2.1.0',
           vsixSha256,
+          checksumsUrl: `http://127.0.0.1:${srvPort}/api/v1/setup/checksums.txt`,
           artifacts: [
             {
               id: 'extension-vsix',
@@ -11527,6 +11648,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await ext.activate(mockContext, {
           homeDir,
           allowInsecureLocalhost: true,
+          pinnedPublicKeyB64: pinnedPubB64,
           updateCheckDelayMs: 60_000,
           updateCheckIntervalMs: 60_000,
         });
@@ -11560,7 +11682,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.10.0');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '2.1.0');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -12382,19 +12504,36 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
       delete require.cache[extPath];
       ext = require('../src/extension.js');
 
-      // Verify permanent terminal revocation classifier covers all required codes
+      // Verify permanent terminal revocation classifier covers all CLI-19 required codes
+      for (const code of [
+        'DEVICE_REVOKED',
+        'DEVICE_NOT_FOUND',
+        'DEVICE_REAUTH_REQUIRED',
+        'INVALID_REFRESH_TOKEN',
+        'REFRESH_TOKEN_REUSE',
+        'TOKEN_REUSE_DETECTED',
+        'USER_INACTIVE',
+        'COHORT_EXPIRED',
+        'TEAM_INACTIVE',
+        'LOCAL_AUTH_DISABLED',
+        'BROKER_DISABLED',
+      ]) {
+        assert.equal(ext.isTerminalRevocationError({ code }), true, `Expected ${code} to be terminal`);
+      }
       for (const code of [
         'DEVICE_REVOKED',
         'DEVICE_NOT_FOUND',
         'REFRESH_TOKEN_REUSE',
         'TOKEN_REUSE_DETECTED',
         'USER_INACTIVE',
+        'COHORT_EXPIRED',
+        'TEAM_INACTIVE',
+        'LOCAL_AUTH_DISABLED',
+        'BROKER_DISABLED',
       ]) {
-        assert.equal(ext.isTerminalRevocationError({ code }), true, `Expected ${code} to be terminal`);
         const mapped = loopbackProxy.mapPermanentBrokerError(code, 'revoked', 'https://portal.example');
         assert.ok(mapped, `loopbackProxy.mapPermanentBrokerError must classify ${code}`);
       }
-      assert.equal(ext.isTerminalRevocationError({ code: 'COHORT_EXPIRED' }), false);
       assert.equal(ext.isTerminalRevocationError({ code: 'CLIENT_VERSION_UNSUPPORTED' }), false);
 
       await ext.activate(mockContext, {
@@ -12958,6 +13097,7 @@ describe('v1.2.4 Release 1 scale-safety fixes (#3, #8, #20)', () => {
         publicJwk: kp.publicJwk,
       }),
       nowFn: () => fakeNowMs,
+      randomFn: () => 0.5,
       // Even if a caller passes legacy debounceMs, no post-call refresh may fire.
       debounceMs: 5,
       fetchJson: async (url, headers) => {
@@ -14391,12 +14531,12 @@ describe('v1.3.0 project budgets X-AGY-Team-Id attribution (#93 pg2)', () => {
 // Release 2: Connections that hold (A2, A3, A4, A5, A6, A7, A10, A11, A12, C3, S5, leftovers)
 // ---------------------------------------------------------------------------
 describe('Release 2: connections that hold', () => {
-  it('A2: allows trustedBrokerHosts rotation only when authorized from a trusted HTTPS host with matching SHA-256, still rejecting empty hosts or requirePinnedHost=false', async () => {
-    const makeVsix = (defaultsObj) => {
+  it('A2 (CLI-02): rejects automatic trustedBrokerHosts rotation even from a trusted HTTPS host', async () => {
+    const makeVsix = (defaultsObj, version = '2.1.0') => {
       const buf = createZipBuffer([
         {
           name: 'extension/package.json',
-          data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.8.0' }), 'utf8'),
+          data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version }), 'utf8'),
         },
         { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify(defaultsObj), 'utf8') },
       ]);
@@ -14404,110 +14544,59 @@ describe('Release 2: connections that hold', () => {
     };
 
     const rotated = makeVsix({ requirePinnedHost: true, trustedBrokerHosts: ['ai.newco.test'] });
-    // Rejected by default
-    assert.throws(
-      () =>
-        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
-          expectedSha256: rotated.sha256,
-          requiredTrustedHosts: ['ai.oldco.test'],
-          requirePinnedHost: true,
-        }),
-      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
-    );
-    // Allowed with allowTrustedHostRotation / sourceHostTrusted from HTTPS trusted host
-    const ok1 = autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
-      expectedSha256: rotated.sha256,
-      requiredTrustedHosts: ['ai.oldco.test'],
-      requirePinnedHost: true,
-      allowTrustedHostRotation: true,
-      downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
-    });
-    assert.equal(ok1.version, '1.8.0');
-    assert.equal(
-      autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
-        expectedSha256: rotated.sha256,
-        requiredTrustedHosts: ['ai.oldco.test'],
-        requirePinnedHost: true,
-        sourceHostTrusted: true,
-        downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
-      }).version,
-      '1.8.0',
-    );
-    // Rejected when sourceHostTrusted/allowTrustedHostRotation is passed without downloadUrl (fail closed)
-    assert.throws(
-      () =>
-        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
-          expectedSha256: rotated.sha256,
-          requiredTrustedHosts: ['ai.oldco.test'],
-          requirePinnedHost: true,
-          sourceHostTrusted: true,
-        }),
-      (err) => err && err.code === 'PACKAGE_PINNING_DOWNGRADE',
-    );
-    // Rejected over plain HTTP even when allowTrustedHostRotation is passed
-    assert.throws(
-      () =>
-        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
-          expectedSha256: rotated.sha256,
-          requiredTrustedHosts: ['ai.oldco.test'],
-          requirePinnedHost: true,
-          allowTrustedHostRotation: true,
-          downloadUrl: 'http://ai.oldco.test/api/v1/setup/extension.vsix',
-        }),
-      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
-    );
-    // Still rejects requirePinnedHost: false and empty trustedBrokerHosts
-    const stripped = makeVsix({ requirePinnedHost: false, trustedBrokerHosts: ['ai.newco.test'] });
-    assert.throws(
-      () =>
-        autoUpdater.verifyVsixPackageIntegrity(stripped.buf, {
-          expectedSha256: stripped.sha256,
-          requiredTrustedHosts: ['ai.oldco.test'],
-          requirePinnedHost: true,
-          allowTrustedHostRotation: true,
-        }),
-      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
-    );
-    const emptyHosts = makeVsix({ requirePinnedHost: true, trustedBrokerHosts: [] });
-    assert.throws(
-      () =>
-        autoUpdater.verifyVsixPackageIntegrity(emptyHosts.buf, {
-          expectedSha256: emptyHosts.sha256,
-          requiredTrustedHosts: ['ai.oldco.test'],
-          requirePinnedHost: true,
-          allowTrustedHostRotation: true,
-        }),
-      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
-    );
-    // createAutoUpdater passes allowTrustedHostRotation=true when downloading from trusted HTTPS host
-    let installedVer = null;
+    for (const extraOpts of [
+      {},
+      { allowTrustedHostRotation: true, downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix' },
+      { sourceHostTrusted: true, downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix' },
+      { allowTrustedHostRotation: true, downloadUrl: 'http://ai.oldco.test/api/v1/setup/extension.vsix' },
+    ]) {
+      assert.throws(
+        () =>
+          autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+            expectedSha256: rotated.sha256,
+            requiredTrustedHosts: ['ai.oldco.test'],
+            requirePinnedHost: true,
+            ...extraOpts,
+          }),
+        (err) => err && err.code === 'PACKAGE_PINNING_DOWNGRADE',
+      );
+    }
+
+    // createAutoUpdater also rejects untrusted host rotation even with a valid Ed25519 signature over SHA256SUMS.
+    const edKp = crypto.generateKeyPairSync('ed25519');
+    const pubB64 = edKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const sumsBuf = Buffer.from(`${rotated.sha256}  agy-connect.vsix\n`, 'utf8');
+    const sigBuf = crypto.sign(null, sumsBuf, edKp.privateKey);
     const updater = autoUpdater.createAutoUpdater({
-      currentVersion: '1.7.0',
+      currentVersion: '2.0.0',
       manifestUrl: 'https://ai.oldco.test/api/v1/setup/manifest',
       trustedBrokerHosts: ['ai.oldco.test'],
       requirePinnedHost: true,
       autoUpdateMode: 'auto',
+      pinnedPublicKeyB64: pubB64,
       fetchManifest: async () => ({
-        extensionVersion: '1.8.0',
+        extensionVersion: '2.1.0',
         vsixSha256: rotated.sha256,
         vsixDownloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
+        checksumsUrl: 'https://ai.oldco.test/api/v1/setup/SHA256SUMS',
       }),
+      fetchBuffer: async (url) => (url.endsWith('.sig') ? sigBuf : sumsBuf),
       downloadVsix: async () => rotated.buf,
-      installExtensionFn: async (_p, v) => {
-        installedVer = v.version;
+      installExtensionFn: async () => {
+        throw new Error('must not install rotated-host VSIX');
       },
     });
     const res = await updater.checkForUpdates({ installIfAuto: true });
-    assert.equal(res.ok, true);
-    assert.equal(installedVer, '1.8.0');
+    assert.equal(res.ok, false);
+    assert.equal(updater.getState().errorCode, 'PACKAGE_PINNING_DOWNGRADE');
     updater.dispose();
   });
 
   it('A3: flags serverBehindMinVersion without looping install when server version is below minClientVersion', async () => {
     const decision = autoUpdater.shouldOfferUpdate({
-      currentVersion: '1.9.0',
-      remoteVersion: '1.9.0',
-      minClientVersion: '1.60.0',
+      currentVersion: '2.0.0',
+      remoteVersion: '2.0.0',
+      minClientVersion: '2.60.0',
     });
     assert.equal(decision.available, false);
     assert.equal(decision.mandatory, true);
@@ -14526,8 +14615,8 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.9.0',
-          minClientVersion: '1.60.0',
+          extensionVersion: '2.0.0',
+          minClientVersion: '2.60.0',
           vsixSha256: 'a'.repeat(64),
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
         }),
@@ -14539,7 +14628,7 @@ describe('Release 2: connections that hold', () => {
       assert.equal(installs, 0);
       assert.ok(
         h.warningModals.some(
-          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.9.0. Tell your admin.',
+          (m) => m.msg === 'Your company asks for v2.60.0, but its server only has v2.0.0. Tell your admin.',
         ),
       );
     } finally {
@@ -14557,12 +14646,17 @@ describe('Release 2: connections that hold', () => {
     const daemonSecret = 'cli-takeover-secret-0123456789abcdef';
     const daemon = http.createServer((req, res) => {
       if (req.url === '/healthz' || req.url === '/_agy_connect/health') {
+        const nonce = req.headers['x-agy-health-nonce'];
+        const hdrs = { 'content-type': 'application/json' };
+        if (typeof nonce === 'string' && nonce) {
+          hdrs['X-AGY-Health-Proof'] = loopbackProxy.computeHealthProof(daemonSecret, nonce);
+        }
         if (req.headers['x-agy-local-secret'] !== daemonSecret) {
-          res.writeHead(200, { 'content-type': 'application/json' });
+          res.writeHead(200, hdrs);
           res.end(JSON.stringify({ ok: true }));
           return;
         }
-        res.writeHead(200, { 'content-type': 'application/json' });
+        res.writeHead(200, hdrs);
         res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-cli-takeover', userEmail: 'cli@acme.test', gatewayUrl: 'https://gw.acme.test' }));
         return;
       }
@@ -14788,29 +14882,39 @@ describe('Release 2: connections that hold', () => {
     }
   });
 
-  it('A7: ignores session leases older than system boot and shows CLI routing note on Connection tab', () => {
+  it('A7 (CLI-23): prunes leases by boot ID and cross-host heartbeat TTL while surviving NTP forward jumps', () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a7-'));
     try {
       const leaseDir = sessionLease.getLeaseDir(homeDir);
       fs.mkdirSync(leaseDir, { recursive: true });
       const nowMs = Date.parse('2027-01-01T12:00:00Z');
-      // Boot was 10 minutes ago (600s) -> cutoff is 11:49:55Z
       fs.writeFileSync(
         path.join(leaseDir, '1111-preboot.json'),
-        JSON.stringify({ pid: 1111, windowId: 'preboot', updatedAt: '2027-01-01T11:30:00Z' }),
+        JSON.stringify({ pid: 1111, windowId: 'preboot', hostname: 'host-a', bootId: 'boot-old', acquiredAt: '2027-01-01T11:59:00Z' }),
       );
       fs.writeFileSync(
         path.join(leaseDir, '2222-postboot.json'),
-        JSON.stringify({ pid: 2222, windowId: 'postboot', acquiredAt: '2027-01-01T11:55:00Z' }),
+        JSON.stringify({ pid: 2222, windowId: 'postboot', hostname: 'host-a', bootId: 'boot-cur', acquiredAt: '2027-01-01T08:00:00Z' }),
+      );
+      fs.writeFileSync(
+        path.join(leaseDir, '3333-remote-stale.json'),
+        JSON.stringify({ pid: 3333, windowId: 'remote-stale', hostname: 'host-b', bootId: 'boot-b', heartbeatAt: '2027-01-01T11:40:00Z' }),
+      );
+      fs.writeFileSync(
+        path.join(leaseDir, '4444-remote-fresh.json'),
+        JSON.stringify({ pid: 4444, windowId: 'remote-fresh', hostname: 'host-b', bootId: 'boot-b', heartbeatAt: '2027-01-01T11:58:00Z' }),
       );
       const live = sessionLease.pruneDeadLeases({
         homeDir,
         isPidAliveFn: () => true,
         nowFn: () => nowMs,
-        uptimeFn: () => 600,
+        hostname: 'host-a',
+        bootId: 'boot-cur',
+        heartbeatTtlMs: 5 * 60 * 1000,
       });
-      assert.deepEqual(live.map((l) => l.windowId), ['postboot']);
+      assert.deepEqual(live.map((l) => l.windowId).sort(), ['postboot', 'remote-fresh']);
       assert.equal(fs.existsSync(path.join(leaseDir, '1111-preboot.json')), false);
+      assert.equal(fs.existsSync(path.join(leaseDir, '3333-remote-stale.json')), false);
 
       const connHtml = usageWebview.renderUsageWebviewHtml(null, { state: { connected: true, tab: 'connection' } });
       assert.ok(connHtml.includes('while VS Code is open'));
@@ -14906,31 +15010,39 @@ describe('Release 2: connections that hold', () => {
     const h = loadExtensionWithMockVscode({
       defaultBrokerUrl: 'https://ai.acme.test/api/v1/broker',
       trustedBrokerHosts: ['ai.acme.test'],
+      autoUpdate: 'auto',
       localPort: await allocateFreeLocalPort(),
     });
     const pres = h.ext.formatStatusBarPresentation({
       state: 'connected',
       creds: { userEmail: 'dev@acme.test' },
-      updateReadyVersion: '1.10.0',
+      updateReadyVersion: '2.1.0',
     });
     assert.ok(pres.text.includes('Update ready, reload'));
     assert.ok(pres.tooltipText.includes('stops any running agent'));
 
+    const edKp = crypto.generateKeyPairSync('ed25519');
+    const pubB64 = edKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
     const vsixBuf = createZipBuffer([
-      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.10.0' }), 'utf8') },
+      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '2.1.0' }), 'utf8') },
       { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify({ requirePinnedHost: true, trustedBrokerHosts: ['ai.acme.test'] }), 'utf8') },
     ]);
     const sha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
+    const sumsBuf = Buffer.from(`${sha256}  agy-connect.vsix\n`, 'utf8');
+    const sigBuf = crypto.sign(null, sumsBuf, edKp.privateKey);
     let nowMs = Date.parse('2027-01-01T10:00:00Z');
     try {
       await h.ext.activate(h.mockContext, {
         homeDir,
         updateCheckDelayMs: 60_000,
+        pinnedPublicKeyB64: pubB64,
         fetchManifest: async () => ({
-          extensionVersion: '1.10.0',
+          extensionVersion: '2.1.0',
           vsixSha256: sha256,
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
+          checksumsUrl: 'https://ai.acme.test/SHA256SUMS',
         }),
+        fetchBuffer: async (url) => (url.endsWith('.sig') ? sigBuf : sumsBuf),
         downloadVsix: async () => vsixBuf,
         installExtensionFn: async () => {},
       });
@@ -14941,24 +15053,24 @@ describe('Release 2: connections that hold', () => {
       await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true });
       assert.ok(
         h.infoModals.some(
-          (m) => m.msg === 'v1.10.0 is installed. Reload the window to use it (this stops any running agent).',
+          (m) => m.msg === 'v2.1.0 is installed. Reload the window to use it (this stops any running agent).',
         ),
       );
 
       // Re-prompt blocked within 24h and when a model call ran <3m ago
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
-      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.10.0' }, { nowMs }), false);
+      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '2.1.0' }, { nowMs }), false);
       nowMs = Date.now() + 25 * 60 * 60 * 1000;
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.10.0' },
+          { version: '2.1.0' },
           { nowMs, lastModelCallAtMs: nowMs - 60_000 },
         ),
         false,
       );
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.10.0' },
+          { version: '2.1.0' },
           { nowMs, lastModelCallAtMs: nowMs - 4 * 60_000 },
         ),
         true,
@@ -15048,7 +15160,7 @@ describe('Release 2: connections that hold', () => {
     tracker.stop();
   });
 
-  it('Leftovers: preserves config.json symlink on atomic write/revert and raises light-theme accent contrast', { skip: process.platform === 'win32' }, () => {
+  it('Leftovers (CLI-22): refuses to follow symlinked config.json on write/revert and raises light-theme accent contrast', { skip: process.platform === 'win32' }, () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-sym-'));
     try {
       const dotfiles = path.join(homeDir, 'dotfiles', 'config.json');
@@ -15058,11 +15170,17 @@ describe('Release 2: connections that hold', () => {
       fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
       fs.symlinkSync(dotfiles, paths.configPath);
 
-      configBackup.applyGatewayConfig({ homeDir, port: 8787, localSecret: 's'.repeat(32) });
+      assert.throws(
+        () => configBackup.applyGatewayConfig({ homeDir, port: 8787, localSecret: 's'.repeat(32) }),
+        (err) => err && err.code === 'SYMLINK_FORBIDDEN',
+      );
       assert.equal(fs.lstatSync(paths.configPath).isSymbolicLink(), true);
-      assert.ok(fs.readFileSync(dotfiles, 'utf8').includes('127.0.0.1:8787'));
+      assert.equal(fs.readFileSync(dotfiles, 'utf8'), '{\n  "theme": "light"\n}\n');
 
-      configBackup.revertGatewayConfig({ homeDir });
+      assert.throws(
+        () => configBackup.revertGatewayConfig({ homeDir }),
+        (err) => err && err.code === 'SYMLINK_FORBIDDEN',
+      );
       assert.equal(fs.lstatSync(paths.configPath).isSymbolicLink(), true);
       assert.equal(fs.readFileSync(dotfiles, 'utf8'), '{\n  "theme": "light"\n}\n');
 
@@ -15111,6 +15229,7 @@ describe('Release 3: asking for more budget (v1.7.0)', () => {
         publicJwk: kp.publicJwk,
       }),
       nowFn: () => fakeNowMs,
+      randomFn: () => 0.5,
       fetchJson: async (url) => {
         fetchedUrls.push(url);
         const sample = makeSampleCloudUsage();

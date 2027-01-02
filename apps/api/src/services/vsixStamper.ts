@@ -514,6 +514,10 @@ function stampModelHeading(
 }
 
 /**
+ * @deprecated Runtime `.vsix` mutation is disabled as of v2.0.0 (CLI-01) so release `.vsix`
+ * artifacts and signed `SHA256SUMS` remain immutable. Retained for offline tooling and legacy
+ * unit tests only; tenant host configuration is delivered via `managed_extension_settings.json`.
+ *
  * Stamps `extension/defaults.json` into a base `.vsix` PKZIP buffer with deterministic JSON
  * formatting and fixed mtime (`2026-01-01T00:00:00Z`) so SHA-256 is 100% deterministic.
  * Always enforces `requirePinnedHost: true` when `trustedBrokerHosts` is non-empty and
@@ -572,6 +576,21 @@ export function clearStampedVsixCache(): void {
 }
 
 /**
+ * Loads an immutable release `.vsix` file asynchronously without modifying its bytes,
+ * extracting its SHA-256, `extensionVersion`, `extensionBuildHash`, and `copilotModelHeading`
+ * with LRU caching and in-flight read deduplication (CLI-01).
+ */
+export async function getCachedImmutableVsix(
+  vsixPath: string,
+  stat: fs.Stats,
+): Promise<StampedVsixResult> {
+  return getCachedStampedVsix(vsixPath, stat, null);
+}
+
+/**
+ * @deprecated Passing non-null `defaults` mutates the `.vsix` archive and invalidates detached
+ * release signatures (CLI-01). Use {@link getCachedImmutableVsix} for runtime serving.
+ *
  * Loads and (when `defaults` is non-null and the on-disk archive is a valid PKZIP) stamps a
  * `.vsix` file asynchronously, caching up to 8 results in an LRU Map keyed by
  * `(vsixPath, stat.mtimeMs, stat.size, JSON.stringify(defaults))` with in-flight deduplication

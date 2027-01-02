@@ -464,7 +464,7 @@ func TestInstallWindowsScheduledTaskStandalone(t *testing.T) {
 		}
 		assertCommandsContain(t, cmds, recordedCmd{
 			Name: "schtasks",
-			Args: []string{"/Create", "/F", "/SC", "ONLOGON", "/TN", windowsTaskName, "/TR", `"C:\Users\alice\bin\agy-connect.exe" serve --port 9090`},
+			Args: []string{"/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", windowsTaskName, "/TR", `"C:\Users\alice\bin\agy-connect.exe" serve --port 9090`},
 		})
 	})
 
@@ -1033,7 +1033,7 @@ func TestRenderLaunchAgentPlistIncludesOTLPEnvironmentVariables(t *testing.T) {
 		"<key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL</key>",
 		"<string>http/protobuf</string>",
 		"<key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS</key>",
-		"<string>X-AGY-Local-Secret=plist-secret-xyz</string>",
+		"<string>X-AGY-Local-Secret=" + deriveOtlpKey("plist-secret-xyz") + "</string>",
 		"<key>OTEL_EXPORTER_OTLP_ENDPOINT</key>",
 	} {
 		if !strings.Contains(plist, want) {

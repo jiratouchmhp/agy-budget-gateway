@@ -28,6 +28,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const EXT_ROOT = path.join(REPO_ROOT, 'client', 'agy-connect-vscode');
+const EXT_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8')) as { version: string }
+).version;
 const BUILD_VSIX_URL = pathToFileURL(path.join(EXT_ROOT, 'scripts', 'build_vsix.mjs')).href;
 
 function makePkcePair(): { codeVerifier: string; codeChallenge: string } {
@@ -518,7 +521,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     });
     expect(directStamped.baseVsixSha256).toBe(baseSha256);
     expect(directStamped.extensionBuildHash).toBe(expectedBuildHash);
-    expect(directStamped.extensionVersion).toBe('1.9.0');
+    expect(directStamped.extensionVersion).toBe(EXT_VERSION);
 
     const directEntries = parseZipEntries(directStamped.buffer);
     const directDefaults = JSON.parse(
@@ -540,7 +543,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     expect(cachedRes.stamped).toBe(true);
     expect(cachedRes.baseVsixSha256).toBe(baseSha256);
     expect(cachedRes.extensionBuildHash).toBe(expectedBuildHash);
-    expect(cachedRes.extensionVersion).toBe('1.9.0');
+    expect(cachedRes.extensionVersion).toBe(EXT_VERSION);
 
     // Live API checks for /setup/manifest and /ops/mdm-bundle/:os
     built = await buildApp({
@@ -562,19 +565,27 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     expect(vsixRes.statusCode).toBe(200);
     expect(manifestRes.statusCode).toBe(200);
 
-    const liveStampedSha = crypto.createHash('sha256').update(vsixRes.rawPayload).digest('hex');
+    // CLI-01: /setup/extension.vsix serves the immutable release VSIX verbatim (no runtime stamping)
+    const liveSha = crypto.createHash('sha256').update(vsixRes.rawPayload).digest('hex');
+    expect(liveSha).toBe(baseSha256);
+    expect(vsixRes.rawPayload.equals(base.buffer)).toBe(true);
+    expect(parseZipEntries(vsixRes.rawPayload).some((e) => e.name === 'extension/defaults.json')).toBe(
+      false,
+    );
+
     const manifest = SetupManifestResponseSchema.parse(manifestRes.json());
-    expect(manifest.extensionVersion).toBe('1.9.0');
+    expect(manifest.extensionVersion).toBe(EXT_VERSION);
     expect(manifest.extensionBuildHash).toBe(expectedBuildHash);
     expect(manifest.minClientVersion).toBe('1.1.5');
-    expect(manifest.vsixSha256).toBe(liveStampedSha);
+    expect(manifest.vsixSha256).toBe(baseSha256);
     expect(manifest.autoUpdateSupported).toBe(true);
     expect(manifest.channels.ideExtension).toBe(true);
     expect(manifest.channels.desktopInstaller).toBe(false);
     expect(manifest.channels.browserWorkspace).toBe(false);
     expect(manifest.channels.pipeToShell).toBe(false);
 
-    // Cross-verify stamped .vsix against the extension's autoUpdater cryptographic verifier
+    // Cross-verify immutable .vsix against the extension's autoUpdater integrity verifier
+    // (host pinning is delivered via MDM managed_extension_settings.json rather than inside the VSIX).
     const autoUpdaterMod = (await import(
       pathToFileURL(path.join(EXT_ROOT, 'src', 'autoUpdater.js')).href
     )) as {
@@ -593,12 +604,11 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     };
     const verifiedPkg = autoUpdaterMod.verifyVsixPackageIntegrity(vsixRes.rawPayload, {
       expectedSha256: manifest.vsixSha256!,
-      requiredTrustedHosts: ['gw.acme-ai.cloud', 'portal.acme-ai.cloud'],
-      requirePinnedHost: true,
+      requiredTrustedHosts: [],
+      requirePinnedHost: false,
     });
-    expect(verifiedPkg.sha256).toBe(liveStampedSha);
-    expect(verifiedPkg.version).toBe('1.9.0');
-    expect(verifiedPkg.buildHash).toBe(expectedBuildHash);
+    expect(verifiedPkg.sha256).toBe(baseSha256);
+    expect(verifiedPkg.version).toBe(EXT_VERSION);
 
     // Omitting ?mode defaults cleanly to extension_only
     const defaultModeRes = await built.app.inject({
@@ -627,12 +637,12 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
         'agyConnect.defaultGatewayUrl': 'https://gw.acme-ai.cloud',
         'agyConnect.trustedBrokerHosts': ['gw.acme-ai.cloud', 'portal.acme-ai.cloud'],
         'agyConnect.requirePinnedHost': true,
-        'agyConnect.autoUpdate': 'auto',
+        'agyConnect.autoUpdate': 'notify',
       });
 
-      // Exact live stamped SHA-256 verification + --install-extension + zero daemon/bypass
+      // Exact immutable SHA-256 verification + --install-extension + zero daemon/bypass
       expect(bundle.installScriptContent).toContain('/extension.vsix');
-      expect(bundle.installScriptContent).toContain(liveStampedSha);
+      expect(bundle.installScriptContent).toContain(baseSha256);
       expect(bundle.installScriptContent).toContain('--install-extension');
       expect(bundle.installScriptContent).not.toContain('LaunchAgents');
       expect(bundle.installScriptContent).not.toContain('systemd');

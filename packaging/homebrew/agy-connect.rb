@@ -1,7 +1,7 @@
 # Homebrew Formula template for agy-connect
 # Release CI replaces __VERSION__, __DOWNLOAD_BASE_URL__, and __SHA256_*__ placeholders.
 class AgyConnect < Formula
-  desc "Zero-key-exposure local DPoP broker and agy-connect:// handler for Antigravity"
+  desc "Zero-key-exposure local DPoP broker and agy-connect:// handler for AI Enterprise Gateway"
   homepage "__DOWNLOAD_BASE_URL__"
   version "__VERSION__"
   license "Apache-2.0"
@@ -38,7 +38,7 @@ class AgyConnect < Formula
 
   def caveats
     <<~EOS
-      Enroll your workstation using your agency portal URL or deep link:
+      Enroll your workstation using your organization portal URL or deep link:
         agy-connect login --control-plane <PORTAL_URL>
 
       Your existing ~/.gemini/config/config.json is backed up automatically.

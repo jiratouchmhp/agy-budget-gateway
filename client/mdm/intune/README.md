@@ -1,12 +1,12 @@
 # Microsoft Intune Deployment Kit (Windows 10/11)
 
-Package and deploy Antigravity Enterprise Budget Gateway across Entra-joined Windows workstations using an Intune Win32 App.
+Package and deploy AI Enterprise Gateway across Entra-joined Windows workstations using an Intune Win32 App.
 
 ## Files in this kit
 
 | File | Purpose |
 | :--- | :--- |
-| `install_antigravity_intune.ps1` | Runs as `SYSTEM`. Installs `agy-connect.exe` and a logon Scheduled Task (`broker` mode), or configures mTLS cert paths (`mtls` mode). Writes `%ProgramData%\Antigravity\admin_settings.json` with strict NTFS ACLs (`SYSTEM:F`, `Administrators:F`, `Users:R`) and supports `-Uninstall`. |
+| `install_antigravity_intune.ps1` | Runs as `SYSTEM`. Installs `agy-connect.exe` and a logon Scheduled Task (`broker` mode), or configures mTLS cert paths (`mtls` mode). Writes `%ProgramData%\Antigravity\admin_settings.json` with language-neutral SID ACLs (`*S-1-5-18:F`, `*S-1-5-32-544:F`, `*S-1-5-32-545:R`) and supports `-Uninstall`. |
 | `detect_antigravity_intune.ps1` | Intune Win32 custom detection script. Checks `admin_settings.json`, `agy-connect.exe` + the `AntigravityConnect` task in `broker` mode, or a valid non-expired client cert in `mtls` mode. |
 | `export_windows_scep_cert.ps1` | Pure-.NET helper (no OpenSSL needed) that exports the newest valid Windows SCEP/ADCS Client Authentication certificate and PKCS#8 private key to `%ProgramData%\Antigravity\certs\` for `mtls` mode. |
 
@@ -29,7 +29,7 @@ Open **Microsoft Intune admin center** > **Apps** > **Windows** > **Add** > **Wi
 
 - **Install command:**
   ```text
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "2.0.0"
   ```
   If you bundled `agy-connect.exe` inside `.intunewin`, append `-BinaryPath ".\agy-connect.exe"`.
 - **Uninstall command:**
@@ -57,7 +57,7 @@ Credentials are encrypted with CurrentUser DPAPI (`%LOCALAPPDATA%\Antigravity\ag
    - **Key storage provider (KSP):** `Enroll to Software KSP` with **Key exportable** enabled so `export_windows_scep_cert.ps1` can write PEM files for Antigravity.
 2. Deploy the Win32 App with:
    ```text
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "2.0.0"
    ```
 3. Set up a daily Intune **Proactive Remediation** running in the **logged-on user** context. Call `export_windows_scep_cert.ps1 -StoreLocation CurrentUser -SanEmailDomain "company.com"` so issued and renewed SCEP certs stay mirrored at `%ProgramData%\Antigravity\certs\client.pem` and `client.key`.
 

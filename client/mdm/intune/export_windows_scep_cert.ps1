@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Exports an Intune SCEP / ADCS Windows X.509 workstation client certificate & private key
-    to PEM files for Antigravity Enterprise Gateway mTLS authentication (zero OpenSSL required).
+    to PEM files for AI Enterprise Gateway mTLS authentication (zero OpenSSL required).
 
 .DESCRIPTION
     Searches Windows Certificate Stores (`Cert:\CurrentUser\My` and/or `Cert:\LocalMachine\My`)
@@ -105,14 +105,23 @@ function Test-HasClientAuthEku {
 function Get-CertSanEmails {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
     $emails = @()
+    # Prefer locale-independent .NET X509NameType lookups over English-only formatted extension text.
+    foreach ($nameType in @(
+        [System.Security.Cryptography.X509Certificates.X509NameType]::EmailName,
+        [System.Security.Cryptography.X509Certificates.X509NameType]::UpnName
+    )) {
+        try {
+            $val = $Cert.GetNameInfo($nameType, $false)
+            if (-not [string]::IsNullOrWhiteSpace($val) -and $val -match "^[^\s,]+@[^\s,]+$") {
+                $emails += $val.Trim().ToLowerInvariant()
+            }
+        } catch {}
+    }
     foreach ($ext in $Cert.Extensions) {
         if ($ext.Oid.Value -eq "2.5.29.17") {
             $formatted = $ext.Format($true)
             foreach ($line in ($formatted -split "`r?`n")) {
-                if ($line -match "RFC822 Name=([^\s,]+@[^\s,]+)") {
-                    $emails += $Matches[1].Trim().ToLowerInvariant()
-                }
-                elseif ($line -match "Principal Name=([^\s,]+@[^\s,]+)") {
+                if ($line -match "(?:RFC822 Name|Principal Name)=([^\s,]+@[^\s,]+)") {
                     $emails += $Matches[1].Trim().ToLowerInvariant()
                 }
             }
@@ -244,22 +253,79 @@ $pkcs8Der = Export-PrivateKeyPkcs8Der -Cert $selected
 $keyPem = Convert-BytesToPem -Label "PRIVATE KEY" -DerBytes $pkcs8Der
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($certOutPath, $certPem, $utf8NoBom)
-[System.IO.File]::WriteAllText($keyOutPath, $keyPem, $utf8NoBom)
-
-# Lock NTFS permissions: cert readable by Users; key restricted to SYSTEM, Administrators, and target user
-& icacls $certOutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
-
-$effectiveKeyPrincipal = $KeyReadPrincipal
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$effectiveKeyPrincipal = $KeyReadPrincipal.Trim()
 if ([string]::IsNullOrWhiteSpace($effectiveKeyPrincipal)) {
-    $effectiveKeyPrincipal = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($currentSid -ne "S-1-5-18") {
+        $effectiveKeyPrincipal = "*$currentSid"
+    }
+}
+if ($effectiveKeyPrincipal -match "^(?:\*?S-1-5-32-545|\*?S-1-1-0|\*?S-1-5-11|BUILTIN\\Users|Users|Everyone|NT AUTHORITY\\Authenticated Users)$") {
+    throw "Refusing to grant broad read access ('$effectiveKeyPrincipal') to mTLS private key client.key. Specify a single user SID (e.g. '*S-1-5-21-...')."
 }
 
-$aclGrants = @("SYSTEM:(F)", "Administrators:(F)")
-if (-not [string]::IsNullOrWhiteSpace($effectiveKeyPrincipal) -and $effectiveKeyPrincipal -notmatch "^NT AUTHORITY\\SYSTEM$") {
+$aclGrants = @("*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+if (-not [string]::IsNullOrWhiteSpace($effectiveKeyPrincipal) -and $effectiveKeyPrincipal -ne "*S-1-5-18" -and $effectiveKeyPrincipal -ne "S-1-5-18") {
     $aclGrants += "${effectiveKeyPrincipal}:(R)"
 }
-& icacls $keyOutPath /inheritance:r /grant:r @aclGrants | Out-Null
+$writeAclGrants = @("*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+$grantWriterSid = -not [string]::IsNullOrWhiteSpace($currentSid) -and $currentSid -ne "S-1-5-18"
+if ($grantWriterSid) {
+    $writeAclGrants += "*${currentSid}:(F)"
+}
+
+# Write cert atomically and lock with language-neutral SIDs
+$certTmpPath = "$certOutPath.tmp." + [Guid]::NewGuid().ToString("N")
+try {
+    [System.IO.File]::WriteAllText($certTmpPath, $certPem, $utf8NoBom)
+    & icacls $certTmpPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE) setting ACL on $certTmpPath"
+    }
+    Move-Item -LiteralPath $certTmpPath -Destination $certOutPath -Force
+} finally {
+    if (Test-Path -LiteralPath $certTmpPath) {
+        Remove-Item -LiteralPath $certTmpPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Create empty private key temp file, lock NTFS ACL BEFORE writing key material (no TOCTOU),
+# granting the current user temporary (F) so non-admin Proactive Remediations can write and rename,
+# then move into place and tighten the final ACL to (R) for the target user.
+$keyTmpPath = "$keyOutPath.tmp." + [Guid]::NewGuid().ToString("N")
+try {
+    [System.IO.File]::WriteAllBytes($keyTmpPath, [byte[]]@())
+    & icacls $keyTmpPath /inheritance:r /grant:r @writeAclGrants | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE) setting ACL on $keyTmpPath"
+    }
+    [System.IO.File]::WriteAllText($keyTmpPath, $keyPem, $utf8NoBom)
+    Move-Item -LiteralPath $keyTmpPath -Destination $keyOutPath -Force
+    & icacls $keyOutPath /inheritance:r /grant:r @aclGrants | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE) tightening ACL on $keyOutPath"
+    }
+    if ($grantWriterSid) {
+        $effectiveSid = $effectiveKeyPrincipal.TrimStart("*")
+        if (-not [string]::IsNullOrWhiteSpace($effectiveKeyPrincipal) -and $effectiveSid -notmatch "^S-1-\d+(?:-\d+)+$") {
+            try {
+                $effectiveSid = (New-Object System.Security.Principal.NTAccount($effectiveKeyPrincipal)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } catch {
+                $effectiveSid = ""
+            }
+        }
+        if ($effectiveSid -ne $currentSid) {
+            & icacls $keyOutPath /remove:g "*$currentSid" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "icacls failed (exit $LASTEXITCODE) removing temporary writer ACE on $keyOutPath"
+            }
+        }
+    }
+} finally {
+    if (Test-Path -LiteralPath $keyTmpPath) {
+        Remove-Item -LiteralPath $keyTmpPath -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $sanList = (Get-CertSanEmails -Cert $selected) -join ", "
 Write-Host "[OK] Exported Windows SCEP client certificate to $certOutPath and private key to $keyOutPath." -ForegroundColor Green

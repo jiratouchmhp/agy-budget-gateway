@@ -203,6 +203,10 @@ export function renderVsixManifestXml(pkg) {
     ? `\n    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="${escapeXml(iconAssetPath)}" Addressable="true" />`
     : '';
 
+  const extensionKind = Array.isArray(pkg.extensionKind) && pkg.extensionKind.length > 0
+    ? escapeXml(pkg.extensionKind.map((k) => String(k || '').trim()).filter(Boolean).join(',') || 'ui')
+    : 'ui';
+
   return `<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
@@ -216,7 +220,7 @@ export function renderVsixManifestXml(pkg) {
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${vscodeEngine}" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
-      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace,ui" />
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="${extensionKind}" />
     </Properties>${iconMetaXml}
   </Metadata>
   <Installation>
@@ -231,11 +235,34 @@ export function renderVsixManifestXml(pkg) {
 `;
 }
 
+const PINNED_KEY_MARKER = "const PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64 = '';";
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function normalizeSigningPublicKeyB64(raw) {
+  const cleaned = typeof raw === 'string' ? raw.trim() : '';
+  if (!cleaned) return '';
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(cleaned)) {
+    throw new Error('AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 must be valid base64');
+  }
+  const normalized = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.length % 4 === 0 ? normalized : normalized + '='.repeat(4 - (normalized.length % 4));
+  const rawBytes = Buffer.from(padded, 'base64');
+  const spkiDer =
+    rawBytes.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, rawBytes]) : rawBytes;
+  const keyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  if (keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new Error('AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 must encode an Ed25519 public key');
+  }
+  return padded;
+}
+
 /**
  * Builds the `.vsix` archive from `package.json`, `README.md`, and `src/*.js`.
- * @param {{ rootDir?: string, outPath?: string }} [options={}]
+ * When `signingPublicKeyB64` (or `AGY_UPDATE_SIGNING_PUBLIC_KEY_B64`) is set, injects
+ * it into the packaged `extension/src/autoUpdater.js` without modifying the working tree.
+ * @param {{ rootDir?: string, outPath?: string, signingPublicKeyB64?: string }} [options={}]
  */
-export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
+export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath, signingPublicKeyB64 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
   const pkgPath = path.join(resolvedRoot, 'package.json');
   const readmePath = path.join(resolvedRoot, 'README.md');
@@ -308,10 +335,30 @@ export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
     },
   ];
 
+  const injectedSigningKey = normalizeSigningPublicKeyB64(
+    signingPublicKeyB64 !== undefined
+      ? signingPublicKeyB64
+      : process.env.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 || '',
+  );
+
   for (const filename of srcFiles) {
+    let data = fs.readFileSync(path.join(srcDir, filename));
+    if (filename === 'autoUpdater.js' && injectedSigningKey) {
+      const source = data.toString('utf8');
+      if (!source.includes(PINNED_KEY_MARKER)) {
+        throw new Error('autoUpdater.js is missing PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64 marker');
+      }
+      data = Buffer.from(
+        source.replace(
+          PINNED_KEY_MARKER,
+          `const PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64 = '${injectedSigningKey}';`,
+        ),
+        'utf8',
+      );
+    }
     entries.push({
       name: `extension/src/${filename}`,
-      data: fs.readFileSync(path.join(srcDir, filename)),
+      data,
       mtime: fixedMtime,
     });
   }

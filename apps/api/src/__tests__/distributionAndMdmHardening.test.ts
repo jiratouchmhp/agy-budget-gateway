@@ -159,7 +159,7 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
       'utf8',
     );
 
-    const envMirror = 'https://storage.googleapis.com/agy-public-releases/v1.9.0';
+    const envMirror = 'https://storage.googleapis.com/agy-public-releases/v2.0.0';
     const relaySecret = 'dist-mdm-test-relay-secret-0123456789';
     built = await buildApp({
       sqlitePath: ':memory:',
@@ -219,7 +219,7 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
 
     // B. Override with static GitHub Releases officialDownloadDomain:
     const ghReleaseUrl =
-      'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.9.0';
+      'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v2.0.0';
     const patchStaticRes = await built.app.inject({
       method: 'PATCH',
       url: '/api/v1/ops/settings',
@@ -438,12 +438,12 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
     expect(winBrokerAdmin.gateway.customHeaders).toBeUndefined();
     expect(winBroker.installScriptContent).toContain("Join-Path $env:ProgramFiles 'Antigravity'");
     expect(winBroker.installScriptContent).not.toContain('ProgramData\\Antigravity\\bin');
-    expect(winBroker.installScriptContent).toContain("'Users:(RX)'");
+    expect(winBroker.installScriptContent).toContain("'*S-1-5-32-545:(RX)'");
     expect(winBroker.installScriptContent).toContain(
       "[Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')",
     );
     expect(winBroker.installScriptContent).toContain("Join-Path $TargetDir 'install-state.json'");
-    expect(winBroker.installScriptContent).toContain("'Users:(R)'");
+    expect(winBroker.installScriptContent).toContain("'*S-1-5-32-545:(R)'");
     expect(winBroker.notes.join(' ')).toContain('%ProgramFiles%\\Antigravity\\agy-connect.exe');
     expect(winBroker.notes.join(' ')).not.toContain('ProgramData\\Antigravity\\bin');
 

@@ -4,11 +4,12 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Cross-compile Zero-Dependency Pure-Go `agy-connect` CLI (6 targets)
 # -----------------------------------------------------------------------------
-FROM golang:1.24-alpine AS agy-connect-builder
+FROM golang:1.25-alpine AS agy-connect-builder
 WORKDIR /src/client/agy-connect
 
-ARG AGY_CONNECT_VERSION=1.9.0
+ARG AGY_CONNECT_VERSION=2.0.0
 ARG PINNED_BROKER_HOSTS=""
+ARG AGY_UPDATE_SIGNING_PUBLIC_KEY_B64=""
 
 COPY client/agy-connect/ ./
 
@@ -17,6 +18,13 @@ RUN set -eux; \
     LDFLAGS="-s -w -X main.Version=${AGY_CONNECT_VERSION}"; \
     if [ -n "${PINNED_BROKER_HOSTS}" ]; then \
       LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"; \
+    fi; \
+    if [ -n "${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}" ]; then \
+      AGY_UPDATE_SIGNING_PUBLIC_KEY_B64="$(printf '%s' "${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}" | tr -d '[:space:]')"; \
+      if [ -n "${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}" ]; then \
+        printf '%s' "${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}" | grep -Eq '^[A-Za-z0-9+/=]{40,88}$'; \
+        LDFLAGS="${LDFLAGS} -X main.PinnedUpdateSigningPublicKeyB64=${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}"; \
+      fi; \
     fi; \
     CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-arm64 .; \
     CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-amd64 .; \
@@ -39,7 +47,8 @@ RUN set -eux; \
 FROM node:24-slim AS builder
 WORKDIR /workspace
 
-ARG AGY_CONNECT_VERSION=1.9.0
+ARG AGY_CONNECT_VERSION=2.0.0
+ARG AGY_UPDATE_SIGNING_PUBLIC_KEY_B64=""
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@10.6.5 --activate
@@ -75,8 +84,9 @@ COPY packaging/linux ./packaging/linux
 COPY --from=agy-connect-builder /out/ /client-downloads/
 
 RUN set -eux; \
-    node client/agy-connect-vscode/scripts/build_vsix.mjs \
-      --out /client-downloads/agy-connect.vsix; \
+    AGY_UPDATE_SIGNING_PUBLIC_KEY_B64="${AGY_UPDATE_SIGNING_PUBLIC_KEY_B64}" \
+      node client/agy-connect-vscode/scripts/build_vsix.mjs \
+        --out /client-downloads/agy-connect.vsix; \
     node packaging/linux/build_linux_pkgs.mjs \
       --binary /client-downloads/agy-connect-linux-amd64 \
       --arch amd64 \

@@ -214,19 +214,84 @@ describe('Codex config sync and restore', () => {
     });
   });
 
-  it('escapes Windows paths in a single-quoted PowerShell -LiteralPath, rejects unsafe characters, and drops trailing keyPath arg', () => {
-    const winKey = 'C:\\Users\\Ann "O\'Neil"\\.config\\antigravity\\codex.key';
+  it('uses CLM-safe process.execPath helper on Windows (no inline PowerShell) and rejects unsafe characters', () => {
+    const winKey = 'C:\\Users\\Ann O\'Neil\\.config\\antigravity\\codex.key';
     const winAuth = getCodexAuthCommand(winKey, 'win32');
-    const wantScript =
-      "$k=(Get-Content -LiteralPath 'C:\\Users\\Ann \"O''Neil\"\\.config\\antigravity\\codex.key' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)";
-    assert.equal(winAuth.command, 'powershell.exe');
-    assert.deepEqual(winAuth.args, ['-NoProfile', '-NonInteractive', '-Command', wantScript]);
+    assert.equal(winAuth.command, process.execPath);
+    assert.equal(winAuth.args[0], '-e');
+    assert.equal(winAuth.args[2], winKey);
+    assert.equal(/powershell/i.test(JSON.stringify(winAuth)), false);
 
-    // Reject NUL, CR, LF, and PowerShell Unicode single-quote delimiters on Windows.
-    for (const bad of ['\0', '\r', '\n', '\u2018', '\u2019', '\u201A', '\u201B']) {
+    // Electron executable prefers installed agy-connect.exe print-key when present,
+    // and otherwise writes a 0600 (user-SID ACL'd) .cmd wrapper invoked via cmd.exe /d /c
+    // with zero inner double quotes (avoiding CreateProcess \" escaping) and zero PowerShell.
+    const agyAuth = getCodexAuthCommand(winKey, 'win32', {
+      nodeExecPath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      existsSyncFn: (p) => p === 'C:\\Program Files\\Antigravity\\agy-connect.exe',
+    });
+    assert.equal(agyAuth.command, 'C:\\Program Files\\Antigravity\\agy-connect.exe');
+    assert.deepEqual(agyAuth.args, ['print-key', '--surface', 'codex', '--key-file', winKey]);
+
+    const syntheticElectron = getCodexAuthCommand(winKey, 'win32', {
+      nodeExecPath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      existsSyncFn: () => false,
+      writeWrapper: false,
+    });
+    assert.equal(syntheticElectron.command, 'C:\\Windows\\System32\\cmd.exe');
+    assert.deepEqual(syntheticElectron.args, [
+      '/d',
+      '/c',
+      "C:\\Users\\Ann O'Neil\\.config\\antigravity\\codex-print-key.cmd",
+    ]);
+
+    const electronKey = path.join(homeDir, "Ann O'Neil", '.config', 'antigravity', 'codex.key');
+    const aclCalls = [];
+    const electronAuth = getCodexAuthCommand(electronKey, 'win32', {
+      nodeExecPath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      existsSyncFn: () => false,
+      writeWrapper: true,
+      lockWindowsAclFn: (target, opts) =>
+        aclCalls.push({ target, isDirectory: Boolean(opts && opts.isDirectory) }),
+    });
+    assert.equal(electronAuth.command, 'C:\\Windows\\System32\\cmd.exe');
+    assert.deepEqual(electronAuth.args.slice(0, 2), ['/d', '/c']);
+    assert.equal(electronAuth.args.includes('/s'), false);
+    assert.equal(electronAuth.args.some((a) => a.includes('"')), false);
+    assert.equal(/powershell/i.test(JSON.stringify(electronAuth)), false);
+    const wrapperPath = electronAuth.args[2];
+    assert.ok(wrapperPath.endsWith('codex-print-key.cmd'));
+    const wrapperText = fs.readFileSync(wrapperPath, 'utf8');
+    assert.ok(wrapperText.includes('setlocal disabledelayedexpansion'));
+    assert.ok(wrapperText.includes('set "ELECTRON_RUN_AS_NODE=1"'));
+    assert.ok(wrapperText.includes('"C:\\Program Files\\Microsoft VS Code\\Code.exe"'));
+    assert.equal(aclCalls.some((c) => !c.isDirectory), true);
+    if (!onWindows) {
+      assert.equal(fs.statSync(wrapperPath).mode & 0o777, 0o600);
+    }
+    const aclCountAfterFirst = aclCalls.length;
+    getCodexAuthCommand(electronKey, 'win32', {
+      nodeExecPath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      existsSyncFn: () => false,
+      writeWrapper: true,
+      lockWindowsAclFn: (target, opts) =>
+        aclCalls.push({ target, isDirectory: Boolean(opts && opts.isDirectory) }),
+    });
+    assert.equal(aclCalls.length, aclCountAfterFirst);
+
+    for (const badCmd of ['&', '(', ')', '^', '|']) {
+      assert.throws(() =>
+        getCodexAuthCommand(`C:\\Users\\Ann${badCmd}s\\codex.key`, 'win32', {
+          nodeExecPath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+          existsSyncFn: () => false,
+          writeWrapper: false,
+        }),
+      );
+    }
+
+    // Reject NUL, CR, LF, %, and Unicode single-quote delimiters on Windows.
+    for (const bad of ['\0', '\r', '\n', '%', '\u2018', '\u2019', '\u201A', '\u201B']) {
       assert.throws(
         () => getCodexAuthCommand(`C:\\Users\\Ann${bad}s\\codex.key`, 'win32'),
-        /PowerShell/,
       );
     }
 
@@ -237,21 +302,13 @@ describe('Codex config sync and restore', () => {
 
     sync({ platform: 'win32' });
     const toml = readText();
-    assert.ok(toml.includes('command = "powershell.exe"'));
-    assert.equal(toml.includes('$args[0]'), false);
-    const escapedKey = files.key.replace(/'/g, "''");
-    assert.ok(
-      toml.includes(
-        `args = ["-NoProfile", "-NonInteractive", "-Command", ${JSON.stringify(
-          `$k=(Get-Content -LiteralPath '${escapedKey}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)`,
-        )}]`,
-      ),
-    );
+    assert.ok(toml.includes(`command = ${JSON.stringify(process.execPath)}`));
+    assert.equal(/powershell/i.test(toml), false);
     if (hasPythonTomllib) {
       const parsed = parseTomlWithPython(toml);
-      assert.equal(parsed.model_providers.company_gateway.auth.command, 'powershell.exe');
-      assert.equal(parsed.model_providers.company_gateway.auth.args.length, 4);
-      assert.ok(parsed.model_providers.company_gateway.auth.args[3].includes(`'${escapedKey}'`));
+      assert.equal(parsed.model_providers.company_gateway.auth.command, process.execPath);
+      assert.equal(parsed.model_providers.company_gateway.auth.args.length, 3);
+      assert.equal(parsed.model_providers.company_gateway.auth.args[2], files.key);
     }
 
     // syncCodexConfig returns skipped_invalid without creating files when homeDir contains U+2019 on Windows.
@@ -268,7 +325,7 @@ describe('Codex config sync and restore', () => {
     assert.equal(badRes.status, 'skipped_invalid');
     assert.equal(fs.existsSync(badWinHome), false);
 
-    // Byte-for-byte parity anchor for the Windows provider block shared with codex_cli_test.go.
+    // Byte-for-byte parity anchor for the Windows provider block.
     const fixedHome = path.join(homeDir, 'parity');
     const fixedRes = syncCodexConfig({
       homeDir: fixedHome,
@@ -281,7 +338,8 @@ describe('Codex config sync and restore', () => {
     });
     assert.equal(fixedRes.status, 'ready');
     const fixedToml = fs.readFileSync(fixedRes.path, 'utf8');
-    const fixedEscaped = path.join(fixedHome, '.config', 'antigravity', 'codex.key').replace(/'/g, "''");
+    const fixedKey = path.join(fixedHome, '.config', 'antigravity', 'codex.key');
+    const fixedAuth = getCodexAuthCommand(fixedKey, 'win32');
     const wantProviderBlock = [
       PROVIDER_BEGIN_MARKER,
       '[model_providers.company_gateway]',
@@ -292,10 +350,8 @@ describe('Codex config sync and restore', () => {
       'http_headers = { "X-AGY-Client-Surface" = "codex" }',
       '',
       '[model_providers.company_gateway.auth]',
-      'command = "powershell.exe"',
-      `args = ["-NoProfile", "-NonInteractive", "-Command", ${JSON.stringify(
-        `$k=(Get-Content -LiteralPath '${fixedEscaped}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)`,
-      )}]`,
+      `command = ${JSON.stringify(fixedAuth.command)}`,
+      `args = [${fixedAuth.args.map((a) => JSON.stringify(a)).join(', ')}]`,
       'timeout_ms = 5000',
       'refresh_interval_ms = 60000',
       PROVIDER_END_MARKER,
@@ -1513,7 +1569,17 @@ describe('Codex in brand, usage webview, and handleOpenCodex', () => {
     const daemon = http.createServer((req, res) => {
       const url = new URL(req.url, `http://${req.headers.host}`);
       if (url.pathname === '/_agy_connect/health') {
-        res.writeHead(200, { 'content-type': 'application/json' });
+        const { computeHealthProof } = require('../src/loopbackProxy.js');
+        const nonce = req.headers['x-agy-health-nonce'];
+        const hdrs = { 'content-type': 'application/json' };
+        if (typeof nonce === 'string' && nonce) {
+          hdrs['X-AGY-Health-Proof'] = computeHealthProof(SECRET, nonce);
+        }
+        res.writeHead(200, hdrs);
+        if (req.headers['x-agy-local-secret'] !== SECRET) {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         res.end(
           JSON.stringify({
             status: 'ok',

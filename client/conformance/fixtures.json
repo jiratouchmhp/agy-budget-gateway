@@ -1,0 +1,233 @@
+{
+  "schemaVersion": "2.0.0",
+  "description": "Shared JS (agy-connect-vscode) and Go (agy-connect) loopback proxy, derived-key, attribution, and refusal conformance fixtures (Wave 3 v2.0.0).",
+  "notes": [
+    "Canonical status code for missing or invalid X-AGY-Local-Secret on non-health routes is HTTP 403 (Forbidden), matching custom-header auth semantics and CLI-24 parity.",
+    "Health endpoints (/healthz, /_agy_connect/health) support HMAC-SHA256 challenge-response via X-AGY-Health-Nonce -> X-AGY-Health-Proof so probes never transmit X-AGY-Local-Secret to an unverified listener."
+  ],
+  "derivedKeyDerivation": {
+    "localSecret": "conformance-test-local-secret-0123456789abcdef",
+    "keys": {
+      "copilot-cli": "7c8504e12853d1e7309090cf582a3ae67e0bd6fd1ceb9a328c7d247a0641314a",
+      "claude-code": "4623c2eff472778f397c1ba971ead3866529e9c1ba0db33f1b285da12b81b1d2",
+      "codex": "043d59e679a8316c305bc1c69ebe7574c24cfba9a3b46c214fbf662129975c6d",
+      "otlp": "1b436f2f05685856899fa31986a414fd301ff9e6146d1c7492727f57d0b13d71"
+    },
+    "healthChallenge": {
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "expectedProof": "06eb94a654ddda646962d828bef73662dc168e09630fd06b488e84abbf9340a3"
+    }
+  },
+  "pathFiltering": [
+    { "path": "/v1/models", "allowed": true, "expectedStatus": 200 },
+    { "path": "/v1/chat/completions", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/v1/messages", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/v1/responses", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/v1beta/models/gemini-4:generateContent", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/v1beta1/projects/p/locations/l/models", "allowed": true, "expectedStatus": 200 },
+    { "path": "/models", "allowed": true, "expectedStatus": 200 },
+    { "path": "/models/gemini-4", "allowed": true, "expectedStatus": 200 },
+    { "path": "/chat/completions", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/agy-otel/v1/traces", "allowed": true, "method": "POST", "expectedStatus": 200 },
+    { "path": "/v1/models/team%20model", "allowed": true, "expectedStatus": 200, "expectedUpstreamPath": "/v1/models/team%20model" },
+    { "path": "/v1/logs", "allowed": true, "method": "POST", "expectedStatus": 200, "expectedUpstreamPath": "/agy-otel/v1/logs" },
+    { "path": "/key/generate", "allowed": false, "method": "POST", "expectedStatus": 404 },
+    { "path": "/key/info", "allowed": false, "expectedStatus": 404 },
+    { "path": "/admin/users", "allowed": false, "expectedStatus": 404 },
+    { "path": "/api/v1/broker/token", "allowed": false, "method": "POST", "expectedStatus": 404 },
+    { "path": "/v1/models/../admin", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/%2e%2e/admin", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/%2fadmin", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/%2Fadmin", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/%5cadmin", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/foo%3fbar=1", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/foo%23frag", "allowed": false, "expectedStatus": 400 },
+    { "path": "/v1/models/foo%00bar", "allowed": false, "expectedStatus": 400 }
+  ],
+  "statusCodes": [
+    { "name": "missing local secret on /v1/models", "method": "GET", "path": "/v1/models", "auth": "none", "expectedStatus": 403 },
+    { "name": "wrong local secret on /v1/models", "method": "GET", "path": "/v1/models", "auth": "wrong", "expectedStatus": 403 },
+    { "name": "non-loopback Host header", "method": "GET", "path": "/healthz", "headers": { "Host": "evil.example:8787" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "wrong port in Host header", "method": "GET", "path": "/healthz", "headers": { "Host": "127.0.0.1:9999" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "cross-site Sec-Fetch-Site", "method": "GET", "path": "/healthz", "headers": { "Sec-Fetch-Site": "cross-site" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "external Origin", "method": "GET", "path": "/healthz", "headers": { "Origin": "https://evil.example" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "mismatched loopback Origin host", "method": "GET", "path": "/healthz", "headers": { "Origin": "http://localhost:__PORT__" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "mismatched loopback Origin port", "method": "GET", "path": "/healthz", "headers": { "Origin": "http://127.0.0.1:1" }, "auth": "none", "expectedStatus": 403 },
+    { "name": "matching loopback Origin", "method": "GET", "path": "/healthz", "headers": { "Origin": "http://127.0.0.1:__PORT__" }, "auth": "none", "expectedStatus": 200 },
+    { "name": "POST /healthz rejected", "method": "POST", "path": "/healthz", "auth": "master", "expectedStatus": 405 },
+    { "name": "unauthenticated GET /healthz hides metadata", "method": "GET", "path": "/healthz", "auth": "none", "expectedStatus": 200, "forbidBodyKeys": ["deviceId", "userEmail", "gatewayUrl"] },
+    { "name": "copilot-cli derived key on /healthz returns 403", "method": "GET", "path": "/healthz", "auth": "copilot-cli", "expectedStatus": 403 },
+    { "name": "copilot-cli derived key on /_agy_connect/health returns 403", "method": "GET", "path": "/_agy_connect/health", "auth": "copilot-cli", "expectedStatus": 403 },
+    { "name": "claude-code derived key on /healthz returns 403", "method": "GET", "path": "/healthz", "auth": "claude-code", "expectedStatus": 403 },
+    { "name": "codex derived key on /healthz returns 403", "method": "GET", "path": "/healthz", "auth": "codex", "expectedStatus": 403 },
+    { "name": "otlp derived key on /healthz returns 403", "method": "GET", "path": "/healthz", "auth": "otlp", "expectedStatus": 403 }
+  ],
+  "derivedKeyRoutes": [
+    { "surface": "copilot-cli", "method": "GET", "path": "/v1/models", "expectedStatus": 200 },
+    { "surface": "copilot-cli", "method": "POST", "path": "/v1/chat/completions", "expectedStatus": 200 },
+    { "surface": "copilot-cli", "method": "POST", "path": "/v1/messages", "expectedStatus": 403 },
+    { "surface": "copilot-cli", "method": "POST", "path": "/v1/responses", "expectedStatus": 403 },
+    { "surface": "copilot-cli", "method": "POST", "path": "/agy-otel/v1/traces", "expectedStatus": 403 },
+    { "surface": "copilot-cli", "method": "GET", "path": "/_agy_connect/usage", "expectedStatus": 403 },
+    { "surface": "copilot-cli", "method": "POST", "path": "/key/generate", "expectedStatus": 403 },
+
+    { "surface": "claude-code", "method": "GET", "path": "/v1/models", "expectedStatus": 200 },
+    { "surface": "claude-code", "method": "POST", "path": "/v1/messages", "expectedStatus": 200 },
+    { "surface": "claude-code", "method": "POST", "path": "/v1/messages/count_tokens", "expectedStatus": 200 },
+    { "surface": "claude-code", "method": "POST", "path": "/v1/chat/completions", "expectedStatus": 403 },
+    { "surface": "claude-code", "method": "GET", "path": "/_agy_connect/usage", "expectedStatus": 403 },
+
+    { "surface": "codex", "method": "GET", "path": "/v1/models", "expectedStatus": 200 },
+    { "surface": "codex", "method": "POST", "path": "/v1/responses", "expectedStatus": 200 },
+    { "surface": "codex", "method": "POST", "path": "/v1/chat/completions", "expectedStatus": 403 },
+    { "surface": "codex", "method": "GET", "path": "/_agy_connect/usage", "expectedStatus": 403 },
+
+    { "surface": "otlp", "method": "POST", "path": "/agy-otel/v1/traces", "expectedStatus": 200 },
+    { "surface": "otlp", "method": "POST", "path": "/agy-otel/v1/logs", "expectedStatus": 200 },
+    { "surface": "otlp", "method": "POST", "path": "/agy-otel/v1/metrics", "expectedStatus": 200 },
+    { "surface": "otlp", "method": "GET", "path": "/agy-otel/v1/traces", "expectedStatus": 403 },
+    { "surface": "otlp", "method": "POST", "path": "/v1/logs", "expectedStatus": 403 },
+    { "surface": "otlp", "method": "GET", "path": "/v1/models", "expectedStatus": 403 },
+    { "surface": "otlp", "method": "POST", "path": "/v1/chat/completions", "expectedStatus": 403 },
+    { "surface": "otlp", "method": "GET", "path": "/_agy_connect/usage", "expectedStatus": 403 },
+    { "surface": "otlp", "method": "POST", "path": "/_agy_connect/topup", "expectedStatus": 403 }
+  ],
+  "strippedInboundHeaders": [
+    "cookie",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-goog-iap-jwt-assertion",
+    "x-goog-authenticated-user-email"
+  ],
+  "derivedStrippedXAgyHeaders": [
+    "x-agy-repo",
+    "x-agy-project",
+    "x-agy-team-id",
+    "x-agy-conversation-id"
+  ],
+  "uncRejectedPaths": [
+    "\\\\fileserver\\share",
+    "//fileserver/share",
+    "\\\\?\\C:\\Users",
+    "\\\\.\\pipe\\test"
+  ],
+  "refusalPrecedence": [
+    {
+      "name": "TEAM_MEMBERSHIP_REQUIRED beats guardrail category",
+      "input": {
+        "statusCode": 403,
+        "headers": { "x-agy-error-code": "TEAM_MEMBERSHIP_REQUIRED", "x-agy-block-category": "guardrail" },
+        "body": "{\"code\":\"TEAM_MEMBERSHIP_REQUIRED\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "project team"
+    },
+    {
+      "name": "COHORT_EXPIRED beats budget category",
+      "input": {
+        "statusCode": 403,
+        "headers": { "x-agy-error-code": "COHORT_EXPIRED", "x-agy-block-category": "budget" },
+        "body": "{\"code\":\"COHORT_EXPIRED\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "project team"
+    },
+    {
+      "name": "TEAM_INACTIVE beats model_policy category",
+      "input": {
+        "statusCode": 403,
+        "headers": { "x-agy-error-code": "TEAM_INACTIVE", "x-agy-block-category": "model_policy" },
+        "body": "{\"code\":\"TEAM_INACTIVE\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "project team"
+    },
+    {
+      "name": "COPILOT_DISABLED marks listChanged",
+      "input": {
+        "statusCode": 403,
+        "headers": { "x-agy-error-code": "COPILOT_DISABLED" },
+        "body": "{\"code\":\"COPILOT_DISABLED\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedListChanged": true,
+      "expectedTextContains": "turned off GitHub Copilot"
+    },
+    {
+      "name": "HTTP 426 prompts update",
+      "input": {
+        "statusCode": 426,
+        "headers": {},
+        "body": "{\"code\":\"CLIENT_VERSION_UNSUPPORTED\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "too old"
+    },
+    {
+      "name": "HTTP 401 prompts sign-in and listChanged",
+      "input": {
+        "statusCode": 401,
+        "headers": {},
+        "body": "{\"error\":\"unauthorized\"}"
+      },
+      "expectedIsFinal": true,
+      "expectedListChanged": true,
+      "expectedTextContains": "signed out"
+    },
+    {
+      "name": "MODEL_ARMOR_RESPONSE_BLOCKED reports stopped answer",
+      "input": {
+        "statusCode": 400,
+        "headers": { "x-agy-error-code": "MODEL_ARMOR_RESPONSE_BLOCKED", "x-agy-block-category": "guardrail" },
+        "body": "{}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "stopped this answer"
+    },
+    {
+      "name": "Guardrail 500 is retryable (isFinal=false)",
+      "input": {
+        "statusCode": 503,
+        "headers": { "x-agy-block-category": "guardrail" },
+        "body": "{}"
+      },
+      "expectedIsFinal": false,
+      "expectedTextContains": "does not answer"
+    },
+    {
+      "name": "Guardrail 400 stops prompt",
+      "input": {
+        "statusCode": 400,
+        "headers": { "x-agy-block-category": "guardrail" },
+        "body": "{}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "stopped this message"
+    },
+    {
+      "name": "Org monthly budget notifies admins",
+      "input": {
+        "statusCode": 429,
+        "headers": { "x-agy-block-category": "budget", "x-agy-triggered-scope": "org_monthly" },
+        "body": "{}"
+      },
+      "expectedIsFinal": true,
+      "expectedTextContains": "admins have been told"
+    }
+  ],
+  "workspaceAttribution": {
+    "projectTag": "proj-alpha",
+    "teamId": "team-core",
+    "cases": [
+      { "sendWorkspaceAttribution": true, "expectProject": "proj-alpha", "expectTeamId": "team-core" },
+      { "sendWorkspaceAttribution": false, "expectProject": null, "expectTeamId": null }
+    ]
+  },
+  "routeWebFetchDefaults": {
+    "broker": false,
+    "mtls": true
+  }
+}

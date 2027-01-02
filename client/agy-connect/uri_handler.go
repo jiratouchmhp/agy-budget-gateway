@@ -469,7 +469,23 @@ func cmdEnrollURI(args []string) error {
 		return nil
 	}
 
-	params, err := ParseAndValidateEnrollURI(opts.RawURI, PinnedBrokerHosts, opts.AllowInsecureLocalhost)
+	policy, polErr := loadEffectiveHostPolicy(PinnedBrokerHosts, nil, nil)
+	if polErr != nil {
+		if !opts.Yes {
+			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", polErr.Error())
+		}
+		return polErr
+	}
+	if policy.RequirePinned && len(policy.Patterns) == 0 {
+		err := errors.New("pinned broker host policy allows zero hosts after managed settings intersection")
+		if !opts.Yes {
+			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", err.Error())
+		}
+		return err
+	}
+	effectivePinnedCSV := strings.Join(policy.Patterns, ",")
+
+	params, err := ParseAndValidateEnrollURI(opts.RawURI, effectivePinnedCSV, opts.AllowInsecureLocalhost)
 	if err != nil {
 		if !opts.Yes {
 			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", err.Error())
@@ -620,38 +636,35 @@ func confirmWithMacOSDialog(msg string, defaultCancel bool) (confirmed bool, han
 	return false, false
 }
 
-func buildWindowsConfirmScript(defaultCancel bool) string {
-	image := "Question"
-	defaultResult := "Yes"
+const (
+	winMBOK              uint32 = 0x00000000
+	winMBYesNo           uint32 = 0x00000004
+	winMBIconError       uint32 = 0x00000010
+	winMBIconQuestion    uint32 = 0x00000020
+	winMBIconWarning     uint32 = 0x00000030
+	winMBIconInformation uint32 = 0x00000040
+	winMBDefButton1      uint32 = 0x00000000
+	winMBDefButton2      uint32 = 0x00000100
+	winMBSetForeground   uint32 = 0x00010000
+
+	winIDCancel = 2
+	winIDYes    = 6
+	winIDNo     = 7
+)
+
+func windowsConfirmMessageBoxFlags(defaultCancel bool) uint32 {
 	if defaultCancel {
-		image = "Warning"
-		defaultResult = "No"
+		return winMBYesNo | winMBIconWarning | winMBDefButton2 | winMBSetForeground
 	}
-	return fmt.Sprintf(
-		`Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, 'AI Enterprise Gateway Enrollment', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::%s, [System.Windows.MessageBoxResult]::%s); Write-Output $r`,
-		image,
-		defaultResult,
-	)
+	return winMBYesNo | winMBIconQuestion | winMBDefButton1 | winMBSetForeground
 }
 
 func confirmWithWindowsDialog(msg string, defaultCancel bool) (confirmed bool, handled bool) {
-	psPath, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		psPath, err = exec.LookPath("powershell")
-		if err != nil {
-			return false, false
-		}
-	}
-	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-STA", "-Command", buildWindowsConfirmScript(defaultCancel))
-	cmd.Env = append(os.Environ(), "AGY_DIALOG_MSG="+msg)
-	out, runErr := cmd.Output()
-	if runErr != nil {
-		return false, false
-	}
-	switch strings.TrimSpace(string(out)) {
-	case "Yes":
+	ret := windowsMessageBox(msg, "AI Enterprise Gateway Enrollment", windowsConfirmMessageBoxFlags(defaultCancel))
+	switch ret {
+	case winIDYes:
 		return true, true
-	case "No":
+	case winIDNo, winIDCancel:
 		return false, true
 	default:
 		return false, false
@@ -785,28 +798,15 @@ func notifyWithMacOSDialog(success bool, title, message string) bool {
 	return exec.Command("osascript", buildMacOSNotifyArgs(success, title, message)...).Run() == nil
 }
 
-func buildWindowsNotifyScript(success bool) string {
-	image := "Error"
+func windowsNotifyMessageBoxFlags(success bool) uint32 {
 	if success {
-		image = "Information"
+		return winMBOK | winMBIconInformation | winMBSetForeground
 	}
-	return fmt.Sprintf(
-		`Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, $env:AGY_DIALOG_TITLE, [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::%s)`,
-		image,
-	)
+	return winMBOK | winMBIconError | winMBSetForeground
 }
 
 func notifyWithWindowsDialog(success bool, title, message string) bool {
-	psPath, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		psPath, err = exec.LookPath("powershell")
-		if err != nil {
-			return false
-		}
-	}
-	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-STA", "-Command", buildWindowsNotifyScript(success))
-	cmd.Env = append(os.Environ(), "AGY_DIALOG_MSG="+message, "AGY_DIALOG_TITLE="+title)
-	return cmd.Run() == nil
+	return windowsMessageBox(message, title, windowsNotifyMessageBoxFlags(success)) != 0
 }
 
 func notifyWithLinuxZenity(success bool, title, message string) bool {

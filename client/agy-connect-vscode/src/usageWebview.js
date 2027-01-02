@@ -60,7 +60,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.9.0';
+let DEFAULT_EXTENSION_VERSION = '2.0.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -938,8 +938,8 @@ function renderExtensionUpdatesCard(updateState, { compact = false } = {}) {
   const status = typeof st.status === 'string' ? st.status.trim() : 'idle';
   const currentVerTag = formatVersionTag(st.currentVersion || DEFAULT_EXTENSION_VERSION);
   const isPinned = Boolean(st.hostPinned || st.requirePinnedHost);
-  const rawMode = typeof st.autoUpdateMode === 'string' ? st.autoUpdateMode.trim().toLowerCase() : 'auto';
-  const autoUpdateMode = ['auto', 'notify', 'off'].includes(rawMode) ? rawMode : 'auto';
+  const rawMode = typeof st.autoUpdateMode === 'string' ? st.autoUpdateMode.trim().toLowerCase() : 'notify';
+  const autoUpdateMode = ['auto', 'notify', 'off'].includes(rawMode) ? rawMode : 'notify';
   const pinLabel = isPinned ? 'Host-pinned ✓' : 'Unpinned';
   const summaryLine = `${currentVerTag} · ${pinLabel} · Auto-update (${autoUpdateMode})`;
 

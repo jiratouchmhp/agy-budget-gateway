@@ -1,6 +1,6 @@
 # Linux Fleet Deployment Kit (systemd + Ansible)
 
-Roll out Antigravity Enterprise Budget Gateway across managed Linux workstations (Ubuntu, Debian, RHEL, Fedora, Cloudtop/VDI) using either the bash installer or Ansible.
+Roll out AI Enterprise Gateway across managed Linux workstations (Ubuntu, Debian, RHEL, Fedora, Cloudtop/VDI) using either the bash installer or Ansible.
 
 ## Files in this kit
 
@@ -58,6 +58,7 @@ ansible-playbook -i inventory.ini client/mdm/linux/ansible/antigravity_playbook.
 ansible-playbook -i inventory.ini client/mdm/linux/ansible/antigravity_playbook.yml \
   -e agy_mode=mtls \
   -e agy_gateway_url="https://agy-gateway.company.com" \
+  -e agy_mtls_key_owner="alice" \
   -e agy_ca_cert_src="./certs/corp-root-ca.pem"
 ```
 
@@ -80,7 +81,6 @@ sudo bash client/mdm/linux/install_antigravity_linux.sh --uninstall
 
 # User-level config restoration (restores ~/.config/antigravity/backups/original-config.json):
 agy-connect revert --yes
-# or: bash client/setup/setup_laptop_unix.sh --reset
 ```
 
 See [Admin & Developer Onboarding](../../../docs/onboarding.md) for fleet prerequisites and identity setup.

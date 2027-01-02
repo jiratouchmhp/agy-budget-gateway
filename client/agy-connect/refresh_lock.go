@@ -13,15 +13,17 @@ import (
 const refreshLockRetryInterval = 15 * time.Millisecond
 
 // DefaultRefreshLockPath returns ~/.config/antigravity/refresh.lock (or a profile-specific
-// lock path when homeDir is provided).
+// lock path when homeDir is provided), aligned with the VS Code extension's lock contract.
+// Returns "" if the home directory cannot be resolved; callers MUST fail closed rather than
+// falling back to a shared world-writable /tmp directory.
 func DefaultRefreshLockPath(homeDir string) string {
 	dir := strings.TrimSpace(homeDir)
 	if dir == "" {
-		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
-			dir = h
-		} else {
-			dir = os.TempDir()
+		h, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(h) == "" {
+			return ""
 		}
+		dir = h
 	}
 	return filepath.Join(dir, ".config", "antigravity", "refresh.lock")
 }
@@ -32,7 +34,7 @@ func DefaultRefreshLockPath(homeDir string) string {
 func AcquireRefreshFileLock(ctx context.Context, lockPath string) (func(), error) {
 	cleaned := strings.TrimSpace(lockPath)
 	if cleaned == "" {
-		return func() {}, nil
+		return nil, errors.New("refresh lock path is empty (unable to resolve home directory); refusing insecure /tmp fallback")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -40,14 +42,43 @@ func AcquireRefreshFileLock(ctx context.Context, lockPath string) (func(), error
 
 	dir := filepath.Dir(cleaned)
 	if dir != "" && dir != "." {
+		if dInfo, lErr := os.Lstat(dir); lErr == nil && dInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing to open refresh lock inside symlinked directory %s", dir)
+		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create refresh lock directory %s: %w", dir, err)
 		}
 	}
 
-	f, err := os.OpenFile(cleaned, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
+	created := false
+	f, err := os.OpenFile(cleaned, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		created = true
+	} else if errors.Is(err, os.ErrExist) {
+		if info, lErr := os.Lstat(cleaned); lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing to open symlinked refresh lock %s", cleaned)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("refresh lock %s is not a regular file", cleaned)
+			}
+		} else if errors.Is(lErr, os.ErrNotExist) {
+			created = true
+		} else {
+			return nil, fmt.Errorf("stat refresh lock %s: %w", cleaned, lErr)
+		}
+		f, err = openRefreshLockFileNoFollow(cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("open refresh lock file %s: %w", cleaned, err)
+		}
+	} else {
 		return nil, fmt.Errorf("open refresh lock file %s: %w", cleaned, err)
+	}
+	if created {
+		if aclErr := lockWindowsFileOwnerACL(cleaned); aclErr != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock refresh lock ACL %s: %w", cleaned, aclErr)
+		}
 	}
 
 	for {

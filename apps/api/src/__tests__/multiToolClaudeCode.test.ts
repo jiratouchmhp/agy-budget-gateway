@@ -168,9 +168,9 @@ afterEach(async () => {
 
 describe('Release 1: Multi-tool Claude Code and optional terminal agent contracts', () => {
   it('defaults all seven ops_settings columns to off or null and keeps PG, schema.sql, and SQLite DDL in sync', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.9.0');
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('2.0.0');
     const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.9\.0/g)).toHaveLength(2);
+    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=2\.0\.0/g)).toHaveLength(2);
 
     expect(DEFAULT_OPS_SETTINGS.claudeCodeEnabled).toBe(false);
     expect(DEFAULT_OPS_SETTINGS.distTerminalAgentEnabled).toBe(false);
@@ -642,13 +642,11 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
         expect(script).toContain('/binary/darwin/');
         expect(script).toContain('shasum -a 256');
         expect(script).toContain('/usr/local/bin/agy-connect');
-        expect(script).not.toContain('service install');
-        expect(script).toContain(
-          'Background service setup runs when the user completes agy-connect login.',
-        );
-        expect(bundle.notes.join(' ')).not.toContain('service install');
+        expect(script).toContain('service install');
+        expect(bundle.notes.join(' ')).toContain('service install');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('/usr/local/bin/agy-connect');
+        expect(detect).toContain('--list-extensions');
         const installFile = path.join(tmpDir, bundle.installScriptFilename);
         const detectFile = path.join(tmpDir, bundle.detectOrServiceFilename ?? 'detect-macos.sh');
         fs.writeFileSync(installFile, script, 'utf8');
@@ -668,29 +666,25 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
         expect(script).toContain(
           "[Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')",
         );
-        expect(script).not.toContain('service install');
-        expect(script).toContain(
-          'Background service setup runs when the user completes agy-connect login.',
-        );
-        expect(bundle.notes.join(' ')).not.toContain('service install');
+        expect(script).toContain('service install');
+        expect(bundle.notes.join(' ')).toContain('service install');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('C:\\Program Files\\Antigravity\\agy-connect.exe');
+        expect(detect).toContain('--list-extensions');
       } else {
         expect(script).toContain('chmod 0755 "${TMP_DIR}"');
         expect(script).toContain(
-          'runuser -u "${TARGET_USER}" -- "${CLI_BIN}" --install-extension "${VSIX_PATH}" --force',
+          'runuser -u "${run_user}" -- "${cli_bin}" --install-extension "${VSIX_PATH}" --force',
         );
         expect(script).toContain('/binary/linux/');
         expect(script).toContain('sha256sum');
         expect(script).toContain('/usr/local/bin/agy-connect');
-        expect(script).not.toContain('service install');
-        expect(script).toContain(
-          'Background service setup runs when the user completes agy-connect login.',
-        );
-        expect(bundle.notes.join(' ')).not.toContain('service install');
+        expect(script).toContain('service install');
+        expect(bundle.notes.join(' ')).toContain('service install');
         expect(script).not.toContain('`');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('/usr/local/bin/agy-connect');
+        expect(detect).toContain('--list-extensions');
         const installFile = path.join(tmpDir, bundle.installScriptFilename);
         const detectFile = path.join(tmpDir, bundle.detectOrServiceFilename ?? 'detect-linux.sh');
         fs.writeFileSync(installFile, script, 'utf8');

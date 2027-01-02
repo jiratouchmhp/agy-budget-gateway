@@ -321,6 +321,13 @@ function createCopilotProvider({
   }
 
   async function provideLanguageModelChatInformation(options) {
+    const caller =
+      options && typeof options.requestInitiator === 'string'
+        ? options.requestInitiator.trim()
+        : '';
+    if (caller && !COPILOT_CALLERS.has(caller)) {
+      return [];
+    }
     if (!getConnection() && !isConnecting() && options && options.silent === false) {
       await vscodeApi.commands.executeCommand('agyConnect.connect');
     }
@@ -332,10 +339,13 @@ function createCopilotProvider({
   }
 
   async function provideLanguageModelChatResponse(information, messages, options, progress, token) {
-    // Another extension could use these models without the user noticing. VS Code does not ask.
-    // A version that does not name the caller must not take the models away from Copilot.
-    const caller = options.requestInitiator;
-    if (caller && !COPILOT_CALLERS.has(caller)) {
+    // Another extension could use these models without the user noticing. VS Code 1.147+ populates
+    // requestInitiator; fail closed when the caller is absent or not GitHub Copilot.
+    const caller =
+      options && typeof options.requestInitiator === 'string'
+        ? options.requestInitiator.trim()
+        : '';
+    if (!caller || !COPILOT_CALLERS.has(caller)) {
       throw vscodeApi.LanguageModelError.NoPermissions('Only GitHub Copilot can use these models.');
     }
 

@@ -132,17 +132,17 @@ func TestRelease2VerifyRouteEndpoint(t *testing.T) {
 	})
 	client := proxySrv.Client()
 
-	// Missing secret -> 401
+	// Missing secret -> 403 (CLI-24 canonical status)
 	resp, err := client.Get(proxySrv.URL + "/_agy_connect/verify-route")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("missing secret: got %d, want 401", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing secret: got %d, want 403", resp.StatusCode)
 	}
 
-	// Copilot CLI key cannot call verify-route -> 401
+	// Copilot CLI key cannot call verify-route -> 403
 	req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/verify-route", nil)
 	req.Header.Set("Authorization", "Bearer "+deriveCopilotCLIKey(localSecret))
 	resp, err = client.Do(req)
@@ -150,8 +150,8 @@ func TestRelease2VerifyRouteEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("copilot key: got %d, want 401", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("copilot key: got %d, want 403", resp.StatusCode)
 	}
 
 	// POST -> 405
@@ -266,12 +266,15 @@ func TestRelease2DoctorClockSkew(t *testing.T) {
 
 func TestRelease2ProxyTransportTimeoutAndOccupiedPortFallback(t *testing.T) {
 	proxyClient := newProxyHTTPClient()
-	if tr, ok := proxyClient.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != 0 {
-		t.Fatalf("expected proxy client ResponseHeaderTimeout=0, got %+v", proxyClient.Transport)
+	if rt, ok := proxyClient.Transport.(*reloadingCATransport); !ok || rt.responseHeaderTimeout != 0 {
+		t.Fatalf("expected proxy client reloadingCATransport with ResponseHeaderTimeout=0, got %+v", proxyClient.Transport)
+	}
+	if proxyClient.CheckRedirect == nil || proxyClient.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatalf("expected proxy client to refuse following upstream redirects")
 	}
 	brokerClient := newUpstreamHTTPClient()
-	if tr, ok := brokerClient.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 2*time.Minute {
-		t.Fatalf("expected bounded broker client ResponseHeaderTimeout, got %+v", brokerClient.Transport)
+	if rt, ok := brokerClient.Transport.(*reloadingCATransport); !ok || rt.responseHeaderTimeout <= 0 || rt.responseHeaderTimeout > 2*time.Minute {
+		t.Fatalf("expected bounded broker client reloadingCATransport ResponseHeaderTimeout, got %+v", brokerClient.Transport)
 	}
 
 	// Simulate another non-agy-connect HTTP server (e.g. wrangler dev) occupying the target port.
@@ -407,7 +410,7 @@ func TestRelease2RevertRestoresOriginalKeysPreservesNonManagedAndSymlink(t *test
 		}
 	})
 
-	t.Run("preserves symlink on ApplyConfig, SyncAllowedModels, and Revert", func(t *testing.T) {
+	t.Run("refuses symlink on ApplyConfig and leaves target untouched (CLI-22)", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlinks require privileges on Windows")
 		}
@@ -428,33 +431,16 @@ func TestRelease2RevertRestoresOriginalKeysPreservesNonManagedAndSymlink(t *test
 		if err := os.Symlink(target, mgr.GeminiConfigPath()); err != nil {
 			t.Fatal(err)
 		}
-		assertSymlink := func(stage string) {
-			t.Helper()
-			info, err := os.Lstat(mgr.GeminiConfigPath())
-			if err != nil || info.Mode()&os.ModeSymlink == 0 {
-				t.Fatalf("%s: expected config.json to remain a symlink, info=%v err=%v", stage, info, err)
-			}
-		}
 
-		if err := mgr.ApplyConfig(ApplyConfigOptions{Port: 8787, LocalSecret: "sec-link", NoOtel: true}); err != nil {
-			t.Fatal(err)
+		err := mgr.ApplyConfig(ApplyConfigOptions{Port: 8787, LocalSecret: "sec-link", NoOtel: true})
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink refusal error from ApplyConfig, got: %v", err)
 		}
-		assertSymlink("after ApplyConfig")
-		if !strings.Contains(mustRead(t, target), "http://127.0.0.1:8787") {
-			t.Fatalf("symlink target was not updated: %s", mustRead(t, target))
-		}
-
-		if _, err := mgr.SyncAllowedModels([]AllowedModelEntry{{ModelID: "gemini-4-neon", DisplayName: "Neon", Provider: "google"}}); err != nil {
-			t.Fatal(err)
-		}
-		assertSymlink("after SyncAllowedModels")
-
-		if _, err := mgr.Revert(); err != nil {
-			t.Fatal(err)
-		}
-		assertSymlink("after Revert")
 		if got := mustRead(t, target); got != orig {
-			t.Fatalf("symlink target after Revert = %q, want %q", got, orig)
+			t.Fatalf("symlink target was modified: %q, want %q", got, orig)
+		}
+		if strings.Contains(mustRead(t, target), "sec-link") {
+			t.Fatal("local secret leaked into symlink target")
 		}
 	})
 }
@@ -598,13 +584,13 @@ func TestRelease2CopilotCLICWDAttributionAndSessionHeader(t *testing.T) {
 		}
 	}
 
-	// 5. Tampered HMAC before dot -> 401.
+	// 5. Tampered HMAC before dot -> 403 (CLI-24 canonical status).
 	badKey := strings.Repeat("0", len(key)) + "." + encodedPayments
 	resp, _ = callProxy(t, http.MethodPost, proxySrv.URL+"/v1/chat/completions", "{}", map[string]string{
 		"Authorization": "Bearer " + badKey,
 	})
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("tampered HMAC with valid cwd: got %d, want 401", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("tampered HMAC with valid cwd: got %d, want 403", resp.StatusCode)
 	}
 }
 
@@ -771,7 +757,7 @@ func TestRelease2RebrandLabelsPreservingIdentifiers(t *testing.T) {
 	for _, want := range []string{
 		`Name="AI Enterprise Gateway"`,
 		`Description="AI Enterprise Gateway Local Broker and URL Handler"`,
-		`UpgradeCode="7E9C4B2A-61B4-4F8C-9E3A-1D5B8F02A941"`,
+		`7E9C4B2A-61B4-4F8C-9E3A-1D5B8F02A941`,
 		`Name="agy-connect.exe"`,
 	} {
 		if !strings.Contains(wxs, want) {

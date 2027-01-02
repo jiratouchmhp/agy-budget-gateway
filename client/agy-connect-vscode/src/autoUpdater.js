@@ -11,7 +11,18 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 const { BRAND_NAME } = require('./brand');
+const { withRefreshFileLock } = require('./jsonFiles');
 const { createOutboundRequest } = require('./netTransport');
+
+// Injected at build time via `AGY_UPDATE_SIGNING_PUBLIC_KEY_B64` in `scripts/build_vsix.mjs`.
+// When empty/unset, `autoUpdate` stays clamped to `"notify"` and unsigned installs fail closed.
+const PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64 = '';
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const MAX_CHECKSUMS_BYTES = 1 * 1024 * 1024; // 1 MiB safety cap for SHA256SUMS
+const MAX_SIGNATURE_BYTES = 16 * 1024; // 16 KiB safety cap for detached Ed25519 signature
+const UPDATE_JITTER_RATIO = 0.2; // ±20% jitter on scheduled update checks
+const INSTALL_LOCK_TIMEOUT_MS = 15 * 1000;
+const INSTALL_LOCK_STALE_MS = 5 * 60 * 1000;
 
 const LOCAL_FILE_HEADER_SIG = 0x04034b50;
 const CENTRAL_DIR_HEADER_SIG = 0x02014b50;
@@ -188,7 +199,9 @@ function shouldOfferUpdate({
       compareSemver(remVer, curVer) === 0 &&
       curHash &&
       remHash &&
-      curHash !== remHash,
+      /^\d+$/.test(curHash) &&
+      /^\d+$/.test(remHash) &&
+      BigInt(remHash) > BigInt(curHash),
   );
   const serverBehindMinVersion = Boolean(
     mandatory &&
@@ -459,40 +472,191 @@ function isHostRuleAuthorizedByPolicy(candidateRule, requiredRules) {
 }
 
 /**
+ * Parses a base64-encoded Ed25519 public key (either 32-byte raw or 44-byte SPKI DER).
+ * @param {string} keyB64
+ * @returns {crypto.KeyObject}
+ */
+function parseEd25519PublicKey(keyB64) {
+  const cleaned = typeof keyB64 === 'string' ? keyB64.trim() : '';
+  if (!cleaned) {
+    throw new AutoUpdateError(
+      'No pinned Ed25519 update signing public key is configured (automatic installs disabled)',
+      'SIGNATURE_KEY_MISSING',
+    );
+  }
+  const normalized = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+  const padded =
+    normalized.length % 4 === 0 ? normalized : normalized + '='.repeat(4 - (normalized.length % 4));
+  let raw;
+  try {
+    raw = Buffer.from(padded, 'base64');
+  } catch {
+    throw new AutoUpdateError('Pinned Ed25519 public key is not valid base64', 'SIGNATURE_KEY_INVALID');
+  }
+  const spkiDer = raw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, raw]) : raw;
+  let keyObj;
+  try {
+    keyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  } catch {
+    throw new AutoUpdateError('Pinned update signing public key is invalid', 'SIGNATURE_KEY_INVALID');
+  }
+  if (keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new AutoUpdateError('Pinned update signing public key must be Ed25519', 'SIGNATURE_KEY_INVALID');
+  }
+  return keyObj;
+}
+
+/**
+ * Parses `SHA256SUMS` / `checksums.txt` lines (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
+ * @param {string} text
+ * @returns {Map<string, string>}
+ */
+function parseChecksumsFile(text) {
+  const entries = new Map();
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+    if (!match) continue;
+    const hash = match[1].toLowerCase();
+    const rawName = match[2].trim();
+    if (!rawName) continue;
+    entries.set(rawName, hash);
+    const base = path.posix.basename(rawName.replace(/\\/g, '/'));
+    if (base && !entries.has(base)) {
+      entries.set(base, hash);
+    }
+  }
+  return entries;
+}
+
+function decodeEd25519Signature(signatureBuffer) {
+  const buf = Buffer.isBuffer(signatureBuffer)
+    ? signatureBuffer
+    : typeof signatureBuffer === 'string'
+      ? Buffer.from(signatureBuffer, 'utf8')
+      : null;
+  if (!buf || buf.length === 0) return null;
+  if (buf.length === 64) return buf;
+  const text = buf.toString('utf8').trim();
+  if (/^[A-Za-z0-9+/=_-]+$/.test(text)) {
+    const normalized = text.replace(/-/g, '+').replace(/_/g, '/');
+    const padded =
+      normalized.length % 4 === 0
+        ? normalized
+        : normalized + '='.repeat(4 - (normalized.length % 4));
+    const decoded = Buffer.from(padded, 'base64');
+    if (decoded.length === 64) return decoded;
+  }
+  return null;
+}
+
+/**
+ * Verifies a detached Ed25519 signature over raw `SHA256SUMS` bytes and confirms
+ * `expectedSha256` appears in the signed checksums file for one of `expectedFilenames`.
+ */
+function verifyChecksumsSignature({
+  checksumsBuffer,
+  signatureBuffer,
+  pinnedPublicKeyB64,
+  expectedFilenames = ['agy-connect.vsix', 'extension.vsix'],
+  expectedSha256,
+}) {
+  const pubKey = parseEd25519PublicKey(pinnedPublicKeyB64);
+  if (!Buffer.isBuffer(checksumsBuffer) || checksumsBuffer.length === 0) {
+    throw new AutoUpdateError('Signed SHA256SUMS payload is missing or empty', 'SIGNATURE_MISSING');
+  }
+  const rawSig = decodeEd25519Signature(signatureBuffer);
+  if (!rawSig) {
+    throw new AutoUpdateError(
+      'Detached Ed25519 signature is missing or malformed (expected 64-byte raw or base64 signature)',
+      'SIGNATURE_INVALID',
+    );
+  }
+  let valid = false;
+  try {
+    valid = crypto.verify(null, checksumsBuffer, pubKey, rawSig);
+  } catch {
+    valid = false;
+  }
+  if (!valid) {
+    throw new AutoUpdateError(
+      'Ed25519 signature verification failed for SHA256SUMS',
+      'SIGNATURE_INVALID',
+    );
+  }
+
+  const normalizedExpected =
+    typeof expectedSha256 === 'string' ? expectedSha256.trim().toLowerCase() : '';
+  if (!SHA256_HEX_RE.test(normalizedExpected)) {
+    throw new AutoUpdateError(
+      'Expected SHA-256 checksum is missing or invalid',
+      'CHECKSUM_MISMATCH',
+    );
+  }
+
+  const checksums = parseChecksumsFile(checksumsBuffer.toString('utf8'));
+  const names = (Array.isArray(expectedFilenames) ? expectedFilenames : [expectedFilenames])
+    .filter((n) => typeof n === 'string' && n.trim())
+    .map((n) => n.trim());
+
+  let matchedHash = null;
+  let matchedName = null;
+  for (const name of names) {
+    if (checksums.has(name)) {
+      matchedHash = checksums.get(name);
+      matchedName = name;
+      break;
+    }
+  }
+  if (!matchedHash) {
+    throw new AutoUpdateError(
+      `Signed SHA256SUMS does not contain an entry for ${names[0] || 'agy-connect.vsix'}`,
+      'CHECKSUM_NOT_SIGNED',
+    );
+  }
+  if (
+    !crypto.timingSafeEqual(Buffer.from(matchedHash, 'hex'), Buffer.from(normalizedExpected, 'hex'))
+  ) {
+    throw new AutoUpdateError(
+      `VSIX checksum does not match signed SHA256SUMS entry for ${matchedName}`,
+      'CHECKSUM_MISMATCH',
+    );
+  }
+  return { verified: true, filename: matchedName, sha256: matchedHash };
+}
+
+function applyUpdateJitter(delayMs, randomFn = Math.random, ratio = UPDATE_JITTER_RATIO) {
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return 0;
+  const rRaw = typeof randomFn === 'function' ? Number(randomFn()) : Math.random();
+  const r = Number.isFinite(rRaw) ? Math.max(0, Math.min(0.999999999, rRaw)) : 0.5;
+  const factor = 1 - ratio + r * ratio * 2;
+  return Math.max(1, Math.round(delayMs * factor));
+}
+
+/**
  * Cryptographically and structurally verifies a downloaded `.vsix` buffer before installation:
  * 1. Validates 64-hex `expectedSha256` and compares SHA-256 via `crypto.timingSafeEqual` (`CHECKSUM_MISMATCH`).
  * 2. Reads `extension/package.json` and verifies publisher & extension name (`PACKAGE_IDENTITY_MISMATCH`).
- * 3. When host pinning is active (`requirePinnedHost === true` or `requiredTrustedHosts.length > 0`),
+ * 3. When `expectedVersion` is provided, asserts internal version matches (`PACKAGE_VERSION_MISMATCH`).
+ *    When `currentVersion` is provided, asserts internal version is strictly newer (`PACKAGE_VERSION_DOWNGRADE`).
+ * 4. When host pinning is active (`requirePinnedHost === true` or `requiredTrustedHosts.length > 0`),
  *    reads `extension/defaults.json` and verifies `defaults.requirePinnedHost === true` AND every
  *    host in `defaults.trustedBrokerHosts` matches `requiredTrustedHosts` (`PACKAGE_PINNING_DOWNGRADE`).
- *
- * @param {Buffer} vsixBuffer
- * @param {{
- *   expectedSha256: string,
- *   expectedPublisher?: string,
- *   expectedName?: string,
- *   requiredTrustedHosts?: string[],
- *   requirePinnedHost?: boolean
- * }} options
- * @returns {{
- *   sha256: string,
- *   version: string,
- *   buildHash: string | null,
- *   publisher: string,
- *   name: string,
- *   defaults: Record<string, any> | null
- * }}
+ *    Automatic download-host rotation (`allowTrustedHostRotation`) is intentionally NOT permitted.
+ *    When `allowImmutableWithoutDefaults === true` (Ed25519-verified immutable VSIX paired with
+ *    OS-managed `managed_extension_settings.json`), an absent `defaults.json` is accepted.
  */
 function verifyVsixPackageIntegrity(vsixBuffer, options = {}) {
   const {
     expectedSha256,
     expectedPublisher = DEFAULT_EXPECTED_PUBLISHER,
     expectedName = DEFAULT_EXPECTED_NAME,
+    expectedVersion = null,
+    currentVersion = null,
     requiredTrustedHosts = [],
     requirePinnedHost = false,
-    allowTrustedHostRotation = false,
-    sourceHostTrusted = false,
-    downloadUrl = null,
+    allowImmutableWithoutDefaults = false,
   } = options;
 
   if (!Buffer.isBuffer(vsixBuffer) || vsixBuffer.length === 0) {
@@ -537,45 +701,53 @@ function verifyVsixPackageIntegrity(vsixBuffer, options = {}) {
     );
   }
 
+  if (typeof expectedVersion === 'string' && expectedVersion.trim()) {
+    const cleanExpectedVer = expectedVersion.trim().replace(/^[vV]/, '');
+    const cleanActualVer = actualVersion.replace(/^[vV]/, '');
+    if (cleanActualVer !== cleanExpectedVer || compareSemver(actualVersion, expectedVersion) !== 0) {
+      throw new AutoUpdateError(
+        `VSIX internal version mismatch (expected ${cleanExpectedVer}, got ${cleanActualVer})`,
+        'PACKAGE_VERSION_MISMATCH',
+      );
+    }
+  }
+
+  if (typeof currentVersion === 'string' && currentVersion.trim()) {
+    if (compareSemver(actualVersion, currentVersion) <= 0) {
+      throw new AutoUpdateError(
+        `VSIX update rejected: package version ${actualVersion} is not strictly newer than current version ${currentVersion}`,
+        'PACKAGE_VERSION_DOWNGRADE',
+      );
+    }
+  }
+
   const defaults = parseZipJsonEntry(vsixBuffer, 'extension/defaults.json');
   const cleanedRequired = normalizeTrustedBrokerHosts(requiredTrustedHosts);
   const mustEnforcePinning = requirePinnedHost === true || cleanedRequired.length > 0;
 
   if (mustEnforcePinning) {
     if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) {
-      throw new AutoUpdateError(
-        'VSIX update rejected: missing extension/defaults.json under host-pinned policy',
-        'PACKAGE_PINNING_DOWNGRADE',
-      );
-    }
-    if (defaults.requirePinnedHost !== true) {
-      throw new AutoUpdateError(
-        'VSIX update rejected: package attempts to downgrade or strip requirePinnedHost',
-        'PACKAGE_PINNING_DOWNGRADE',
-      );
-    }
-    const pkgTrusted = normalizeTrustedBrokerHosts(defaults.trustedBrokerHosts);
-    if (pkgTrusted.length === 0) {
-      throw new AutoUpdateError(
-        'VSIX update rejected: package has empty trustedBrokerHosts under host-pinned policy',
-        'PACKAGE_PINNING_DOWNGRADE',
-      );
-    }
-    if (cleanedRequired.length > 0) {
-      let rotationAuthorized = false;
-      if (allowTrustedHostRotation === true || sourceHostTrusted === true) {
-        if (typeof downloadUrl === 'string' && downloadUrl.trim()) {
-          try {
-            const parsedDownload = new URL(downloadUrl.trim());
-            rotationAuthorized =
-              parsedDownload.protocol === 'https:' &&
-              isHostRuleAuthorizedByPolicy(parsedDownload.hostname, cleanedRequired);
-          } catch {
-            rotationAuthorized = false;
-          }
-        }
+      if (!allowImmutableWithoutDefaults) {
+        throw new AutoUpdateError(
+          'VSIX update rejected: missing extension/defaults.json under host-pinned policy',
+          'PACKAGE_PINNING_DOWNGRADE',
+        );
       }
-      if (!rotationAuthorized) {
+    } else {
+      if (defaults.requirePinnedHost !== true) {
+        throw new AutoUpdateError(
+          'VSIX update rejected: package attempts to downgrade or strip requirePinnedHost',
+          'PACKAGE_PINNING_DOWNGRADE',
+        );
+      }
+      const pkgTrusted = normalizeTrustedBrokerHosts(defaults.trustedBrokerHosts);
+      if (pkgTrusted.length === 0) {
+        throw new AutoUpdateError(
+          'VSIX update rejected: package has empty trustedBrokerHosts under host-pinned policy',
+          'PACKAGE_PINNING_DOWNGRADE',
+        );
+      }
+      if (cleanedRequired.length > 0) {
         for (const hostRule of pkgTrusted) {
           if (!isHostRuleAuthorizedByPolicy(hostRule, cleanedRequired)) {
             throw new AutoUpdateError(
@@ -679,17 +851,37 @@ function parseManifestUpdateInfo(manifest, manifestUrl = null) {
   const rawSha256 = firstNonEmptyString(manifest.vsixSha256, vsixArtifact && vsixArtifact.sha256);
   const expectedSha256 = rawSha256 ? rawSha256.toLowerCase() : null;
 
-  let downloadUrl = firstNonEmptyString(
-    manifest.vsixDownloadUrl,
-    vsixArtifact && vsixArtifact.downloadUrl,
-  );
-  if (downloadUrl && manifestUrl && !/^[a-z][a-z0-9+.-]*:\/\//i.test(downloadUrl)) {
-    try {
-      downloadUrl = new URL(downloadUrl, manifestUrl).toString();
-    } catch {
-      // Leave invalid URL to fail strict URL validation
+  const resolveRel = (raw) => {
+    if (raw && manifestUrl && !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+      try {
+        return new URL(raw, manifestUrl).toString();
+      } catch {
+        return raw;
+      }
     }
-  }
+    return raw;
+  };
+
+  const downloadUrl = resolveRel(
+    firstNonEmptyString(manifest.vsixDownloadUrl, vsixArtifact && vsixArtifact.downloadUrl),
+  );
+  const checksumsUrl = resolveRel(
+    firstNonEmptyString(manifest.checksumsUrl, vsixArtifact && vsixArtifact.checksumsUrl),
+  );
+  const signatureUrl = resolveRel(
+    firstNonEmptyString(
+      manifest.checksumsSigUrl,
+      manifest.checksumsSignatureUrl,
+      manifest.signatureUrl,
+      manifest.vsixSignatureUrl,
+      vsixArtifact && vsixArtifact.signatureUrl,
+      checksumsUrl ? `${checksumsUrl}.sig` : null,
+    ),
+  );
+  const artifactFilename = firstNonEmptyString(
+    vsixArtifact && vsixArtifact.filename,
+    'agy-connect.vsix',
+  );
 
   return {
     remoteVersion,
@@ -697,6 +889,9 @@ function parseManifestUpdateInfo(manifest, manifestUrl = null) {
     minClientVersion,
     expectedSha256,
     downloadUrl,
+    checksumsUrl,
+    signatureUrl,
+    artifactFilename,
     vsixAvailable: vsixArtifact
       ? vsixArtifact.available !== false
       : Boolean(downloadUrl && expectedSha256),
@@ -917,6 +1112,7 @@ function createAutoUpdater(options = {}) {
   const expectedPublisher = options.expectedPublisher || DEFAULT_EXPECTED_PUBLISHER;
   const expectedName = options.expectedName || DEFAULT_EXPECTED_NAME;
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  const randomFn = typeof options.randomFn === 'function' ? options.randomFn : Math.random;
   const logger = options.logger || null;
 
   function log(level, msg) {
@@ -932,16 +1128,28 @@ function createAutoUpdater(options = {}) {
 
   function resolveRuntimeConfig() {
     const dyn = typeof options.getConfig === 'function' ? options.getConfig() || {} : {};
+    const pinnedPublicKeyB64 = String(
+      dyn.pinnedPublicKeyB64 !== undefined
+        ? dyn.pinnedPublicKeyB64
+        : options.pinnedPublicKeyB64 !== undefined
+          ? options.pinnedPublicKeyB64
+          : PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64,
+    ).trim();
+    const signingKeyConfigured = Boolean(pinnedPublicKeyB64);
     const rawMode = String(
       dyn.autoUpdateMode !== undefined
         ? dyn.autoUpdateMode
         : options.autoUpdateMode !== undefined
           ? options.autoUpdateMode
-          : 'auto',
+          : 'notify',
     )
       .trim()
       .toLowerCase();
-    const autoUpdateMode = ['auto', 'notify', 'off'].includes(rawMode) ? rawMode : 'auto';
+    let autoUpdateMode = ['auto', 'notify', 'off'].includes(rawMode) ? rawMode : 'notify';
+    // Fail closed: without a build-time pinned Ed25519 key, keep autoUpdate clamped to "notify".
+    if (!signingKeyConfigured && autoUpdateMode === 'auto') {
+      autoUpdateMode = 'notify';
+    }
     const trustedBrokerHosts = normalizeTrustedBrokerHosts(
       dyn.trustedBrokerHosts !== undefined
         ? dyn.trustedBrokerHosts
@@ -955,8 +1163,11 @@ function createAutoUpdater(options = {}) {
         ? dyn.allowInsecureLocalhost
         : options.allowInsecureLocalhost,
     );
+    const managedPolicyPinned = Boolean(
+      dyn.managedPolicyPinned !== undefined ? dyn.managedPolicyPinned : options.managedPolicyPinned,
+    );
     const currentVersion = String(
-      dyn.currentVersion || options.currentVersion || '1.9.0',
+      dyn.currentVersion || options.currentVersion || '2.0.0',
     ).trim();
     const currentBuildHash =
       typeof (dyn.currentBuildHash !== undefined ? dyn.currentBuildHash : options.currentBuildHash) ===
@@ -972,6 +1183,9 @@ function createAutoUpdater(options = {}) {
       trustedBrokerHosts,
       requirePinnedHost,
       allowInsecureLocalhost,
+      managedPolicyPinned,
+      pinnedPublicKeyB64,
+      signingKeyConfigured,
       autoUpdateMode,
       currentVersion,
       currentBuildHash,
@@ -994,9 +1208,14 @@ function createAutoUpdater(options = {}) {
     checkedAt: null,
     error: null,
     errorCode: null,
+    manifestUrl: null,
     downloadUrl: null,
+    checksumsUrl: null,
+    signatureUrl: null,
+    artifactFilename: 'agy-connect.vsix',
     expectedSha256: null,
     autoUpdateMode: initialCfg.autoUpdateMode,
+    signingKeyConfigured: initialCfg.signingKeyConfigured,
     hostPinned: initialCfg.trustedBrokerHosts.length > 0,
     requirePinnedHost: initialCfg.requirePinnedHost,
   };
@@ -1014,6 +1233,7 @@ function createAutoUpdater(options = {}) {
       currentVersion: cfg.currentVersion,
       currentBuildHash: cfg.currentBuildHash,
       autoUpdateMode: cfg.autoUpdateMode,
+      signingKeyConfigured: cfg.signingKeyConfigured,
       hostPinned: cfg.trustedBrokerHosts.length > 0,
       requirePinnedHost: cfg.requirePinnedHost,
     };
@@ -1027,6 +1247,7 @@ function createAutoUpdater(options = {}) {
       currentVersion: cfg.currentVersion,
       currentBuildHash: cfg.currentBuildHash,
       autoUpdateMode: cfg.autoUpdateMode,
+      signingKeyConfigured: cfg.signingKeyConfigured,
       hostPinned: cfg.trustedBrokerHosts.length > 0,
       requirePinnedHost: cfg.requirePinnedHost,
     };
@@ -1038,6 +1259,149 @@ function createAutoUpdater(options = {}) {
       }
     }
     return getState();
+  }
+
+  function resolveInstallLockPath() {
+    if (typeof options.installLockPath === 'string' && options.installLockPath.trim()) {
+      return options.installLockPath.trim();
+    }
+    const homeDir =
+      typeof options.homeDir === 'string' && options.homeDir.trim()
+        ? options.homeDir.trim()
+        : os.homedir();
+    if (!homeDir) {
+      throw new AutoUpdateError('Cannot determine home directory for install lock', 'INSTALL_LOCK_BUSY');
+    }
+    return path.join(homeDir, '.config', 'antigravity', 'vsix-install.lock');
+  }
+
+  function assertSameOriginIfUnpinned(candidateUrl, fieldName, cfg) {
+    if (cfg.trustedBrokerHosts.length > 0 || !state.manifestUrl) return;
+    try {
+      const manifestOrigin = new URL(state.manifestUrl).origin;
+      const candidateOrigin = new URL(candidateUrl).origin;
+      if (manifestOrigin !== candidateOrigin) {
+        throw new AutoUpdateError(
+          `${fieldName} origin (${candidateOrigin}) does not match manifest origin (${manifestOrigin}) while trustedBrokerHosts is empty`,
+          'UNTRUSTED_HOST',
+        );
+      }
+    } catch (err) {
+      if (err instanceof AutoUpdateError) throw err;
+      throw new AutoUpdateError(`Invalid ${fieldName} URL`, 'DOWNLOAD_FAILED');
+    }
+  }
+
+  async function fetchSignedAssetBuffer(assetUrl, fieldName, cfg, maxBytes) {
+    const validated = validateTrustedExternalUrl(assetUrl, fieldName, {
+      trustedBrokerHosts: cfg.trustedBrokerHosts,
+      requirePinnedHost: cfg.requirePinnedHost,
+      allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+    });
+    assertSameOriginIfUnpinned(validated.url, fieldName, cfg);
+    if (typeof options.fetchBuffer === 'function') {
+      return options.fetchBuffer(validated.url, fieldName);
+    }
+    const resp = await fetchTrustedBuffer(validated.url, {
+      fieldName,
+      trustedBrokerHosts: cfg.trustedBrokerHosts,
+      requirePinnedHost: cfg.requirePinnedHost,
+      allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+      headers: {
+        Accept: 'application/octet-stream, text/plain, */*',
+        ...(cfg.currentVersion ? { 'X-AGY-Client-Version': cfg.currentVersion } : {}),
+      },
+      timeoutMs: options.manifestTimeoutMs || DEFAULT_MANIFEST_TIMEOUT_MS,
+      maxBytes,
+    });
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      const err = new AutoUpdateError(
+        `${fieldName} download failed with HTTP ${resp.statusCode}`,
+        'SIGNATURE_MISSING',
+      );
+      err.statusCode = resp.statusCode;
+      throw err;
+    }
+    return resp.buffer;
+  }
+
+  async function fetchAndVerifyDetachedSignature(cfg, finalDownloadUrl, targetSha256) {
+    if (!cfg.pinnedPublicKeyB64) {
+      throw new AutoUpdateError(
+        'Unsigned update rejected: no pinned Ed25519 update signing public key is configured',
+        'SIGNATURE_KEY_MISSING',
+      );
+    }
+    const candidatePairs = [];
+    if (state.checksumsUrl) {
+      candidatePairs.push([
+        state.checksumsUrl,
+        state.signatureUrl || `${state.checksumsUrl}.sig`,
+      ]);
+    } else {
+      candidatePairs.push([
+        new URL('SHA256SUMS', finalDownloadUrl).toString(),
+        new URL('SHA256SUMS.sig', finalDownloadUrl).toString(),
+      ]);
+      candidatePairs.push([
+        new URL('checksums.txt', finalDownloadUrl).toString(),
+        new URL('checksums.txt.sig', finalDownloadUrl).toString(),
+      ]);
+    }
+
+    let lastFetchErr = null;
+    for (let i = 0; i < candidatePairs.length; i += 1) {
+      const [sumsUrl, sigUrl] = candidatePairs[i];
+      try {
+        const checksumsBuffer = await fetchSignedAssetBuffer(
+          sumsUrl,
+          'checksumsUrl',
+          cfg,
+          MAX_CHECKSUMS_BYTES,
+        );
+        const signatureBuffer = await fetchSignedAssetBuffer(
+          sigUrl,
+          'signatureUrl',
+          cfg,
+          MAX_SIGNATURE_BYTES,
+        );
+        let downloadBasename = null;
+        try {
+          downloadBasename = path.posix.basename(new URL(finalDownloadUrl).pathname);
+        } catch {
+          downloadBasename = null;
+        }
+        return verifyChecksumsSignature({
+          checksumsBuffer,
+          signatureBuffer,
+          pinnedPublicKeyB64: cfg.pinnedPublicKeyB64,
+          expectedFilenames: [
+            state.artifactFilename,
+            'agy-connect.vsix',
+            'extension.vsix',
+            downloadBasename,
+          ],
+          expectedSha256: targetSha256,
+        });
+      } catch (err) {
+        if (
+          err &&
+          (err.code === 'SIGNATURE_INVALID' ||
+            err.code === 'CHECKSUM_MISMATCH' ||
+            err.code === 'CHECKSUM_NOT_SIGNED' ||
+            err.code === 'SIGNATURE_KEY_INVALID' ||
+            err.code === 'UNTRUSTED_HOST' ||
+            err.code === 'UNTRUSTED_REDIRECT')
+        ) {
+          throw err;
+        }
+        lastFetchErr = err;
+      }
+    }
+    throw (
+      lastFetchErr ||
+      new AutoUpdateError('Unable to fetch SHA256SUMS and detached Ed25519 signature', 'SIGNATURE_MISSING')
+    );
   }
 
   async function installPendingUpdate() {
@@ -1062,6 +1426,13 @@ function createAutoUpdater(options = {}) {
         return { ok: false, error: msg, code: 'CHECKSUM_MISMATCH', state: getState() };
       }
 
+      if (!cfg.pinnedPublicKeyB64) {
+        const msg =
+          'Unsigned update rejected: no pinned Ed25519 update signing public key is configured';
+        updateState({ status: 'error', error: msg, errorCode: 'SIGNATURE_KEY_MISSING' });
+        return { ok: false, error: msg, code: 'SIGNATURE_KEY_MISSING', state: getState() };
+      }
+
       if (typeof options.installExtensionFn !== 'function') {
         const msg = 'No extension installer callback configured';
         updateState({ status: 'error', error: msg, errorCode: 'INSTALL_FAILED' });
@@ -1076,55 +1447,84 @@ function createAutoUpdater(options = {}) {
           requirePinnedHost: cfg.requirePinnedHost,
           allowInsecureLocalhost: cfg.allowInsecureLocalhost,
         });
+        assertSameOriginIfUnpinned(validatedDownload.url, 'downloadUrl', cfg);
 
         updateState({ status: 'installing', error: null, errorCode: null });
 
-        let vsixBuffer;
-        let finalDownloadUrl = validatedDownload.url;
-        if (typeof options.downloadVsix === 'function') {
-          vsixBuffer = await options.downloadVsix(validatedDownload.url);
-        } else {
-          const downloaded = await downloadVsixBufferWithMeta(validatedDownload.url, {
-            trustedBrokerHosts: cfg.trustedBrokerHosts,
-            requirePinnedHost: cfg.requirePinnedHost,
-            allowInsecureLocalhost: cfg.allowInsecureLocalhost,
-            clientVersion: cfg.currentVersion,
-            timeoutMs: options.downloadTimeoutMs || DEFAULT_DOWNLOAD_TIMEOUT_MS,
-          });
-          vsixBuffer = downloaded.buffer;
-          finalDownloadUrl = downloaded.finalUrl || validatedDownload.url;
-        }
+        const lockPath = resolveInstallLockPath();
+        const lockTimeoutMs =
+          typeof options.installLockTimeoutMs === 'number' && options.installLockTimeoutMs > 0
+            ? options.installLockTimeoutMs
+            : INSTALL_LOCK_TIMEOUT_MS;
 
-        let allowTrustedHostRotation = false;
+        let verified;
         try {
-          const parsedFinal = new URL(finalDownloadUrl);
-          allowTrustedHostRotation =
-            parsedFinal.protocol === 'https:' &&
-            cfg.trustedBrokerHosts.length > 0 &&
-            isHostRuleAuthorizedByPolicy(parsedFinal.hostname, cfg.trustedBrokerHosts);
-        } catch {
-          allowTrustedHostRotation = false;
+          verified = await withRefreshFileLock(
+            lockPath,
+            async () => {
+              let vsixBuffer;
+              let finalDownloadUrl = validatedDownload.url;
+              if (typeof options.downloadVsix === 'function') {
+                vsixBuffer = await options.downloadVsix(validatedDownload.url);
+              } else {
+                const downloaded = await downloadVsixBufferWithMeta(validatedDownload.url, {
+                  trustedBrokerHosts: cfg.trustedBrokerHosts,
+                  requirePinnedHost: cfg.requirePinnedHost,
+                  allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+                  clientVersion: cfg.currentVersion,
+                  timeoutMs: options.downloadTimeoutMs || DEFAULT_DOWNLOAD_TIMEOUT_MS,
+                });
+                vsixBuffer = downloaded.buffer;
+                finalDownloadUrl = downloaded.finalUrl || validatedDownload.url;
+              }
+              assertSameOriginIfUnpinned(finalDownloadUrl, 'downloadUrl', cfg);
+
+              // Verify detached Ed25519 signature over SHA256SUMS / checksums.txt before installing.
+              const sigCheck = await fetchAndVerifyDetachedSignature(
+                cfg,
+                finalDownloadUrl,
+                targetSha256,
+              );
+
+              const pkgVerified = verifyVsixPackageIntegrity(vsixBuffer, {
+                expectedSha256: targetSha256,
+                expectedPublisher,
+                expectedName,
+                expectedVersion: state.remoteVersion,
+                currentVersion: cfg.currentVersion,
+                requiredTrustedHosts: cfg.trustedBrokerHosts,
+                requirePinnedHost: cfg.requirePinnedHost,
+                allowImmutableWithoutDefaults: Boolean(
+                  sigCheck && sigCheck.verified && cfg.managedPolicyPinned,
+                ),
+              });
+
+              tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-connect-update-'));
+              if (process.platform !== 'win32') {
+                fs.chmodSync(tmpDir, 0o700);
+              }
+              const safeVer = pkgVerified.version.replace(/[^A-Za-z0-9._-]/g, '_');
+              const tmpVsixPath = path.join(tmpDir, `${expectedName}-${safeVer}.vsix`);
+              fs.writeFileSync(tmpVsixPath, vsixBuffer, { mode: 0o600 });
+
+              await options.installExtensionFn(tmpVsixPath, pkgVerified);
+              return pkgVerified;
+            },
+            {
+              timeoutMs: lockTimeoutMs,
+              staleMs: INSTALL_LOCK_STALE_MS,
+              useFlock: options.useFlock,
+            },
+          );
+        } catch (lockErr) {
+          if (lockErr && lockErr.code === 'REFRESH_LOCK_TIMEOUT') {
+            throw new AutoUpdateError(
+              'Another VS Code window is currently installing an extension update',
+              'INSTALL_LOCK_BUSY',
+            );
+          }
+          throw lockErr;
         }
-
-        const verified = verifyVsixPackageIntegrity(vsixBuffer, {
-          expectedSha256: targetSha256,
-          expectedPublisher,
-          expectedName,
-          requiredTrustedHosts: cfg.trustedBrokerHosts,
-          requirePinnedHost: cfg.requirePinnedHost,
-          allowTrustedHostRotation,
-          downloadUrl: finalDownloadUrl,
-        });
-
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-connect-update-'));
-        if (process.platform !== 'win32') {
-          fs.chmodSync(tmpDir, 0o700);
-        }
-        const safeVer = verified.version.replace(/[^A-Za-z0-9._-]/g, '_');
-        const tmpVsixPath = path.join(tmpDir, `${expectedName}-${safeVer}.vsix`);
-        fs.writeFileSync(tmpVsixPath, vsixBuffer, { mode: 0o600 });
-
-        await options.installExtensionFn(tmpVsixPath, verified);
 
         log(
           'INFO',
@@ -1296,7 +1696,11 @@ function createAutoUpdater(options = {}) {
           serverBehindMinVersion: Boolean(decision.serverBehindMinVersion),
           reason: decision.reason,
           checkedAt,
+          manifestUrl: validatedManifestUrl,
           downloadUrl: parsed.downloadUrl,
+          checksumsUrl: parsed.checksumsUrl,
+          signatureUrl: parsed.signatureUrl,
+          artifactFilename: parsed.artifactFilename,
           expectedSha256: parsed.expectedSha256,
           error: null,
           errorCode: null,
@@ -1314,7 +1718,11 @@ function createAutoUpdater(options = {}) {
           serverBehindMinVersion: Boolean(decision.serverBehindMinVersion),
           reason: decision.reason,
           checkedAt,
+          manifestUrl: validatedManifestUrl,
           downloadUrl: parsed.downloadUrl,
+          checksumsUrl: parsed.checksumsUrl,
+          signatureUrl: parsed.signatureUrl,
+          artifactFilename: parsed.artifactFilename,
           expectedSha256: parsed.expectedSha256,
           error: null,
           errorCode: null,
@@ -1331,7 +1739,11 @@ function createAutoUpdater(options = {}) {
         serverBehindMinVersion: false,
         reason: decision.reason,
         checkedAt,
+        manifestUrl: validatedManifestUrl,
         downloadUrl: parsed.downloadUrl,
+        checksumsUrl: parsed.checksumsUrl,
+        signatureUrl: parsed.signatureUrl,
+        artifactFilename: parsed.artifactFilename,
         expectedSha256: parsed.expectedSha256,
         error: null,
         errorCode: null,
@@ -1340,6 +1752,7 @@ function createAutoUpdater(options = {}) {
       const canAutoInstall = Boolean(
         installIfAuto &&
           cfg.autoUpdateMode === 'auto' &&
+          cfg.signingKeyConfigured &&
           parsed.vsixAvailable &&
           parsed.downloadUrl &&
           parsed.expectedSha256 &&
@@ -1367,7 +1780,7 @@ function createAutoUpdater(options = {}) {
       initialTimer = null;
     }
     if (intervalTimer) {
-      clearInterval(intervalTimer);
+      clearTimeout(intervalTimer);
       intervalTimer = null;
     }
   }
@@ -1383,32 +1796,46 @@ function createAutoUpdater(options = {}) {
       return;
     }
 
-    const delay =
+    const baseDelay =
       typeof initialDelayMs === 'number' && Number.isFinite(initialDelayMs) && initialDelayMs >= 0
         ? initialDelayMs
         : DEFAULT_INITIAL_DELAY_MS;
-    const interval =
+    const baseInterval =
       typeof intervalMs === 'number' && Number.isFinite(intervalMs) && intervalMs > 0
         ? intervalMs
         : DEFAULT_CHECK_INTERVAL_MS;
 
+    const scheduleRecurring = () => {
+      if (disposed) return;
+      const nextDelay = applyUpdateJitter(baseInterval, randomFn, UPDATE_JITTER_RATIO);
+      intervalTimer = setTimeout(() => {
+        intervalTimer = null;
+        if (!disposed) {
+          checkForUpdates({ installIfAuto: true, background: true })
+            .catch(() => {})
+            .finally(() => {
+              scheduleRecurring();
+            });
+        }
+      }, nextDelay);
+      if (typeof intervalTimer.unref === 'function') {
+        intervalTimer.unref();
+      }
+    };
+
+    const delay = baseDelay === 0 ? 0 : applyUpdateJitter(baseDelay, randomFn, UPDATE_JITTER_RATIO);
     initialTimer = setTimeout(() => {
       initialTimer = null;
       if (!disposed) {
-        checkForUpdates({ installIfAuto: true, background: true }).catch(() => {});
+        checkForUpdates({ installIfAuto: true, background: true })
+          .catch(() => {})
+          .finally(() => {
+            scheduleRecurring();
+          });
       }
     }, delay);
     if (typeof initialTimer.unref === 'function') {
       initialTimer.unref();
-    }
-
-    intervalTimer = setInterval(() => {
-      if (!disposed) {
-        checkForUpdates({ installIfAuto: true, background: true }).catch(() => {});
-      }
-    }, interval);
-    if (typeof intervalTimer.unref === 'function') {
-      intervalTimer.unref();
     }
   }
 
@@ -1428,6 +1855,8 @@ function createAutoUpdater(options = {}) {
 }
 
 module.exports = {
+  PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64,
+  UPDATE_JITTER_RATIO,
   DEFAULT_EXPECTED_PUBLISHER,
   DEFAULT_EXPECTED_NAME,
   DEFAULT_INITIAL_DELAY_MS,
@@ -1440,6 +1869,11 @@ module.exports = {
   compareSemver,
   shouldOfferUpdate,
   parseZipJsonEntry,
+  isHostRuleAuthorizedByPolicy,
+  parseEd25519PublicKey,
+  parseChecksumsFile,
+  verifyChecksumsSignature,
+  applyUpdateJitter,
   verifyVsixPackageIntegrity,
   resolveUpdateManifestUrl,
   parseManifestUpdateInfo,

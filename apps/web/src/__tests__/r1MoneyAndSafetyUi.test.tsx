@@ -355,6 +355,7 @@ describe('A1: ManagedKitsCard rollout kit remark', () => {
     expect(html).toContain('Replace older Mac and Windows rollout kits');
     expect(html).toContain('1 January 2027');
     expect(html).toContain('Fresh kits downloaded here leave that file alone.');
+    expect(html).toContain('Client 2.0.0 includes per-user Windows Intune extension installation');
     expect(html.indexOf('mdm-kit-settings-remark')).toBeLessThan(html.indexOf('btn-download-mdm-kit-macos'));
     expect(html).not.toContain('—');
     expect(html).toContain('Old kits stop working after an upgrade or a new organization name, so download them again.');
@@ -433,18 +434,18 @@ describe('A3: Minimum extension version validation', () => {
   });
 
   it('rejects versions higher than the served version using numeric comparison and allows equal or lower', async () => {
-    const { page, sent } = await openWorkstations({ manifestVersion: '1.9.0' });
-    await page.type('ops-ext-min-client-version', '1.10.0');
+    const { page, sent } = await openWorkstations({ manifestVersion: '2.0.0' });
+    await page.type('ops-ext-min-client-version', '2.1.0');
     await page.pressSubmitIn('dist-card-ide-extension');
     expect(page.text('dist-card-ide-extension')).toContain(
-      'Your server hands out version 1.9.0. A higher minimum would stop everyone.',
+      'Your server hands out version 2.0.0. A higher minimum would stop everyone.',
     );
     expect(sent).toHaveLength(0);
 
-    await page.type('ops-ext-min-client-version', '1.9.0');
+    await page.type('ops-ext-min-client-version', '2.0.0');
     await page.pressSubmitIn('dist-card-ide-extension');
     expect(sent).toHaveLength(1);
-    expect(sent[0].body.minClientVersion).toBe('1.9.0');
+    expect(sent[0].body.minClientVersion).toBe('2.0.0');
   });
 
   it('renders the server error when the API returns MIN_VERSION_TOO_HIGH', async () => {

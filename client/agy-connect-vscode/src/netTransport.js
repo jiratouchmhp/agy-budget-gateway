@@ -10,11 +10,34 @@ const tls = require('node:tls');
 const MAX_CONNECT_HEADER_BYTES = 16 * 1024;
 
 let cachedCaEntry = {
-  path: null,
-  mtimeMs: -1,
-  size: -1,
+  key: null,
   caList: null,
 };
+
+let vscodeHttpProxyConfig = null;
+
+/**
+ * Sets (or clears) VS Code `http.proxy` / `http.proxySupport` settings consulted by
+ * `resolveProxyForUrl` when no explicit `proxyConfig` override is supplied.
+ * @param {{ proxy?: string, proxySupport?: string } | null} config
+ */
+function setVscodeHttpProxyConfig(config) {
+  if (!config || typeof config !== 'object') {
+    vscodeHttpProxyConfig = null;
+    return;
+  }
+  const proxy = typeof config.proxy === 'string' ? config.proxy.trim() : '';
+  const rawSupport =
+    typeof config.proxySupport === 'string' ? config.proxySupport.trim().toLowerCase() : 'override';
+  const proxySupport = ['off', 'on', 'override', 'fallback'].includes(rawSupport)
+    ? rawSupport
+    : 'override';
+  vscodeHttpProxyConfig = { proxy, proxySupport };
+}
+
+function getVscodeHttpProxyConfig() {
+  return vscodeHttpProxyConfig ? { ...vscodeHttpProxyConfig } : null;
+}
 
 /**
  * Returns OS-standard MDM `admin_settings.json` candidate locations.
@@ -91,9 +114,9 @@ function resolveCorporateCaPath(options = {}) {
 }
 
 /**
- * Loads custom corporate CA PEM bundle (if configured via `AGY_CORP_CA_BUNDLE` or
- * `admin_settings.json` `caCertPath`) and appends it to `tls.rootCertificates` so
- * standard public CAs remain trusted alongside internal enterprise roots.
+ * Loads custom corporate CA PEM bundles (`AGY_CORP_CA_BUNDLE` or `admin_settings.json` `caCertPath`)
+ * while preserving `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` alongside `tls.rootCertificates`,
+ * so standard public CAs and pre-configured extra roots remain trusted together.
  *
  * Returns `undefined` when no custom CA bundle is configured or readable.
  * @param {{
@@ -105,47 +128,66 @@ function resolveCorporateCaPath(options = {}) {
  * @returns {string[] | undefined}
  */
 function loadCorporateCaBundle(options = {}) {
+  const env = options.env || process.env;
   const explicitPath =
     typeof options.caCertPath === 'string' && options.caCertPath.trim()
       ? options.caCertPath.trim()
       : null;
-  const caPath = explicitPath || resolveCorporateCaPath(options);
-  if (!caPath) {
+  const corpPath = explicitPath || resolveCorporateCaPath(options);
+  const nodeExtra =
+    env && typeof env.NODE_EXTRA_CA_CERTS === 'string' ? env.NODE_EXTRA_CA_CERTS.trim() : '';
+  const sslCertFile =
+    env && typeof env.SSL_CERT_FILE === 'string' ? env.SSL_CERT_FILE.trim() : '';
+
+  const candidatePaths = [];
+  for (const p of [nodeExtra, sslCertFile, corpPath]) {
+    if (p && !candidatePaths.includes(p)) {
+      candidatePaths.push(p);
+    }
+  }
+  if (candidatePaths.length === 0) {
     return undefined;
   }
 
-  let stat;
-  try {
-    stat = fs.statSync(caPath);
-  } catch {
+  const statEntries = [];
+  for (const p of candidatePaths) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile()) {
+        statEntries.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+      }
+    } catch {
+      // Skip unreadable/missing CA bundle
+    }
+  }
+  if (statEntries.length === 0) {
     return undefined;
   }
 
-  if (
-    cachedCaEntry.path === caPath &&
-    cachedCaEntry.mtimeMs === stat.mtimeMs &&
-    cachedCaEntry.size === stat.size &&
-    Array.isArray(cachedCaEntry.caList)
-  ) {
+  const cacheKey = statEntries.map((e) => `${e.path}:${e.mtimeMs}:${e.size}`).join('|');
+  if (cachedCaEntry.key === cacheKey && Array.isArray(cachedCaEntry.caList)) {
     return cachedCaEntry.caList;
   }
 
-  let pem;
-  try {
-    pem = fs.readFileSync(caPath, 'utf8');
-  } catch {
-    return undefined;
+  const pems = [];
+  for (const entry of statEntries) {
+    try {
+      const pem = fs.readFileSync(entry.path, 'utf8');
+      if (pem && pem.includes('BEGIN CERTIFICATE')) {
+        pems.push(pem);
+      }
+    } catch {
+      // Skip unreadable bundle
+    }
   }
-  if (!pem || !pem.includes('BEGIN CERTIFICATE')) {
+  if (pems.length === 0) {
     return undefined;
   }
 
   const baseRoots = Array.isArray(tls.rootCertificates) ? tls.rootCertificates : [];
-  const caList = [...baseRoots, pem];
+  const caList = [...baseRoots, ...pems];
   cachedCaEntry = {
-    path: caPath,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
+    key: cacheKey,
     caList,
   };
   return caList;
@@ -221,18 +263,29 @@ function isHostBypassedByNoProxy(hostname, port, noProxyRaw) {
 }
 
 /**
- * Resolves the outbound corporate HTTP/HTTPS proxy URL for a target URL using standard
- * `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables.
+ * Resolves the outbound corporate HTTP/HTTPS proxy URL for a target URL using VS Code
+ * `http.proxy` / `http.proxySupport` settings and standard `HTTPS_PROXY`, `HTTP_PROXY`,
+ * `ALL_PROXY`, and `NO_PROXY` environment variables.
  *
  * @param {string | URL} targetUrl
  * @param {Record<string, string | undefined>} [env=process.env]
+ * @param {{ proxy?: string, proxySupport?: string } | null} [proxyConfig]
  * @returns {{ url: URL, authHeader: string | null } | null}
  */
-function resolveProxyForUrl(targetUrl, env = process.env) {
+function resolveProxyForUrl(targetUrl, env = process.env, proxyConfig = undefined) {
   let parsedTarget;
   try {
     parsedTarget = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl));
   } catch {
+    return null;
+  }
+
+  const effectiveCfg = proxyConfig !== undefined ? proxyConfig : vscodeHttpProxyConfig;
+  const proxySupport =
+    effectiveCfg && typeof effectiveCfg.proxySupport === 'string'
+      ? effectiveCfg.proxySupport.trim().toLowerCase()
+      : 'override';
+  if (proxySupport === 'off') {
     return null;
   }
 
@@ -243,9 +296,9 @@ function resolveProxyForUrl(targetUrl, env = process.env) {
     return null;
   }
 
-  let rawProxy = '';
+  let envProxy = '';
   if (parsedTarget.protocol === 'https:') {
-    rawProxy =
+    envProxy =
       (env &&
         (env.HTTPS_PROXY ||
           env.https_proxy ||
@@ -255,9 +308,13 @@ function resolveProxyForUrl(targetUrl, env = process.env) {
           env.http_proxy)) ||
       '';
   } else if (parsedTarget.protocol === 'http:') {
-    rawProxy =
+    envProxy =
       (env && (env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy)) || '';
   }
+
+  const cfgProxy = effectiveCfg && typeof effectiveCfg.proxy === 'string' ? effectiveCfg.proxy.trim() : '';
+  const rawProxy =
+    proxySupport === 'fallback' ? envProxy || cfgProxy : cfgProxy || envProxy;
 
   const trimmed = String(rawProxy || '').trim();
   if (!trimmed) {
@@ -329,7 +386,7 @@ class HttpsProxyTunnelAgent extends https.Agent {
   createConnection(options, callback) {
     const targetHost = String(options.host || options.hostname || '').replace(/^\[|\]$/g, '');
     const targetPort = Number(options.port) || 443;
-    const proxyHost = this._proxyUrl.hostname;
+    const proxyHost = String(this._proxyUrl.hostname || '').replace(/^\[|\]$/g, '');
     const proxyPort =
       Number.parseInt(this._proxyUrl.port, 10) ||
       (this._proxyUrl.protocol === 'https:' ? 443 : 80);
@@ -476,12 +533,13 @@ function createOutboundRequest(targetUrl, options = {}, onResponse) {
       adminSettingsPaths: options.adminSettingsPaths,
     });
 
-  const proxy = options.disableProxy ? null : resolveProxyForUrl(parsed, env);
+  const proxy = options.disableProxy ? null : resolveProxyForUrl(parsed, env, options.proxyConfig);
+  const targetHostname = String(parsed.hostname || '').replace(/^\[|\]$/g, '');
 
   if (parsed.protocol === 'https:') {
     const reqOpts = {
       protocol: 'https:',
-      hostname: parsed.hostname,
+      hostname: targetHostname,
       port: parsed.port || 443,
       path: `${parsed.pathname}${parsed.search}`,
       method,
@@ -517,7 +575,7 @@ function createOutboundRequest(targetUrl, options = {}, onResponse) {
     }
     const reqOpts = {
       protocol: proxy.url.protocol,
-      hostname: proxy.url.hostname,
+      hostname: String(proxy.url.hostname || '').replace(/^\[|\]$/g, ''),
       port: proxy.url.port || (proxy.url.protocol === 'https:' ? 443 : 80),
       path: parsed.toString(),
       method,
@@ -534,7 +592,7 @@ function createOutboundRequest(targetUrl, options = {}, onResponse) {
   return http.request(
     {
       protocol: 'http:',
-      hostname: parsed.hostname,
+      hostname: targetHostname,
       port: parsed.port || 80,
       path: `${parsed.pathname}${parsed.search}`,
       method,
@@ -547,9 +605,7 @@ function createOutboundRequest(targetUrl, options = {}, onResponse) {
 
 function resetCorporateCaCacheForTests() {
   cachedCaEntry = {
-    path: null,
-    mtimeMs: -1,
-    size: -1,
+    key: null,
     caList: null,
   };
 }
@@ -558,6 +614,8 @@ module.exports = {
   getDefaultAdminSettingsPaths,
   resolveCorporateCaPath,
   loadCorporateCaBundle,
+  setVscodeHttpProxyConfig,
+  getVscodeHttpProxyConfig,
   isHostBypassedByNoProxy,
   resolveProxyForUrl,
   HttpsProxyTunnelAgent,

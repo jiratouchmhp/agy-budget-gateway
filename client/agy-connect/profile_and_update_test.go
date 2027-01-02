@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -223,11 +226,24 @@ func TestMultiProfileCredentialIsolationAndSubcommands(t *testing.T) {
 		t.Fatalf("unexpected staging entry: %+v", listed[1])
 	}
 
-	// `profile delete staging` deletes staging credentials, resets active profile to default,
+	// `profile delete staging` revokes staging best-effort, deletes staging credentials, resets active profile to default,
 	// and leaves default credentials untouched!
+	origRevoke := profileRevokeDeviceFn
+	var revokedDeviceID string
+	profileRevokeDeviceFn = func(c *StoredCredentials) error {
+		if c != nil {
+			revokedDeviceID = c.DeviceID
+		}
+		return nil
+	}
+	t.Cleanup(func() { profileRevokeDeviceFn = origRevoke })
+
 	out.Reset()
 	if err := runProfileCommand([]string{"delete", "staging"}, home, &out, makeIsolatedStore); err != nil {
 		t.Fatalf("profile delete staging: %v", err)
+	}
+	if revokedDeviceID != "dev-staging-2" {
+		t.Fatalf("expected profile delete to invoke best-effort revoke for dev-staging-2, got %q", revokedDeviceID)
 	}
 	if ReadActiveProfile(home) != DefaultProfileName {
 		t.Fatalf("expected active profile reset to default, got %q", ReadActiveProfile(home))
@@ -271,9 +287,16 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 		t.Skipf("platform not in binary allowlist: %v", err)
 	}
 
-	newBinaryPayload := []byte("#!/bin/sh\necho agy-connect-v1.3.0\n")
+	newBinaryPayload := []byte("#!/bin/sh\necho agy-connect-v2.1.0\n")
 	sum := sha256.Sum256(newBinaryPayload)
 	validSHA := hex.EncodeToString(sum[:])
+	checksumsBody := []byte(validSHA + "  " + binFilename + "\n")
+	missingChecksumsBody := []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other-file.bin\n")
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	pubKeyB64 := base64.StdEncoding.EncodeToString(pubKey)
 
 	var serveCorruptBinary bool
 	var serveMissingChecksum bool
@@ -289,9 +312,10 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(SetupManifest{
-				LatestVersion:       "1.3.0",
-				MinSupportedVersion: "1.2.0",
+				LatestVersion:       "2.1.0",
+				MinSupportedVersion: "2.0.5",
 				ChecksumsURL:        srv.URL + "/agy-broker/setup/checksums.txt",
+				ChecksumsEd25519URL: srv.URL + "/agy-broker/setup/SHA256SUMS.ed25519",
 				Artifacts: []SetupManifestArtifact{
 					{
 						ID:          "binary-current",
@@ -309,17 +333,24 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 		case "/api/v1/setup/manifest":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(SetupManifest{
-				LatestVersion:       "1.3.0",
-				MinSupportedVersion: "1.2.0",
+				LatestVersion:       "2.1.0",
+				MinSupportedVersion: "2.0.5",
 				ChecksumsURL:        srv.URL + "/api/v1/setup/checksums.txt",
 			})
 		case "/agy-broker/setup/checksums.txt", "/api/v1/setup/checksums.txt":
 			w.Header().Set("Content-Type", "text/plain")
 			if serveMissingChecksum {
-				_, _ = w.Write([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other-file.bin\n"))
+				_, _ = w.Write(missingChecksumsBody)
 				return
 			}
-			_, _ = w.Write([]byte(validSHA + "  " + binFilename + "\n"))
+			_, _ = w.Write(checksumsBody)
+		case "/agy-broker/setup/SHA256SUMS.ed25519":
+			payload := checksumsBody
+			if serveMissingChecksum {
+				payload = missingChecksumsBody
+			}
+			sig := ed25519.Sign(privKey, payload)
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(sig) + "\n"))
 		case "/agy-broker/setup/binary/" + runtime.GOOS + "/" + runtime.GOARCH:
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if serveCorruptBinary {
@@ -335,18 +366,19 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 
 	tmpDir := t.TempDir()
 	targetBin := filepath.Join(tmpDir, "agy-connect")
-	origContent := []byte("original-v1.1.0-binary")
+	origContent := []byte("original-v2.0.0-binary")
 	if err := os.WriteFile(targetBin, origContent, 0o755); err != nil {
 		t.Fatalf("write original binary: %v", err)
 	}
 
-	// 1. --check mode reports updateAvailable + belowMinimum without replacing binary.
+	// 1. --check mode reports updateAvailable + belowMinimum without replacing binary (even without pinned key).
 	checkRes, err := RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CheckOnly:      true,
-		CurrentVersion: "1.1.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
+		GatewayURL:             srv.URL,
+		CheckOnly:              true,
+		CurrentVersion:         "2.0.0",
+		ExecutablePath:         targetBin,
+		HTTPClient:             srv.Client(),
+		AllowInsecureLocalhost: true,
 	})
 	if err != nil {
 		t.Fatalf("RunSelfUpdate --check: %v", err)
@@ -354,7 +386,7 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 	if !checkRes.UpdateAvailable || !checkRes.BelowMinimum || checkRes.Updated {
 		t.Fatalf("unexpected check result: %+v", checkRes)
 	}
-	if checkRes.LatestVersion != "1.3.0" || checkRes.MinSupportedVersion != "1.2.0" {
+	if checkRes.LatestVersion != "2.1.0" || checkRes.MinSupportedVersion != "2.0.5" {
 		t.Fatalf("unexpected manifest versions: %+v", checkRes)
 	}
 	if got, _ := os.ReadFile(targetBin); !bytes.Equal(got, origContent) {
@@ -364,11 +396,12 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 	// 2. Fallback to /api/v1/setup/manifest when /agy-broker/setup/manifest returns 404.
 	useAPIFallback = true
 	fbRes, err := RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CheckOnly:      true,
-		CurrentVersion: "1.3.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
+		GatewayURL:             srv.URL,
+		CheckOnly:              true,
+		CurrentVersion:         "2.1.0",
+		ExecutablePath:         targetBin,
+		HTTPClient:             srv.Client(),
+		AllowInsecureLocalhost: true,
 	})
 	useAPIFallback = false
 	if err != nil {
@@ -381,11 +414,13 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 	// 3. Fail closed on SHA-256 mismatch — original binary MUST remain untouched!
 	serveCorruptBinary = true
 	_, err = RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CheckOnly:      false,
-		CurrentVersion: "1.1.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
+		GatewayURL:                srv.URL,
+		CheckOnly:                 false,
+		CurrentVersion:            "2.0.0",
+		ExecutablePath:            targetBin,
+		HTTPClient:                srv.Client(),
+		UpdateSigningPublicKeyB64: pubKeyB64,
+		AllowInsecureLocalhost:    true,
 	})
 	serveCorruptBinary = false
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
@@ -398,24 +433,28 @@ func TestSelfUpdateCheckVerifiedInstallAndFailClosedOnSHA256Mismatch(t *testing.
 	// 4. Fail closed when checksums.txt does not list the binary.
 	serveMissingChecksum = true
 	_, err = RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CheckOnly:      false,
-		CurrentVersion: "1.1.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
+		GatewayURL:                srv.URL,
+		CheckOnly:                 false,
+		CurrentVersion:            "2.0.0",
+		ExecutablePath:            targetBin,
+		HTTPClient:                srv.Client(),
+		UpdateSigningPublicKeyB64: pubKeyB64,
+		AllowInsecureLocalhost:    true,
 	})
 	serveMissingChecksum = false
 	if err == nil || !strings.Contains(err.Error(), "failing closed") {
 		t.Fatalf("expected fail-closed missing checksum error, got: %v", err)
 	}
 
-	// 5. Verified download atomically replaces target binary and preserves executable permissions.
+	// 5. Verified Ed25519 + SHA-256 download atomically replaces target binary and preserves executable permissions.
 	updRes, err := RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CheckOnly:      false,
-		CurrentVersion: "1.1.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
+		GatewayURL:                srv.URL,
+		CheckOnly:                 false,
+		CurrentVersion:            "2.0.0",
+		ExecutablePath:            targetBin,
+		HTTPClient:                srv.Client(),
+		UpdateSigningPublicKeyB64: pubKeyB64,
+		AllowInsecureLocalhost:    true,
 	})
 	if err != nil {
 		t.Fatalf("verified RunSelfUpdate failed: %v", err)
@@ -447,17 +486,17 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 			return
 		}
 		if return426 {
-			w.Header().Set(MinClientVersionHeader, "2.0.0")
+			w.Header().Set(MinClientVersionHeader, "2.2.0")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUpgradeRequired)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"code":                "CLIENT_UPGRADE_REQUIRED",
 				"error":               "Client version is unsupported",
-				"minSupportedVersion": "2.0.0",
+				"minSupportedVersion": "2.2.0",
 			})
 			return
 		}
-		w.Header().Set(MinClientVersionHeader, "1.10.0")
+		w.Header().Set(MinClientVersionHeader, "2.1.0")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
 			DeviceID:     "dev-upg-1",
@@ -489,7 +528,7 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 		t.Fatalf("GetToken soft-warn failed: %v", err)
 	}
 	health1 := tm1.SnapshotHealth()
-	if !health1.UpgradeRequired || health1.MinClientVersion != "1.10.0" || !strings.Contains(health1.UpgradeHint, "agy-connect update") {
+	if !health1.UpgradeRequired || health1.MinClientVersion != "2.1.0" || !strings.Contains(health1.UpgradeHint, "agy-connect update") {
 		t.Fatalf("expected upgrade hint in health snapshot, got: %+v", health1)
 	}
 
@@ -523,7 +562,7 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 	defer healthResp.Body.Close()
 	var h HealthResponse
 	_ = json.NewDecoder(healthResp.Body).Decode(&h)
-	if !h.UpgradeRequired || h.MinClientVersion != "2.0.0" || !strings.Contains(h.UpgradeHint, "agy-connect update") {
+	if !h.UpgradeRequired || h.MinClientVersion != "2.2.0" || !strings.Contains(h.UpgradeHint, "agy-connect update") {
 		t.Fatalf("expected 426 upgrade hint in /_agy_connect/health, got: %+v", h)
 	}
 }
@@ -574,12 +613,13 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 	// 1. Direct --oidc-token + --sa-id + --gateway.
 	var stdout bytes.Buffer
 	res, err := runWorkloadLogin(context.Background(), workloadLoginOptions{
-		GatewayURL: gwSrv.URL,
-		OIDCToken:  expectedOIDC,
-		SAID:       "sa-github-ci-01",
-		HomeDir:    home,
-		HTTPClient: gwSrv.Client(),
-		Stdout:     &stdout,
+		GatewayURL:             gwSrv.URL,
+		OIDCToken:              expectedOIDC,
+		SAID:                   "sa-github-ci-01",
+		HomeDir:                home,
+		HTTPClient:             gwSrv.Client(),
+		Stdout:                 &stdout,
+		AllowInsecureLocalhost: true,
 	})
 	if err != nil {
 		t.Fatalf("runWorkloadLogin direct failed: %v", err)
@@ -635,12 +675,13 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 
 	seenBody = workloadExchangeRequest{}
 	_, err = runWorkloadLogin(context.Background(), workloadLoginOptions{
-		GatewayURL:   gwSrv.URL,
-		OIDCTokenEnv: "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-		SAID:         "sa-gh-actions",
-		HomeDir:      home,
-		HTTPClient:   gwSrv.Client(),
-		Stdout:       &bytes.Buffer{},
+		GatewayURL:             gwSrv.URL,
+		OIDCTokenEnv:           "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		SAID:                   "sa-gh-actions",
+		HomeDir:                home,
+		HTTPClient:             gwSrv.Client(),
+		Stdout:                 &bytes.Buffer{},
+		AllowInsecureLocalhost: true,
 		EnvLookup: func(key string) string {
 			switch key {
 			case "ACTIONS_ID_TOKEN_REQUEST_TOKEN":
@@ -661,11 +702,12 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 
 	// 3. Reject missing --sa-id before hitting the network.
 	_, err = runWorkloadLogin(context.Background(), workloadLoginOptions{
-		GatewayURL: gwSrv.URL,
-		OIDCToken:  expectedOIDC,
-		HomeDir:    home,
-		HTTPClient: gwSrv.Client(),
-		Stdout:     &bytes.Buffer{},
+		GatewayURL:             gwSrv.URL,
+		OIDCToken:              expectedOIDC,
+		HomeDir:                home,
+		HTTPClient:             gwSrv.Client(),
+		Stdout:                 &bytes.Buffer{},
+		AllowInsecureLocalhost: true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "--sa-id") {
 		t.Fatalf("expected --sa-id validation error before network call, got: %v", err)
@@ -674,12 +716,13 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 	// 4. Reject non-agy_bt_ token returned by workload-exchange.
 	returnBadToken = true
 	_, err = runWorkloadLogin(context.Background(), workloadLoginOptions{
-		GatewayURL: gwSrv.URL,
-		OIDCToken:  expectedOIDC,
-		SAID:       "sa-github-ci-01",
-		HomeDir:    home,
-		HTTPClient: gwSrv.Client(),
-		Stdout:     &bytes.Buffer{},
+		GatewayURL:             gwSrv.URL,
+		OIDCToken:              expectedOIDC,
+		SAID:                   "sa-github-ci-01",
+		HomeDir:                home,
+		HTTPClient:             gwSrv.Client(),
+		Stdout:                 &bytes.Buffer{},
+		AllowInsecureLocalhost: true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "agy_bt_") {
 		t.Fatalf("expected agy_bt_ prefix validation failure, got: %v", err)

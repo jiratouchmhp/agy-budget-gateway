@@ -122,7 +122,11 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
 
     assertValidBash32(macBroker.installScriptContent);
     expect(macBroker.installScriptContent).toContain('/agy-broker/setup/');
-    expect(macBroker.installScriptContent).toContain('/etc/profile.d/antigravity-otel.sh');
+    expect(macBroker.installScriptContent).not.toContain('/etc/profile.d/');
+    expect(macBroker.installScriptContent).toContain('/etc/zshrc');
+    expect(macBroker.installScriptContent).toContain(
+      '/Library/Application Support/Antigravity/otel-env.sh',
+    );
     expect(macBroker.installScriptContent).toContain(
       "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'",
     );
@@ -146,7 +150,11 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     expect(macMtlsAdmin.gateway.clientKeyPath).toBeTruthy();
 
     assertValidBash32(macMtls.installScriptContent);
-    expect(macMtls.installScriptContent).toContain('/etc/profile.d/antigravity-otel.sh');
+    expect(macMtls.installScriptContent).not.toContain('/etc/profile.d/');
+    expect(macMtls.installScriptContent).toContain('/etc/zshrc');
+    expect(macMtls.installScriptContent).toContain(
+      '/Library/Application Support/Antigravity/otel-env.sh',
+    );
     expect(macMtls.installScriptContent).toContain(
       `ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${GATEWAY_HOST}/agy-otel'`,
     );
@@ -190,7 +198,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
 
     expect(winBroker.installScriptContent).toContain('/agy-broker/setup/');
     expect(winBroker.installScriptContent).toContain("Join-Path $env:ProgramFiles 'Antigravity'");
-    expect(winBroker.installScriptContent).toContain("'Users:(RX)'");
+    expect(winBroker.installScriptContent).toContain("'*S-1-5-32-545:(RX)'");
     expect(winBroker.installScriptContent).toContain(
       "[Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT', 'http://127.0.0.1:8787/agy-otel', 'Machine')",
     );
@@ -207,7 +215,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     expect(winMtlsAdmin.gateway.clientCertPath).toBeTruthy();
     expect(winMtlsAdmin.gateway.clientKeyPath).toBeTruthy();
 
-    expect(winMtls.installScriptContent).toContain("'Users:(RX)'");
+    expect(winMtls.installScriptContent).toContain("'*S-1-5-32-545:(RX)'");
     expect(winMtls.installScriptContent).toContain(
       `[Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT', '${GATEWAY_HOST}/agy-otel', 'Machine')`,
     );
@@ -335,7 +343,8 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
       'utf8',
     );
     assertValidBash32(jamfSh);
-    expect(jamfSh).toContain('/etc/profile.d/antigravity-otel.sh');
+    expect(jamfSh).not.toContain('/etc/profile.d/');
+    expect(jamfSh).toContain('/etc/zshrc');
     expect(jamfSh).toContain('launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT');
 
     const linuxSh = fs.readFileSync(
@@ -366,25 +375,10 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     expect(intunePs1).toContain(
       '[Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "Machine")',
     );
-    expect(intunePs1).toContain('Users:(RX)');
+    expect(intunePs1).toContain('*S-1-5-32-545:(RX)');
 
-    const unixSetup = fs.readFileSync(
-      path.join(REPO_ROOT, 'client/setup/setup_laptop_unix.sh'),
-      'utf8',
-    );
-    assertValidBash32(unixSetup);
-    expect(unixSetup).toContain('60-antigravity-gateway.conf');
-    expect(unixSetup).toContain("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'");
-
-    const winSetup = fs.readFileSync(
-      path.join(REPO_ROOT, 'client/setup/setup_laptop_windows.ps1'),
-      'utf8',
-    );
-    expect(winSetup).toContain(
-      '[Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "User")',
-    );
-    expect(winSetup).toContain(
-      '[Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", $otelHeaders, "User")',
-    );
+    // Legacy client/setup/setup_laptop_*.{sh,ps1} were retired in v2.0.0 (CLI-28).
+    expect(fs.existsSync(path.join(REPO_ROOT, 'client/setup/setup_laptop_unix.sh'))).toBe(false);
+    expect(fs.existsSync(path.join(REPO_ROOT, 'client/setup/setup_laptop_windows.ps1'))).toBe(false);
   });
 });

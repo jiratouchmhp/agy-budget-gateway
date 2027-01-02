@@ -560,15 +560,16 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH=%s\n", posixShellQuote(flashTier))
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_PRO=%s\n", posixShellQuote(proTier))
 	if !opts.NoOtel {
-		b.WriteString("# Antigravity Native Client OTLP/HTTP Telemetry (metadata only, routed via local DPoP broker)\n")
+		otlpKey := deriveOtlpKey(opts.LocalSecret)
+		b.WriteString("# Antigravity Native Client OTLP/HTTP Telemetry (metadata only, OTLP-scoped key routed via local DPoP broker)\n")
 		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(localBaseURL+"/agy-otel"))
 		b.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
-		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+otlpKey))
 		if opts.ExportStandardOtel {
 			b.WriteString("# Standard OpenTelemetry OTLP/HTTP Telemetry (opt-in via --export-standard-otel)\n")
 			fmt.Fprintf(&b, "export OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(localBaseURL+"/agy-otel"))
 			b.WriteString("export OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
-			fmt.Fprintf(&b, "export OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+			fmt.Fprintf(&b, "export OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+otlpKey))
 		}
 	}
 	return b.String()
@@ -586,13 +587,14 @@ func RenderLinuxEnvironmentD(opts ApplyConfigOptions) string {
 	b.WriteString("AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai\n")
 	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_HEADERS=%s:%s\n", LocalSecretHeaderName, opts.LocalSecret)
 	if !opts.NoOtel {
+		otlpKey := deriveOtlpKey(opts.LocalSecret)
 		fmt.Fprintf(&b, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s/agy-otel\n", localBaseURL)
 		b.WriteString("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n")
-		fmt.Fprintf(&b, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, opts.LocalSecret)
+		fmt.Fprintf(&b, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, otlpKey)
 		if opts.ExportStandardOtel {
 			fmt.Fprintf(&b, "OTEL_EXPORTER_OTLP_ENDPOINT=%s/agy-otel\n", localBaseURL)
 			b.WriteString("OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n")
-			fmt.Fprintf(&b, "OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, opts.LocalSecret)
+			fmt.Fprintf(&b, "OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, otlpKey)
 		}
 	}
 	return b.String()
@@ -614,13 +616,14 @@ func RenderFishGatewayConfig(opts ApplyConfigOptions) string {
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH %s\n", fishShellQuote(flashTier))
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_PRO %s\n", fishShellQuote(proTier))
 	if !opts.NoOtel {
+		otlpKey := deriveOtlpKey(opts.LocalSecret)
 		fmt.Fprintf(&b, "set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT %s\n", fishShellQuote(localBaseURL+"/agy-otel"))
 		b.WriteString("set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'\n")
-		fmt.Fprintf(&b, "set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		fmt.Fprintf(&b, "set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+otlpKey))
 		if opts.ExportStandardOtel {
 			fmt.Fprintf(&b, "set -gx OTEL_EXPORTER_OTLP_ENDPOINT %s\n", fishShellQuote(localBaseURL+"/agy-otel"))
 			b.WriteString("set -gx OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'\n")
-			fmt.Fprintf(&b, "set -gx OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+			fmt.Fprintf(&b, "set -gx OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+otlpKey))
 		}
 	}
 	return b.String()
@@ -1116,28 +1119,46 @@ func buildAntigravityModelsConfig(entries []AllowedModelEntry) map[string]any {
 	}
 }
 
+func isSafeEnvModelID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '/' || c == '@' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func envModelSettingsForOptions(allowed []AllowedModelEntry) (modelsCSV, flashLiteTier, flashTier, proTier string) {
 	cfg := buildAntigravityModelsConfig(allowed)
 	rawList, _ := cfg["list"].([]map[string]any)
 	ids := make([]string, 0, len(rawList))
 	for _, item := range rawList {
-		if id, ok := item["modelId"].(string); ok && id != "" {
+		if id, ok := item["modelId"].(string); ok && isSafeEnvModelID(id) {
 			ids = append(ids, id)
 		}
 	}
 	modelsCSV = strings.Join(ids, ",")
 	defID, _ := cfg["defaultModelId"].(string)
+	if !isSafeEnvModelID(defID) {
+		defID = ""
+	}
 	flashLiteTier = defID
 	flashTier = defID
 	proTier = defID
 	if tiers, ok := cfg["tiers"].(map[string][]string); ok {
-		if len(tiers["flashLite"]) > 0 {
+		if len(tiers["flashLite"]) > 0 && isSafeEnvModelID(tiers["flashLite"][0]) {
 			flashLiteTier = tiers["flashLite"][0]
 		}
-		if len(tiers["flash"]) > 0 {
+		if len(tiers["flash"]) > 0 && isSafeEnvModelID(tiers["flash"][0]) {
 			flashTier = tiers["flash"][0]
 		}
-		if len(tiers["pro"]) > 0 {
+		if len(tiers["pro"]) > 0 && isSafeEnvModelID(tiers["pro"][0]) {
 			proTier = tiers["pro"][0]
 		}
 	}
@@ -1546,24 +1567,17 @@ func revertGatewayAndModels(currBytes, origBytes []byte, hadOriginal, createdByU
 	return encoded, restoredOrig, true, nil
 }
 
-// writeConfigFileAtomic preserves an existing symlink at targetPath (e.g. a dotfiles symlink)
-// by writing the temp file in the resolved target's directory and renaming onto the resolved path.
+// writeConfigFileAtomic writes secret-bearing config.json atomically and REFUSES to follow
+// symlinks on targetPath or its immediate parent directory so local secrets are never written
+// into an external target (such as a Git-tracked dotfiles repository).
 func writeConfigFileAtomic(targetPath string, content []byte, fileMode, dirMode os.FileMode) error {
-	resolved := targetPath
-	effectiveDirMode := dirMode
-	if info, err := os.Lstat(targetPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if realPath, evalErr := filepath.EvalSymlinks(targetPath); evalErr == nil && realPath != "" {
-			resolved = realPath
-		} else {
-			resolved = followLink(targetPath)
-		}
-		if resolved != targetPath {
-			if dirInfo, statErr := os.Stat(filepath.Dir(resolved)); statErr == nil && dirInfo.IsDir() {
-				effectiveDirMode = dirInfo.Mode().Perm()
-			}
-		}
+	if parentInfo, err := os.Lstat(filepath.Dir(targetPath)); err == nil && parentInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write secret-bearing config into symlinked directory %s", filepath.Dir(targetPath))
 	}
-	return writeFileAtomic(resolved, content, fileMode, effectiveDirMode)
+	if info, err := os.Lstat(targetPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write secret-bearing config through symlink %s", targetPath)
+	}
+	return writeFileAtomic(targetPath, content, fileMode, dirMode)
 }
 
 func sha256Hex(b []byte) string {
@@ -1624,13 +1638,15 @@ func (m *ConfigManager) applyDarwinLaunchctlEnv(opts ApplyConfigOptions) {
 		m.clearDarwinLaunchctlEnv()
 		return
 	}
+	// Never pass the master X-AGY-Local-Secret via launchctl setenv; only the OTLP-scoped derived key.
+	otlpKey := deriveOtlpKey(opts.LocalSecret)
 	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", localBaseURL+"/agy-otel")
 	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
-	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+opts.LocalSecret)
+	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+otlpKey)
 	if opts.ExportStandardOtel {
 		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_ENDPOINT", localBaseURL+"/agy-otel")
 		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
-		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+opts.LocalSecret)
+		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+otlpKey)
 	} else {
 		for _, k := range darwinStandardOTLPEnvKeys {
 			m.runDarwinLaunchctl("unsetenv", k)
@@ -1673,67 +1689,60 @@ var windowsManagedEnvNames = []string{
 	"OTEL_EXPORTER_OTLP_HEADERS",
 }
 
-func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
-	if runtime.GOOS != "windows" {
-		return
-	}
+func buildWindowsUserEnvChanges(opts ApplyConfigOptions) (map[string]string, []string) {
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
 	modelsCSV, flashLiteTier, flashTier, proTier := envModelSettingsForOptions(opts.AllowedModels)
 	pairs := map[string]string{
 		"AGY_LLM_GATEWAY_URL":             localBaseURL,
 		"AGY_LLM_GATEWAY_API_KEY":         LocalBrokerManagedAPIKey,
 		"AGY_LLM_GATEWAY_WIRE_PROTOCOL":   "genai",
-		"AGY_LLM_GATEWAY_HEADERS":         LocalSecretHeaderName + ":" + opts.LocalSecret,
 		"AGY_LLM_GATEWAY_MODELS":          modelsCSV,
 		"AGY_LLM_GATEWAY_TIER_FLASH_LITE": flashLiteTier,
 		"AGY_LLM_GATEWAY_TIER_FLASH":      flashTier,
 		"AGY_LLM_GATEWAY_TIER_PRO":        proTier,
 	}
+	// Never persist the master X-AGY-Local-Secret in HKCU\Environment; remove any legacy entry.
+	deleteKeys := []string{"AGY_LLM_GATEWAY_HEADERS"}
 	if !opts.NoOtel {
+		otlpKey := deriveOtlpKey(opts.LocalSecret)
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"] = localBaseURL + "/agy-otel"
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
-		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + opts.LocalSecret
+		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + otlpKey
 		if opts.ExportStandardOtel {
 			pairs["OTEL_EXPORTER_OTLP_ENDPOINT"] = localBaseURL + "/agy-otel"
 			pairs["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
-			pairs["OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + opts.LocalSecret
+			pairs["OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + otlpKey
+		} else {
+			deleteKeys = append(deleteKeys,
+				"OTEL_EXPORTER_OTLP_ENDPOINT",
+				"OTEL_EXPORTER_OTLP_PROTOCOL",
+				"OTEL_EXPORTER_OTLP_HEADERS",
+			)
 		}
-	}
-	var lines []string
-	for k, v := range pairs {
-		escaped := strings.ReplaceAll(v, "'", "''")
-		lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', '%s', 'User')", k, escaped))
-	}
-	if opts.NoOtel {
-		for _, k := range []string{
+	} else {
+		deleteKeys = append(deleteKeys,
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
 			"OTEL_EXPORTER_OTLP_ENDPOINT",
 			"OTEL_EXPORTER_OTLP_PROTOCOL",
 			"OTEL_EXPORTER_OTLP_HEADERS",
-		} {
-			lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', $null, 'User')", k))
-		}
-	} else if !opts.ExportStandardOtel {
-		for _, k := range []string{
-			"OTEL_EXPORTER_OTLP_ENDPOINT",
-			"OTEL_EXPORTER_OTLP_PROTOCOL",
-			"OTEL_EXPORTER_OTLP_HEADERS",
-		} {
-			lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', $null, 'User')", k))
-		}
+		)
 	}
-	_ = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "; ")).Run()
+	return pairs, deleteKeys
+}
+
+func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	pairs, deleteKeys := buildWindowsUserEnvChanges(opts)
+	_ = syncWindowsUserEnvRegistry(pairs, deleteKeys)
 }
 
 func clearWindowsUserEnvVars() {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	var lines []string
-	for _, k := range windowsManagedEnvNames {
-		lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', $null, 'User')", k))
-	}
-	_ = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "; ")).Run()
+	_ = syncWindowsUserEnvRegistry(nil, windowsManagedEnvNames)
 }

@@ -153,10 +153,16 @@ describe('Claude Code config sync and restore', () => {
     );
 
     sync({ platform: 'win32' });
-    assert.match(
+    assert.equal(
       readJson().apiKeyHelper,
-      /^powershell -NoProfile -NonInteractive -Command "\$k=\(Get-Content -LiteralPath '.*agy claude''s home .*claude-code\.key' -Raw\)\.Trim\(\); \$b=\[Convert\]::ToBase64String\(\[Text\.Encoding\]::UTF8\.GetBytes\(\(Get-Location\)\.Path\)\)\.TrimEnd\('='\)\.Replace\('\+','-'\)\.Replace\('\/','_'\); Write-Output \(\$k\+'\.'\+\$b\)"$/,
+      getApiKeyHelperCommand(files.key, 'win32'),
     );
+    assert.ok(readJson().apiKeyHelper.includes('ELECTRON_RUN_AS_NODE=1'));
+    assert.ok(readJson().apiKeyHelper.includes(process.execPath));
+    assert.equal(/powershell/i.test(readJson().apiKeyHelper), false);
+    for (const bad of ['\0', '\r', '\n', '%', '"', '\u2018', '\u2019', '\u201A', '\u201B']) {
+      assert.throws(() => getApiKeyHelperCommand(`C:\\Users\\Ann${bad}s\\claude-code.key`, 'win32'));
+    }
   });
 
   it('avoids rewriting files when content is unchanged', () => {
@@ -988,7 +994,17 @@ describe('Claude Code in brand and usage webview', () => {
     const daemon = http.createServer((req, res) => {
       const url = new URL(req.url, `http://${req.headers.host}`);
       if (url.pathname === '/_agy_connect/health') {
-        res.writeHead(200, { 'content-type': 'application/json' });
+        const { computeHealthProof } = require('../src/loopbackProxy.js');
+        const nonce = req.headers['x-agy-health-nonce'];
+        const hdrs = { 'content-type': 'application/json' };
+        if (typeof nonce === 'string' && nonce) {
+          hdrs['X-AGY-Health-Proof'] = computeHealthProof(SECRET, nonce);
+        }
+        res.writeHead(200, hdrs);
+        if (req.headers['x-agy-local-secret'] !== SECRET) {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         res.end(
           JSON.stringify({
             status: 'ok',

@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  buildWindowsDerivedKeyShellCommand,
   parseJsonObjectOrNull,
   readFileOrNull,
   stableJsonStringify,
@@ -51,10 +52,12 @@ function deriveCopilotCliKey(localSecret) {
 }
 
 /** The CLI runs this with `sh`, or with `cmd.exe` on Windows. Appends base64url(cwd) for attribution. */
-function getKeyCommand(keyPath, platform) {
+function getKeyCommand(keyPath, platform, options = {}) {
   if (platform === 'win32') {
-    const psQuoted = String(keyPath).replaceAll("'", "''");
-    return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '${psQuoted}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`;
+    return buildWindowsDerivedKeyShellCommand(keyPath, {
+      ...options,
+      surface: COPILOT_CLI_SURFACE,
+    });
   }
   const shQuoted = String(keyPath).replaceAll("'", "'\\''");
   return `sh -c 'printf "%s.%s\\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\\n")"' _ '${shQuoted}'`;
@@ -209,7 +212,12 @@ function addToCopilotCli({
     current.providers.some(isOurs) ||
     current.models.some((model) => isObject(model) && model.provider === PROVIDER_NAME);
 
-  const entry = buildEntry({ homeDir, port, models: usable, platform });
+  let entry;
+  try {
+    entry = buildEntry({ homeDir, port, models: usable, platform });
+  } catch {
+    return 'unreadable';
+  }
   const next = {
     ...rest,
     providers: [...rest.providers, entry.provider],
@@ -237,11 +245,37 @@ function addToCopilotCli({
  *
  * @param {{ homeDir?: string }} [options]
  */
-function removeFromCopilotCli({ homeDir = os.homedir() } = {}) {
+function removeFromCopilotCli({ homeDir = os.homedir(), env = process.env } = {}) {
   const files = getFiles(homeDir);
   deleteIfThere(files.key);
   const state = readState(files.state);
-  if (!state) return;
+  if (!state) {
+    // Fallback strip when copilot-cli.json is missing or corrupt so our provider does not stay behind.
+    const fallbackPath = findProvidersPath(homeDir, env);
+    const bytes = readFileOrNull(fallbackPath);
+    const current = bytes === null ? null : readProviders(bytes);
+    if (current) {
+      const rest = withoutOurs(current);
+      const hasForeign = current.providers.some((provider) => hasOurName(provider) && !isOurs(provider));
+      const hadOurs =
+        current.providers.some(isOurs) ||
+        (!hasForeign && current.models.some((model) => isObject(model) && model.provider === PROVIDER_NAME));
+      if (hadOurs) {
+        const nextText = textOrNull(rest);
+        if (nextText === null) {
+          deleteIfThere(resolveWriteTarget(fallbackPath));
+          const defaultFolder = path.join(homeDir, '.copilot');
+          if (path.resolve(path.dirname(fallbackPath)) === path.resolve(defaultFolder)) {
+            removeIfEmpty(defaultFolder);
+          }
+        } else {
+          writeProviders(fallbackPath, nextText);
+        }
+      }
+    }
+    deleteIfThere(files.state);
+    return;
+  }
 
   const { providersPath, original } = state;
   const bytes = readFileOrNull(providersPath);

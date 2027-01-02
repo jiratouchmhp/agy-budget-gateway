@@ -124,10 +124,10 @@ func deriveClaudeCodeKey(localSecret string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// claudeCodeKeyCommand prints "<hmacHex>.<base64urlNoPad(utf8(cwd))>" using the exact same
-// POSIX and Windows command shape as copilotKeyCommand and client/agy-connect-vscode/src/copilotCli.js.
+// claudeCodeKeyCommand prints "<hmacHex>.<base64urlNoPad(utf8(cwd))>" using the shared
+// POSIX `sh -c` helper and CLM-safe Windows `agy-connect.exe print-key --surface claude-code`.
 func claudeCodeKeyCommand(keyPath, goos string) string {
-	return copilotKeyCommand(goos, keyPath)
+	return derivedKeyCommand(goos, claudeCodeSurface, keyPath)
 }
 
 func (m *ConfigManager) ClaudeCodeKeyPath() string {
@@ -184,7 +184,18 @@ func isOurClaudeKeyCommand(raw json.RawMessage, keyPath string) bool {
 	if json.Unmarshal(raw, &cmd) != nil || cmd == "" {
 		return false
 	}
-	return cmd == claudeCodeKeyCommand(keyPath, "linux") || cmd == claudeCodeKeyCommand(keyPath, "windows")
+	if cmd == claudeCodeKeyCommand(keyPath, "linux") || cmd == claudeCodeKeyCommand(keyPath, "windows") {
+		return true
+	}
+	// Recognize print-key helper regardless of installation path (e.g. per-user vs Program Files).
+	if strings.HasSuffix(cmd, ` print-key --surface `+claudeCodeSurface) &&
+		strings.Contains(strings.ToLower(cmd), "agy-connect") {
+		return true
+	}
+	// Recognize legacy v1.9.0 PowerShell helper command during upgrade/removal.
+	escapedLegacy := strings.ReplaceAll(keyPath, "'", "''")
+	legacyWin := `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '` + escapedLegacy + `' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`
+	return cmd == legacyWin
 }
 
 func isOurClaudeLoopbackBaseURL(raw json.RawMessage) bool {
@@ -202,7 +213,7 @@ func isNonEmptyJSONSetting(raw json.RawMessage) bool {
 	}
 	var s string
 	if json.Unmarshal(trimmed, &s) == nil {
-		return s != ""
+		return strings.TrimSpace(s) != ""
 	}
 	return true
 }
@@ -232,7 +243,7 @@ func checkClaudeCodeConflict(doc *claudeCodeSettingsDoc, state *claudeCodeState,
 		}
 	}
 
-	if raw, ok := doc.env.get(claudeEnvBaseURL); ok {
+	if raw, ok := doc.env.get(claudeEnvBaseURL); ok && isNonEmptyJSONSetting(raw) {
 		if !isOurClaudeLoopbackBaseURL(raw) {
 			return "ANTHROPIC_BASE_URL is already set to another address"
 		}
@@ -427,7 +438,6 @@ func (m *ConfigManager) SyncClaudeCodeConfig(port int, localSecret string, setti
 		if err := writeFileAtomic(keyPath, []byte(keyContent), 0o600, 0o700); err != nil {
 			return ClaudeCodeSyncResult{}, err
 		}
-		lockWindowsFileOwnerACL(keyPath)
 	}
 
 	if nextManagedEnv == nil {
@@ -449,7 +459,6 @@ func (m *ConfigManager) SyncClaudeCodeConfig(port int, localSecret string, setti
 		if err := writeFileAtomic(statePath, []byte(stateContent), 0o600, 0o700); err != nil {
 			return ClaudeCodeSyncResult{}, err
 		}
-		lockWindowsFileOwnerACL(statePath)
 	}
 
 	return ClaudeCodeSyncResult{

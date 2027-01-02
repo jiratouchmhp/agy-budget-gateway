@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,7 +26,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.9.0"
+var Version = "2.0.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -98,6 +99,7 @@ type revokeRequest struct {
 }
 
 func main() {
+	cleanupStaleWindowsUpdateBinary()
 	if err := runCLI(os.Args[1:]); err != nil {
 		var exitErr *ExitCodeError
 		if errors.As(err, &exitErr) {
@@ -109,7 +111,7 @@ func main() {
 }
 
 func runCLI(args []string) error {
-	profileFlag, cleanArgs, err := extractGlobalProfileFlag(args)
+	profileFlag, allowFileStore, cleanArgs, err := extractGlobalFlags(args)
 	if err != nil {
 		return err
 	}
@@ -118,6 +120,10 @@ func runCLI(args []string) error {
 			return err
 		}
 		defer func() { _ = SetActiveProfileOverride("") }()
+	}
+	if allowFileStore {
+		SetAllowFileStoreOverride(true)
+		defer SetAllowFileStoreOverride(false)
 	}
 
 	if len(cleanArgs) == 0 {
@@ -142,6 +148,10 @@ func runCLI(args []string) error {
 		return cmdEnrollURI(cleanArgs[1:])
 	case "serve":
 		return cmdServe(cleanArgs[1:])
+	case "service":
+		return cmdService(cleanArgs[1:])
+	case "print-key":
+		return cmdPrintKey(cleanArgs[1:])
 	case "status":
 		return cmdStatus(cleanArgs[1:])
 	case "usage", "monitor", "top":
@@ -177,7 +187,13 @@ func runCLI(args []string) error {
 // extractGlobalProfileFlag extracts `--profile <name>` or `--profile=<name>` from args
 // (stopping before `--` or child args of `wrap`), validating the profile name.
 func extractGlobalProfileFlag(args []string) (string, []string, error) {
+	profile, _, rest, err := extractGlobalFlags(args)
+	return profile, rest, err
+}
+
+func extractGlobalFlags(args []string) (string, bool, []string, error) {
 	var profile string
+	var allowFileStore bool
 	out := make([]string, 0, len(args))
 	inWrapChild := false
 	seenCmd := ""
@@ -192,13 +208,17 @@ func extractGlobalProfileFlag(args []string) (string, []string, error) {
 			out = append(out, arg)
 			continue
 		}
+		if arg == "--allow-file-store" || arg == "-allow-file-store" {
+			allowFileStore = true
+			continue
+		}
 		if arg == "--profile" || arg == "-profile" {
 			if i+1 >= len(args) {
-				return "", nil, errors.New("--profile requires a profile name argument")
+				return "", false, nil, errors.New("--profile requires a profile name argument")
 			}
 			val, err := ValidateProfileName(args[i+1])
 			if err != nil {
-				return "", nil, err
+				return "", false, nil, err
 			}
 			profile = val
 			i++
@@ -207,7 +227,7 @@ func extractGlobalProfileFlag(args []string) (string, []string, error) {
 		if strings.HasPrefix(arg, "--profile=") {
 			val, err := ValidateProfileName(strings.TrimPrefix(arg, "--profile="))
 			if err != nil {
-				return "", nil, err
+				return "", false, nil, err
 			}
 			profile = val
 			continue
@@ -215,7 +235,7 @@ func extractGlobalProfileFlag(args []string) (string, []string, error) {
 		if strings.HasPrefix(arg, "-profile=") {
 			val, err := ValidateProfileName(strings.TrimPrefix(arg, "-profile="))
 			if err != nil {
-				return "", nil, err
+				return "", false, nil, err
 			}
 			profile = val
 			continue
@@ -228,7 +248,7 @@ func extractGlobalProfileFlag(args []string) (string, []string, error) {
 		}
 		out = append(out, arg)
 	}
-	return profile, out, nil
+	return profile, allowFileStore, out, nil
 }
 
 func printUsage(w io.Writer) {
@@ -239,18 +259,22 @@ Usage:
   agy-connect <agy-connect://enroll?...>
 
 Global Flags:
-  --profile <name>  Select a named gateway profile ([a-z0-9_-]{1,32}; overrides
-                    AGY_CONNECT_PROFILE and ~/.config/antigravity/active_profile).
+  --profile <name>    Select a named gateway profile ([a-z0-9_-]{1,32}; overrides
+                      AGY_CONNECT_PROFILE and ~/.config/antigravity/active_profile).
+  --allow-file-store  Explicitly permit the obfuscation-only EncryptedFileStore fallback
+                      when no OS keychain is available (headless Linux; also AGY_ALLOW_FILE_STORE=1).
 
 Commands:
   login       Enroll this workstation via browser SSO, partner bootstrap code, or
-              headless CI/CD OIDC workload exchange (--oidc-token / --oidc-token-env).
+              headless CI/CD OIDC workload exchange (--oidc-token-env / --oidc-token-stdin).
   admin       Declarative GitOps tenant config management (export | apply --file <config.json>).
   profile     Manage named gateway profiles (list | use <name> | delete <name>).
-  update      Check for CLI updates or perform a SHA-256 verified self-update (--check, --gateway).
+  update      Check for CLI updates or perform an Ed25519 + SHA-256 verified self-update.
   enroll-uri  Handle an agy-connect://enroll?... deep link with strict HTTPS &
               compile-time pinned host validation, user confirmation, and backup.
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
+  service     Manage the OS-native user background service (install | uninstall | status).
+  print-key   Print a scoped derived key for a supported CLI tool (--surface claude-code|codex|copilot-cli|otlp).
   status      Show local proxy health, live spend/cap summary, active profile, and agy CLI path.
   usage       Open the live individual usage monitor TUI (aliases: monitor, top; flags: --once, --json, --prompt).
   topup       Request a temporary budget top-up (--amount, --reason, --scope user|team|bu, --team, --days, --json).
@@ -276,9 +300,12 @@ func cmdLogin(args []string) error {
 	gatewayURLFlag := fs.String("gateway-url", "", "Optional Gateway base URL override")
 	gatewayAliasFlag := fs.String("gateway", "", "Alias for --gateway-url (e.g. https://gateway.example.com)")
 	bootstrapCode := fs.String("code", "", "Optional 5-minute Partner Portal bootstrap code for seamless 1-step enrollment")
-	oidcTokenFlag := fs.String("oidc-token", "", "Headless CI/CD OIDC JWT for non-interactive workload token exchange")
+	oidcTokenFlag := fs.String("oidc-token", "", "DEPRECATED: Headless CI/CD OIDC JWT on CLI args (requires --allow-insecure-cli-token; prefer --oidc-token-env or --oidc-token-stdin)")
 	oidcTokenEnvFlag := fs.String("oidc-token-env", "", "Environment variable holding a CI/CD OIDC JWT (e.g. ACTIONS_ID_TOKEN_REQUEST_TOKEN)")
-	saIDFlag := fs.String("sa-id", "", "Optional CI/CD workload service account ID for --oidc-token workload exchange")
+	oidcTokenStdinFlag := fs.Bool("oidc-token-stdin", false, "Read a CI/CD OIDC JWT from stdin")
+	allowCLITokenFlag := fs.Bool("allow-insecure-cli-token", false, "Explicitly permit the deprecated --oidc-token CLI flag")
+	allowInsecureLocalhost := fs.Bool("allow-insecure-localhost", false, "Allow http:// URLs strictly for localhost or 127.0.0.1 (testing only)")
+	saIDFlag := fs.String("sa-id", "", "Optional CI/CD workload service account ID for OIDC workload exchange")
 	asJSON := fs.Bool("json", false, "Output headless workload login summary as JSON")
 	port := fs.Int("port", DefaultListenPort, "Local loopback proxy port (127.0.0.1:<port>)")
 	noBrowser := fs.Bool("no-browser", false, "Do not open the OS browser automatically (print verification URL & code)")
@@ -306,22 +333,49 @@ func cmdLogin(args []string) error {
 
 	oidcToken := strings.TrimSpace(*oidcTokenFlag)
 	oidcTokenEnv := strings.TrimSpace(*oidcTokenEnvFlag)
-	if oidcToken != "" && oidcTokenEnv != "" {
-		return errors.New("specify only one of --oidc-token or --oidc-token-env")
+	oidcSources := 0
+	if oidcToken != "" {
+		oidcSources++
+	}
+	if oidcTokenEnv != "" {
+		oidcSources++
+	}
+	if *oidcTokenStdinFlag {
+		oidcSources++
+	}
+	if oidcSources > 1 {
+		return errors.New("specify only one of --oidc-token, --oidc-token-env, or --oidc-token-stdin")
+	}
+	if oidcToken != "" {
+		if !*allowCLITokenFlag {
+			return errors.New("--oidc-token on the command line is deprecated and disabled by default (exposes JWTs in process lists and shell history); use --oidc-token-env, --oidc-token-stdin, or pass --allow-insecure-cli-token")
+		}
+		fmt.Fprintln(os.Stderr, "[WARN] --oidc-token is deprecated and may expose credentials in process arguments; prefer --oidc-token-env or --oidc-token-stdin.")
+	}
+	if *oidcTokenStdinFlag {
+		rawTok, readErr := readBoundedBody(os.Stdin, 64*1024)
+		if readErr != nil {
+			return fmt.Errorf("read OIDC token from stdin: %w", readErr)
+		}
+		oidcToken = strings.TrimSpace(string(rawTok))
+		if oidcToken == "" {
+			return errors.New("no OIDC token provided on stdin")
+		}
 	}
 	if oidcToken != "" || oidcTokenEnv != "" {
 		res, err := runWorkloadLogin(context.Background(), workloadLoginOptions{
-			ControlPlaneURL:    cpURL,
-			BrokerURL:          strings.TrimSpace(*brokerURLFlag),
-			GatewayURL:         gwURLFlag,
-			OIDCToken:          oidcToken,
-			OIDCTokenEnv:       oidcTokenEnv,
-			SAID:               strings.TrimSpace(*saIDFlag),
-			NoOtel:             *noOtel,
-			ExportStandardOtel: *exportStandardOtel,
-			NoAttribution:      *noAttribution,
-			AsJSON:             *asJSON,
-			PinnedHostsCSV:     PinnedBrokerHosts,
+			ControlPlaneURL:        cpURL,
+			BrokerURL:              strings.TrimSpace(*brokerURLFlag),
+			GatewayURL:             gwURLFlag,
+			OIDCToken:              oidcToken,
+			OIDCTokenEnv:           oidcTokenEnv,
+			SAID:                   strings.TrimSpace(*saIDFlag),
+			NoOtel:                 *noOtel,
+			ExportStandardOtel:     *exportStandardOtel,
+			NoAttribution:          *noAttribution,
+			AsJSON:                 *asJSON,
+			PinnedHostsCSV:         PinnedBrokerHosts,
+			AllowInsecureLocalhost: *allowInsecureLocalhost,
 		})
 		if err != nil {
 			return err
@@ -355,8 +409,9 @@ func cmdLogin(args []string) error {
 		NoOtel:             *noOtel,
 		ExportStandardOtel: *exportStandardOtel,
 		NoAttribution:      *noAttribution,
-		DeviceName:         strings.TrimSpace(*deviceNameFlag),
-		PinnedHostsCSV:     PinnedBrokerHosts,
+		DeviceName:             strings.TrimSpace(*deviceNameFlag),
+		PinnedHostsCSV:         PinnedBrokerHosts,
+		AllowInsecureLocalhost: *allowInsecureLocalhost,
 	})
 }
 
@@ -374,6 +429,7 @@ type enrollmentOptions struct {
 	NoAttribution          bool
 	DeviceName             string
 	PinnedHostsCSV         string
+	ManagedSettingsPaths   []string
 	AllowInsecureLocalhost bool
 
 	// Optional dependency overrides for deterministic unit testing.
@@ -397,27 +453,29 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		return errors.New("broker URL is required")
 	}
 
-	effectivePinnedCSV := strings.TrimSpace(opts.PinnedHostsCSV)
-	if effectivePinnedCSV == "" {
-		effectivePinnedCSV = strings.TrimSpace(PinnedBrokerHosts)
-	}
-	pinnedPatterns, err := parsePinnedHostPatterns(effectivePinnedCSV)
+	policy, err := loadEffectiveHostPolicy(opts.PinnedHostsCSV, nil, opts.ManagedSettingsPaths)
 	if err != nil {
-		return err
+		return fmt.Errorf("load managed host policy: %w", err)
 	}
-	if len(pinnedPatterns) > 0 {
-		if _, _, pinErr := validateEnrollEndpointURL("broker", opts.BrokerURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-			return fmt.Errorf("broker URL failed pinned host policy: %w", pinErr)
+	if policy.RequirePinned && len(policy.Patterns) == 0 {
+		return errors.New("pinned broker host policy allows zero hosts after managed settings intersection")
+	}
+	var pinnedPatterns []string
+	if policy.RequirePinned {
+		pinnedPatterns = policy.Patterns
+	}
+	// Always validate HTTPS (unless --allow-insecure-localhost for loopback) and pinned host policy.
+	if _, _, pinErr := validateEnrollEndpointURL("broker", opts.BrokerURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+		return fmt.Errorf("broker URL failed security/pinned host policy: %w", pinErr)
+	}
+	if strings.TrimSpace(opts.GatewayURL) != "" {
+		if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return fmt.Errorf("gateway URL failed security/pinned host policy: %w", pinErr)
 		}
-		if strings.TrimSpace(opts.GatewayURL) != "" {
-			if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-				return fmt.Errorf("gateway URL failed pinned host policy: %w", pinErr)
-			}
-		}
-		if strings.TrimSpace(opts.ControlPlaneURL) != "" {
-			if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-				return fmt.Errorf("controlPlane URL failed pinned host policy: %w", pinErr)
-			}
+	}
+	if strings.TrimSpace(opts.ControlPlaneURL) != "" {
+		if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return fmt.Errorf("controlPlane URL failed security/pinned host policy: %w", pinErr)
 		}
 	}
 
@@ -525,7 +583,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 			return err
 		}
 	} else {
-		enrolled, err = runInteractiveDeviceEnrollment(ctx, httpClient, opts.BrokerURL, privKey, pubJWK, deviceName, opts.NoBrowser)
+		enrolled, err = runInteractiveDeviceEnrollment(ctx, httpClient, opts.BrokerURL, privKey, pubJWK, deviceName, opts.NoBrowser, policy, opts.AllowInsecureLocalhost)
 		if err != nil {
 			return err
 		}
@@ -534,10 +592,8 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	finalBrokerURL := strings.TrimRight(strings.TrimSpace(opts.BrokerURL), "/")
 	if strings.TrimSpace(enrolled.BrokerURL) != "" {
 		candidateBroker := strings.TrimRight(strings.TrimSpace(enrolled.BrokerURL), "/")
-		if len(pinnedPatterns) > 0 {
-			if _, _, pinErr := validateEnrollEndpointURL("broker", candidateBroker, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-				return fmt.Errorf("server-returned brokerUrl failed security policy: %w", pinErr)
-			}
+		if _, _, pinErr := validateEnrollEndpointURL("broker", candidateBroker, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return fmt.Errorf("server-returned brokerUrl failed security policy: %w", pinErr)
 		}
 		finalBrokerURL = candidateBroker
 	}
@@ -551,10 +607,8 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	if finalGatewayURL == "" {
 		return errors.New("broker enrollment succeeded but gatewayUrl was empty; re-run with --gateway-url")
 	}
-	if len(pinnedPatterns) > 0 {
-		if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-			return fmt.Errorf("server-returned gatewayUrl failed security policy: %w", pinErr)
-		}
+	if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+		return fmt.Errorf("server-returned gatewayUrl failed security policy: %w", pinErr)
 	}
 
 	// 2b. Port ownership verification (EUX-07): detect if a different agy-connect device or
@@ -596,16 +650,28 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		if pErr != nil {
 			return fmt.Errorf("port 127.0.0.1:%d is already in use by another program and no free loopback port was found: %w", targetPort, pErr)
 		}
-		fmt.Fprintf(stderr, "[WARN] Port 127.0.0.1:%d is already in use by another program; switching to available loopback port 127.0.0.1:%d.\n", targetPort, altPort)
+		// Unconditionally rotate localSecret whenever another listener occupies the port.
+		rotatedSecret, rErr := GenerateRandomBase64URL(32)
+		if rErr != nil {
+			return fmt.Errorf("rotate local secret after port conflict: %w", rErr)
+		}
+		localSecret = rotatedSecret
+		fmt.Fprintf(stderr, "[WARN] Port 127.0.0.1:%d is already in use by another program; rotated local secret and switching to available loopback port 127.0.0.1:%d.\n", targetPort, altPort)
 		targetPort = altPort
 	} else if hErr == nil && isForeignProxyHealth(existingHealth, enrolled.DeviceID) {
 		portConflict = true
+		// Unconditionally rotate localSecret whenever a foreign proxy is detected on the port.
+		rotatedSecret, rErr := GenerateRandomBase64URL(32)
+		if rErr != nil {
+			return fmt.Errorf("rotate local secret after foreign proxy detection: %w", rErr)
+		}
+		localSecret = rotatedSecret
 		foreignLabel := existingHealth.DeviceID
 		if foreignLabel == "" {
 			foreignLabel = "another local proxy"
 		}
 		fmt.Fprintf(stderr,
-			"[WARN] Port 127.0.0.1:%d is currently serving a different agy-connect device (%s != %s).\n",
+			"[WARN] Port 127.0.0.1:%d is currently serving a different agy-connect device (%s != %s); rotated local secret.\n",
 			targetPort, foreignLabel, enrolled.DeviceID,
 		)
 		if opts.NoService {
@@ -719,17 +785,24 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 				foreignDeviceID = "another local proxy"
 			}
 			if altPort, pErr := findFreePort(targetPort + 1); pErr == nil && altPort != targetPort {
+				rotatedSecret, rErr := GenerateRandomBase64URL(32)
+				if rErr != nil {
+					return fmt.Errorf("rotate local secret for fallback port: %w", rErr)
+				}
+				localSecret = rotatedSecret
 				fmt.Fprintf(stderr,
-					"[WARN] Port 127.0.0.1:%d is still owned by foreign device %s; switching to available port 127.0.0.1:%d.\n",
+					"[WARN] Port 127.0.0.1:%d is still owned by foreign device %s; rotated local secret and switching to available port 127.0.0.1:%d.\n",
 					targetPort, foreignDeviceID, altPort,
 				)
 				targetPort = altPort
 				creds.Port = targetPort
+				creds.LocalSecret = localSecret
 				creds.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 				if err := store.Save(creds); err != nil {
 					return fmt.Errorf("update credentials port in %s: %w", store.BackendName(), err)
 				}
 				applyOpts.Port = targetPort
+				applyOpts.LocalSecret = localSecret
 				if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
 					return fmt.Errorf("update Antigravity config for fallback port %d: %w", targetPort, err)
 				}
@@ -815,6 +888,40 @@ func completeBootstrapEnrollment(
 	return &out, nil
 }
 
+func validateVerificationURL(rawURL string, policy *effectiveHostPolicy, allowInsecureLocalhost bool) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || containsControlChars(trimmed) || strings.ContainsAny(trimmed, " \t") {
+		return errors.New("broker verificationUrl is empty or contains invalid whitespace/control characters")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.Host == "" {
+		return fmt.Errorf("broker verificationUrl is malformed: %q", rawURL)
+	}
+	if u.User != nil {
+		return errors.New("broker verificationUrl must not contain userinfo")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || !isValidEndpointHostname(host) {
+		return fmt.Errorf("broker verificationUrl has invalid hostname %q", u.Hostname())
+	}
+	switch scheme {
+	case "https":
+	case "http":
+		if !allowInsecureLocalhost || !isLoopbackLocalhostName(host) {
+			return fmt.Errorf("broker verificationUrl must use https:// (got %q)", rawURL)
+		}
+	default:
+		return fmt.Errorf("broker verificationUrl must use https:// (got scheme %q)", u.Scheme)
+	}
+	if policy != nil {
+		if err := policy.checkHost("verificationUrl", host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func runInteractiveDeviceEnrollment(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -823,6 +930,8 @@ func runInteractiveDeviceEnrollment(
 	pubJWK EcP256PublicJwk,
 	deviceName string,
 	noBrowser bool,
+	policy *effectiveHostPolicy,
+	allowInsecureLocalhost bool,
 ) (*deviceCompleteResponse, error) {
 	verifier, challenge, err := GeneratePKCE()
 	if err != nil {
@@ -843,6 +952,9 @@ func runInteractiveDeviceEnrollment(
 	}
 	if startResp.EnrollmentID == "" || startResp.VerificationURL == "" {
 		return nil, errors.New("broker /device/start returned empty enrollmentId or verificationUrl")
+	}
+	if err := validateVerificationURL(startResp.VerificationURL, policy, allowInsecureLocalhost); err != nil {
+		return nil, err
 	}
 
 	fmt.Println("")
@@ -968,15 +1080,18 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("--port must be between 1 and 65535 (got %d)", port)
 	}
 
+	var cfgMgr *ConfigManager
+	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil && homeDir != "" {
+		loadServiceEnvIntoProcess(homeDir)
+		cfgMgr = NewConfigManager(homeDir)
+	}
 	brokerHTTPClient := newUpstreamHTTPClient()
 	proxyHTTPClient := newProxyHTTPClient()
 	tokenMgr, err := NewTokenManager(store, creds, brokerHTTPClient)
 	if err != nil {
 		return err
 	}
-	var cfgMgr *ConfigManager
-	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil && homeDir != "" {
-		cfgMgr = NewConfigManager(homeDir)
+	if cfgMgr != nil {
 		tokenMgr.SetConfigManager(cfgMgr)
 	}
 	proxy := NewLoopbackProxy(tokenMgr, proxyHTTPClient)
@@ -997,10 +1112,11 @@ func cmdServe(args []string) error {
 	defer proxy.Close()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	listener, err := net.Listen("tcp", addr)
+	rawListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("bind loopback listener %s: %w", addr, err)
 	}
+	listener := limitListener(rawListener, maxLocalProxyConnections)
 	if cfgMgr != nil {
 		copilotCLI := &copilotCLISync{
 			cfgMgr:     cfgMgr,
@@ -1037,6 +1153,20 @@ func cmdServe(args []string) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+
+	reloadCh := make(chan os.Signal, 1)
+	notifyCAReloadSignal(reloadCh)
+	defer signal.Stop(reloadCh)
+	go func() {
+		for {
+			select {
+			case <-reloadCh:
+				TriggerCAReload()
+			case <-serveCtx.Done():
+				return
+			}
+		}
+	}()
 
 	select {
 	case serveErr := <-errCh:
@@ -1419,7 +1549,7 @@ func cmdLogout(args []string) error {
 	if err != nil {
 		if errors.Is(err, ErrCredentialsNotFound) {
 			fmt.Println("Already logged out (no stored device credentials found).")
-			removeCopilotCLIOnLogout()
+			removeCopilotCLIOnLogout(nil)
 			removeClaudeCodeOnLogout(nil)
 			removeCodexOnLogout(nil)
 			return nil
@@ -1435,7 +1565,7 @@ func cmdLogout(args []string) error {
 
 	err = store.Delete()
 	// Not earlier: a running service would add the models again.
-	removeCopilotCLIOnLogout()
+	removeCopilotCLIOnLogout(creds)
 	removeClaudeCodeOnLogout(creds)
 	removeCodexOnLogout(creds)
 	if err != nil {
@@ -1445,12 +1575,16 @@ func cmdLogout(args []string) error {
 	return nil
 }
 
-func removeCopilotCLIOnLogout() {
+func removeCopilotCLIOnLogout(creds *StoredCredentials) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return
 	}
-	removed, err := NewConfigManager(homeDir).RemoveCopilotCLI()
+	cfgMgr := NewConfigManager(homeDir)
+	if isClaudeCodeOwnedByAnotherSession(cfgMgr, creds) {
+		return
+	}
+	removed, err := cfgMgr.RemoveCopilotCLI()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[WARN] %s: %v\n", copilotCLINotRemoved, err)
 	}
@@ -1694,6 +1828,92 @@ func getJSONWithHeaders(ctx context.Context, client *http.Client, endpoint strin
 	return nil
 }
 
+const maxHealthResponseBytes = 64 * 1024
+
+func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// verifyLocalHealthOwnership challenges a loopback listener with a fresh X-AGY-Health-Nonce
+// (WITHOUT transmitting X-AGY-Local-Secret) and verifies its domain-separated HMAC-SHA256 proof.
+func verifyLocalHealthOwnership(ctx context.Context, client *http.Client, baseURL, localSecret string) (bool, *HealthResponse) {
+	secret := strings.TrimSpace(localSecret)
+	if secret == "" {
+		return false, nil
+	}
+	nonce, err := GenerateRandomBase64URL(16)
+	if err != nil {
+		return false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/_agy_connect/health", nil)
+	if err != nil {
+		return false, nil
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(healthNonceHeaderName, nonce)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, nil
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHealthResponseBytes+1))
+	if readErr != nil || len(body) > maxHealthResponseBytes || resp.StatusCode != http.StatusOK {
+		return false, nil
+	}
+	var h HealthResponse
+	if json.Unmarshal(body, &h) != nil {
+		return false, nil
+	}
+	unauthOnly := &HealthResponse{OK: h.OK}
+	proof := strings.TrimSpace(resp.Header.Get(healthProofHeaderName))
+	if proof == "" {
+		return false, unauthOnly
+	}
+	expected := computeHealthProof(secret, nonce)
+	if !hmac.Equal([]byte(strings.ToLower(proof)), []byte(expected)) {
+		return false, unauthOnly
+	}
+	return true, unauthOnly
+}
+
+func fetchLocalHealthBaseURL(ctx context.Context, client *http.Client, baseURL, localSecret string) (*HealthResponse, error) {
+	healthURL := strings.TrimRight(baseURL, "/") + "/_agy_connect/health"
+	secret := strings.TrimSpace(localSecret)
+	if secret != "" {
+		verified, unauthHealth := verifyLocalHealthOwnership(ctx, client, baseURL, secret)
+		if !verified {
+			if unauthHealth != nil {
+				return unauthHealth, nil
+			}
+			// Fall back to returning the underlying network/status error without sending localSecret.
+			var h HealthResponse
+			if err := getJSONWithHeaders(ctx, client, healthURL, nil, &h); err != nil {
+				return nil, err
+			}
+			return &HealthResponse{OK: h.OK}, nil
+		}
+		var h HealthResponse
+		if err := getJSONWithHeaders(ctx, client, healthURL, map[string]string{LocalSecretHeaderName: secret}, &h); err != nil {
+			return nil, err
+		}
+		return &h, nil
+	}
+	var h HealthResponse
+	if err := getJSONWithHeaders(ctx, client, healthURL, nil, &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
 func fetchLocalHealth(port int) (*HealthResponse, error) {
 	return fetchLocalHealthWithSecret(port, "", 2*time.Second)
 }
@@ -1704,17 +1924,9 @@ func fetchLocalHealthWithSecret(port int, localSecret string, timeout time.Durat
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	client := &http.Client{Timeout: timeout}
-	healthURL := fmt.Sprintf("http://127.0.0.1:%d/_agy_connect/health", port)
-	var headers map[string]string
-	if secret := strings.TrimSpace(localSecret); secret != "" {
-		headers = map[string]string{LocalSecretHeaderName: secret}
-	}
-	var h HealthResponse
-	if err := getJSONWithHeaders(ctx, client, healthURL, headers, &h); err != nil {
-		return nil, err
-	}
-	return &h, nil
+	client := newLoopbackHTTPClient(timeout)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	return fetchLocalHealthBaseURL(ctx, client, baseURL, localSecret)
 }
 
 func resolveLocalSecretForHealth(homeDir string, creds *StoredCredentials) string {
@@ -1802,18 +2014,27 @@ func findAvailableLoopbackPort(startPort int) (int, error) {
 }
 
 func openBrowserURL(targetURL string) error {
-	u, err := url.Parse(targetURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("refusing to open non-http(s) URL: %q", targetURL)
+	trimmed := strings.TrimSpace(targetURL)
+	if trimmed == "" || containsControlChars(trimmed) || strings.ContainsAny(trimmed, " \t") {
+		return fmt.Errorf("refusing to open malformed URL: %q", targetURL)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("refusing to open invalid URL: %q", targetURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if scheme != "https" && !(scheme == "http" && (isLoopbackLocalhostName(host) || host == "::1")) {
+		return fmt.Errorf("refusing to open non-HTTPS URL: %q", targetURL)
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", targetURL)
+		cmd = exec.Command("open", trimmed)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+		cmd = exec.Command(windowsSystem32Exe("rundll32.exe"), "url.dll,FileProtocolHandler", trimmed)
 	default:
-		cmd = exec.Command("xdg-open", targetURL)
+		cmd = exec.Command("xdg-open", trimmed)
 	}
 	return cmd.Start()
 }
@@ -1844,6 +2065,34 @@ func findAgyCLIPath(homeDir string) string {
 // -----------------------------------------------------------------------------
 // Multi-Profile Management (`agy-connect profile list | use <name> | delete <name>`)
 // -----------------------------------------------------------------------------
+
+// Package-level seam for deterministic testing of best-effort revocation in `profile delete`.
+var profileRevokeDeviceFn = revokeDeviceBestEffort
+
+func resyncToolsForProfileSwitch(cfgMgr *ConfigManager, port int, creds *StoredCredentials, stdout, stderr io.Writer) {
+	if cfgMgr == nil {
+		return
+	}
+	if creds == nil || strings.TrimSpace(creds.LocalSecret) == "" {
+		if !hasVSCodeRoutingFile(cfgMgr) {
+			_, _ = cfgMgr.RemoveCopilotCLI()
+			_, _ = cfgMgr.RemoveClaudeCodeConfig()
+			_, _ = cfgMgr.RemoveCodexConfig()
+		}
+		return
+	}
+	syncClaudeCodeAfterLogin(cfgMgr, port, creds.LocalSecret, creds.ClaudeCodeSettings, stdout, stderr)
+	syncCodexAfterLogin(cfgMgr, port, creds.LocalSecret, creds.CodexSettings, codexModelsFromAllowed(creds.AllowedModels), stdout, stderr)
+	// Refresh Copilot CLI derived key if present (or remove if disabled in the new profile).
+	if creds.CopilotSettings != nil && !creds.CopilotSettings.Enabled {
+		_, _ = cfgMgr.RemoveCopilotCLI()
+	} else if _, err := os.Stat(cfgMgr.CopilotCLIStatePath()); err == nil {
+		key := deriveCopilotCLIKey(creds.LocalSecret) + "\n"
+		if err := writeFileAtomic(cfgMgr.CopilotCLIKeyPath(), []byte(key), 0o600, 0o700); err != nil {
+			fmt.Fprintf(stderr, "[WARN] Could not refresh Copilot CLI key for profile switch: %v\n", err)
+		}
+	}
+}
 
 func cmdProfile(args []string) error {
 	homeDir, err := os.UserHomeDir()
@@ -1972,10 +2221,12 @@ Named profiles map to com.antigravity.connect.<profile> and ~/.config/antigravit
 					NoAttribution:      effectiveNoAttribution,
 					AllowedModels:      effectiveModels,
 				})
+				resyncToolsForProfileSwitch(cfgMgr, port, mergedCreds, stdout, os.Stderr)
 			}
 			fmt.Fprintf(stdout, "[OK] Switched active profile to %q (%s @ %s)\n", name, creds.UserEmail, creds.GatewayURL)
 			fmt.Fprintf(stdout, "     Restart local proxy (`agy-connect serve --port %d`) if running.\n", port)
 		} else {
+			resyncToolsForProfileSwitch(NewConfigManager(homeDir), DefaultListenPort, nil, stdout, os.Stderr)
 			fmt.Fprintf(stdout, "[OK] Switched active profile to %q (not yet enrolled; run `agy-connect login --control-plane <URL>`)\n", name)
 		}
 		return nil
@@ -1992,12 +2243,29 @@ Named profiles map to com.antigravity.connect.<profile> and ~/.config/antigravit
 		if err != nil {
 			return err
 		}
+		var doomedCreds *StoredCredentials
+		if loaded, loadErr := store.Load(); loadErr == nil && loaded != nil {
+			doomedCreds = loaded
+			if profileRevokeDeviceFn != nil {
+				if revErr := profileRevokeDeviceFn(loaded); revErr != nil {
+					fmt.Fprintf(os.Stderr, "[WARN] Best-effort server revocation failed for profile %q: %v\n", name, revErr)
+				}
+			}
+		}
 		if err := store.Delete(); err != nil {
 			return fmt.Errorf("delete credentials for profile %q: %w", name, err)
 		}
 		_ = RemoveProfileMetadata(homeDir, name)
 
 		currentActive := ReadActiveProfile(homeDir)
+		if currentActive == name {
+			cfgMgr := NewConfigManager(homeDir)
+			if !isClaudeCodeOwnedByAnotherSession(cfgMgr, doomedCreds) {
+				_, _ = cfgMgr.RemoveCopilotCLI()
+				_, _ = cfgMgr.RemoveClaudeCodeConfig()
+				_, _ = cfgMgr.RemoveCodexConfig()
+			}
+		}
 		if currentActive == name && name != DefaultProfileName {
 			if err := WriteActiveProfile(homeDir, DefaultProfileName); err != nil {
 				return fmt.Errorf("reset active profile to default: %w", err)
@@ -2051,6 +2319,7 @@ type workloadLoginOptions struct {
 	NoAttribution          bool
 	AsJSON                 bool
 	PinnedHostsCSV         string
+	ManagedSettingsPaths   []string
 	AllowInsecureLocalhost bool
 
 	// Optional overrides for deterministic unit tests.
@@ -2116,8 +2385,13 @@ func resolveWorkloadOIDCToken(ctx context.Context, client *http.Client, opts wor
 		reqURL := strings.TrimSpace(lookup("ACTIONS_ID_TOKEN_REQUEST_URL"))
 		if reqURL != "" {
 			u, err := url.Parse(reqURL)
-			if err != nil {
+			if err != nil || u.Host == "" || u.User != nil {
 				return "", fmt.Errorf("invalid ACTIONS_ID_TOKEN_REQUEST_URL: %w", err)
+			}
+			reqScheme := strings.ToLower(u.Scheme)
+			reqHost := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+			if reqScheme != "https" && !(opts.AllowInsecureLocalhost && reqScheme == "http" && (isLoopbackLocalhostName(reqHost) || reqHost == "::1")) {
+				return "", fmt.Errorf("ACTIONS_ID_TOKEN_REQUEST_URL must use https:// (got %q)", reqURL)
 			}
 			if strings.TrimSpace(audience) != "" {
 				q := u.Query()
@@ -2165,27 +2439,28 @@ func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workload
 		return nil, err
 	}
 
-	effectivePinnedCSV := strings.TrimSpace(opts.PinnedHostsCSV)
-	if effectivePinnedCSV == "" {
-		effectivePinnedCSV = strings.TrimSpace(PinnedBrokerHosts)
-	}
-	pinnedPatterns, err := parsePinnedHostPatterns(effectivePinnedCSV)
+	policy, err := loadEffectiveHostPolicy(opts.PinnedHostsCSV, nil, opts.ManagedSettingsPaths)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load managed host policy: %w", err)
 	}
-	if len(pinnedPatterns) > 0 {
-		if _, _, pinErr := validateEnrollEndpointURL("broker", exchangeURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-			return nil, fmt.Errorf("workload exchange URL failed pinned host policy: %w", pinErr)
+	if policy.RequirePinned && len(policy.Patterns) == 0 {
+		return nil, errors.New("pinned broker host policy allows zero hosts after managed settings intersection")
+	}
+	var pinnedPatterns []string
+	if policy.RequirePinned {
+		pinnedPatterns = policy.Patterns
+	}
+	if _, _, pinErr := validateEnrollEndpointURL("broker", exchangeURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+		return nil, fmt.Errorf("workload exchange URL failed security/pinned host policy: %w", pinErr)
+	}
+	if strings.TrimSpace(opts.GatewayURL) != "" {
+		if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return nil, fmt.Errorf("gateway URL failed security/pinned host policy: %w", pinErr)
 		}
-		if strings.TrimSpace(opts.GatewayURL) != "" {
-			if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-				return nil, fmt.Errorf("gateway URL failed pinned host policy: %w", pinErr)
-			}
-		}
-		if strings.TrimSpace(opts.ControlPlaneURL) != "" {
-			if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-				return nil, fmt.Errorf("controlPlane URL failed pinned host policy: %w", pinErr)
-			}
+	}
+	if strings.TrimSpace(opts.ControlPlaneURL) != "" {
+		if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return nil, fmt.Errorf("controlPlane URL failed security/pinned host policy: %w", pinErr)
 		}
 	}
 
@@ -2241,10 +2516,8 @@ func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workload
 	if finalGatewayURL == "" {
 		return nil, errors.New("workload exchange succeeded but gatewayUrl could not be determined")
 	}
-	if len(pinnedPatterns) > 0 {
-		if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
-			return nil, fmt.Errorf("server-returned gatewayUrl failed pinned host policy: %w", pinErr)
-		}
+	if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+		return nil, fmt.Errorf("server-returned gatewayUrl failed security/pinned host policy: %w", pinErr)
 	}
 
 	homeDir := opts.HomeDir

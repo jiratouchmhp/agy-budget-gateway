@@ -15,11 +15,7 @@ import {
 import { setAuthenticatedUser } from '../routes/context.js';
 import { clearSetupArtifactHashCache, registerSetupRoutes } from '../routes/setup.js';
 import { buildApp, type BuiltApp } from '../server.js';
-import {
-  clearStampedVsixCache,
-  parseZipEntries,
-  readZipEntryBuffer,
-} from '../services/vsixStamper.js';
+import { clearStampedVsixCache } from '../services/vsixStamper.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
 const EXT_ROOT = path.join(REPO_ROOT, 'client', 'agy-connect-vscode');
@@ -41,12 +37,6 @@ async function buildBaseVsix(outPath: string): Promise<Buffer> {
   };
   mod.buildVsix({ rootDir: EXT_ROOT, outPath });
   return fs.readFileSync(outPath);
-}
-
-function readStampedDefaults(vsixBuf: Buffer): Record<string, unknown> {
-  const entry = parseZipEntries(vsixBuf).find((e) => e.name === 'extension/defaults.json');
-  expect(entry).toBeDefined();
-  return JSON.parse(readZipEntryBuffer(entry!).toString('utf8')) as Record<string, unknown>;
 }
 
 function sha256Hex(buf: Buffer): string {
@@ -74,10 +64,11 @@ afterEach(async () => {
 });
 
 describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
-  it('ignores spoofed X-AGY-Broker-Relay on VSIX, checksums, and manifest, and sets private no-store + Vary headers', async () => {
+  it('ignores spoofed X-AGY-Broker-Relay on manifest, serves immutable VSIX and verbatim checksums, and sets private no-store + Vary headers', async () => {
     const downloadsDir = makeTempDir('agy-w0-relay-');
     const vsixPath = path.join(downloadsDir, 'agy-connect.vsix');
-    await buildBaseVsix(vsixPath);
+    const baseVsix = await buildBaseVsix(vsixPath);
+    const baseSha = sha256Hex(baseVsix);
 
     built = await buildApp({
       sqlitePath: ':memory:',
@@ -91,36 +82,49 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
     });
 
     // Dynamic checksums fallback path (no static checksums.txt yet)
-    const [directVsix, spoofVsix, relayVsix, directSums, spoofSums, relaySums, spoofManifest] =
-      await Promise.all([
-        built.app.inject({ method: 'GET', url: '/api/v1/setup/extension.vsix' }),
-        built.app.inject({
-          method: 'GET',
-          url: '/api/v1/setup/extension.vsix',
-          headers: { 'x-agy-broker-relay': 'true' },
-        }),
-        built.app.inject({
-          method: 'GET',
-          url: '/api/v1/setup/extension.vsix',
-          headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': RELAY_SECRET },
-        }),
-        built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt' }),
-        built.app.inject({
-          method: 'GET',
-          url: '/api/v1/setup/checksums.txt',
-          headers: { 'x-agy-broker-relay': 'true' },
-        }),
-        built.app.inject({
-          method: 'GET',
-          url: '/api/v1/setup/checksums.txt',
-          headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': RELAY_SECRET },
-        }),
-        built.app.inject({
-          method: 'GET',
-          url: '/api/v1/setup/manifest',
-          headers: { 'x-agy-broker-relay': 'true' },
-        }),
-      ]);
+    const [
+      directVsix,
+      spoofVsix,
+      relayVsix,
+      directSums,
+      spoofSums,
+      relaySums,
+      spoofManifest,
+      relayManifest,
+    ] = await Promise.all([
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/extension.vsix' }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/extension.vsix',
+        headers: { 'x-agy-broker-relay': 'true' },
+      }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/extension.vsix',
+        headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': RELAY_SECRET },
+      }),
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt' }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/checksums.txt',
+        headers: { 'x-agy-broker-relay': 'true' },
+      }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/checksums.txt',
+        headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': RELAY_SECRET },
+      }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/manifest',
+        headers: { 'x-agy-broker-relay': 'true' },
+      }),
+      built.app.inject({
+        method: 'GET',
+        url: '/api/v1/setup/manifest',
+        headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': RELAY_SECRET },
+      }),
+    ]);
 
     for (const res of [
       directVsix,
@@ -130,6 +134,7 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
       spoofSums,
       relaySums,
       spoofManifest,
+      relayManifest,
     ]) {
       expect(res.statusCode).toBe(200);
       expect(res.headers['cache-control']).toBe('private, no-store');
@@ -139,42 +144,37 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
       expect(varyTokens).toContain('x-agy-broker-relay');
     }
 
-    const directSha = sha256Hex(directVsix.rawPayload);
-    const spoofSha = sha256Hex(spoofVsix.rawPayload);
-    const relaySha = sha256Hex(relayVsix.rawPayload);
+    // CLI-01: VSIX is immutable across direct, spoofed, and relay callers
+    expect(sha256Hex(directVsix.rawPayload)).toBe(baseSha);
+    expect(sha256Hex(spoofVsix.rawPayload)).toBe(baseSha);
+    expect(sha256Hex(relayVsix.rawPayload)).toBe(baseSha);
 
-    expect(spoofSha).toBe(directSha);
-    expect(relaySha).not.toBe(directSha);
-    expect(readStampedDefaults(directVsix.rawPayload).defaultBrokerUrl).toBe(
-      'https://portal.acme.dev/api/v1/broker',
-    );
-    expect(readStampedDefaults(spoofVsix.rawPayload).defaultBrokerUrl).toBe(
-      'https://portal.acme.dev/api/v1/broker',
-    );
-    expect(readStampedDefaults(relayVsix.rawPayload).defaultBrokerUrl).toBe(
-      'https://gateway.acme.dev/agy-broker',
-    );
+    expect(directSums.body).toContain(`${baseSha}  agy-connect.vsix`);
+    expect(spoofSums.body).toContain(`${baseSha}  agy-connect.vsix`);
+    expect(relaySums.body).toContain(`${baseSha}  agy-connect.vsix`);
 
-    expect(directSums.body).toContain(`${directSha}  agy-connect.vsix`);
-    expect(spoofSums.body).toContain(`${directSha}  agy-connect.vsix`);
-    expect(spoofSums.body).not.toContain(relaySha);
-    expect(relaySums.body).toContain(`${relaySha}  agy-connect.vsix`);
-
-    // Wrong secret is also ignored
-    const wrongSecretVsix = await built.app.inject({
+    // Wrong or missing secret cannot spoof broker relay URLs on /manifest
+    const wrongSecretManifest = await built.app.inject({
       method: 'GET',
-      url: '/api/v1/setup/extension.vsix',
+      url: '/api/v1/setup/manifest',
       headers: { 'x-agy-broker-relay': 'true', 'x-agy-relay-secret': 'wrong-secret' },
     });
-    expect(wrongSecretVsix.statusCode).toBe(200);
-    expect(sha256Hex(wrongSecretVsix.rawPayload)).toBe(directSha);
+    expect(wrongSecretManifest.statusCode).toBe(200);
+    expect(SetupManifestResponseSchema.parse(wrongSecretManifest.json()).brokerUrl).toBe(
+      'https://portal.acme.dev/api/v1/broker',
+    );
 
     const parsedSpoofManifest = SetupManifestResponseSchema.parse(spoofManifest.json());
     expect(parsedSpoofManifest.brokerUrl).toBe('https://portal.acme.dev/api/v1/broker');
-    expect(parsedSpoofManifest.vsixSha256).toBe(directSha);
+    expect(parsedSpoofManifest.vsixSha256).toBe(baseSha);
 
-    // Static checksums.txt path also returns private, no-store + Vary
-    fs.writeFileSync(path.join(downloadsDir, 'checksums.txt'), `${'0'.repeat(64)}  agy-connect.vsix\n`);
+    const parsedRelayManifest = SetupManifestResponseSchema.parse(relayManifest.json());
+    expect(parsedRelayManifest.brokerUrl).toBe('https://gateway.acme.dev/agy-broker');
+    expect(parsedRelayManifest.vsixSha256).toBe(baseSha);
+
+    // Static checksums.txt path is served verbatim (preserving detached signature bytes)
+    const staticPayload = `${'0'.repeat(64)}  agy-connect.vsix\n`;
+    fs.writeFileSync(path.join(downloadsDir, 'checksums.txt'), staticPayload);
     const staticSums = await built.app.inject({
       method: 'GET',
       url: '/api/v1/setup/checksums.txt',
@@ -187,7 +187,7 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
         .split(',')
         .map((token) => token.trim().toLowerCase()),
     ).toContain('x-agy-broker-relay');
-    expect(staticSums.body).toContain(`${directSha}  agy-connect.vsix`);
+    expect(staticSums.body).toBe(staticPayload);
   });
 
   it('enforces explicit handler-level RBAC on GET /api/v1/ops/mdm-bundle/:os', async () => {
@@ -289,11 +289,11 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
       controlPlaneHost: 'https://portal.acme.dev',
       gatewayPublicHost: 'https://gateway.acme.dev',
       clientDownloadsDir: downloadsDir,
-      clientLatestVersion: '1.9.0',
+      clientLatestVersion: '2.0.0',
       clientReleaseBaseUrl: 'https://releases.acme.dev/download/v1.1.0',
     });
 
-    // 1. Version mismatch (v1.1.0 vs 1.9.0): even checksummed package is unavailable
+    // 1. Version mismatch (v1.1.0 vs 2.0.0): even checksummed package is unavailable
     const mismatchManifest = SetupManifestResponseSchema.parse(
       (await built.app.inject({ method: 'GET', url: '/api/v1/setup/manifest' })).json(),
     );
@@ -310,18 +310,18 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
       downloadUrl: 'https://portal.acme.dev/api/v1/setup/package/windows-msi',
     });
 
-    // 2. Prerelease suffix mismatch (v1.9.0-rc.1 vs 1.9.0): unavailable
+    // 2. Prerelease suffix mismatch (v2.0.0-rc.1 vs 2.0.0): unavailable
     await built.services.repo.upsertOpsSettings({
-      officialDownloadDomain: 'https://releases.acme.dev/download/v1.9.0-rc.1',
+      officialDownloadDomain: 'https://releases.acme.dev/download/v2.0.0-rc.1',
     });
     const prereleaseManifest = SetupManifestResponseSchema.parse(
       (await built.app.inject({ method: 'GET', url: '/api/v1/setup/manifest' })).json(),
     );
     expect(prereleaseManifest.artifacts.find((a) => a.id === 'macos-pkg')?.available).toBe(false);
 
-    // 3. Matching version (v1.9.0): only entries with checksums are available
+    // 3. Matching version (v2.0.0): only entries with checksums are available
     await built.services.repo.upsertOpsSettings({
-      officialDownloadDomain: 'https://releases.acme.dev/download/v1.9.0',
+      officialDownloadDomain: 'https://releases.acme.dev/download/v2.0.0',
     });
     const matchedManifest = SetupManifestResponseSchema.parse(
       (await built.app.inject({ method: 'GET', url: '/api/v1/setup/manifest' })).json(),
@@ -330,7 +330,7 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
       available: true,
       sizeBytes: null,
       sha256: pkgSha,
-      downloadUrl: 'https://releases.acme.dev/download/v1.9.0/agy-connect-macos-universal.pkg',
+      downloadUrl: 'https://releases.acme.dev/download/v2.0.0/agy-connect-macos-universal.pkg',
     });
     expect(matchedManifest.artifacts.find((a) => a.id === 'windows-msi')).toMatchObject({
       available: false,
@@ -371,12 +371,12 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
         const bundle = MdmBundleResponseSchema.parse(res.json());
         const script = bundle.installScriptContent;
 
-        expect(script).not.toContain('service install');
-        expect(bundle.notes.join(' ')).not.toContain('service install');
-        if (mode === 'extension_and_agent') {
-          expect(script).toContain(
-            'Background service setup runs when the user completes agy-connect login.',
-          );
+        if (mode === 'extension_only') {
+          expect(script).not.toContain('service install');
+          expect(bundle.notes.join(' ')).not.toContain('service install');
+        } else {
+          expect(script).toContain('service install');
+          expect(bundle.notes.join(' ')).toContain('service install');
         }
 
         const claude = JSON.parse(
@@ -413,10 +413,10 @@ describe('Wave 0: Setup relay auth, manifest gating, and MDM stopgap', () => {
           assertValidBash32(script);
           expect(script).toContain('TMP_DIR="$(mktemp -d /tmp/agy-ext-mdm.XXXXXX)"\nchmod 0755 "${TMP_DIR}"');
           expect(script).toContain(
-            'runuser -u "${TARGET_USER}" -- "${CLI_BIN}" --install-extension "${VSIX_PATH}" --force',
+            'runuser -u "${run_user}" -- "${cli_bin}" --install-extension "${VSIX_PATH}" --force',
           );
           expect(script).toContain(
-            `su -s /bin/sh -c 'exec "$1" --install-extension "$2" --force' - "\${TARGET_USER}" -- _ "\${CLI_BIN}" "\${VSIX_PATH}"`,
+            `su -s /bin/sh -c 'exec "$1" --install-extension "$2" --force' - "\${run_user}" -- _ "\${cli_bin}" "\${VSIX_PATH}"`,
           );
           expect(script).toContain('if [ "${INSTALLED_COUNT}" -eq 0 ]; then');
           expect(script).toContain(

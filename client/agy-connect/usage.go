@@ -897,8 +897,9 @@ func getWithDeviceToken(
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
-	if nowFn == nil {
-		nowFn = tokens.now
+	signNowFn := nowFn
+	if signNowFn == nil {
+		signNowFn = tokens.dpopNow
 	}
 	requestURL := endpoint
 	if query != "" {
@@ -912,7 +913,7 @@ func getWithDeviceToken(
 		}
 
 		// Sign the DPoP proof against the query-free endpoint per RFC 9449 Section 4.2.
-		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, nowFn())
+		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, signNowFn())
 		if err != nil {
 			return 0, nil, nil, fmt.Errorf("sign DPoP proof for %s: %w", endpoint, err)
 		}
@@ -933,6 +934,7 @@ func getWithDeviceToken(
 		if err != nil {
 			return 0, nil, nil, fmt.Errorf("GET %s failed: %w", endpoint, err)
 		}
+		tokens.RecordServerDateFromResponse(resp)
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if readErr != nil {
@@ -2233,32 +2235,38 @@ func FetchUsageSnapshot(ctx context.Context, opts FetchUsageOptions) (*LocalUsag
 
 		localClient := client
 		if localClient == nil {
-			localClient = &http.Client{Timeout: localTimeout}
+			localClient = newLoopbackHTTPClient(localTimeout)
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, localTimeout)
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-		if reqErr == nil {
-			req.Header.Set("Accept", "application/json")
-			req.Header.Set(LocalSecretHeaderName, localSecret)
-			resp, doErr := localClient.Do(req)
-			if doErr == nil {
-				bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-				resp.Body.Close()
-				cancel()
-				if readErr == nil && resp.StatusCode == http.StatusOK {
-					var parsed LocalUsageResponse
-					if jsonErr := json.Unmarshal(bodyBytes, &parsed); jsonErr == nil && parsed.OK {
-						if parsed.LocalSession.RecentCalls == nil {
-							parsed.LocalSession.RecentCalls = []LocalCallRecord{}
+		// Prove loopback listener owns localSecret via HMAC challenge-response before sending the secret.
+		probeCtx, probeCancel := context.WithTimeout(ctx, localTimeout)
+		verified, _ := verifyLocalHealthOwnership(probeCtx, localClient, baseURL, localSecret)
+		probeCancel()
+		if verified {
+			reqCtx, cancel := context.WithTimeout(ctx, localTimeout)
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+			if reqErr == nil {
+				req.Header.Set("Accept", "application/json")
+				req.Header.Set(LocalSecretHeaderName, localSecret)
+				resp, doErr := localClient.Do(req)
+				if doErr == nil {
+					bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+					resp.Body.Close()
+					cancel()
+					if readErr == nil && resp.StatusCode == http.StatusOK {
+						var parsed LocalUsageResponse
+						if jsonErr := json.Unmarshal(bodyBytes, &parsed); jsonErr == nil && parsed.OK {
+							if parsed.LocalSession.RecentCalls == nil {
+								parsed.LocalSession.RecentCalls = []LocalCallRecord{}
+							}
+							return &parsed, nil
 						}
-						return &parsed, nil
 					}
+				} else {
+					cancel()
 				}
 			} else {
 				cancel()
 			}
-		} else {
-			cancel()
 		}
 	}
 
@@ -2619,6 +2627,10 @@ func SubmitBrokerTopUp(
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
+	signNowFn := nowFn
+	if signNowFn == nil {
+		signNowFn = tokens.dpopNow
+	}
 	if nowFn == nil {
 		nowFn = tokens.now
 	}
@@ -2670,7 +2682,7 @@ func SubmitBrokerTopUp(
 			return nil, fmt.Errorf("acquire broker token: %w", err)
 		}
 
-		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodPost, endpoint, accessToken, nowFn())
+		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodPost, endpoint, accessToken, signNowFn())
 		if err != nil {
 			return nil, fmt.Errorf("sign DPoP proof for /me/topups: %w", err)
 		}
@@ -2689,6 +2701,7 @@ func SubmitBrokerTopUp(
 		if err != nil {
 			return nil, fmt.Errorf("POST %s failed: %w", endpoint, err)
 		}
+		tokens.RecordServerDateFromResponse(resp)
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()
 		if readErr != nil {
@@ -2746,17 +2759,14 @@ func submitTopUpViaLocalDaemon(
 
 	client := httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = newLoopbackHTTPClient(20 * time.Second)
 	}
 
-	// Verify daemon health & deviceId ownership before delegating.
+	// Verify daemon health & deviceId ownership via HMAC challenge-response before sending localSecret.
 	healthCtx, healthCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	var health HealthResponse
-	healthErr := getJSONWithHeaders(healthCtx, client, base+"/_agy_connect/health", map[string]string{
-		LocalSecretHeaderName: secret,
-	}, &health)
+	health, healthErr := fetchLocalHealthBaseURL(healthCtx, client, base, secret)
 	healthCancel()
-	if healthErr != nil || health.Status != "ok" {
+	if healthErr != nil || health == nil || health.Status != "ok" {
 		return nil, false, nil
 	}
 	if expectedDeviceID != "" && health.DeviceID != "" && health.DeviceID != expectedDeviceID {

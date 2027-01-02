@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,7 +24,19 @@ import (
 	"time"
 )
 
-const maxUpdateBinaryBytes = 128 * 1024 * 1024 // 128 MiB safety bound
+const (
+	maxUpdateBinaryBytes    = 128 * 1024 * 1024 // 128 MiB safety bound
+	maxUpdateSignatureBytes = 16 * 1024         // 16 KiB safety bound
+)
+
+// PinnedUpdateSigningPublicKeyB64 is the base64-encoded Ed25519 public key (raw 32-byte key
+// or SPKI DER) injected at compile time via:
+//
+//	-ldflags "-X main.PinnedUpdateSigningPublicKeyB64=..."
+//
+// (populated from AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 in release workflows).
+// When empty or invalid, applying self-updates fails closed and refuses unsigned installs.
+var PinnedUpdateSigningPublicKeyB64 = ""
 
 // SetupManifestArtifact describes a downloadable client artifact advertised by /setup/manifest.
 type SetupManifestArtifact struct {
@@ -43,7 +58,12 @@ type SetupManifest struct {
 	MinSupportedVersion string                  `json:"minSupportedVersion,omitempty"`
 	MinClientVersion    string                  `json:"minClientVersion,omitempty"`
 	MinimumVersion      string                  `json:"minimumVersion,omitempty"`
-	ChecksumsURL        string                  `json:"checksumsUrl,omitempty"`
+	ChecksumsURL          string                  `json:"checksumsUrl,omitempty"`
+	ChecksumsSigURL       string                  `json:"checksumsSigUrl,omitempty"`
+	ChecksumsSignatureURL string                  `json:"checksumsSignatureUrl,omitempty"`
+	SignatureURL          string                  `json:"signatureUrl,omitempty"`
+	ChecksumsEd25519URL   string                  `json:"checksumsEd25519Url,omitempty"`
+	ChecksumsSignature    string                  `json:"checksumsSignature,omitempty"`
 	GatewayURL          string                  `json:"gatewayUrl,omitempty"`
 	ControlPlaneURL     string                  `json:"controlPlaneUrl,omitempty"`
 	Artifacts           []SetupManifestArtifact `json:"artifacts,omitempty"`
@@ -261,6 +281,83 @@ func isValidSHA256Hex(s string) bool {
 	return err == nil
 }
 
+func parsePinnedEd25519PublicKey(rawB64 string) (ed25519.PublicKey, error) {
+	cleaned := strings.TrimSpace(rawB64)
+	if cleaned == "" {
+		return nil, errors.New("no pinned Ed25519 update signing public key configured (PinnedUpdateSigningPublicKeyB64 / AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 is empty; refusing unsigned install)")
+	}
+	var (
+		decoded []byte
+		err     error
+	)
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if decoded, err = enc.DecodeString(cleaned); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 in pinned Ed25519 update signing public key: %w", err)
+	}
+	if len(decoded) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(decoded), nil
+	}
+	if parsed, pErr := x509.ParsePKIXPublicKey(decoded); pErr == nil {
+		if pub, ok := parsed.(ed25519.PublicKey); ok && len(pub) == ed25519.PublicKeySize {
+			return pub, nil
+		}
+	}
+	return nil, fmt.Errorf("pinned Ed25519 update signing public key has invalid length %d (expected 32 raw bytes or SPKI DER)", len(decoded))
+}
+
+func decodeEd25519Signature(raw []byte) ([]byte, error) {
+	if len(raw) == ed25519.SignatureSize {
+		return append([]byte(nil), raw...), nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, errors.New("empty signature")
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if decoded, err := enc.DecodeString(trimmed); err == nil && len(decoded) == ed25519.SignatureSize {
+			return decoded, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid Ed25519 signature encoding/length (%d bytes)", len(raw))
+}
+
+func validateUpdateEndpointURL(fieldName, rawURL string, policy *effectiveHostPolicy, allowInsecureLocalhost bool, sameHostAs string) (string, error) {
+	if policy != nil && policy.RequirePinned && len(policy.Patterns) == 0 {
+		return "", fmt.Errorf("%s URL %q rejected: pinned broker host policy allows zero hosts", fieldName, rawURL)
+	}
+	var patterns []string
+	if policy != nil && policy.RequirePinned {
+		patterns = policy.Patterns
+	}
+	normalized, host, err := validateEnrollEndpointURL(fieldName, rawURL, patterns, allowInsecureLocalhost)
+	if err != nil {
+		return "", err
+	}
+	// When no explicit/managed pin list exists, require manifest-referenced artifacts, checksums,
+	// and detached signatures to stay on the same host as the manifest itself.
+	if (policy == nil || !policy.RequirePinned) && strings.TrimSpace(sameHostAs) != "" {
+		wantHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sameHostAs), "."))
+		if host != wantHost {
+			return "", fmt.Errorf("%s host %q differs from manifest host %q (refusing cross-origin update URL)", fieldName, host, wantHost)
+		}
+	}
+	return normalized, nil
+}
+
 func buildManifestCandidateURLs(rawBase string) ([]string, error) {
 	cleaned := strings.TrimRight(strings.TrimSpace(rawBase), "/")
 	if cleaned == "" {
@@ -268,7 +365,7 @@ func buildManifestCandidateURLs(rawBase string) ([]string, error) {
 	}
 	u, err := url.Parse(cleaned)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid gateway URL %q: must be http(s)://...", rawBase)
+		return nil, fmt.Errorf("invalid gateway URL %q: must be https://...", rawBase)
 	}
 
 	lowerPath := strings.ToLower(u.Path)
@@ -313,6 +410,13 @@ func resolveRelativeOrAbsoluteURL(baseURL, candidate string) (string, error) {
 }
 
 func fetchSetupManifest(ctx context.Context, client *http.Client, gatewayOrBaseURL string) (*SetupManifest, string, error) {
+	return fetchSetupManifestValidated(ctx, client, gatewayOrBaseURL, nil, false)
+}
+
+func fetchSetupManifestValidated(ctx context.Context, client *http.Client, gatewayOrBaseURL string, policy *effectiveHostPolicy, allowInsecureLocalhost bool) (*SetupManifest, string, error) {
+	if _, err := validateUpdateEndpointURL("update", gatewayOrBaseURL, policy, allowInsecureLocalhost, ""); err != nil {
+		return nil, "", err
+	}
 	candidates, err := buildManifestCandidateURLs(gatewayOrBaseURL)
 	if err != nil {
 		return nil, "", err
@@ -359,13 +463,29 @@ func fetchSetupManifest(ctx context.Context, client *http.Client, gatewayOrBaseU
 }
 
 func fetchChecksumsMap(ctx context.Context, client *http.Client, manifestURL string, manifest *SetupManifest) (map[string]string, string, error) {
+	parsed, _, endpoint, err := fetchChecksumsRawAndMap(ctx, client, manifestURL, manifest, nil, false, "")
+	return parsed, endpoint, err
+}
+
+func fetchChecksumsRawAndMap(
+	ctx context.Context,
+	client *http.Client,
+	manifestURL string,
+	manifest *SetupManifest,
+	policy *effectiveHostPolicy,
+	allowInsecureLocalhost bool,
+	manifestHost string,
+) (map[string]string, []byte, string, error) {
 	var candidates []string
 	if manifest != nil && strings.TrimSpace(manifest.ChecksumsURL) != "" {
-		if resolved, err := resolveRelativeOrAbsoluteURL(manifestURL, manifest.ChecksumsURL); err == nil {
-			candidates = append(candidates, resolved)
-		} else {
-			return nil, "", fmt.Errorf("invalid checksumsUrl in manifest: %w", err)
+		resolved, err := resolveRelativeOrAbsoluteURL(manifestURL, manifest.ChecksumsURL)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("invalid checksumsUrl in manifest: %w", err)
 		}
+		if _, err := validateUpdateEndpointURL("checksums", resolved, policy, allowInsecureLocalhost, manifestHost); err != nil {
+			return nil, nil, "", fmt.Errorf("invalid checksumsUrl in manifest: %w", err)
+		}
+		candidates = append(candidates, resolved)
 	}
 	if strings.HasSuffix(manifestURL, "/manifest") {
 		derived := strings.TrimSuffix(manifestURL, "/manifest") + "/checksums.txt"
@@ -407,14 +527,111 @@ func fetchChecksumsMap(ctx context.Context, client *http.Client, manifestURL str
 		}
 		parsed := ParseChecksumsText(string(body))
 		if len(parsed) == 0 {
-			return nil, "", fmt.Errorf("checksums file at %s contained zero valid SHA-256 entries (failing closed)", endpoint)
+			return nil, nil, "", fmt.Errorf("checksums file at %s contained zero valid SHA-256 entries (failing closed)", endpoint)
 		}
-		return parsed, endpoint, nil
+		return parsed, body, endpoint, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("unable to download checksums.txt")
 	}
-	return nil, "", fmt.Errorf("fetch checksums.txt failed (failing closed): %w", lastErr)
+	return nil, nil, "", fmt.Errorf("fetch checksums.txt failed (failing closed): %w", lastErr)
+}
+
+func verifyChecksumsEd25519Signature(
+	ctx context.Context,
+	client *http.Client,
+	manifestURL string,
+	manifest *SetupManifest,
+	checksumsURL string,
+	rawChecksums []byte,
+	pubKey ed25519.PublicKey,
+	policy *effectiveHostPolicy,
+	allowInsecureLocalhost bool,
+	manifestHost string,
+) (string, error) {
+	var candidates []string
+	if manifest != nil {
+		for _, rawField := range []string{
+			manifest.ChecksumsEd25519URL,
+			manifest.ChecksumsSigURL,
+			manifest.ChecksumsSignatureURL,
+			manifest.SignatureURL,
+		} {
+			if strings.TrimSpace(rawField) == "" {
+				continue
+			}
+			resolved, err := resolveRelativeOrAbsoluteURL(manifestURL, rawField)
+			if err != nil {
+				return "", fmt.Errorf("invalid checksums signature URL in manifest: %w", err)
+			}
+			if _, err := validateUpdateEndpointURL("checksumsSignature", resolved, policy, allowInsecureLocalhost, manifestHost); err != nil {
+				return "", fmt.Errorf("invalid checksums signature URL in manifest: %w", err)
+			}
+			candidates = appendUniqueString(candidates, resolved)
+		}
+	}
+	candidates = appendUniqueString(candidates, checksumsURL+".ed25519")
+	candidates = appendUniqueString(candidates, checksumsURL+".sig")
+	if strings.HasSuffix(checksumsURL, "/checksums.txt") {
+		base := strings.TrimSuffix(checksumsURL, "/checksums.txt")
+		candidates = appendUniqueString(candidates, base+"/SHA256SUMS.ed25519")
+		candidates = appendUniqueString(candidates, base+"/SHA256SUMS.sig")
+	}
+
+	var lastErr error
+	for _, endpoint := range candidates {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			lastErr = reqErr
+			continue
+		}
+		req.Header.Set("Accept", "application/octet-stream, text/plain")
+		req.Header.Set("X-AGY-Client-Version", Version)
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			lastErr = doErr
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUpdateSignatureBytes+1))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			lastErr = fmt.Errorf("HTTP 404 from %s", endpoint)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint)
+			continue
+		}
+		if len(body) > maxUpdateSignatureBytes {
+			lastErr = fmt.Errorf("signature from %s exceeds maximum size", endpoint)
+			continue
+		}
+		sigBytes, decErr := decodeEd25519Signature(body)
+		if decErr != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint, decErr)
+			continue
+		}
+		if ed25519.Verify(pubKey, rawChecksums, sigBytes) {
+			return endpoint, nil
+		}
+		lastErr = fmt.Errorf("Ed25519 signature verification failed for %s", endpoint)
+	}
+
+	if manifest != nil && strings.TrimSpace(manifest.ChecksumsSignature) != "" {
+		sigBytes, decErr := decodeEd25519Signature([]byte(strings.TrimSpace(manifest.ChecksumsSignature)))
+		if decErr == nil && ed25519.Verify(pubKey, rawChecksums, sigBytes) {
+			return manifestURL + "#checksumsSignature", nil
+		}
+		return "", errors.New("inline manifest Ed25519 signature verification failed (failing closed)")
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no detached Ed25519 signature found")
+	}
+	return "", fmt.Errorf("Ed25519 signature verification failed (failing closed): %w", lastErr)
 }
 
 func resolveBinaryDownloadTarget(manifestURL string, manifest *SetupManifest, goos, goarch string) (filename, downloadURL, manifestSHA string, err error) {
@@ -569,29 +786,69 @@ func formatUnwritableUpdatePathError(targetPath string, cause error) error {
 	return fmt.Errorf("cannot overwrite %s (permission denied: %w). %s", targetPath, cause, hint)
 }
 
+// cleanupStaleUpdateBinary removes a leftover "<exe>.old" binary created during a prior Windows self-update.
+func cleanupStaleUpdateBinary(exePath string) {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		return
+	}
+	oldPath := trimmed + ".old"
+	if info, err := os.Lstat(oldPath); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(oldPath)
+	}
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil && resolved != "" && resolved != trimmed {
+		resolvedOld := resolved + ".old"
+		if info, err := os.Lstat(resolvedOld); err == nil && info.Mode().IsRegular() {
+			_ = os.Remove(resolvedOld)
+		}
+	}
+}
+
+func cleanupStaleWindowsUpdateBinary() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if exe, err := os.Executable(); err == nil {
+		cleanupStaleUpdateBinary(exe)
+	}
+}
+
 // restartManagedUserService restarts an installed LaunchAgent / systemd user unit / Windows Scheduled Task
 // after a successful self-update so the running local proxy immediately uses the new binary.
+// When invoked under sudo (UID 0), it targets SUDO_USER's UID/home rather than UID 0.
 func restartManagedUserService(homeDir string) (restarted bool, note string) {
+	return restartManagedUserServiceForOS(runtime.GOOS, homeDir)
+}
+
+func restartManagedUserServiceForOS(goos, homeDir string) (restarted bool, note string) {
+	targetUID, targetUser, resolvedHome, unresolvedRoot := resolveServiceTargetUser(homeDir)
+	homeDir = resolvedHome
 	if strings.TrimSpace(homeDir) == "" {
 		if h, err := os.UserHomeDir(); err == nil {
 			homeDir = h
 		}
 	}
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
+		if unresolvedRoot {
+			return false, "running as root without SUDO_USER; restart the user's LaunchAgent manually with `launchctl kickstart -k gui/<uid>/" + macOSLaunchAgentLabel + "`"
+		}
 		userPlist := macOSLaunchAgentPath(homeDir)
 		hasUser := systemFileExists(userPlist)
 		hasMDM := systemFileExists(systemMacOSLaunchAgentPath)
 		if !hasUser && !hasMDM {
 			return false, ""
 		}
-		target := fmt.Sprintf("gui/%d/%s", serviceGetUID(), macOSLaunchAgentLabel)
+		target := fmt.Sprintf("gui/%d/%s", targetUID, macOSLaunchAgentLabel)
 		if out, err := serviceRunCmd("launchctl", "kickstart", "-k", target); err != nil {
 			return false, fmt.Sprintf("LaunchAgent restart failed (%s); restart manually with `launchctl kickstart -k %s`", cmdErrDetail(err, out), target)
 		}
 		return true, "restarted macOS LaunchAgent (" + macOSLaunchAgentLabel + ")"
 
 	case "linux":
+		if unresolvedRoot {
+			return false, "running as root without SUDO_USER; restart the user's service manually with `systemctl --user restart " + linuxSystemdUnitName + "`"
+		}
 		userUnit := linuxSystemdUnitPath(homeDir)
 		if !systemFileExists(userUnit) && !systemFileExists(systemLinuxSystemdUnitPath) {
 			return false, ""
@@ -599,7 +856,19 @@ func restartManagedUserService(homeDir string) (restarted bool, note string) {
 		if _, err := serviceLookPath("systemctl"); err != nil {
 			return false, "systemctl not found; restart `agy-connect serve` manually"
 		}
-		if out, err := serviceRunCmd("systemctl", "--user", "restart", linuxSystemdUnitName); err != nil {
+		var out []byte
+		var err error
+		if serviceGetUID() == 0 && targetUser != "" && targetUID > 0 {
+			runtimeDir := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", targetUID)
+			if _, ruErr := serviceLookPath("runuser"); ruErr == nil {
+				out, err = serviceRunCmd("runuser", "-u", targetUser, "--", "env", runtimeDir, "systemctl", "--user", "restart", linuxSystemdUnitName)
+			} else {
+				out, err = serviceRunCmd("sudo", "-u", targetUser, "env", runtimeDir, "systemctl", "--user", "restart", linuxSystemdUnitName)
+			}
+		} else {
+			out, err = serviceRunCmd("systemctl", "--user", "restart", linuxSystemdUnitName)
+		}
+		if err != nil {
 			return false, fmt.Sprintf("systemd user service restart skipped (%s); restart `agy-connect serve` manually", cmdErrDetail(err, out))
 		}
 		return true, "restarted systemd user service (" + linuxSystemdUnitName + ")"
@@ -619,40 +888,48 @@ func restartManagedUserService(homeDir string) (restarted bool, note string) {
 
 // UpdateOptions configures RunSelfUpdate for CLI execution and deterministic unit tests.
 type UpdateOptions struct {
-	GatewayURL       string
-	CheckOnly        bool
-	Force            bool
-	CurrentVersion   string
-	GOOS             string
-	GOARCH           string
-	ExecutablePath   string
-	HomeDir          string
-	RestartService   bool
-	RestartServiceFn func(homeDir string) (bool, string)
-	HTTPClient       *http.Client
-	Stdout           io.Writer
+	GatewayURL                string
+	CheckOnly                 bool
+	Force                     bool
+	CurrentVersion            string
+	GOOS                      string
+	GOARCH                    string
+	ExecutablePath            string
+	HomeDir                   string
+	RestartService            bool
+	RestartServiceFn          func(homeDir string) (bool, string)
+	HTTPClient                *http.Client
+	Stdout                    io.Writer
+	UpdateSigningPublicKeyB64 string
+	PinnedHostsCSV            string
+	AllowInsecureLocalhost    bool
+	ManagedSettingsPaths      []string
 }
 
 // UpdateResult summarizes the outcome of a version check or signed self-update.
 type UpdateResult struct {
-	CurrentVersion      string `json:"currentVersion"`
-	LatestVersion       string `json:"latestVersion"`
-	MinSupportedVersion string `json:"minSupportedVersion,omitempty"`
-	UpdateAvailable     bool   `json:"updateAvailable"`
-	BelowMinimum        bool   `json:"belowMinimum"`
-	Updated             bool   `json:"updated"`
-	ServiceRestarted    bool   `json:"serviceRestarted,omitempty"`
-	ServiceRestartNote  string `json:"serviceRestartNote,omitempty"`
-	ManifestURL         string `json:"manifestUrl"`
-	ChecksumsURL        string `json:"checksumsUrl,omitempty"`
-	DownloadURL         string `json:"downloadUrl,omitempty"`
-	BinaryFilename      string `json:"binaryFilename,omitempty"`
-	SHA256              string `json:"sha256,omitempty"`
-	TargetPath          string `json:"targetPath,omitempty"`
+	CurrentVersion         string `json:"currentVersion"`
+	LatestVersion          string `json:"latestVersion"`
+	MinSupportedVersion    string `json:"minSupportedVersion,omitempty"`
+	UpdateAvailable        bool   `json:"updateAvailable"`
+	BelowMinimum           bool   `json:"belowMinimum"`
+	ServerBehindMinVersion bool   `json:"serverBehindMinVersion,omitempty"`
+	SignatureVerified      bool   `json:"signatureVerified,omitempty"`
+	Updated                bool   `json:"updated"`
+	ServiceRestarted       bool   `json:"serviceRestarted,omitempty"`
+	ServiceRestartNote     string `json:"serviceRestartNote,omitempty"`
+	ManifestURL            string `json:"manifestUrl"`
+	ChecksumsURL           string `json:"checksumsUrl,omitempty"`
+	ChecksumsSigURL        string `json:"checksumsSigUrl,omitempty"`
+	DownloadURL            string `json:"downloadUrl,omitempty"`
+	BinaryFilename         string `json:"binaryFilename,omitempty"`
+	SHA256                 string `json:"sha256,omitempty"`
+	TargetPath             string `json:"targetPath,omitempty"`
 }
 
 // RunSelfUpdate queries /setup/manifest and checksums.txt, evaluates SemVer status, and
-// (when CheckOnly is false) downloads, SHA-256 verifies (fail-closed), and atomically replaces the binary.
+// (when CheckOnly is false) verifies the detached Ed25519 signature over checksums.txt,
+// downloads, SHA-256 verifies (fail-closed), and atomically replaces the binary.
 func RunSelfUpdate(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 	curVer := strings.TrimSpace(opts.CurrentVersion)
 	if curVer == "" {
@@ -666,44 +943,81 @@ func RunSelfUpdate(ctx context.Context, opts UpdateOptions) (*UpdateResult, erro
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
+
+	policy, err := loadEffectiveHostPolicy(opts.PinnedHostsCSV, nil, opts.ManagedSettingsPaths)
+	if err != nil {
+		return nil, fmt.Errorf("load managed update host policy: %w", err)
+	}
+
 	client := opts.HTTPClient
 	if client == nil {
 		client = newUpstreamHTTPClient()
 		client.Timeout = 60 * time.Second
 	}
 
-	manifest, manifestURL, err := fetchSetupManifest(ctx, client, opts.GatewayURL)
+	manifest, manifestURL, err := fetchSetupManifestValidated(ctx, client, opts.GatewayURL, policy, opts.AllowInsecureLocalhost)
 	if err != nil {
 		return nil, fmt.Errorf("check for updates: %w", err)
+	}
+	manifestHost := ""
+	if mu, pErr := url.Parse(manifestURL); pErr == nil {
+		manifestHost = strings.ToLower(strings.TrimSuffix(mu.Hostname(), "."))
 	}
 
 	latestVer := strings.TrimSpace(manifest.LatestVersion)
 	minVer := manifest.EffectiveMinSupportedVersion()
 	updateAvail := latestVer != "" && compareSemver(curVer, latestVer) < 0
 	belowMin := minVer != "" && compareSemver(curVer, minVer) < 0
+	serverBehindMin := belowMin && (latestVer == "" || compareSemver(latestVer, minVer) < 0 || compareSemver(latestVer, curVer) <= 0)
 
 	res := &UpdateResult{
-		CurrentVersion:      curVer,
-		LatestVersion:       latestVer,
-		MinSupportedVersion: minVer,
-		UpdateAvailable:     updateAvail,
-		BelowMinimum:        belowMin,
-		ManifestURL:         manifestURL,
+		CurrentVersion:         curVer,
+		LatestVersion:          latestVer,
+		MinSupportedVersion:    minVer,
+		UpdateAvailable:        updateAvail && !serverBehindMin,
+		BelowMinimum:           belowMin,
+		ServerBehindMinVersion: serverBehindMin,
+		ManifestURL:            manifestURL,
 	}
 
-	if opts.CheckOnly || (!updateAvail && !belowMin && !opts.Force) {
+	if opts.CheckOnly {
+		return res, nil
+	}
+	if serverBehindMin && !opts.Force {
+		return res, fmt.Errorf("server latestVersion (%q) is behind required minimum version (%s) or not newer than current (%s); refusing downgrade", latestVer, minVer, curVer)
+	}
+	if !updateAvail && !opts.Force {
 		return res, nil
 	}
 
-	checksums, checksumsURL, err := fetchChecksumsMap(ctx, client, manifestURL, manifest)
+	pubKeyB64 := strings.TrimSpace(opts.UpdateSigningPublicKeyB64)
+	if pubKeyB64 == "" {
+		pubKeyB64 = strings.TrimSpace(PinnedUpdateSigningPublicKeyB64)
+	}
+	pubKey, err := parsePinnedEd25519PublicKey(pubKeyB64)
+	if err != nil {
+		return res, err
+	}
+
+	checksums, rawChecksums, checksumsURL, err := fetchChecksumsRawAndMap(ctx, client, manifestURL, manifest, policy, opts.AllowInsecureLocalhost, manifestHost)
 	if err != nil {
 		return res, err
 	}
 	res.ChecksumsURL = checksumsURL
 
+	sigURL, err := verifyChecksumsEd25519Signature(ctx, client, manifestURL, manifest, checksumsURL, rawChecksums, pubKey, policy, opts.AllowInsecureLocalhost, manifestHost)
+	if err != nil {
+		return res, err
+	}
+	res.SignatureVerified = true
+	res.ChecksumsSigURL = sigURL
+
 	binFilename, downloadURL, manifestSHA, err := resolveBinaryDownloadTarget(manifestURL, manifest, goos, goarch)
 	if err != nil {
 		return res, err
+	}
+	if _, err := validateUpdateEndpointURL("download", downloadURL, policy, opts.AllowInsecureLocalhost, manifestHost); err != nil {
+		return res, fmt.Errorf("invalid artifact downloadUrl: %w", err)
 	}
 	res.BinaryFilename = binFilename
 	res.DownloadURL = downloadURL
@@ -778,6 +1092,7 @@ func cmdUpdate(args []string) error {
 	gatewayURLAlias := fs.String("gateway-url", "", "Alias for --gateway")
 	force := fs.Bool("force", false, "Re-download and verify the binary even if already on the latest version")
 	asJSON := fs.Bool("json", false, "Output update result as JSON")
+	allowInsecureLocalhost := fs.Bool("allow-insecure-localhost", false, "Allow http:// URLs strictly for localhost or 127.0.0.1 (testing only)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -812,11 +1127,12 @@ func cmdUpdate(args []string) error {
 	defer cancel()
 
 	res, err := RunSelfUpdate(ctx, UpdateOptions{
-		GatewayURL:     gwURL,
-		CheckOnly:      *checkOnly,
-		Force:          *force,
-		CurrentVersion: Version,
-		RestartService: true,
+		GatewayURL:             gwURL,
+		CheckOnly:              *checkOnly,
+		Force:                  *force,
+		CurrentVersion:         Version,
+		RestartService:         true,
+		AllowInsecureLocalhost: *allowInsecureLocalhost,
 	})
 	if err != nil {
 		return err
@@ -839,12 +1155,15 @@ func cmdUpdate(args []string) error {
 
 	switch {
 	case res.Updated:
-		fmt.Printf("[OK] Verified SHA-256 (%s) and updated %s to %s\n", res.SHA256[:16]+"...", res.TargetPath, res.LatestVersion)
+		fmt.Printf("[OK] Verified Ed25519 signature + SHA-256 (%s) and updated %s to %s\n", res.SHA256[:16]+"...", res.TargetPath, res.LatestVersion)
 		if res.ServiceRestarted && res.ServiceRestartNote != "" {
 			fmt.Printf("[OK] %s\n", res.ServiceRestartNote)
 		} else if res.ServiceRestartNote != "" {
 			fmt.Printf("[WARN] %s\n", res.ServiceRestartNote)
 		}
+	case res.ServerBehindMinVersion:
+		fmt.Printf("[WARN] Current version %s is below minimum supported version %s, but server only advertises %s; contact your admin before upgrading.\n",
+			res.CurrentVersion, res.MinSupportedVersion, res.LatestVersion)
 	case res.BelowMinimum:
 		fmt.Printf("[WARN] Current version %s is below minimum supported version %s. Run `agy-connect update --gateway %s` to upgrade.\n",
 			res.CurrentVersion, res.MinSupportedVersion, gwURL)

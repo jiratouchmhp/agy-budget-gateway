@@ -29,9 +29,13 @@ func TestAdminExportStdoutAndBearerPAT(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	tokFile := filepath.Join(t.TempDir(), "admin.pat")
+	if err := os.WriteFile(tokFile, []byte(pat+"\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
 	var stdout, stderr bytes.Buffer
 	err := runAdminCommand(
-		[]string{"export", "--url", srv.URL + "/", "--token", pat},
+		[]string{"export", "--url", srv.URL + "/", "--token-file", tokFile},
 		adminCommandDeps{
 			HTTPClient: srv.Client(),
 			Stdout:     &stdout,
@@ -131,10 +135,17 @@ func TestAdminExportToFileWithEnvTokenAndPrecedence(t *testing.T) {
 		}
 	}
 
-	// 2. Explicit --token overrides AGY_ADMIN_TOKEN.
-	stdout.Reset()
-	err = runAdminCommand(
+	// 2. Explicit --token without --allow-insecure-cli-token is rejected; with the opt-in flag it warns and overrides AGY_ADMIN_TOKEN.
+	if err = runAdminCommand(
 		[]string{"export", "--url", srv.URL, "--token", flagPAT},
+		adminCommandDeps{HTTPClient: srv.Client(), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, EnvLookup: func(string) string { return "" }},
+	); err == nil {
+		t.Fatal("expected --token without --allow-insecure-cli-token to fail")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	err = runAdminCommand(
+		[]string{"export", "--url", srv.URL, "--token", flagPAT, "--allow-insecure-cli-token"},
 		adminCommandDeps{
 			HTTPClient: srv.Client(),
 			Stdout:     &stdout,
@@ -378,13 +389,18 @@ func TestAdminApplyJSONModeAndStdin(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	err := runAdminCommand(
-		[]string{"apply", "--file", "-", "--url", srv.URL, "--token", pat, "--dry-run", "--json"},
+		[]string{"apply", "--file", "-", "--url", srv.URL, "--dry-run", "--json"},
 		adminCommandDeps{
 			HTTPClient: srv.Client(),
 			Stdout:     &stdout,
 			Stderr:     &stderr,
 			Stdin:      strings.NewReader(`{"schemaVersion":"1.0","organizations":[]}`),
-			EnvLookup:  func(string) string { return "" },
+			EnvLookup: func(key string) string {
+				if key == AdminTokenEnvVar {
+					return pat
+				}
+				return ""
+			},
 		},
 	)
 	if err != nil {
@@ -420,8 +436,13 @@ func TestAdminNon2xxErrorHandlingAndValidation(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		err := runAdminCommand(
-			[]string{"export", "--url", srv.URL, "--token", secretPAT},
-			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(string) string { return "" }},
+			[]string{"export", "--url", srv.URL},
+			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(k string) string {
+				if k == AdminTokenEnvVar {
+					return secretPAT
+				}
+				return ""
+			}},
 		)
 		if err == nil {
 			t.Fatal("expected error on HTTP 401")
@@ -443,8 +464,13 @@ func TestAdminNon2xxErrorHandlingAndValidation(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		err := runAdminCommand(
-			[]string{"apply", "--file", cfgPath, "--url", srv.URL, "--token", secretPAT},
-			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(string) string { return "" }},
+			[]string{"apply", "--file", cfgPath, "--url", srv.URL},
+			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(k string) string {
+				if k == AdminTokenEnvVar {
+					return secretPAT
+				}
+				return ""
+			}},
 		)
 		if err == nil {
 			t.Fatal("expected error on HTTP 403")
@@ -464,8 +490,13 @@ func TestAdminNon2xxErrorHandlingAndValidation(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		err := runAdminCommand(
-			[]string{"apply", "--file", cfgPath, "--url", srv.URL, "--token", secretPAT},
-			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(string) string { return "" }},
+			[]string{"apply", "--file", cfgPath, "--url", srv.URL},
+			adminCommandDeps{HTTPClient: srv.Client(), Stdout: &stdout, Stderr: &stderr, EnvLookup: func(k string) string {
+				if k == AdminTokenEnvVar {
+					return secretPAT
+				}
+				return ""
+			}},
 		)
 		if err == nil {
 			t.Fatal("expected error on HTTP 500")
@@ -490,24 +521,40 @@ func TestAdminNon2xxErrorHandlingAndValidation(t *testing.T) {
 			EnvLookup:  func(string) string { return "" },
 		}
 
+		depsWithTok := adminCommandDeps{
+			HTTPClient: srv.Client(),
+			Stdout:     &bytes.Buffer{},
+			Stderr:     &bytes.Buffer{},
+			EnvLookup: func(k string) string {
+				if k == AdminTokenEnvVar {
+					return secretPAT
+				}
+				return ""
+			},
+		}
+
 		// Missing token
 		if err := runAdminCommand([]string{"export", "--url", srv.URL}, deps); err == nil || !strings.Contains(err.Error(), AdminTokenEnvVar) {
 			t.Fatalf("expected missing token error, got: %v", err)
 		}
 		// Missing URL
-		if err := runAdminCommand([]string{"export", "--token", secretPAT}, deps); err == nil || !strings.Contains(err.Error(), "--url") {
+		if err := runAdminCommand([]string{"export"}, depsWithTok); err == nil || !strings.Contains(err.Error(), "--url") {
 			t.Fatalf("expected missing --url error, got: %v", err)
 		}
 		// Invalid URL scheme
-		if err := runAdminCommand([]string{"export", "--url", "ftp://example.com", "--token", secretPAT}, deps); err == nil {
+		if err := runAdminCommand([]string{"export", "--url", "ftp://example.com"}, depsWithTok); err == nil {
 			t.Fatal("expected error for non-http(s) URL scheme")
 		}
+		// Plaintext non-loopback http:// rejected (CLI-09)
+		if err := runAdminCommand([]string{"export", "--url", "http://portal.example.com"}, depsWithTok); err == nil {
+			t.Fatal("expected error for non-loopback http:// URL")
+		}
 		// Missing --file for apply
-		if err := runAdminCommand([]string{"apply", "--url", srv.URL, "--token", secretPAT}, deps); err == nil || !strings.Contains(err.Error(), "--file") {
+		if err := runAdminCommand([]string{"apply", "--url", srv.URL}, depsWithTok); err == nil || !strings.Contains(err.Error(), "--file") {
 			t.Fatalf("expected missing --file error, got: %v", err)
 		}
 		// Invalid JSON file for apply
-		if err := runAdminCommand([]string{"apply", "--file", invalidJSONPath, "--url", srv.URL, "--token", secretPAT}, deps); err == nil || !strings.Contains(err.Error(), "valid JSON") {
+		if err := runAdminCommand([]string{"apply", "--file", invalidJSONPath, "--url", srv.URL}, depsWithTok); err == nil || !strings.Contains(err.Error(), "valid JSON") {
 			t.Fatalf("expected invalid JSON error, got: %v", err)
 		}
 		// Unknown subcommand

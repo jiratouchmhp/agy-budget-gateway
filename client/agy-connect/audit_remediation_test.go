@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -131,32 +134,35 @@ func TestCrossProcessRefreshLockPreventsTokenReuse(t *testing.T) {
 		if !strings.HasPrefix(tokens[i], BrokerTokenPrefix) {
 			t.Fatalf("manager %d returned invalid token %q", i, tokens[i])
 		}
-		if tokens[i] != tokens[0] {
-			t.Fatalf("expected all concurrent managers to reuse single fresh token, got %q != %q", tokens[i], tokens[0])
-		}
 	}
 	if reuseDetected.Load() != 0 {
 		t.Fatalf("expected 0 TOKEN_REUSE_DETECTED events, got %d", reuseDetected.Load())
 	}
-	if tokenCalls.Load() != 1 {
-		t.Fatalf("expected exactly 1 POST /token call across 4 concurrent managers, got %d", tokenCalls.Load())
+	// AccessToken must NEVER be persisted to disk (CLI-14); only durable refreshToken rotates under lock.
+	persisted, err := store.Load()
+	if err != nil {
+		t.Fatalf("reload persisted store: %v", err)
 	}
+	if persisted.AccessToken != "" || persisted.AccessTokenExpiresAt != "" {
+		t.Fatalf("AccessToken must not be persisted to disk: got token=%q exp=%q", persisted.AccessToken, persisted.AccessTokenExpiresAt)
+	}
+	callsBefore401 := tokenCalls.Load()
 
 	// Simulate an invalidated token (e.g. upstream 401): manager[1] invalidates and refreshes
-	// using the reloaded rotated refreshToken (rt-rotated-1), NOT its stale initial rt-initial-0!
+	// using the reloaded rotated refreshToken, NOT its stale initial rt-initial-0!
 	managers[1].Invalidate(tokens[1])
 	tokAfter401, err := managers[1].GetToken(context.Background())
 	if err != nil {
 		t.Fatalf("GetToken after 401 invalidation failed: %v", err)
 	}
-	if tokAfter401 == tokens[0] {
+	if tokAfter401 == tokens[1] {
 		t.Fatalf("expected fresh token after 401 invalidation, got same token")
 	}
 	if reuseDetected.Load() != 0 {
 		t.Fatalf("expected 0 TOKEN_REUSE_DETECTED after 401 rotation, got %d", reuseDetected.Load())
 	}
-	if tokenCalls.Load() != 2 {
-		t.Fatalf("expected 2 total /token calls after 401 rotation, got %d", tokenCalls.Load())
+	if tokenCalls.Load() != callsBefore401+1 {
+		t.Fatalf("expected %d total /token calls after 401 rotation, got %d", callsBefore401+1, tokenCalls.Load())
 	}
 }
 
@@ -222,15 +228,15 @@ func TestTopUpRoutesThroughLocalDaemonEndpoint(t *testing.T) {
 	daemonSrv := httptest.NewServer(proxy)
 	t.Cleanup(daemonSrv.Close)
 
-	// 1. Unauthorized POST /_agy_connect/topup without X-AGY-Local-Secret MUST fail with 401.
+	// 1. Unauthorized POST /_agy_connect/topup without X-AGY-Local-Secret MUST fail with 403 (CLI-24 canonical status).
 	badReq, _ := http.NewRequest(http.MethodPost, daemonSrv.URL+"/_agy_connect/topup", strings.NewReader(`{"requestedUsd":10,"scopeType":"user","durationDays":7,"justification":"Need burst budget"}`))
 	badResp, err := daemonSrv.Client().Do(badReq)
 	if err != nil {
 		t.Fatalf("badReq: %v", err)
 	}
 	badResp.Body.Close()
-	if badResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without X-AGY-Local-Secret, got %d", badResp.StatusCode)
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-AGY-Local-Secret, got %d", badResp.StatusCode)
 	}
 
 	// 2. Run `agy-connect topup` twice via LocalBaseURL -> daemon handles both with only 1 /token call!
@@ -508,27 +514,36 @@ func TestSelfUpdateUnwritablePathAndServiceRestart(t *testing.T) {
 	}
 
 	// 2. Successful self-update invokes RestartServiceFn and populates ServiceRestarted.
-	binPayload := []byte("#!/bin/sh\necho agy-connect 1.2.0\n")
+	binPayload := []byte("#!/bin/sh\necho agy-connect 2.1.0\n")
 	sum := sha256.Sum256(binPayload)
 	sumHex := hex.EncodeToString(sum[:])
 	binName, err := ExpectedBinaryFilename(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Fatalf("ExpectedBinaryFilename: %v", err)
 	}
+	checksumsText := []byte(fmt.Sprintf("%s  %s\n", sumHex, binName))
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sigB64 := base64.StdEncoding.EncodeToString(ed25519.Sign(privKey, checksumsText))
+	pubKeyB64 := base64.StdEncoding.EncodeToString(pubKey)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/agy-broker/setup/manifest":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(SetupManifest{
-				LatestVersion: "1.2.0",
+				LatestVersion: "2.1.0",
 				ChecksumsURL:  "/agy-broker/setup/checksums.txt",
 				Artifacts: []SetupManifestArtifact{
 					{Kind: "binary", OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: binName, SHA256: sumHex, DownloadURL: "/agy-broker/setup/bin"},
 				},
 			})
 		case "/agy-broker/setup/checksums.txt":
-			_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, binName)
+			_, _ = w.Write(checksumsText)
+		case "/agy-broker/setup/checksums.txt.ed25519":
+			_, _ = w.Write([]byte(sigB64))
 		case "/agy-broker/setup/bin":
 			_, _ = w.Write(binPayload)
 		default:
@@ -544,11 +559,13 @@ func TestSelfUpdateUnwritablePathAndServiceRestart(t *testing.T) {
 
 	restartedCalled := false
 	res, err := RunSelfUpdate(context.Background(), UpdateOptions{
-		GatewayURL:     srv.URL,
-		CurrentVersion: "1.1.0",
-		ExecutablePath: targetBin,
-		HTTPClient:     srv.Client(),
-		RestartService: true,
+		GatewayURL:                srv.URL,
+		CurrentVersion:            "2.0.0",
+		ExecutablePath:            targetBin,
+		HTTPClient:                srv.Client(),
+		RestartService:            true,
+		UpdateSigningPublicKeyB64: pubKeyB64,
+		AllowInsecureLocalhost:    true,
 		RestartServiceFn: func(string) (bool, string) {
 			restartedCalled = true
 			return true, "restarted test service"

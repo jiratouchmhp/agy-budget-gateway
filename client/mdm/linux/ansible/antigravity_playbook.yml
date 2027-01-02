@@ -1,5 +1,5 @@
 ---
-# Antigravity Enterprise Budget Gateway — Linux Fleet Ansible Playbook
+# AI Enterprise Gateway - Linux Fleet Ansible Playbook
 #
 # Supports two enterprise auth modes via `agy_mode`:
 #   - `broker` (default): Zero-Key-Exposure ES256 + RFC 9449 DPoP (`agy-connect` +
@@ -12,7 +12,7 @@
 #     -e agy_mode=broker \
 #     -e agy_gateway_url="https://agy-gateway.company.com"
 
-- name: Configure Antigravity Enterprise Budget Gateway on Linux workstations
+- name: Configure AI Enterprise Gateway on Linux workstations
   hosts: all
   become: true
 
@@ -26,9 +26,10 @@
     agy_ca_cert_src: "" # Optional local path on Ansible controller to corporate Root CA PEM
     agy_mtls_client_cert_src: "" # Required in mtls mode unless certs are provisioned by SCEP/Vault
     agy_mtls_client_key_src: ""
-    agy_mtls_key_owner: root
+    agy_mtls_key_owner: "" # Required when installing agy_mtls_client_key_src in mtls mode (avoid root-only 0600 key)
     agy_mtls_key_group: root
     agy_mtls_key_mode: "0600"
+    agy_allow_insecure_localhost: false
     agy_arch_map:
       x86_64: amd64
       amd64: amd64
@@ -40,13 +41,19 @@
       ansible.builtin.assert:
         that:
           - agy_mode in ['broker', 'mtls']
-          - agy_gateway_url is match('^https?://')
+          - >-
+            (agy_gateway_url is match('^https://')) or
+            (agy_allow_insecure_localhost | bool and agy_gateway_url is match('^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)'))
           - (agy_gateway_url | regex_replace('/+$', '')) != 'https://agy-gateway.company.com'
           - agy_broker_port | int >= 1
           - agy_broker_port | int <= 65535
+          - >-
+            (agy_mode != 'mtls') or
+            (agy_mtls_client_key_src | length == 0) or
+            (agy_mtls_key_owner | trim | length > 0)
         fail_msg: >-
-          Invalid agy_mode ({{ agy_mode }}), agy_gateway_url ({{ agy_gateway_url }}), or agy_broker_port.
-          Override the placeholder agy_gateway_url via -e agy_gateway_url="https://<your-gateway-host>".
+          Invalid agy_mode ({{ agy_mode }}), agy_gateway_url ({{ agy_gateway_url }}), agy_broker_port, or missing agy_mtls_key_owner.
+          Pass a real https:// agy_gateway_url via -e agy_gateway_url="https://<your-gateway-host>" (and -e agy_mtls_key_owner="<user>" for mtls key installs).
 
     - name: Resolve normalized Linux binary architecture
       ansible.builtin.set_fact:
@@ -101,6 +108,7 @@
         return_content: true
         status_code: 200
         timeout: 30
+        ca_path: "{{ (agy_cert_dir ~ '/corp-ca.pem') if (agy_ca_cert_src | length > 0) else omit }}"
       register: agy_checksums_resp
 
     - name: Extract expected SHA-256 digest for linux/{{ agy_bin_arch }}
@@ -138,6 +146,7 @@
         url: "{{ agy_gateway_url_clean }}/agy-broker/setup/binary/linux/{{ agy_bin_arch }}"
         dest: /usr/local/bin/agy-connect
         checksum: "sha256:{{ agy_expected_sha256 }}"
+        ca_path: "{{ (agy_cert_dir ~ '/corp-ca.pem') if (agy_ca_cert_src | length > 0) else omit }}"
         owner: root
         group: root
         mode: "0755"
@@ -303,8 +312,8 @@
         group: root
         mode: "0644"
         content: |
-          # Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
-          export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='{{ agy_otel_endpoint }}'
+          # Antigravity Native Client OTLP/HTTP Telemetry (metadata only)
+          export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT={{ agy_otel_endpoint | quote }}
           export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
 
     - name: Write /etc/environment.d/60-antigravity-otel.conf (0644, root:root)

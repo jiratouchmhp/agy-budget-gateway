@@ -352,16 +352,16 @@ describe('Enterprise Anti-Fraud, Offboarding Lifecycle, Safe Hierarchy Deletion 
   // 1. Version alignment (v1.2.3) + Redis bootstrap sentinel & revocation replay
   // -------------------------------------------------------------------------
   it('sets DEFAULT_CLIENT_LATEST_VERSION=1.2.3, writes agy:bootstrap:policies_ready=1, replays revoked users on Redis reconnect, and serializes cache_creation & long_context_output pricing', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.9.0');
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('2.0.0');
     const { built: appCtx, redis, createUserWithPolicy } = await buildFixture();
 
-    // Manifest defaults to 1.2.3
+    // Manifest defaults to 2.0.0
     const manifestRes = await appCtx.app.inject({
       method: 'GET',
       url: '/api/v1/setup/manifest',
     });
     expect(manifestRes.statusCode).toBe(200);
-    expect(manifestRes.json().extensionVersion).toBe('1.9.0');
+    expect(manifestRes.json().extensionVersion).toBe('2.0.0');
 
     // Bootstrap sentinel is set in Redis
     expect(redis.kv.get('agy:bootstrap:policies_ready')).toBe('1');

@@ -6,4 +6,6 @@ func newWindowsNamedProfileStore(_, _ string) SecretStore {
 	return nil
 }
 
-func lockWindowsFileOwnerACL(string) {}
+func lockWindowsFileOwnerACL(string) error {
+	return nil
+}

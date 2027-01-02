@@ -684,64 +684,73 @@ describe('The heading of our models in GitHub Copilot', () => {
     return { app, vsixPath, changeOrg, get, kitHash };
   }
 
-  it('follows the organization, and every place that names the file agrees on it', async () => {
-    const { app, changeOrg, get, kitHash } = await openConsole();
+  it('keeps the VSIX bytes and heading immutable across org renames, and every place that names the file agrees on it', async () => {
+    const { app, vsixPath, changeOrg, get, kitHash } = await openConsole();
     try {
+      const initialBytes = fs.readFileSync(vsixPath);
+      const initialDigest = sha256(initialBytes);
+      const initialHeading = headingOf(initialBytes);
       for (const name of ['Acme Bank', 'ธนาคารตัวอย่าง']) {
         await changeOrg({ name });
         const [file, manifest, checksums] = await Promise.all(
           ['extension.vsix', 'manifest', 'checksums.txt'].map((part) => get(`/api/v1/setup/${part}`)),
         );
-        expect(headingOf(file.rawPayload)).toBe(name);
+        expect(headingOf(file.rawPayload)).toBe(initialHeading);
         const digest = sha256(file.rawPayload);
+        expect(digest).toBe(initialDigest);
         const { vsixSha256, artifacts, copilotModelHeading } = manifest.json();
-        expect(copilotModelHeading).toBe(name);
-        expect(vsixSha256).toBe(digest);
+        expect(copilotModelHeading).toBe(initialHeading);
+        expect(vsixSha256).toBe(initialDigest);
         expect(artifacts[0]).toMatchObject({
           id: 'extension-vsix',
-          sha256: digest,
-          sizeBytes: file.rawPayload.length,
+          sha256: initialDigest,
+          sizeBytes: initialBytes.length,
         });
-        expect(checksums.body).toContain(`${digest}  agy-connect.vsix`);
-        expect(await kitHash()).toBe(digest);
+        expect(checksums.body).toContain(`${initialDigest}  agy-connect.vsix`);
+        expect(await kitHash()).toBe(initialDigest);
       }
     } finally {
       await app.close();
     }
   });
 
-  it('names a company only while there is exactly one', async () => {
-    const { app, changeOrg, get } = await openConsole();
-    const heading = async () => {
+  it('keeps the immutable VSIX heading across single- and multi-org changes while manifest matches the served file', async () => {
+    const { app, vsixPath, changeOrg, get } = await openConsole();
+    const initialDigest = sha256(fs.readFileSync(vsixPath));
+    const checkUnchanged = async () => {
       const [file, manifest] = await Promise.all([get('/api/v1/setup/extension.vsix'), get('/api/v1/setup/manifest')]);
-      expect(manifest.json().copilotModelHeading).toBe(headingOf(file.rawPayload));
-      return headingOf(file.rawPayload);
+      expect(sha256(file.rawPayload)).toBe(initialDigest);
+      expect(headingOf(file.rawPayload)).toBe('Company gateway');
+      expect(manifest.json().copilotModelHeading).toBe('Company gateway');
+      expect(manifest.json().vsixSha256).toBe(initialDigest);
     };
     try {
       await changeOrg({ name: 'Acme International Research and Development Holdings' });
-      expect(await heading()).toBe('Acme International Research and Developm');
+      await checkUnchanged();
       await app.inject({ method: 'POST', url: '/api/v1/hierarchy/orgs', payload: { name: 'Beta Insurance' } });
-      expect(await heading()).toBe('Company gateway');
+      await checkUnchanged();
       await changeOrg({ active: false });
-      expect(await heading()).toBe('Beta Insurance');
+      await checkUnchanged();
     } finally {
       await app.close();
     }
   });
 
-  it('is part of the file, so MDM kits stop working after a new name, as after an upgrade', async () => {
+  it('stays immutable across org rename and only changes hash when a new release VSIX is written to disk', async () => {
     const { app, vsixPath, changeOrg, get, kitHash } = await openConsole();
     const fileHash = async () => sha256((await get('/api/v1/setup/extension.vsix')).rawPayload);
     try {
       const kit = await kitHash();
       expect(await fileHash()).toBe(kit);
       await changeOrg({ name: 'Acme Bank' });
-      expect(await fileHash()).not.toBe(kit);
+      expect(await fileHash()).toBe(kit);
+      expect(await kitHash()).toBe(kit);
 
-      const renamedKit = await kitHash();
       const nextRelease = upsertZipEntry(fs.readFileSync(vsixPath), 'extension/README.md', Buffer.from('Next release'));
       fs.writeFileSync(vsixPath, nextRelease);
-      expect(await fileHash()).not.toBe(renamedKit);
+      const upgradedHash = await fileHash();
+      expect(upgradedHash).not.toBe(kit);
+      expect(await kitHash()).toBe(upgradedHash);
     } finally {
       await app.close();
     }

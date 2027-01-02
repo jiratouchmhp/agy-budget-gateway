@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Antigravity Enterprise Budget Gateway — Microsoft Intune Win32 App Installer.
+    AI Enterprise Gateway - Microsoft Intune Win32 App Installer.
 
 .DESCRIPTION
     Turnkey, idempotent PowerShell installer designed to run under the Windows SYSTEM
@@ -10,7 +10,7 @@
              (from local `-BinaryPath` bundled in `.intunewin` OR SHA-256 verified
              download from `<GatewayUrl>/agy-broker/setup/binary/windows/<arch>`).
           2. Writes `%ProgramData%\Antigravity\admin_settings.json` with strict NTFS ACLs
-             (`SYSTEM:(F)`, `Administrators:(F)`, `Users:(R)`) pinning `gateway.url` to
+             (`*S-1-5-18:(F)`, `*S-1-5-32-544:(F)`, `*S-1-5-32-545:(R)`) pinning `gateway.url` to
              `http://127.0.0.1:<Port>` and disabling consumer login.
           3. Registers the `AntigravityConnect` Scheduled Task running interactively at
              user logon (`agy-connect.exe serve --port <Port>`) so each user's Windows
@@ -24,7 +24,7 @@
 
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 `
-      -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
+      -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "2.0.0"
 
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Uninstall
@@ -39,7 +39,7 @@ param(
     [string]$GatewayUrl = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$Version = "1.1.0",
+    [string]$Version = "2.0.0",
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 65535)]
@@ -65,6 +65,12 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$SanEmailDomain = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$KeyReadPrincipal = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowInsecureLocalhost,
 
     [Parameter(Mandatory = $false)]
     [switch]$Uninstall
@@ -99,9 +105,29 @@ function Write-Log {
     }
 }
 
+function Assert-NotReparsePoint {
+    param([string]$PathToCheck)
+    if (Test-Path -LiteralPath $PathToCheck) {
+        $item = Get-Item -LiteralPath $PathToCheck -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to write through reparse point or symlink: $PathToCheck"
+        }
+    }
+}
+
+function Stop-AgyConnectAndWait {
+    $procs = Get-Process -Name "agy-connect" -ErrorAction SilentlyContinue
+    if ($procs) {
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            try { [void]$p.WaitForExit(10000) } catch {}
+        }
+    }
+}
+
 function Set-ManagedReadAcl {
     param([string]$TargetPath)
-    & icacls $TargetPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
+    & icacls $TargetPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed (exit $LASTEXITCODE) setting ACL on $TargetPath"
     }
@@ -109,7 +135,7 @@ function Set-ManagedReadAcl {
 
 function Set-ManagedExecAcl {
     param([string]$TargetPath)
-    & icacls $TargetPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" | Out-Null
+    & icacls $TargetPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed (exit $LASTEXITCODE) setting execute ACL on $TargetPath"
     }
@@ -135,20 +161,21 @@ function Install-VerifiedBinary {
         New-Item -ItemType Directory -Path (Split-Path -Path $DestExe -Parent) -Force | Out-Null
     }
 
-    # Stop any running agy-connect process before swapping executable
-    Get-Process -Name "agy-connect" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Stop any running agy-connect process and wait for exit before swapping executable
+    Stop-AgyConnectAndWait
 
     if (-not [string]::IsNullOrWhiteSpace($LocalBin)) {
         if (-not (Test-Path -LiteralPath $LocalBin)) {
             throw "Local -BinaryPath not found: $LocalBin"
         }
+        Assert-NotReparsePoint -PathToCheck $DestExe
         Copy-Item -LiteralPath $LocalBin -Destination $DestExe -Force
         Set-ManagedExecAcl -TargetPath $DestExe
         Write-Log "INFO" "Installed bundled agy-connect.exe from $LocalBin to $DestExe"
         return
     }
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $arch = Get-WindowsArch
     $setupBase = "$BaseGatewayUrl/agy-broker/setup"
     $checksumsUrl = "$setupBase/checksums.txt"
@@ -218,7 +245,7 @@ function Register-InteractiveLogonTask {
 
     $action    = New-ScheduledTaskAction -Execute $ExePath -Argument "serve --port $ListenPort"
     $trigger   = New-ScheduledTaskTrigger -AtLogOn
-    $principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -GroupId "S-1-5-32-545" -RunLevel Limited
     $settings  = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
@@ -268,7 +295,7 @@ try {
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
             Write-Log "INFO" "Removed Scheduled Task '$TaskName'."
         }
-        Get-Process -Name "agy-connect" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Stop-AgyConnectAndWait
         foreach ($f in @($InstalledExe, $SettingsPath, $StatePath)) {
             if (Test-Path -LiteralPath $f) {
                 Remove-Item -LiteralPath $f -Force
@@ -284,11 +311,15 @@ try {
     }
 
     $GatewayUrl = $GatewayUrl.Trim().TrimEnd("/")
-    if ([string]::IsNullOrWhiteSpace($GatewayUrl) -or $GatewayUrl -notmatch "^https?://") {
-        throw "-GatewayUrl is required and must start with https:// or http:// (got '$GatewayUrl')."
+    $isLoopbackHttp = $GatewayUrl -match "^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)"
+    if ([string]::IsNullOrWhiteSpace($GatewayUrl) -or (
+        $GatewayUrl -notmatch "^https://" -and -not ($AllowInsecureLocalhost -and $isLoopbackHttp)
+    )) {
+        throw "-GatewayUrl is required and must start with https:// (got '$GatewayUrl'). Use -AllowInsecureLocalhost only for local loopback testing."
     }
 
-    Write-Log "INFO" "Starting Antigravity Enterprise Gateway Intune install (mode=$Mode, version=$Version, gateway=$GatewayUrl)"
+    Write-Log "INFO" "Starting AI Enterprise Gateway Intune install (mode=$Mode, version=$Version, gateway=$GatewayUrl)"
+    Assert-NotReparsePoint -PathToCheck $ProgramDataDir
     New-Item -ItemType Directory -Path $ProgramDataDir -Force | Out-Null
 
     $installedCa = ""
@@ -356,10 +387,18 @@ try {
             $exportArgs = @{
                 OutputDir = $CertDir
             }
-            $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-            if ($currentIdentity -match "^NT AUTHORITY\\SYSTEM$") {
-                $exportArgs["StoreLocation"]    = "LocalMachine"
-                $exportArgs["KeyReadPrincipal"] = "BUILTIN\Users"
+            $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            if ($currentSid -eq "S-1-5-18") {
+                $exportArgs["StoreLocation"] = "LocalMachine"
+                if (-not [string]::IsNullOrWhiteSpace($KeyReadPrincipal)) {
+                    $exportArgs["KeyReadPrincipal"] = $KeyReadPrincipal
+                } else {
+                    Write-Log "WARN" "Running as SYSTEM without -KeyReadPrincipal; client.key will be restricted to SYSTEM and Administrators only (never BUILTIN\Users). Pass -KeyReadPrincipal '*<user-sid>' or run export_windows_scep_cert.ps1 in user context."
+                }
+            } elseif (-not [string]::IsNullOrWhiteSpace($KeyReadPrincipal)) {
+                $exportArgs["KeyReadPrincipal"] = $KeyReadPrincipal
+            } else {
+                $exportArgs["KeyReadPrincipal"] = "*$currentSid"
             }
             if (-not [string]::IsNullOrWhiteSpace($CertIssuerMatch)) { $exportArgs["IssuerMatch"] = $CertIssuerMatch }
             if (-not [string]::IsNullOrWhiteSpace($SanEmailDomain))  { $exportArgs["SanEmailDomain"] = $SanEmailDomain }
@@ -391,6 +430,7 @@ try {
         disableConsumerLogin = $true
     }
 
+    Assert-NotReparsePoint -PathToCheck $SettingsPath
     Write-Utf8NoBom -Path $SettingsPath -Content (($settingsObj | ConvertTo-Json -Depth 10) + "`n")
     Set-ManagedReadAcl -TargetPath $SettingsPath
     Write-Log "INFO" "Installed and locked $SettingsPath"
@@ -402,10 +442,11 @@ try {
         port        = $Port
         installedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     }
+    Assert-NotReparsePoint -PathToCheck $StatePath
     Write-Utf8NoBom -Path $StatePath -Content (($stateObj | ConvertTo-Json -Depth 5) + "`n")
     Set-ManagedReadAcl -TargetPath $StatePath
 
-    Write-Log "INFO" "Antigravity Enterprise Gateway Intune installation succeeded."
+    Write-Log "INFO" "AI Enterprise Gateway Intune installation succeeded."
     exit 0
 }
 catch {

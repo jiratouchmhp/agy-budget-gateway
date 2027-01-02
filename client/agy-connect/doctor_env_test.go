@@ -268,7 +268,7 @@ func TestEnvCommandJetBrainsFormatWithAndWithoutOTLP(t *testing.T) {
 		`AGY_LLM_GATEWAY_HEADERS={"X-AGY-Local-Secret":"jb-secret-token-42"}`,
 		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19292/agy-otel`,
 		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`,
-		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=X-AGY-Local-Secret=jb-secret-token-42`,
+		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=X-AGY-Local-Secret=` + deriveOtlpKey("jb-secret-token-42"),
 	}
 	for _, want := range expectedLines {
 		if !strings.Contains(out, want) {

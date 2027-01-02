@@ -36,7 +36,7 @@ import {
 } from '../config.js';
 import {
   clearStampedVsixCache,
-  getCachedStampedVsix,
+  getCachedImmutableVsix,
   type StampedVsixResult,
   type VsixRuntimeDefaultsInput,
 } from '../services/vsixStamper.js';
@@ -227,21 +227,128 @@ fi
 install -o ${ownerGroup} -m 0644 "\${MERGED_FILE}" "\${TARGET_FILE}"`;
 }
 
+const PS_ENSURE_TLS12 =
+  '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12';
+
+const PS_ACL_DIR =
+  "'*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)'";
+const PS_ACL_FILE_R = "'*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(R)'";
+const PS_ACL_FILE_RX = "'*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(RX)'";
+
+const PS_ASSERT_NOT_REPARSE_FN = `function Assert-NotReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    if (Test-Path -LiteralPath $PathToCheck) {
+        $item = Get-Item -LiteralPath $PathToCheck -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to write through reparse point or symlink: $PathToCheck"
+        }
+    }
+}`;
+
+function curlTlsFlagsForUrl(url: string): string {
+  return url.toLowerCase().startsWith('https://') ? "--proto '=https' --tlsv1.2 " : '';
+}
+
+function isInsecureLoopbackUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function canOptInInsecureLoopback(urls: readonly string[]): boolean {
+  const nonEmpty = urls.map((u) => u.trim()).filter((u) => u.length > 0);
+  if (!nonEmpty.some((u) => isInsecureLoopbackUrl(u))) return false;
+  return nonEmpty.every((u) => !u.toLowerCase().startsWith('http://') || isInsecureLoopbackUrl(u));
+}
+
+function renderMacosOtelEnvSnippet(endpoint: string, installLaunchAgent: boolean): string {
+  const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.antigravity.otel-env</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${endpoint}' &amp;&amp; launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+`;
+  const plistB64 = Buffer.from(plistXml, 'utf8').toString('base64');
+  const launchAgentInstall = installLaunchAgent
+    ? `
+mkdir -p /Library/LaunchAgents
+OTEL_PLIST_PATH="/Library/LaunchAgents/com.antigravity.otel-env.plist"
+printf '%s' '${plistB64}' | base64 -D > "\${TMP_DIR}/com.antigravity.otel-env.plist"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.otel-env.plist" "\${OTEL_PLIST_PATH}"`
+    : '';
+  const launchAgentBootstrap = installLaunchAgent
+    ? `
+    launchctl bootout "gui/\${CONSOLE_UID}" "\${OTEL_PLIST_PATH}" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/\${CONSOLE_UID}" "\${OTEL_PLIST_PATH}" >/dev/null 2>&1 || true`
+    : '';
+
+  return `# Configure system-wide OTLP/HTTP tool telemetry (metadata only - zero prompts/code/args).
+# macOS zsh and bash login shells do not read /etc/profile.d; source from /etc/zshrc and /etc/profile.
+OTEL_ENV_FILE="/Library/Application Support/Antigravity/otel-env.sh"
+cat <<'OTELEOF' > "\${TMP_DIR}/otel-env.sh"
+# ${BRAND_NAME} Native Client OTLP/HTTP Telemetry (metadata only)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${endpoint}'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+OTELEOF
+install -o root -g wheel -m 0644 "\${TMP_DIR}/otel-env.sh" "\${OTEL_ENV_FILE}"
+for shell_rc in /etc/zshrc /etc/profile; do
+  if [ -e "\${shell_rc}" ] && [ ! -L "\${shell_rc}" ]; then
+    if ! grep -Fq '# >>> agy-otel >>>' "\${shell_rc}" 2>/dev/null; then
+      printf '\\n# >>> agy-otel >>>\\n[ -r "%s" ] && . "%s"\\n# <<< agy-otel <<<\\n' "\${OTEL_ENV_FILE}" "\${OTEL_ENV_FILE}" >> "\${shell_rc}"
+    fi
+  elif [ ! -e "\${shell_rc}" ]; then
+    printf '# >>> agy-otel >>>\\n[ -r "%s" ] && . "%s"\\n# <<< agy-otel <<<\\n' "\${OTEL_ENV_FILE}" "\${OTEL_ENV_FILE}" > "\${TMP_DIR}/rc-new"
+    install -o root -g wheel -m 0644 "\${TMP_DIR}/rc-new" "\${shell_rc}"
+  fi
+done${launchAgentInstall}
+
+# Propagate OTLP env vars to active GUI console user session (non-fatal on headless/loginwindow installs)
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+  CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+  if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${endpoint}' >/dev/null 2>&1 || true
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf' >/dev/null 2>&1 || true${launchAgentBootstrap}
+  fi
+fi`;
+}
+
 /**
  * Builds a PowerShell 5.1+ snippet that merges a base64-encoded JSON object into
  * `$TargetFile` at the top level, preserving unrelated existing keys such as `proxy`,
  * `featureControls`, or `caCertPath`. Fails closed without touching `$TargetFile` if
- * the existing file is invalid JSON.
+ * the existing file is invalid JSON or a reparse point / symlink.
  */
 export function renderWindowsAdminSettingsMergeSnippet(adminSettingsJsonB64: string): string {
   assertValidAdminSettingsBase64(adminSettingsJsonB64);
-  return `if (-not (Test-Path -LiteralPath $TargetDir)) {
+  return `${PS_ASSERT_NOT_REPARSE_FN}
+Assert-NotReparsePoint -PathToCheck $TargetDir
+if (-not (Test-Path -LiteralPath $TargetDir)) {
     New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 }
-& icacls $TargetDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+& icacls $TargetDir /inheritance:r /grant:r ${PS_ACL_DIR} | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to set ACLs on $TargetDir (icacls exit code $LASTEXITCODE)"
 }
+Assert-NotReparsePoint -PathToCheck $TargetFile
 $Utf8NoBom    = New-Object System.Text.UTF8Encoding($false)
 $IncomingJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${adminSettingsJsonB64}'))
 $IncomingObj  = $IncomingJson | ConvertFrom-Json
@@ -272,10 +379,11 @@ $MergedJson = ($Merged | ConvertTo-Json -Depth 20) + "\`n"
 $TempMerged = Join-Path $TargetDir ('admin_settings.json.tmp.' + [System.Guid]::NewGuid().ToString('N'))
 try {
     [System.IO.File]::WriteAllText($TempMerged, $MergedJson, $Utf8NoBom)
-    & icacls $TempMerged /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    & icacls $TempMerged /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set ACLs on $TempMerged (icacls exit code $LASTEXITCODE)"
     }
+    Assert-NotReparsePoint -PathToCheck $TargetFile
     Move-Item -LiteralPath $TempMerged -Destination $TargetFile -Force
 } finally {
     if (Test-Path -LiteralPath $TempMerged) {
@@ -345,6 +453,11 @@ function parseStampableEndpointUrl(
   return null;
 }
 
+/**
+ * @deprecated Runtime `.vsix` stamping is disabled as of v2.0.0 (CLI-01).
+ * Tenant host pinning is delivered via MDM `managed_extension_settings.json` so the release
+ * `.vsix` and detached `SHA256SUMS.sig` signature remain immutable.
+ */
 export function resolveVsixRuntimeDefaults(
   opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
   config: Parameters<typeof resolvePublicEndpoints>[1],
@@ -380,9 +493,6 @@ export function resolveVsixRuntimeDefaults(
 
 async function resolveVsixArtifactForRequest(
   downloadsDir: string,
-  opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
-  services: Pick<AppServices, 'config' | 'repo'>,
-  isRelay: boolean,
 ): Promise<
   | { status: 'invalid_path' }
   | { status: 'not_found' }
@@ -396,15 +506,8 @@ async function resolveVsixArtifactForRequest(
   if (!stat) {
     return { status: 'not_found' };
   }
-  const defaults = resolveVsixRuntimeDefaults(opsSettings, services.config, isRelay);
-  // Everybody gets the same file, so it names a company only when there is just one.
-  const companies = (await services.repo.listOrganizations()).filter((org) => org.active);
-  const organizationName = companies.length === 1 ? companies[0].name : null;
-  const result = await getCachedStampedVsix(
-    filePath,
-    stat,
-    defaults && { ...defaults, organizationName },
-  );
+  // Serve the immutable release .vsix verbatim so SHA256SUMS and detached Ed25519 signatures hold (CLI-01).
+  const result = await getCachedImmutableVsix(filePath, stat);
   return { status: 'ok', result };
 }
 
@@ -414,15 +517,14 @@ async function resolveVsixArtifactForRequest(
  */
 export async function resolveServedClientVersion(
   services: Pick<AppServices, 'config' | 'repo'>,
-  opsSettings?: Parameters<typeof resolvePublicEndpoints>[0],
-  isRelay = false,
+  _opsSettings?: Parameters<typeof resolvePublicEndpoints>[0],
+  _isRelay = false,
 ): Promise<string> {
   const configured = (services.config.clientLatestVersion || DEFAULT_CLIENT_LATEST_VERSION)
     .trim()
     .replace(/^v/i, '');
   const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-  const settings = opsSettings ?? (await services.repo.getOpsSettings());
-  const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir, settings, services, isRelay);
+  const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir);
   if (vsixResolved.status === 'ok' && vsixResolved.result.extensionVersion) {
     const extVer = vsixResolved.result.extensionVersion.trim().replace(/^v/i, '');
     if (extVer) return extVer;
@@ -430,29 +532,19 @@ export async function resolveServedClientVersion(
   return configured || DEFAULT_CLIENT_LATEST_VERSION;
 }
 
-function replaceVsixChecksumInText(
-  content: string,
-  vsixSha256: string,
-  appendIfMissing: boolean,
-): string {
-  const rawLines = content.split(/\r?\n/);
-  const hasTrailingEmpty = rawLines.length > 0 && rawLines[rawLines.length - 1] === '';
-  const bodyLines = hasTrailingEmpty ? rawLines.slice(0, -1) : rawLines;
-
-  let replaced = false;
-  const updatedLines = bodyLines.map((line) => {
-    const match = /^([0-9a-fA-F]{64})(\s+\*?)(.+)$/.exec(line.trim());
-    if (match && match[3].trim() === VSIX_FILENAME) {
-      replaced = true;
-      return `${vsixSha256}${match[2]}${VSIX_FILENAME}`;
+async function findChecksumsSignatureFile(
+  downloadsDir: string,
+  candidates: readonly string[] = ['SHA256SUMS.sig', 'checksums.txt.sig'],
+): Promise<{ filePath: string; stat: fs.Stats; filename: string } | null> {
+  for (const filename of candidates) {
+    const filePath = path.resolve(downloadsDir, filename);
+    if (!filePath.startsWith(downloadsDir + path.sep)) continue;
+    const stat = await safeStatFile(filePath);
+    if (stat) {
+      return { filePath, stat, filename };
     }
-    return line;
-  });
-
-  if (!replaced && appendIfMissing) {
-    updatedLines.push(`${vsixSha256}  ${VSIX_FILENAME}`);
   }
-  return `${updatedLines.join('\n')}\n`;
+  return null;
 }
 
 async function computeFileSha256Async(filePath: string): Promise<string> {
@@ -797,6 +889,34 @@ function resolveDeploymentGcpProjectId(services: AppServices): string {
   return '';
 }
 
+function computeEffectiveAllowedMcpServers(
+  lists: Array<string[] | null | undefined>,
+): string[] | null {
+  let effective: Map<string, string> | null = null;
+  for (const rawList of lists) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const scopeMap = new Map<string, string>();
+    for (const raw of rawList) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!scopeMap.has(key)) scopeMap.set(key, trimmed);
+    }
+    if (scopeMap.size === 0) continue;
+    if (effective === null) {
+      effective = scopeMap;
+    } else {
+      const next = new Map<string, string>();
+      for (const [key, label] of effective.entries()) {
+        if (scopeMap.has(key)) next.set(key, label);
+      }
+      effective = next;
+    }
+  }
+  if (effective === null) return null;
+  return Array.from(effective.values()).sort((a, b) => a.localeCompare(b));
+}
+
 function renderInstallSh(params: {
   controlPlaneUrl: string;
   gatewayUrl: string;
@@ -804,6 +924,29 @@ function renderInstallSh(params: {
   setupBaseUrl: string;
   bootstrapCode: string;
 }): string {
+  const curlTlsFlags = curlTlsFlagsForUrl(params.setupBaseUrl);
+  const allowLoopbackOptIn = canOptInInsecureLoopback([
+    params.controlPlaneUrl,
+    params.brokerUrl,
+    params.gatewayUrl,
+  ]);
+  const loopbackOptInSnippet = allowLoopbackOptIn
+    ? `ALLOW_INSECURE_LOCALHOST="0"
+if [ "\${AGY_ALLOW_INSECURE_LOCALHOST:-}" = "1" ]; then
+  ALLOW_INSECURE_LOCALHOST="1"
+fi
+if [ "$#" -gt 0 ]; then
+  for _arg in "$@"; do
+    if [ "\${_arg}" = "--allow-insecure-localhost" ]; then
+      ALLOW_INSECURE_LOCALHOST="1"
+    fi
+  done
+fi
+if [ "\${ALLOW_INSECURE_LOCALHOST}" = "1" ]; then
+  LOGIN_ARGS+=(--allow-insecure-localhost)
+fi
+`
+    : '';
   return `#!/usr/bin/env bash
 # ${BRAND_NAME} Zero-Key-Exposure Installer (macOS / Linux)
 # Bash 3.2 portable — automatically backs up existing ~/.gemini/config/config.json.
@@ -842,8 +985,8 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 echo "==> Downloading \${BIN_FILENAME}..."
-curl -fsSL "\${SETUP_BASE_URL}/binary/\${OS_NAME}/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
-curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/binary/\${OS_NAME}/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
 
 EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt")"
 if [ -z "\${EXPECTED_SHA}" ]; then
@@ -877,18 +1020,16 @@ if ! command -v agy >/dev/null 2>&1; then
 fi
 
 echo "==> Starting zero-key-exposure device enrollment..."
+LOGIN_ARGS=(
+  login
+  --control-plane "\${CONTROL_PLANE_URL}"
+  --broker-url "\${BROKER_URL}"
+  --gateway-url "\${GATEWAY_URL}"
+)
 if [ -n "\${BOOTSTRAP_CODE}" ]; then
-  "\${INSTALL_PATH}" login \\
-    --control-plane "\${CONTROL_PLANE_URL}" \\
-    --broker-url "\${BROKER_URL}" \\
-    --gateway-url "\${GATEWAY_URL}" \\
-    --code "\${BOOTSTRAP_CODE}"
-else
-  "\${INSTALL_PATH}" login \\
-    --control-plane "\${CONTROL_PLANE_URL}" \\
-    --broker-url "\${BROKER_URL}" \\
-    --gateway-url "\${GATEWAY_URL}"
+  LOGIN_ARGS+=(--code "\${BOOTSTRAP_CODE}")
 fi
+${loopbackOptInSnippet}"\${INSTALL_PATH}" "\${LOGIN_ARGS[@]}"
 `;
 }
 
@@ -899,6 +1040,17 @@ function renderInstallPs1(params: {
   setupBaseUrl: string;
   bootstrapCode: string;
 }): string {
+  const allowLoopbackOptIn = canOptInInsecureLoopback([
+    params.controlPlaneUrl,
+    params.brokerUrl,
+    params.gatewayUrl,
+  ]);
+  const loopbackOptInSnippet = allowLoopbackOptIn
+    ? `    if ($env:AGY_ALLOW_INSECURE_LOCALHOST -eq '1' -or ($args -contains '--allow-insecure-localhost')) {
+        $LoginArgs += '--allow-insecure-localhost'
+    }
+`
+    : '';
   return `# ${BRAND_NAME} Zero-Key-Exposure Installer (Windows PowerShell)
 $ErrorActionPreference = 'Stop'
 
@@ -926,6 +1078,7 @@ try {
     $TempSums = Join-Path $TempDir 'checksums.txt'
 
     Write-Host "==> Downloading $BinFilename..." -ForegroundColor Cyan
+    ${PS_ENSURE_TLS12}
     Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/binary/windows/$ArchName" -OutFile $TempBin
     Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/checksums.txt" -OutFile $TempSums
 
@@ -971,7 +1124,7 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($BootstrapCode)) {
         $LoginArgs += @('--code', $BootstrapCode)
     }
-
+${loopbackOptInSnippet}
     Write-Host "==> Starting zero-key-exposure device enrollment..." -ForegroundColor Cyan
     & $InstallPath @LoginArgs
 }
@@ -1211,6 +1364,7 @@ function renderMacosMdmBundle(params: {
 }): Omit<MdmBundleResponse, 'generatedAt'> {
   const adminJsonSingleLineB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.macos.adminSettingsPath;
+  const curlTlsFlags = curlTlsFlagsForUrl(params.setupBaseUrl);
 
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1262,26 +1416,10 @@ ${renderUnixAdminSettingsMergeSnippet({ os: 'macos', adminSettingsJsonB64: admin
 ${
   params.mode === 'mtls'
     ? `
-mkdir -p "\${TARGET_DIR}/certs" /etc/profile.d
+mkdir -p "\${TARGET_DIR}/certs"
 chmod 0755 "\${TARGET_DIR}/certs"
 
-# Configure system-wide OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
-cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
-# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
-export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${params.gatewayUrl}/agy-otel'
-export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
-OTELEOF
-install -o root -g wheel -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
-
-# Propagate OTLP env vars to active GUI console user session (non-fatal on headless/loginwindow installs)
-CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
-if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
-  CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
-  if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
-    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${params.gatewayUrl}/agy-otel' >/dev/null 2>&1 || true
-    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf' >/dev/null 2>&1 || true
-  fi
-fi
+${renderMacosOtelEnvSnippet(`${params.gatewayUrl}/agy-otel`, true)}
 
 echo "[INFO] Deploy SCEP/Jamf client cert/key (0600) to \${TARGET_DIR}/certs/client.pem and client.key."
 `
@@ -1293,8 +1431,8 @@ case "\${UNAME_M}" in
   *)             ARCH_NAME="amd64" ;;
 esac
 BIN_FILENAME="agy-connect-darwin-\${ARCH_NAME}"
-curl -fsSL "${params.setupBaseUrl}/binary/darwin/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
-curl -fsSL "${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+curl -fsSL ${curlTlsFlags}"${params.setupBaseUrl}/binary/darwin/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL ${curlTlsFlags}"${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
 
 EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 if [ -z "\${EXPECTED_SHA}" ]; then
@@ -1307,27 +1445,18 @@ if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
   exit 1
 fi
 
-mkdir -p /usr/local/bin /Library/LaunchAgents /etc/profile.d
+mkdir -p /usr/local/bin /Library/LaunchAgents
 install -o root -g wheel -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
 PLIST_PATH="/Library/LaunchAgents/com.antigravity.connect.plist"
 printf '%s' '${plistB64}' | base64 -D > "\${TMP_DIR}/com.antigravity.connect.plist"
 install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.connect.plist" "\${PLIST_PATH}"
 
-# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only)
-cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
-# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
-export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'
-export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
-OTELEOF
-install -o root -g wheel -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
+${renderMacosOtelEnvSnippet('http://127.0.0.1:8787/agy-otel', true)}
 
 # Bootstrap & kickstart LaunchAgent for the active console user (non-fatal on headless/loginwindow installs)
-CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
 if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
   CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
   if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
-    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT 'http://127.0.0.1:8787/agy-otel' >/dev/null 2>&1 || true
-    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf' >/dev/null 2>&1 || true
     launchctl bootout "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
     launchctl kickstart -k "gui/\${CONSOLE_UID}/com.antigravity.connect" >/dev/null 2>&1 || true
@@ -1408,15 +1537,18 @@ $ErrorActionPreference = 'Stop'
 
 $TargetDir  = 'C:\\ProgramData\\Antigravity'
 $TargetFile = '${targetPath}'
-New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
 ${renderWindowsAdminSettingsMergeSnippet(adminJsonB64)}
 ${
   params.mode === 'mtls'
     ? `
 $CertDir = Join-Path $TargetDir 'certs'
+Assert-NotReparsePoint -PathToCheck $CertDir
 New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
-& icacls $CertDir /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+& icacls $CertDir /inheritance:r /grant:r ${PS_ACL_FILE_RX} | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set ACLs on $CertDir (icacls exit code $LASTEXITCODE)"
+}
 # SCEP Helper: deploy workstation client.pem + client.key via Intune SCEP/PKCS certificate profile into $CertDir.
 
 # Configure Machine-level OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
@@ -1436,6 +1568,7 @@ try {
     $TempBin  = Join-Path $TempDir $BinFilename
     $TempSums = Join-Path $TempDir 'checksums.txt'
 
+    ${PS_ENSURE_TLS12}
     Invoke-WebRequest -UseBasicParsing -Uri ('${params.setupBaseUrl}/binary/windows/' + $ArchName) -OutFile $TempBin
     Invoke-WebRequest -UseBasicParsing -Uri '${params.setupBaseUrl}/checksums.txt' -OutFile $TempSums
 
@@ -1458,10 +1591,21 @@ try {
         throw "SHA-256 verification failed for $BinFilename (expected $ExpectedHash, got $ActualHash)"
     }
 
-    Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $runningProcs = Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue
+    if ($runningProcs) {
+        $runningProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($proc in $runningProcs) {
+            try { [void]$proc.WaitForExit(10000) } catch {}
+        }
+    }
+    Assert-NotReparsePoint -PathToCheck $InstallBinDir
     New-Item -ItemType Directory -Path $InstallBinDir -Force | Out-Null
+    Assert-NotReparsePoint -PathToCheck $BinPath
     Copy-Item -LiteralPath $TempBin -Destination $BinPath -Force
-    & icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+    & icacls $BinPath /inheritance:r /grant:r ${PS_ACL_FILE_RX} | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $BinPath (icacls exit code $LASTEXITCODE)"
+    }
 
     # Add %ProgramFiles%\\Antigravity to Machine PATH so all interactive users can run agy-connect.exe
     $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -1475,11 +1619,11 @@ try {
     [Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT', 'http://127.0.0.1:8787/agy-otel', 'Machine')
     [Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf', 'Machine')
 
-    # Register AtLogon Scheduled Task running under each logged-in user (Users group) so DPAPI credentials stay per-user
+    # Register AtLogon Scheduled Task running under each logged-in user (Users SID) so DPAPI credentials stay per-user
     try {
         $Action    = New-ScheduledTaskAction -Execute $BinPath -Argument 'serve --port 8787'
         $Trigger   = New-ScheduledTaskTrigger -AtLogOn
-        $Principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\\Users' -RunLevel Limited
+        $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
         $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
         Register-ScheduledTask -TaskName 'AntigravityConnect' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
     } catch {
@@ -1493,6 +1637,7 @@ finally {
       : ''
 }
 $StatePath = Join-Path $TargetDir 'install-state.json'
+Assert-NotReparsePoint -PathToCheck $StatePath
 $StateObj  = [ordered]@{
     version     = '${safeClientVersion}'
     mode        = '${params.mode}'
@@ -1502,7 +1647,10 @@ $StateObj  = [ordered]@{
 }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($StatePath, (($StateObj | ConvertTo-Json -Depth 5) + "\`n"), $Utf8NoBom)
-& icacls $StatePath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+& icacls $StatePath /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set ACLs on $StatePath (icacls exit code $LASTEXITCODE)"
+}
 
 Write-Host "[OK] Deployed $TargetFile (${params.mode})"
 `;
@@ -1602,6 +1750,7 @@ function renderLinuxMdmBundle(params: {
 }): Omit<MdmBundleResponse, 'generatedAt'> {
   const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.linux.adminSettingsPath;
+  const curlTlsFlags = curlTlsFlagsForUrl(params.setupBaseUrl);
 
   const systemdUnit = `[Unit]
 Description=${BRAND_NAME} Zero-Key-Exposure Local DPoP Broker (agy-connect)
@@ -1676,8 +1825,8 @@ case "\${UNAME_M}" in
   *)             ARCH_NAME="amd64" ;;
 esac
 BIN_FILENAME="agy-connect-linux-\${ARCH_NAME}"
-curl -fsSL "${params.setupBaseUrl}/binary/linux/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
-curl -fsSL "${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+curl -fsSL ${curlTlsFlags}"${params.setupBaseUrl}/binary/linux/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL ${curlTlsFlags}"${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
 
 EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 if [ -z "\${EXPECTED_SHA}" ]; then
@@ -1772,6 +1921,380 @@ echo "OK: ${targetPath} present (${params.mode})"
   };
 }
 
+type ExtensionMdmBundleCore = Omit<MdmBundleResponse, 'generatedAt'> & {
+  userInstallScriptFilename?: string;
+  userInstallScriptContent?: string;
+};
+
+function renderWindowsUserExtensionInstallScript(params: {
+  setupBaseUrl: string;
+  safeExpectedSha: string;
+  safeVersion: string;
+  includeAgentService: boolean;
+}): string {
+  const modeLabel = params.includeAgentService ? 'extension_and_agent' : 'extension_only';
+  const agentServiceBlock = params.includeAgentService
+    ? `
+$AgentBin = Join-Path $env:ProgramFiles 'Antigravity\\agy-connect.exe'
+if (-not (Test-Path -LiteralPath $AgentBin)) {
+    $AgentCmd = Get-Command 'agy-connect.exe' -ErrorAction SilentlyContinue
+    if ($AgentCmd -and $AgentCmd.Source) { $AgentBin = $AgentCmd.Source }
+}
+if (Test-Path -LiteralPath $AgentBin) {
+    Write-Host "==> Registering per-user background service (best effort)..."
+    try {
+        & $AgentBin service install
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Best-effort 'agy-connect.exe service install' exited with code $LASTEXITCODE; run 'agy-connect.exe login' once to finish setup."
+        }
+    } catch {
+        Write-Warning "Best-effort 'agy-connect.exe service install' skipped ($($_.Exception.Message)); run 'agy-connect.exe login' once to finish setup."
+    }
+}
+`
+    : '';
+
+  return `# Microsoft Intune User-Context Install Script - ${EXTENSION_DISPLAY_NAME} IDE Extension (${modeLabel}, Windows)
+# Run as the signed-in developer (Intune install behavior: User, or via Active Setup from the SYSTEM kit).
+$ErrorActionPreference = 'Stop'
+
+$CurrentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($CurrentSid -eq 'S-1-5-18') {
+    throw 'This script must run in user context, not as SYSTEM (S-1-5-18). Deploy the paired SYSTEM kit or assign this script with User install behavior.'
+}
+
+$SetupBaseUrl = '${params.setupBaseUrl}'
+$ExpectedHash = '${params.safeExpectedSha}'
+$StagedVsix   = Join-Path $env:ProgramData 'Antigravity\\agy-connect.vsix'
+$TempDir      = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-ext-user-" + [System.Guid]::NewGuid().ToString('N'))
+
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+try {
+    ${PS_ENSURE_TLS12}
+    $VsixPath = $null
+    if (Test-Path -LiteralPath $StagedVsix) {
+        $stagedItem = Get-Item -LiteralPath $StagedVsix -Force -ErrorAction Stop
+        if (($stagedItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            $VsixPath = $StagedVsix
+        }
+    }
+    if (-not $VsixPath) {
+        $VsixPath = Join-Path $TempDir 'agy-connect.vsix'
+        Write-Host "==> Downloading verified agy-connect.vsix (v${params.safeVersion})..."
+        Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/extension.vsix" -OutFile $VsixPath
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
+        $TempSums = Join-Path $TempDir 'checksums.txt'
+        Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/checksums.txt" -OutFile $TempSums
+        foreach ($line in (Get-Content -LiteralPath $TempSums)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^([0-9a-fA-F]{64})\\s+\\*?(.+)$' -and $Matches[2].Trim() -eq 'agy-connect.vsix') {
+                $ExpectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
+        throw 'SHA-256 checksum for agy-connect.vsix is unavailable (failing closed)'
+    }
+
+    $ActualHash = (Get-FileHash -LiteralPath $VsixPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+        throw "SHA-256 verification failed for agy-connect.vsix (expected $ExpectedHash, got $ActualHash)"
+    }
+    Write-Host "[OK] Verified SHA-256 ($ActualHash)"
+
+    $EditorBins = @()
+    foreach ($cmdName in @('antigravity', 'code')) {
+        $found = Get-Command $cmdName -ErrorAction SilentlyContinue
+        if ($found -and $found.Source) {
+            $EditorBins += $found.Source
+        }
+    }
+    foreach ($fallback in @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\\Antigravity\\bin\\antigravity.cmd'),
+        (Join-Path $env:ProgramFiles 'Antigravity\\bin\\antigravity.cmd'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\\Microsoft VS Code\\bin\\code.cmd'),
+        (Join-Path $env:ProgramFiles 'Microsoft VS Code\\bin\\code.cmd')
+    )) {
+        if ((Test-Path -LiteralPath $fallback) -and ($EditorBins -notcontains $fallback)) {
+            $EditorBins += $fallback
+        }
+    }
+
+    $AttemptedCount = 0
+    $InstalledCount = 0
+    foreach ($bin in ($EditorBins | Select-Object -Unique)) {
+        $AttemptedCount += 1
+        Write-Host "==> Installing extension via $bin..."
+        try {
+            & $bin --install-extension $VsixPath --force
+            if ($LASTEXITCODE -eq 0) { $InstalledCount += 1 }
+        } catch {
+            Write-Warning "Failed installing extension via $bin ($($_.Exception.Message))"
+        }
+    }
+    if ($AttemptedCount -gt 0 -and $InstalledCount -eq 0) {
+        throw 'Extension installation failed for all detected editors'
+    }
+    if ($AttemptedCount -eq 0) {
+        Write-Warning 'No Antigravity or VS Code editors were found in this user profile.'
+    }
+${agentServiceBlock}
+    Write-Host "[OK] User-context extension setup completed (editors updated: $InstalledCount)"
+}
+finally {
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+`;
+}
+
+function renderMacosExtensionDetectScript(params: {
+  policyPath: string;
+  mode: 'extension_only' | 'extension_and_agent';
+  safePublisherId: string;
+  binPath?: string;
+}): string {
+  const pubLower = params.safePublisherId.toLowerCase();
+  const label =
+    params.mode === 'extension_and_agent' ? 'Extension and Agent' : 'Extension';
+  const binDecl = params.binPath ? `BIN_FILE="${params.binPath}"\n` : '';
+  const binCheck = params.binPath ? ` && [ -x "\${BIN_FILE}" ]` : '';
+  return `#!/usr/bin/env bash
+# Jamf Extension Attribute / Compliance Check - ${EXTENSION_DISPLAY_NAME} ${label} (${params.mode})
+# Bash 3.2 portable. Verifies managed policy JSON and actual installed IDE extension.
+set -euo pipefail
+POLICY_FILE="${params.policyPath}"
+${binDecl}EXT_ID="${pubLower}"
+EXT_FOUND="false"
+
+check_user_extensions() {
+  local user_name="$1"
+  local user_home="$2"
+  local ext_dir=""
+  for ext_dir in "\${user_home}/.antigravity/extensions" "\${user_home}/.vscode/extensions" "\${user_home}/.vscode-insiders/extensions"; do
+    if [ -d "\${ext_dir}" ] && [ -n "$(find "\${ext_dir}" -maxdepth 1 -iname "\${EXT_ID}-*" -print -quit 2>/dev/null || true)" ]; then
+      EXT_FOUND="true"
+      return 0
+    fi
+  done
+  local cli_bin=""
+  for cli_bin in \\
+    "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity" \\
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" \\
+    "$(command -v antigravity 2>/dev/null || true)" \\
+    "$(command -v code 2>/dev/null || true)"; do
+    [ -n "\${cli_bin}" ] && [ -x "\${cli_bin}" ] || continue
+    if [ "$(id -u)" = "0" ] && [ -n "\${user_name}" ] && [ "\${user_name}" != "root" ]; then
+      local uid=""
+      uid="$(id -u "\${user_name}" 2>/dev/null || true)"
+      if [ -n "\${uid}" ] && launchctl asuser "\${uid}" sudo -Hu "\${user_name}" -- "\${cli_bin}" --list-extensions 2>/dev/null | grep -Fqi "\${EXT_ID}"; then
+        EXT_FOUND="true"
+        return 0
+      fi
+    elif "\${cli_bin}" --list-extensions 2>/dev/null | grep -Fqi "\${EXT_ID}"; then
+      EXT_FOUND="true"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}"${binCheck}; then
+  CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+  if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+    CONSOLE_HOME="$(dscl . -read "/Users/\${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+    [ -z "\${CONSOLE_HOME}" ] && CONSOLE_HOME="/Users/\${CONSOLE_USER}"
+    check_user_extensions "\${CONSOLE_USER}" "\${CONSOLE_HOME}" || true
+  fi
+  if [ "\${EXT_FOUND}" != "true" ]; then
+    for uh in /Users/*; do
+      [ -d "\${uh}" ] && [ ! -L "\${uh}" ] || continue
+      case "$(basename "\${uh}")" in
+        Shared|Guest|.localized) continue ;;
+      esac
+      uname_owner="$(stat -f '%Su' "\${uh}" 2>/dev/null || true)"
+      [ -n "\${uname_owner}" ] && [ "\${uname_owner}" != "root" ] || continue
+      if check_user_extensions "\${uname_owner}" "\${uh}"; then
+        break
+      fi
+    done
+  fi
+  if [ "\${EXT_FOUND}" = "true" ]; then
+    echo "<result>Installed:${params.mode}:${params.safePublisherId}</result>"
+    exit 0
+  fi
+fi
+echo "<result>Missing</result>"
+`;
+}
+
+function renderWindowsExtensionDetectScript(params: {
+  policyPath: string;
+  mode: 'extension_only' | 'extension_and_agent';
+  safePublisherId: string;
+  binPath?: string;
+}): string {
+  const pubLower = params.safePublisherId.toLowerCase();
+  const label =
+    params.mode === 'extension_and_agent' ? 'Extension and Agent' : 'Extension';
+  const binDecl = params.binPath ? `$BinFile    = '${params.binPath}'\n` : '';
+  const binCheck = params.binPath
+    ? `    if (-not (Test-Path -LiteralPath $BinFile)) { exit 1 }\n`
+    : '';
+  const okOutput =
+    params.mode === 'extension_and_agent'
+      ? `Write-Output "Installed:extension_and_agent:${params.safePublisherId}"`
+      : `Write-Output "Detected: $PolicyFile (mode=extension_only, extension=${params.safePublisherId})"`;
+  return `# Microsoft Intune Win32 Detection Script - ${EXTENSION_DISPLAY_NAME} ${label} (${params.mode})
+# Verifies managed policy JSON and actual installed IDE extension (supports both User and SYSTEM contexts).
+$ErrorActionPreference = 'Stop'
+$PolicyFile = '${params.policyPath}'
+${binDecl}$ExtId      = '${pubLower}'
+try {
+    if (-not (Test-Path -LiteralPath $PolicyFile)) { exit 1 }
+${binCheck}    $policy = (Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $policy) { exit 1 }
+    if ($policy.'agyConnect.requirePinnedHost' -ne $true) { exit 1 }
+    if ($null -eq $policy.'agyConnect.trustedBrokerHosts' -or $policy.'agyConnect.trustedBrokerHosts'.Count -lt 1) { exit 1 }
+
+    $IsSystem = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18')
+    $Homes = @()
+    if (-not $IsSystem -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $Homes += $env:USERPROFILE
+    } else {
+        $SkipNames = @('Public', 'Default', 'Default User', 'All Users')
+        foreach ($dir in (Get-ChildItem -LiteralPath 'C:\\Users' -Directory -ErrorAction SilentlyContinue)) {
+            if ($SkipNames -notcontains $dir.Name) {
+                $Homes += $dir.FullName
+            }
+        }
+    }
+
+    $ExtFound = $false
+    foreach ($homeDir in $Homes) {
+        foreach ($rel in @('.antigravity\\extensions', '.vscode\\extensions', '.vscode-insiders\\extensions')) {
+            $extDir = Join-Path $homeDir $rel
+            if (Test-Path -LiteralPath $extDir) {
+                $match = Get-ChildItem -LiteralPath $extDir -Directory -Filter "$ExtId-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($null -ne $match) {
+                    $ExtFound = $true
+                    break
+                }
+            }
+        }
+        if ($ExtFound) { break }
+    }
+
+    if (-not $ExtFound -and -not $IsSystem) {
+        foreach ($cmdName in @('antigravity', 'code')) {
+            $found = Get-Command $cmdName -ErrorAction SilentlyContinue
+            if ($found -and $found.Source) {
+                try {
+                    $listed = (& $found.Source --list-extensions 2>$null | Out-String)
+                    if ($listed -and $listed.ToLowerInvariant().Contains($ExtId)) {
+                        $ExtFound = $true
+                        break
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    if (-not $ExtFound) { exit 1 }
+    ${okOutput}
+    exit 0
+} catch {
+    exit 1
+}
+`;
+}
+
+function renderLinuxExtensionDetectScript(params: {
+  policyPath: string;
+  mode: 'extension_only' | 'extension_and_agent';
+  safePublisherId: string;
+  binPath?: string;
+}): string {
+  const pubLower = params.safePublisherId.toLowerCase();
+  const label =
+    params.mode === 'extension_and_agent' ? 'Extension and Agent' : 'Extension';
+  const binCheck = params.binPath ? `test -x "${params.binPath}"\n` : '';
+  const okOutput =
+    params.mode === 'extension_and_agent'
+      ? `echo "Installed:extension_and_agent:${params.safePublisherId}"`
+      : `echo "OK: ${params.policyPath} present (mode=extension_only, extension=${params.safePublisherId})"`;
+  return `#!/usr/bin/env bash
+# Linux Compliance Verification Script - ${EXTENSION_DISPLAY_NAME} ${label} (${params.mode})
+# Bash 3.2 portable. Verifies managed policy JSON and actual installed IDE extension.
+set -euo pipefail
+test -f "${params.policyPath}"
+grep -q '"agyConnect.requirePinnedHost": true' "${params.policyPath}"
+${binCheck}EXT_ID="${pubLower}"
+EXT_FOUND="false"
+
+check_user_extensions() {
+  local user_name="$1"
+  local user_home="$2"
+  local ext_dir=""
+  for ext_dir in "\${user_home}/.antigravity/extensions" "\${user_home}/.vscode/extensions" "\${user_home}/.vscode-insiders/extensions"; do
+    if [ -d "\${ext_dir}" ] && [ -n "$(find "\${ext_dir}" -maxdepth 1 -iname "\${EXT_ID}-*" -print -quit 2>/dev/null || true)" ]; then
+      EXT_FOUND="true"
+      return 0
+    fi
+  done
+  local cli_name=""
+  local cli_bin=""
+  for cli_name in antigravity code; do
+    cli_bin="$(command -v "\${cli_name}" 2>/dev/null || true)"
+    [ -n "\${cli_bin}" ] && [ -x "\${cli_bin}" ] || continue
+    if [ "$(id -u)" = "0" ] && [ -n "\${user_name}" ] && [ "\${user_name}" != "root" ]; then
+      if command -v runuser >/dev/null 2>&1; then
+        if runuser -u "\${user_name}" -- "\${cli_bin}" --list-extensions 2>/dev/null | grep -Fqi "\${EXT_ID}"; then
+          EXT_FOUND="true"
+          return 0
+        fi
+      elif command -v sudo >/dev/null 2>&1; then
+        if sudo -Hu "\${user_name}" -- "\${cli_bin}" --list-extensions 2>/dev/null | grep -Fqi "\${EXT_ID}"; then
+          EXT_FOUND="true"
+          return 0
+        fi
+      fi
+    elif "\${cli_bin}" --list-extensions 2>/dev/null | grep -Fqi "\${EXT_ID}"; then
+      EXT_FOUND="true"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$(id -u)" != "0" ] && [ -n "\${HOME:-}" ]; then
+  check_user_extensions "$(id -un 2>/dev/null || true)" "\${HOME}" || true
+elif [ -n "\${SUDO_USER:-}" ] && [ "\${SUDO_USER}" != "root" ]; then
+  SUDO_HOME="$(getent passwd "\${SUDO_USER}" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "\${SUDO_HOME}" ] && check_user_extensions "\${SUDO_USER}" "\${SUDO_HOME}" || true
+fi
+
+if [ "\${EXT_FOUND}" != "true" ] && [ "$(id -u)" = "0" ]; then
+  for uh in /home/*; do
+    [ -d "\${uh}" ] && [ ! -L "\${uh}" ] || continue
+    uname_owner="$(stat -c '%U' "\${uh}" 2>/dev/null || true)"
+    [ -n "\${uname_owner}" ] && [ "\${uname_owner}" != "root" ] && [ "\${uname_owner}" != "UNKNOWN" ] || continue
+    if check_user_extensions "\${uname_owner}" "\${uh}"; then
+      break
+    fi
+  done
+fi
+
+if [ "\${EXT_FOUND}" != "true" ]; then
+  echo "MISSING: extension \${EXT_ID} is not installed for any inspected user profile" >&2
+  exit 1
+fi
+${okOutput}
+`;
+}
+
 function renderExtensionOnlyMdmBundle(
   os: WorkstationOs,
   params: {
@@ -1780,8 +2303,9 @@ function renderExtensionOnlyMdmBundle(
     vsixSha256: string | null;
     extensionPublisherId: string;
     extensionVersion: string;
+    includeAgentService?: boolean;
   },
-): Omit<MdmBundleResponse, 'generatedAt'> {
+): ExtensionMdmBundleCore {
   const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const safeExpectedSha =
     params.vsixSha256 && /^[a-f0-9]{64}$/i.test(params.vsixSha256)
@@ -1790,12 +2314,13 @@ function renderExtensionOnlyMdmBundle(
   const safePublisherId = params.extensionPublisherId.replace(/[^a-zA-Z0-9._-]/g, '');
   const safeVersion =
     params.extensionVersion.replace(/[^a-zA-Z0-9._+-]/g, '') || DEFAULT_CLIENT_LATEST_VERSION;
+  const curlTlsFlags = curlTlsFlagsForUrl(params.setupBaseUrl);
 
   if (os === 'macos') {
     const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
     const installScriptContent = `#!/usr/bin/env bash
-# Jamf Pro Postinstall Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, macOS)
-# Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
+# Jamf Pro Postinstall Script - ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, macOS)
+# Bash 3.2 portable. Verifies immutable release SHA-256, installs .vsix into installed editors,
 # and writes minimal pinned-host managed policy JSON (zero extra background daemon).
 set -euo pipefail
 
@@ -1803,16 +2328,17 @@ SETUP_BASE_URL='${params.setupBaseUrl}'
 EXPECTED_SHA='${safeExpectedSha}'
 POLICY_DIR="/Library/Application Support/Antigravity"
 POLICY_FILE="${policyPath}"
+STAGED_VSIX="\${POLICY_DIR}/agy-connect.vsix"
 TMP_DIR="$(mktemp -d /tmp/agy-ext-mdm.XXXXXX)"
 chmod 0755 "\${TMP_DIR}"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
-echo "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
-curl -fsSL "\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
+echo "==> Downloading immutable release agy-connect.vsix (v${safeVersion})..."
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
 
 if [ -z "\${EXPECTED_SHA}" ]; then
-  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
   EXPECTED_SHA="$(awk -v f="agy-connect.vsix" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 fi
 if [ -z "\${EXPECTED_SHA}" ]; then
@@ -1834,46 +2360,61 @@ printf '%s' '${adminJsonB64}' | base64 -D > "\${TMP_DIR}/managed_extension_setti
 install -o root -g wheel -m 0644 "\${TMP_DIR}/managed_extension_settings.json" "\${POLICY_FILE}"
 
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+ATTEMPTED_COUNT=0
 INSTALLED_COUNT=0
 
 run_install_ext() {
   local cli_bin="$1"
+  local uid=""
+  ATTEMPTED_COUNT=$((ATTEMPTED_COUNT + 1))
   if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
     CONSOLE_UID="$(id -u "\${CONSOLE_USER}")"
-    launchctl asuser "\${CONSOLE_UID}" sudo -H -u "\${CONSOLE_USER}" -- "$cli_bin" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+    if launchctl asuser "\${CONSOLE_UID}" sudo -H -u "\${CONSOLE_USER}" -- "$cli_bin" --install-extension "\${VSIX_PATH}" --force; then
+      INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+    else
+      echo "[WARN] Failed installing extension for \${CONSOLE_USER} via \${cli_bin}" >&2
+    fi
   else
-    "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+    if "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force; then
+      INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+    else
+      echo "[WARN] Failed installing extension via \${cli_bin}" >&2
+    fi
   fi
 }
 
 chmod 0644 "\${VSIX_PATH}"
-for candidate in \\
-  "$(command -v antigravity 2>/dev/null || true)" \\
-  "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity" \\
-  "$(command -v code 2>/dev/null || true)" \\
-  "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do
-  if [ -n "\${candidate}" ] && [ -x "\${candidate}" ]; then
-    echo "==> Installing extension via \${candidate}..."
-    run_install_ext "\${candidate}"
+if [ "$(id -u)" = "0" ] && { [ -z "\${CONSOLE_USER}" ] || [ "\${CONSOLE_USER}" = "root" ] || [ "\${CONSOLE_USER}" = "loginwindow" ]; }; then
+  install -o root -g wheel -m 0644 "\${VSIX_PATH}" "\${STAGED_VSIX}"
+  echo "[INFO] No signed-in console user; staged verified VSIX at \${STAGED_VSIX} for user sign-in install."
+else
+  for candidate in \\
+    "$(command -v antigravity 2>/dev/null || true)" \\
+    "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity" \\
+    "$(command -v code 2>/dev/null || true)" \\
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do
+    if [ -n "\${candidate}" ] && [ -x "\${candidate}" ]; then
+      echo "==> Installing extension via \${candidate}..."
+      run_install_ext "\${candidate}"
+    fi
+  done
+  if [ "\${ATTEMPTED_COUNT}" -gt 0 ] && [ "\${INSTALLED_COUNT}" -eq 0 ]; then
+    echo "ERROR: Extension installation failed for all \${ATTEMPTED_COUNT} detected editor(s)" >&2
+    exit 1
   fi
-done
+fi
 
 if [ "\${INSTALLED_COUNT}" -eq 0 ]; then
-  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension manually." >&2
+  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension after sign-in." >&2
 fi
 echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
 `;
 
-    const detectScript = `#!/usr/bin/env bash
-# Jamf Extension Attribute / Compliance Check — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
-set -euo pipefail
-POLICY_FILE="${policyPath}"
-if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}"; then
-  echo "<result>Installed:extension_only:${safePublisherId}</result>"
-else
-  echo "<result>Missing</result>"
-fi
-`;
+    const detectScript = renderMacosExtensionDetectScript({
+      policyPath,
+      mode: 'extension_only',
+      safePublisherId,
+    });
 
     return {
       os: 'macos',
@@ -1884,9 +2425,9 @@ fi
       detectOrServiceFilename: 'jamf_detect_antigravity_extension.sh',
       detectOrServiceContent: detectScript,
       notes: [
-        `Extension-only fleet push: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.`,
-        'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `shasum -a 256` before calling `--install-extension` (failing closed on mismatch).',
-        'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "auto"`) to /Library/Application Support/Antigravity/managed_extension_settings.json so future updates apply automatically inside the IDE.',
+        `Extension-only fleet push: installs the immutable release ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.`,
+        'Verifies the downloaded .vsix against its exact SHA-256 checksum via `shasum -a 256` before calling `--install-extension` (failing closed on mismatch).',
+        'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "notify"`) to /Library/Application Support/Antigravity/managed_extension_settings.json.',
         'Leaves each developer\'s Antigravity and VS Code settings.json untouched. Replace any rollout kit downloaded before 1 January 2027.',
       ],
     };
@@ -1894,20 +2435,47 @@ fi
 
   if (os === 'windows') {
     const policyPath = 'C:\\ProgramData\\Antigravity\\managed_extension_settings.json';
-    const installScriptContent = `# Microsoft Intune Win32 Install Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, Windows)
-# Verifies live stamped SHA-256, installs .vsix via antigravity/code CLI, and writes pinned-host policy JSON (zero extra daemon).
+    const userScriptContent = renderWindowsUserExtensionInstallScript({
+      setupBaseUrl: params.setupBaseUrl,
+      safeExpectedSha,
+      safeVersion,
+      includeAgentService: Boolean(params.includeAgentService),
+    });
+    const userScriptB64 = Buffer.from(userScriptContent, 'utf8').toString('base64');
+    const activeSetupVersion = safeVersion
+      .replace(/[^0-9.]/g, '')
+      .split('.')
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(',') || '2,0,0';
+    const activeSetupGuid = params.includeAgentService
+      ? '{8B4F2A10-9C3D-4E5F-A6B7-C8D9E0F1A201}'
+      : '{8B4F2A10-9C3D-4E5F-A6B7-C8D9E0F1A200}';
+    const userScriptFilename = params.includeAgentService
+      ? 'intune_install_antigravity_extension_and_agent_user.ps1'
+      : 'intune_install_antigravity_extension_user.ps1';
+
+    const installScriptContent = `# Microsoft Intune Win32 Install Script - ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, Windows)
+# Verifies immutable release SHA-256, writes pinned-host policy JSON, and installs .vsix in user context
+# (when run as SYSTEM, stages verified .vsix + user script and registers Active Setup; when run as User, installs directly).
 $ErrorActionPreference = 'Stop'
 
-$SetupBaseUrl = '${params.setupBaseUrl}'
-$ExpectedHash = '${safeExpectedSha}'
-$PolicyDir    = 'C:\\ProgramData\\Antigravity'
-$PolicyFile   = '${policyPath}'
-$TempDir      = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-ext-mdm-" + [System.Guid]::NewGuid().ToString('N'))
+${PS_ASSERT_NOT_REPARSE_FN}
+
+$SetupBaseUrl   = '${params.setupBaseUrl}'
+$ExpectedHash   = '${safeExpectedSha}'
+$PolicyDir      = 'C:\\ProgramData\\Antigravity'
+$PolicyFile     = '${policyPath}'
+$StagedVsix     = Join-Path $PolicyDir 'agy-connect.vsix'
+$UserScriptPath = Join-Path $PolicyDir 'install_extension_user.ps1'
+$IsSystem       = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18')
+$TempDir        = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-ext-mdm-" + [System.Guid]::NewGuid().ToString('N'))
 
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 try {
+    ${PS_ENSURE_TLS12}
     $VsixPath = Join-Path $TempDir 'agy-connect.vsix'
-    Write-Host "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
+    Write-Host "==> Downloading immutable release agy-connect.vsix (v${safeVersion})..."
     Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/extension.vsix" -OutFile $VsixPath
 
     if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
@@ -1931,21 +2499,24 @@ try {
     }
     Write-Host "[OK] Verified SHA-256 ($ActualHash)"
 
+    Assert-NotReparsePoint -PathToCheck $PolicyDir
     if (-not (Test-Path -LiteralPath $PolicyDir)) {
         New-Item -ItemType Directory -Path $PolicyDir -Force | Out-Null
     }
-    & icacls $PolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+    & icacls $PolicyDir /inheritance:r /grant:r ${PS_ACL_DIR} | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set ACLs on $PolicyDir (icacls exit code $LASTEXITCODE)"
     }
+    Assert-NotReparsePoint -PathToCheck $PolicyFile
     $JsonBytes = [System.Convert]::FromBase64String('${adminJsonB64}')
     $TempPolicy = Join-Path $PolicyDir ((Split-Path -Leaf $PolicyFile) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
     try {
         [System.IO.File]::WriteAllBytes($TempPolicy, $JsonBytes)
-        & icacls $TempPolicy /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+        & icacls $TempPolicy /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to set ACLs on $TempPolicy (icacls exit code $LASTEXITCODE)"
         }
+        Assert-NotReparsePoint -PathToCheck $PolicyFile
         Move-Item -LiteralPath $TempPolicy -Destination $PolicyFile -Force
     } finally {
         if (Test-Path -LiteralPath $TempPolicy) {
@@ -1953,57 +2524,93 @@ try {
         }
     }
 
-    $EditorBins = @()
-    foreach ($cmdName in @('antigravity', 'code')) {
-        $found = Get-Command $cmdName -ErrorAction SilentlyContinue
-        if ($found -and $found.Source) {
-            $EditorBins += $found.Source
-        }
-    }
-    foreach ($fallback in @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\\Antigravity\\bin\\antigravity.cmd'),
-        (Join-Path $env:ProgramFiles 'Antigravity\\bin\\antigravity.cmd'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\\Microsoft VS Code\\bin\\code.cmd'),
-        (Join-Path $env:ProgramFiles 'Microsoft VS Code\\bin\\code.cmd')
-    )) {
-        if ((Test-Path -LiteralPath $fallback) -and ($EditorBins -notcontains $fallback)) {
-            $EditorBins += $fallback
-        }
-    }
-
-    $InstalledCount = 0
-    foreach ($bin in ($EditorBins | Select-Object -Unique)) {
-        Write-Host "==> Installing extension via $bin..."
+    if ($IsSystem) {
+        Assert-NotReparsePoint -PathToCheck $StagedVsix
+        $TempStaged = Join-Path $PolicyDir ('agy-connect.vsix.tmp.' + [System.Guid]::NewGuid().ToString('N'))
         try {
-            & $bin --install-extension $VsixPath --force
-            if ($LASTEXITCODE -eq 0) { $InstalledCount += 1 }
-        } catch {
-            Write-Warning "Failed installing extension via $bin ($($_.Exception.Message))"
+            Copy-Item -LiteralPath $VsixPath -Destination $TempStaged -Force
+            & icacls $TempStaged /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to set ACLs on $TempStaged (icacls exit code $LASTEXITCODE)"
+            }
+            Move-Item -LiteralPath $TempStaged -Destination $StagedVsix -Force
+        } finally {
+            if (Test-Path -LiteralPath $TempStaged) {
+                Remove-Item -LiteralPath $TempStaged -Force -ErrorAction SilentlyContinue
+            }
         }
-    }
 
-    Write-Host "[OK] Deployed pinned extension policy to $PolicyFile (editors updated: $InstalledCount)"
+        Assert-NotReparsePoint -PathToCheck $UserScriptPath
+        $UserScriptBytes = [System.Convert]::FromBase64String('${userScriptB64}')
+        $TempUserScript = Join-Path $PolicyDir ('install_extension_user.ps1.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+        try {
+            [System.IO.File]::WriteAllBytes($TempUserScript, $UserScriptBytes)
+            & icacls $TempUserScript /inheritance:r /grant:r ${PS_ACL_FILE_RX} | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to set ACLs on $TempUserScript (icacls exit code $LASTEXITCODE)"
+            }
+            Move-Item -LiteralPath $TempUserScript -Destination $UserScriptPath -Force
+        } finally {
+            if (Test-Path -LiteralPath $TempUserScript) {
+                Remove-Item -LiteralPath $TempUserScript -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        # Register Active Setup so each developer runs the verified user-context script once at logon
+        # (never install VSIX into the SYSTEM profile).
+        $ActiveSetupKey = 'HKLM:\\SOFTWARE\\Microsoft\\Active Setup\\Installed Components\\${activeSetupGuid}'
+        New-Item -Path $ActiveSetupKey -Force | Out-Null
+        Set-ItemProperty -LiteralPath $ActiveSetupKey -Name '(default)' -Value '${EXTENSION_DISPLAY_NAME} Extension'
+        Set-ItemProperty -LiteralPath $ActiveSetupKey -Name 'Version' -Value '${activeSetupVersion}'
+        Set-ItemProperty -LiteralPath $ActiveSetupKey -Name 'StubPath' -Type ExpandString -Value ('"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $UserScriptPath + '"')
+        Write-Host "[OK] Running as SYSTEM: deployed $PolicyFile, staged $StagedVsix and $UserScriptPath, and registered Active Setup (or deploy ${userScriptFilename} in Intune User context)."
+    } else {
+        $EditorBins = @()
+        foreach ($cmdName in @('antigravity', 'code')) {
+            $found = Get-Command $cmdName -ErrorAction SilentlyContinue
+            if ($found -and $found.Source) {
+                $EditorBins += $found.Source
+            }
+        }
+        foreach ($fallback in @(
+            (Join-Path $env:LOCALAPPDATA 'Programs\\Antigravity\\bin\\antigravity.cmd'),
+            (Join-Path $env:ProgramFiles 'Antigravity\\bin\\antigravity.cmd'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\\Microsoft VS Code\\bin\\code.cmd'),
+            (Join-Path $env:ProgramFiles 'Microsoft VS Code\\bin\\code.cmd')
+        )) {
+            if ((Test-Path -LiteralPath $fallback) -and ($EditorBins -notcontains $fallback)) {
+                $EditorBins += $fallback
+            }
+        }
+
+        $AttemptedCount = 0
+        $InstalledCount = 0
+        foreach ($bin in ($EditorBins | Select-Object -Unique)) {
+            $AttemptedCount += 1
+            Write-Host "==> Installing extension via $bin..."
+            try {
+                & $bin --install-extension $VsixPath --force
+                if ($LASTEXITCODE -eq 0) { $InstalledCount += 1 }
+            } catch {
+                Write-Warning "Failed installing extension via $bin ($($_.Exception.Message))"
+            }
+        }
+        if ($AttemptedCount -gt 0 -and $InstalledCount -eq 0) {
+            throw 'Extension installation failed for all detected editors'
+        }
+        Write-Host "[OK] Deployed pinned extension policy to $PolicyFile (editors updated: $InstalledCount)"
+    }
 }
 finally {
     Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 `;
 
-    const detectScript = `# Microsoft Intune Win32 Detection Script — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
-$ErrorActionPreference = 'Stop'
-$PolicyFile = '${policyPath}'
-try {
-    if (-not (Test-Path -LiteralPath $PolicyFile)) { exit 1 }
-    $policy = (Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8) | ConvertFrom-Json
-    if ($null -eq $policy) { exit 1 }
-    if ($policy.'agyConnect.requirePinnedHost' -ne $true) { exit 1 }
-    if ($null -eq $policy.'agyConnect.trustedBrokerHosts' -or $policy.'agyConnect.trustedBrokerHosts'.Count -lt 1) { exit 1 }
-    Write-Output "Detected: $PolicyFile (mode=extension_only, extension=${safePublisherId})"
-    exit 0
-} catch {
-    exit 1
-}
-`;
+    const detectScript = renderWindowsExtensionDetectScript({
+      policyPath,
+      mode: 'extension_only',
+      safePublisherId,
+    });
 
     return {
       os: 'windows',
@@ -2013,10 +2620,13 @@ try {
       installScriptContent,
       detectOrServiceFilename: 'intune_detect_antigravity_extension.ps1',
       detectOrServiceContent: detectScript,
+      userInstallScriptFilename: userScriptFilename,
+      userInstallScriptContent: userScriptContent,
       notes: [
-        `Extension-only Intune deployment: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero extra daemon or background service.`,
-        'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `Get-FileHash -Algorithm SHA256` before calling `--install-extension` (failing closed on mismatch).',
-        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
+        `Extension-only Intune deployment: installs the immutable release ${EXTENSION_DISPLAY_NAME} (.vsix) in user context so it lands in each developer's Antigravity IDE / VS Code profile (never SYSTEM).`,
+        'Verifies the downloaded .vsix against its exact SHA-256 checksum via `Get-FileHash -Algorithm SHA256` before calling `--install-extension` (failing closed on mismatch).',
+        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with language-neutral SID ACLs (*S-1-5-18:F, *S-1-5-32-544:F, *S-1-5-32-545:R) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "notify"`.',
+        `When run as SYSTEM, stages agy-connect.vsix + install_extension_user.ps1 and registers Active Setup (v${activeSetupVersion}); alternatively deploy ${userScriptFilename} as a paired User-context Intune Win32 app.`,
         'Leaves each developer\'s Antigravity and VS Code settings.json untouched. Replace any rollout kit downloaded before 1 January 2027.',
       ],
     };
@@ -2025,8 +2635,8 @@ try {
   // Linux (Ansible / Bash)
   const policyPath = '/etc/antigravity/managed_extension_settings.json';
   const installScriptContent = `#!/usr/bin/env bash
-# Linux Ansible / Fleet Install Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only)
-# Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
+# Linux Ansible / Fleet Install Script - ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only)
+# Bash 3.2 portable. Verifies immutable release SHA-256, installs .vsix into installed editors,
 # and writes minimal pinned-host managed policy JSON (zero extra background daemon).
 set -euo pipefail
 
@@ -2034,16 +2644,17 @@ SETUP_BASE_URL='${params.setupBaseUrl}'
 EXPECTED_SHA='${safeExpectedSha}'
 POLICY_DIR="/etc/antigravity"
 POLICY_FILE="${policyPath}"
+STAGED_VSIX="\${POLICY_DIR}/agy-connect.vsix"
 TMP_DIR="$(mktemp -d /tmp/agy-ext-mdm.XXXXXX)"
 chmod 0755 "\${TMP_DIR}"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
-echo "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
-curl -fsSL "\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
+echo "==> Downloading immutable release agy-connect.vsix (v${safeVersion})..."
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
 
 if [ -z "\${EXPECTED_SHA}" ]; then
-  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
   EXPECTED_SHA="$(awk -v f="agy-connect.vsix" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 fi
 if [ -z "\${EXPECTED_SHA}" ]; then
@@ -2065,40 +2676,84 @@ printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_DIR}/managed_extension_setti
 install -o root -g root -m 0644 "\${TMP_DIR}/managed_extension_settings.json" "\${POLICY_FILE}"
 
 TARGET_USER="\${SUDO_USER:-}"
+ATTEMPTED_COUNT=0
 INSTALLED_COUNT=0
 chmod 0644 "\${VSIX_PATH}"
 
-for cli_name in antigravity code; do
-  if command -v "\${cli_name}" >/dev/null 2>&1; then
-    CLI_BIN="$(command -v "\${cli_name}")"
-    echo "==> Installing extension via \${CLI_BIN}..."
-    if [ -n "\${TARGET_USER}" ] && [ "\${TARGET_USER}" != "root" ] && [ "$(id -u)" = "0" ]; then
-      if command -v runuser >/dev/null 2>&1; then
-        runuser -u "\${TARGET_USER}" -- "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
-      elif command -v sudo >/dev/null 2>&1; then
-        sudo -H -u "\${TARGET_USER}" -- "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+install_ext_for_user() {
+  local run_user="$1"
+  local cli_bin="$2"
+  ATTEMPTED_COUNT=$((ATTEMPTED_COUNT + 1))
+  if [ -n "\${run_user}" ] && [ "\${run_user}" != "root" ] && [ "$(id -u)" = "0" ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      if runuser -u "\${run_user}" -- "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force; then
+        INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
       else
-        su -s /bin/sh -c 'exec "$1" --install-extension "$2" --force' - "\${TARGET_USER}" -- _ "\${CLI_BIN}" "\${VSIX_PATH}" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+        echo "[WARN] Failed installing extension for \${run_user} via \${cli_bin}" >&2
+      fi
+    elif command -v sudo >/dev/null 2>&1; then
+      if sudo -H -u "\${run_user}" -- "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force; then
+        INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+      else
+        echo "[WARN] Failed installing extension for \${run_user} via \${cli_bin}" >&2
       fi
     else
-      "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+      if su -s /bin/sh -c 'exec "$1" --install-extension "$2" --force' - "\${run_user}" -- _ "\${cli_bin}" "\${VSIX_PATH}"; then
+        INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+      else
+        echo "[WARN] Failed installing extension for \${run_user} via \${cli_bin}" >&2
+      fi
+    fi
+  else
+    if "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force; then
+      INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+    else
+      echo "[WARN] Failed installing extension via \${cli_bin}" >&2
     fi
   fi
-done
+}
+
+if [ "$(id -u)" = "0" ] && { [ -z "\${TARGET_USER}" ] || [ "\${TARGET_USER}" = "root" ]; }; then
+  install -o root -g root -m 0644 "\${VSIX_PATH}" "\${STAGED_VSIX}"
+  for user_home in /home/*; do
+    [ -d "\${user_home}" ] && [ ! -L "\${user_home}" ] || continue
+    home_owner="$(stat -c '%U' "\${user_home}" 2>/dev/null || true)"
+    [ -n "\${home_owner}" ] && [ "\${home_owner}" != "root" ] && [ "\${home_owner}" != "UNKNOWN" ] || continue
+    id "\${home_owner}" >/dev/null 2>&1 || continue
+    for cli_name in antigravity code; do
+      if command -v "\${cli_name}" >/dev/null 2>&1; then
+        CLI_BIN="$(command -v "\${cli_name}")"
+        echo "==> Installing extension for \${home_owner} via \${CLI_BIN}..."
+        install_ext_for_user "\${home_owner}" "\${CLI_BIN}"
+      fi
+    done
+  done
+else
+  for cli_name in antigravity code; do
+    if command -v "\${cli_name}" >/dev/null 2>&1; then
+      CLI_BIN="$(command -v "\${cli_name}")"
+      echo "==> Installing extension via \${CLI_BIN}..."
+      install_ext_for_user "\${TARGET_USER}" "\${CLI_BIN}"
+    fi
+  done
+fi
+
+if [ "\${ATTEMPTED_COUNT}" -gt 0 ] && [ "\${INSTALLED_COUNT}" -eq 0 ]; then
+  echo "ERROR: Extension installation failed for all \${ATTEMPTED_COUNT} attempted editor install(s)" >&2
+  exit 1
+fi
 
 if [ "\${INSTALLED_COUNT}" -eq 0 ]; then
-  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension manually." >&2
+  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension after sign-in." >&2
 fi
 echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
 `;
 
-  const verifyScript = `#!/usr/bin/env bash
-# Linux Compliance Verification Script — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
-set -euo pipefail
-test -f "${policyPath}"
-grep -q '"agyConnect.requirePinnedHost": true' "${policyPath}"
-echo "OK: ${policyPath} present (mode=extension_only, extension=${safePublisherId})"
-`;
+  const verifyScript = renderLinuxExtensionDetectScript({
+    policyPath,
+    mode: 'extension_only',
+    safePublisherId,
+  });
 
   return {
     os: 'linux',
@@ -2109,9 +2764,9 @@ echo "OK: ${policyPath} present (mode=extension_only, extension=${safePublisherI
     detectOrServiceFilename: 'verify_antigravity_extension_linux.sh',
     detectOrServiceContent: verifyScript,
     notes: [
-      `Extension-only Ansible/Bash rollout: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or system service.`,
-      'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `sha256sum` before calling `--install-extension` (failing closed on mismatch).',
-      'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
+      `Extension-only Ansible/Bash rollout: installs the immutable release ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or system service.`,
+      'Verifies the downloaded .vsix against its exact SHA-256 checksum via `sha256sum` before calling `--install-extension` (failing closed on mismatch).',
+      'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "notify"`.',
     ],
   };
 }
@@ -2125,9 +2780,10 @@ function renderExtensionAndAgentMdmBundle(
     extensionPublisherId: string;
     extensionVersion: string;
   },
-): Omit<MdmBundleResponse, 'generatedAt'> {
-  const base = renderExtensionOnlyMdmBundle(os, params);
+): ExtensionMdmBundleCore {
+  const base = renderExtensionOnlyMdmBundle(os, { ...params, includeAgentService: true });
   const safePublisherId = params.extensionPublisherId.replace(/[^a-zA-Z0-9._-]/g, '');
+  const curlTlsFlags = curlTlsFlagsForUrl(params.setupBaseUrl);
 
   if (os === 'macos') {
     const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
@@ -2142,9 +2798,9 @@ esac
 BIN_FILENAME="agy-connect-darwin-\${ARCH_NAME}"
 BIN_TMP="\${TMP_DIR}/\${BIN_FILENAME}"
 echo "==> Downloading \${BIN_FILENAME}..."
-curl -fsSL "\${SETUP_BASE_URL}/binary/darwin/\${ARCH_NAME}" -o "\${BIN_TMP}"
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/binary/darwin/\${ARCH_NAME}" -o "\${BIN_TMP}"
 if [ ! -f "\${TMP_DIR}/checksums.txt" ]; then
-  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
 fi
 BIN_EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 if [ -z "\${BIN_EXPECTED_SHA}" ]; then
@@ -2162,21 +2818,27 @@ mkdir -p /usr/local/bin
 install -o root -g wheel -m 0755 "\${BIN_TMP}" "${binPath}"
 echo "[OK] Verified SHA-256 and installed ${binPath}"
 
-# Background service setup runs when the user completes agy-connect login.
-echo "[INFO] Background service setup runs when the user completes agy-connect login."
-`;
-
-    const detectScript = `#!/usr/bin/env bash
-# Jamf Extension Attribute / Compliance Check - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
-set -euo pipefail
-POLICY_FILE="${policyPath}"
-BIN_FILE="${binPath}"
-if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}" && [ -x "\${BIN_FILE}" ]; then
-  echo "<result>Installed:extension_and_agent:${safePublisherId}</result>"
+# Best-effort per-user background service install via agy-connect v2.0.0.
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
+  CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+  if [ -n "\${CONSOLE_UID}" ]; then
+    launchctl asuser "\${CONSOLE_UID}" sudo -Hu "\${CONSOLE_USER}" -- "${binPath}" service install >/dev/null 2>&1 || \\
+      echo "[WARN] Best-effort 'agy-connect service install' skipped for \${CONSOLE_USER}; run 'agy-connect service install' or 'agy-connect login' after sign-in." >&2
+  fi
+elif [ "$(id -u)" != "0" ]; then
+  "${binPath}" service install >/dev/null 2>&1 || \\
+    echo "[WARN] Best-effort 'agy-connect service install' skipped; run 'agy-connect service install' or 'agy-connect login' after sign-in." >&2
 else
-  echo "<result>Missing</result>"
+  echo "[INFO] No signed-in console user; each developer runs 'agy-connect service install' or 'agy-connect login' after sign-in."
 fi
 `;
+
+    const detectScript = renderMacosExtensionDetectScript({
+      policyPath,
+      mode: 'extension_and_agent',
+      safePublisherId,
+      binPath,
+    });
 
     return {
       os: 'macos',
@@ -2189,10 +2851,10 @@ fi
       detectOrServiceFilename: 'jamf_detect_antigravity_extension_and_agent.sh',
       detectOrServiceContent: detectScript,
       notes: [
-        `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
+        `Installs both the immutable release ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
         'Verifies both agy-connect.vsix and agy-connect-darwin-<arch> against SHA-256 checksums before installing (failing closed on mismatch).',
         'Writes pinned-host policy JSON to /Library/Application Support/Antigravity/managed_extension_settings.json and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-        'Background service setup runs when the user completes agy-connect login.',
+        'Runs `agy-connect service install` in user context for a signed-in console user when present (best effort); otherwise the user runs `agy-connect service install` or `agy-connect login` after sign-in.',
       ],
     };
   }
@@ -2206,6 +2868,7 @@ fi
 $AgentTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-agent-mdm-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $AgentTempDir -Force | Out-Null
 try {
+    ${PS_ENSURE_TLS12}
     $ArchName      = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'amd64' }
     $BinFilename   = "agy-connect-windows-$ArchName.exe"
     $InstallBinDir = '${installBinDir}'
@@ -2234,10 +2897,21 @@ try {
         throw "SHA-256 verification failed for $BinFilename (expected $BinExpectedHash, got $BinActualHash)"
     }
 
-    Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $runningProcs = Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue
+    if ($runningProcs) {
+        $runningProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($proc in $runningProcs) {
+            try { [void]$proc.WaitForExit(10000) } catch {}
+        }
+    }
+    Assert-NotReparsePoint -PathToCheck $InstallBinDir
     New-Item -ItemType Directory -Path $InstallBinDir -Force | Out-Null
+    Assert-NotReparsePoint -PathToCheck $BinPath
     Copy-Item -LiteralPath $TempBin -Destination $BinPath -Force
-    & icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+    & icacls $BinPath /inheritance:r /grant:r ${PS_ACL_FILE_RX} | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $BinPath (icacls exit code $LASTEXITCODE)"
+    }
 
     # Add C:\\Program Files\\Antigravity to Machine PATH so all interactive users can run agy-connect.exe
     $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -2248,31 +2922,27 @@ try {
     }
 
     Write-Host "[OK] Verified SHA-256 and installed $BinPath"
-    # Background service setup runs when the user completes agy-connect login.
-    Write-Host "[INFO] Background service setup runs when the user completes agy-connect login."
+    if ($IsSystem) {
+        Write-Host "[INFO] Running as SYSTEM; the staged user-context script runs 'agy-connect.exe service install' (best effort) at sign-in, or run 'agy-connect.exe login' once."
+    } else {
+        try {
+            & $BinPath service install
+        } catch {
+            Write-Warning "Best-effort 'agy-connect.exe service install' skipped ($($_.Exception.Message)); run 'agy-connect.exe login' once."
+        }
+    }
 }
 finally {
     Remove-Item -LiteralPath $AgentTempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 `;
 
-    const detectScript = `# Microsoft Intune Win32 Detection Script - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
-$ErrorActionPreference = 'Stop'
-$PolicyFile = '${policyPath}'
-$BinFile    = '${binPath}'
-try {
-    if (-not (Test-Path -LiteralPath $PolicyFile)) { exit 1 }
-    if (-not (Test-Path -LiteralPath $BinFile)) { exit 1 }
-    $policy = (Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8) | ConvertFrom-Json
-    if ($null -eq $policy) { exit 1 }
-    if ($policy.'agyConnect.requirePinnedHost' -ne $true) { exit 1 }
-    if ($null -eq $policy.'agyConnect.trustedBrokerHosts' -or $policy.'agyConnect.trustedBrokerHosts'.Count -lt 1) { exit 1 }
-    Write-Output "Installed:extension_and_agent:${safePublisherId}"
-    exit 0
-} catch {
-    exit 1
-}
-`;
+    const detectScript = renderWindowsExtensionDetectScript({
+      policyPath,
+      mode: 'extension_and_agent',
+      safePublisherId,
+      binPath,
+    });
 
     return {
       os: 'windows',
@@ -2286,11 +2956,17 @@ try {
         ) + agentSnippet,
       detectOrServiceFilename: 'intune_detect_antigravity_extension_and_agent.ps1',
       detectOrServiceContent: detectScript,
+      ...(base.userInstallScriptFilename
+        ? { userInstallScriptFilename: base.userInstallScriptFilename }
+        : {}),
+      ...(base.userInstallScriptContent
+        ? { userInstallScriptContent: base.userInstallScriptContent }
+        : {}),
       notes: [
-        `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect.exe terminal agent binary to ${binPath}.`,
+        `Installs both the immutable release ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect.exe terminal agent binary to ${binPath}.`,
         'Verifies both agy-connect.vsix and agy-connect-windows-<arch>.exe via Get-FileHash -Algorithm SHA256 against checksums.txt before installing (failing closed on mismatch).',
-        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-        'Background service setup runs when the user completes agy-connect login in their own session so credentials stay isolated per user.',
+        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with language-neutral SID ACLs (*S-1-5-18:F, *S-1-5-32-544:F, *S-1-5-32-545:R) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
+        'The paired user-context script (run via Active Setup or a User-context Intune Win32 app) installs the VSIX and runs `agy-connect.exe service install` in user context (best effort) so credentials stay isolated per user.',
       ],
     };
   }
@@ -2308,9 +2984,9 @@ esac
 BIN_FILENAME="agy-connect-linux-\${ARCH_NAME}"
 BIN_TMP="\${TMP_DIR}/\${BIN_FILENAME}"
 echo "==> Downloading \${BIN_FILENAME}..."
-curl -fsSL "\${SETUP_BASE_URL}/binary/linux/\${ARCH_NAME}" -o "\${BIN_TMP}"
+curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/binary/linux/\${ARCH_NAME}" -o "\${BIN_TMP}"
 if [ ! -f "\${TMP_DIR}/checksums.txt" ]; then
-  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  curl -fsSL ${curlTlsFlags}"\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
 fi
 BIN_EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
 if [ -z "\${BIN_EXPECTED_SHA}" ]; then
@@ -2327,18 +3003,35 @@ fi
 mkdir -p /usr/local/bin
 install -o root -g root -m 0755 "\${BIN_TMP}" "${binPath}"
 echo "[OK] Verified SHA-256 and installed ${binPath}"
-# Background service setup runs when the user completes agy-connect login.
-echo "[INFO] Background service setup runs when the user completes agy-connect login."
+
+# Best-effort per-user background service install via agy-connect v2.0.0.
+if [ -n "\${TARGET_USER}" ] && [ "\${TARGET_USER}" != "root" ] && [ "$(id -u)" = "0" ]; then
+  TARGET_UID="$(id -u "\${TARGET_USER}" 2>/dev/null || true)"
+  if [ -n "\${TARGET_UID}" ] && [ -d "/run/user/\${TARGET_UID}" ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "\${TARGET_USER}" -- env "XDG_RUNTIME_DIR=/run/user/\${TARGET_UID}" "${binPath}" service install >/dev/null 2>&1 || \\
+        echo "[WARN] Best-effort 'agy-connect service install' skipped for \${TARGET_USER}; run 'agy-connect service install' or 'agy-connect login' after sign-in." >&2
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo -H -u "\${TARGET_USER}" -- env "XDG_RUNTIME_DIR=/run/user/\${TARGET_UID}" "${binPath}" service install >/dev/null 2>&1 || \\
+        echo "[WARN] Best-effort 'agy-connect service install' skipped for \${TARGET_USER}; run 'agy-connect service install' or 'agy-connect login' after sign-in." >&2
+    fi
+  else
+    echo "[INFO] No active user session for \${TARGET_USER}; run 'agy-connect service install' or 'agy-connect login' after sign-in."
+  fi
+elif [ "$(id -u)" != "0" ]; then
+  "${binPath}" service install >/dev/null 2>&1 || \\
+    echo "[WARN] Best-effort 'agy-connect service install' skipped; run 'agy-connect service install' or 'agy-connect login' after sign-in." >&2
+else
+  echo "[INFO] No target user detected; each developer runs 'agy-connect service install' or 'agy-connect login' in their own session."
+fi
 `;
 
-  const verifyScript = `#!/usr/bin/env bash
-# Linux Compliance Verification Script - ${EXTENSION_DISPLAY_NAME} Extension and Agent (extension_and_agent)
-set -euo pipefail
-test -f "${policyPath}"
-grep -q '"agyConnect.requirePinnedHost": true' "${policyPath}"
-test -x "${binPath}"
-echo "Installed:extension_and_agent:${safePublisherId}"
-`;
+  const verifyScript = renderLinuxExtensionDetectScript({
+    policyPath,
+    mode: 'extension_and_agent',
+    safePublisherId,
+    binPath,
+  });
 
   return {
     os: 'linux',
@@ -2350,40 +3043,47 @@ echo "Installed:extension_and_agent:${safePublisherId}"
     detectOrServiceFilename: 'verify_antigravity_extension_and_agent_linux.sh',
     detectOrServiceContent: verifyScript,
     notes: [
-      `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
+      `Installs both the immutable release ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
       'Verifies both agy-connect.vsix and agy-connect-linux-<arch> via sha256sum against checksums.txt before installing (failing closed on mismatch).',
       'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-      'Background service setup runs when the user completes agy-connect login in their own user session so credentials stay isolated per user.',
+      'Runs `agy-connect service install` in user context when invoked for an active user session (best effort); otherwise each developer runs `agy-connect service install` or `agy-connect login` in their own session.',
     ],
   };
 }
 
-const MANAGED_CLAUDE_CODE_SETTINGS_JSON = `${JSON.stringify(
-  {
+const MANAGED_CLAUDE_CODE_DENY_RULES = [
+  'Read(./.env)',
+  'Read(./.env.*)',
+  'Read(**/.env)',
+  'Read(**/.env.*)',
+  'Read(./secrets/**)',
+  'Read(**/secrets/**)',
+  'Read(~/.config/antigravity/*.key)',
+  'Read(~/.gemini/config/config.json)',
+  'Read(~/.config/antigravity/gateway.env)',
+  'Read(~/.config/antigravity/credentials.enc)',
+  'Read(%LOCALAPPDATA%\\Antigravity\\**)',
+  'Read(~/.ssh/**)',
+  'Read(/etc/shadow)',
+] as const;
+
+function renderManagedClaudeCodeSettingsJson(allowedMcpServers: readonly string[] | null): string {
+  const payload: Record<string, unknown> = {
     env: {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     },
     permissions: {
-      deny: [
-        'Read(./.env)',
-        'Read(./.env.*)',
-        'Read(**/.env)',
-        'Read(**/.env.*)',
-        'Read(./secrets/**)',
-        'Read(**/secrets/**)',
-        'Read(~/.config/antigravity/*.key)',
-        'Read(~/.gemini/config/config.json)',
-        'Read(~/.config/antigravity/gateway.env)',
-        'Read(~/.config/antigravity/credentials.enc)',
-        'Read(~/.ssh/**)',
-        'Read(/etc/shadow)',
-      ],
+      deny: [...MANAGED_CLAUDE_CODE_DENY_RULES],
       disableBypassPermissionsMode: 'disable',
     },
-  },
-  null,
-  2,
-)}\n`;
+  };
+  // Only emit allowManagedMcpServersOnly + allowedMcpServers when org policy configures an allowlist (CLI-06).
+  if (allowedMcpServers !== null) {
+    payload.allowManagedMcpServersOnly = true;
+    payload.allowedMcpServers = allowedMcpServers.map((serverName) => ({ serverName }));
+  }
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
 
 const MANAGED_CODEX_REQUIREMENTS_TOML = [
   '# Managed by AI Enterprise Gateway: baseline guardrails for OpenAI Codex.',
@@ -2398,13 +3098,17 @@ const MANAGED_CODEX_REQUIREMENTS_TOML = [
   '  "~/.gemini/config/config.json",',
   '  "~/.config/antigravity/gateway.env",',
   '  "~/.config/antigravity/credentials.enc",',
+  '  "%LOCALAPPDATA%\\\\Antigravity\\\\**",',
   '  "~/.ssh",',
   '  "/etc/shadow",',
   ']',
   '',
 ].join('\n');
 
-function buildMdmManagedToolPolicies(os: WorkstationOs): MdmManagedToolPolicyFile[] {
+function buildMdmManagedToolPolicies(
+  os: WorkstationOs,
+  allowedMcpServers: readonly string[] | null = null,
+): MdmManagedToolPolicyFile[] {
   const claudeTargetPath =
     os === 'macos'
       ? '/Library/Application Support/ClaudeCode/managed-settings.json'
@@ -2421,7 +3125,7 @@ function buildMdmManagedToolPolicies(os: WorkstationOs): MdmManagedToolPolicyFil
       tool: 'claude-code',
       filename: 'managed-settings.json',
       targetPath: claudeTargetPath,
-      content: MANAGED_CLAUDE_CODE_SETTINGS_JSON,
+      content: renderManagedClaudeCodeSettingsJson(allowedMcpServers),
       format: 'json',
     },
     {
@@ -2471,22 +3175,25 @@ echo "[OK] Processed managed tool policy files for Claude Code and Codex (review
     return `
 # Optional managed tool lock-down policies (Claude Code and OpenAI Codex, Windows)
 $Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
-$ClaudePolicyDir  = 'C:\\Program Files\\ClaudeCode'
-$ClaudePolicyFile = 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
+$ClaudePolicyDir  = Join-Path $env:ProgramFiles 'ClaudeCode'
+$ClaudePolicyFile = Join-Path $ClaudePolicyDir 'managed-settings.json'
+Assert-NotReparsePoint -PathToCheck $ClaudePolicyDir
 if (-not (Test-Path -LiteralPath $ClaudePolicyDir)) {
     New-Item -ItemType Directory -Path $ClaudePolicyDir -Force | Out-Null
 }
-& icacls $ClaudePolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+& icacls $ClaudePolicyDir /inheritance:r /grant:r ${PS_ACL_DIR} | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to set ACLs on $ClaudePolicyDir (icacls exit code $LASTEXITCODE)"
 }
 $ClaudePolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${claudeB64}'))
+Assert-NotReparsePoint -PathToCheck $ClaudePolicyFile
 $ClaudeExists = Test-Path -LiteralPath $ClaudePolicyFile
 $ClaudeDest = if ($ClaudeExists) { $ClaudePolicyFile + '.agy-recommended' } else { $ClaudePolicyFile }
+Assert-NotReparsePoint -PathToCheck $ClaudeDest
 $ClaudeTemp = Join-Path $ClaudePolicyDir ((Split-Path -Leaf $ClaudeDest) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
 try {
     [System.IO.File]::WriteAllText($ClaudeTemp, $ClaudePolicyText, $Utf8NoBom)
-    & icacls $ClaudeTemp /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    & icacls $ClaudeTemp /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set ACLs on $ClaudeTemp (icacls exit code $LASTEXITCODE)"
     }
@@ -2500,22 +3207,27 @@ if ($ClaudeExists) {
     Write-Warning "[WARN] Existing file preserved; review and merge $ClaudeDest manually."
 }
 
+$OpenAiRootDir   = Join-Path $env:ProgramData 'OpenAI'
+Assert-NotReparsePoint -PathToCheck $OpenAiRootDir
 $CodexPolicyFile = Join-Path $env:ProgramData 'OpenAI\\Codex\\requirements.toml'
 $CodexPolicyDir  = Split-Path -Parent $CodexPolicyFile
+Assert-NotReparsePoint -PathToCheck $CodexPolicyDir
 if (-not (Test-Path -LiteralPath $CodexPolicyDir)) {
     New-Item -ItemType Directory -Path $CodexPolicyDir -Force | Out-Null
 }
-& icacls $CodexPolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+& icacls $CodexPolicyDir /inheritance:r /grant:r ${PS_ACL_DIR} | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to set ACLs on $CodexPolicyDir (icacls exit code $LASTEXITCODE)"
 }
 $CodexPolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${codexB64}'))
+Assert-NotReparsePoint -PathToCheck $CodexPolicyFile
 $CodexExists = Test-Path -LiteralPath $CodexPolicyFile
 $CodexDest = if ($CodexExists) { $CodexPolicyFile + '.agy-recommended' } else { $CodexPolicyFile }
+Assert-NotReparsePoint -PathToCheck $CodexDest
 $CodexTemp = Join-Path $CodexPolicyDir ((Split-Path -Leaf $CodexDest) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
 try {
     [System.IO.File]::WriteAllText($CodexTemp, $CodexPolicyText, $Utf8NoBom)
-    & icacls $CodexTemp /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    & icacls $CodexTemp /inheritance:r /grant:r ${PS_ACL_FILE_R} | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set ACLs on $CodexTemp (icacls exit code $LASTEXITCODE)"
     }
@@ -2671,13 +3383,11 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
 
     const artifacts: Array<SetupManifestArtifact & { preconfiguredForHost?: string | null }> = [];
 
-    // Antigravity IDE Extension (.vsix)
-    const vsixResolved = await resolveVsixArtifactForRequest(
-      downloadsDir,
-      opsSettings,
-      services,
-      isRelay,
-    );
+    // Antigravity IDE Extension (.vsix) — served immutable verbatim (CLI-01)
+    const [vsixResolved, sigFile] = await Promise.all([
+      resolveVsixArtifactForRequest(downloadsDir),
+      findChecksumsSignatureFile(downloadsDir),
+    ]);
     const vsixAvailable = vsixResolved.status === 'ok';
     artifacts.push({
       id: 'extension-vsix',
@@ -2773,6 +3483,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const response: SetupManifestResponse & {
       latestVersion: string;
       minSupportedVersion: string | null;
+      checksumsSigUrl: string | null;
     } = {
       generatedAt: new Date().toISOString(),
       latestVersion,
@@ -2798,6 +3509,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       gatewayUrl: endpoints.gatewayPublicHost,
       controlPlaneUrl: endpoints.controlPlaneHost,
       checksumsUrl: `${endpoints.setupBaseUrl}/checksums.txt`,
+      checksumsSigUrl: sigFile ? `${endpoints.setupBaseUrl}/checksums.txt.sig` : null,
       extensionVersion: vsixAvailable
         ? (vsixResolved.result.extensionVersion ?? DEFAULT_CLIENT_LATEST_VERSION)
         : DEFAULT_CLIENT_LATEST_VERSION,
@@ -2814,17 +3526,10 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     return response;
   });
 
-  // 6. Antigravity IDE Extension VSIX Download (strict path containment + dynamic defaults stamping)
-  app.get('/api/v1/setup/extension.vsix', async (req, reply) => {
+  // 6. Antigravity IDE Extension VSIX Download (strict path containment, immutable release bytes)
+  app.get('/api/v1/setup/extension.vsix', async (_req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-    const opsSettings = await services.repo.getOpsSettings();
-    const isRelay = await isAuthenticatedBrokerRelay(req, services);
-    const vsixResolved = await resolveVsixArtifactForRequest(
-      downloadsDir,
-      opsSettings,
-      services,
-      isRelay,
-    );
+    const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir);
     if (vsixResolved.status === 'invalid_path') {
       return reply.code(400).send({
         error: 'Invalid download path',
@@ -2911,36 +3616,26 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   );
 
   // 8. SHA-256 Checksums for agy-connect binaries, VSIX extension, and signed OS installers
-  app.get('/api/v1/setup/checksums.txt', async (req, reply) => {
+  // Serves static checksums.txt / SHA256SUMS verbatim so detached Ed25519 signatures verify byte-for-byte (CLI-01).
+  app.get('/api/v1/setup/checksums.txt', async (_req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-    const opsSettings = await services.repo.getOpsSettings();
-    const isRelay = await isAuthenticatedBrokerRelay(req, services);
-    const vsixResolved = await resolveVsixArtifactForRequest(
-      downloadsDir,
-      opsSettings,
-      services,
-      isRelay,
-    );
 
     for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
       const candidatePath = path.resolve(downloadsDir, candidate);
       if (!candidatePath.startsWith(downloadsDir + path.sep)) continue;
       const stat = await safeStatFile(candidatePath);
       if (stat) {
-        const rawText = await fs.promises.readFile(candidatePath, 'utf8');
+        const rawBuf = await fs.promises.readFile(candidatePath);
+        reply.header('Content-Length', String(rawBuf.length));
         reply.header('Cache-Control', 'private, no-store');
         reply.header('Vary', 'X-AGY-Broker-Relay');
+        reply.header('X-Content-Type-Options', 'nosniff');
         reply.type('text/plain; charset=utf-8');
-        if (vsixResolved.status === 'ok') {
-          return replaceVsixChecksumInText(
-            rawText,
-            vsixResolved.result.sha256,
-            vsixResolved.result.stamped,
-          );
-        }
-        return rawText;
+        return reply.send(rawBuf);
       }
     }
+
+    const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir);
 
     // Fallback: compute SHA-256 asynchronously and cache by (filePath, mtimeMs, size)
     const hashTargets = [
@@ -2973,9 +3668,39 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
 
     reply.header('Cache-Control', 'private, no-store');
     reply.header('Vary', 'X-AGY-Broker-Relay');
+    reply.header('X-Content-Type-Options', 'nosniff');
     reply.type('text/plain; charset=utf-8');
     return `${lines.join('\n')}\n`;
   });
+
+  // 8b. Optional detached Ed25519 signature over SHA256SUMS / checksums.txt (CLI-01)
+  const serveChecksumsSignature = async (
+    preferredCandidates: readonly string[],
+    reply: FastifyReply,
+  ) => {
+    const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+    const sigFile = await findChecksumsSignatureFile(downloadsDir, preferredCandidates);
+    if (!sigFile) {
+      return reply.code(404).send({
+        error: 'Detached checksums signature is not available on this server',
+        code: 'CHECKSUMS_SIGNATURE_NOT_FOUND',
+      });
+    }
+    const rawBuf = await fs.promises.readFile(sigFile.filePath);
+    reply.header('Content-Length', String(rawBuf.length));
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.type('application/octet-stream');
+    return reply.send(rawBuf);
+  };
+
+  app.get('/api/v1/setup/checksums.txt.sig', async (_req, reply) =>
+    serveChecksumsSignature(['checksums.txt.sig', 'SHA256SUMS.sig'], reply),
+  );
+  app.get('/api/v1/setup/SHA256SUMS.sig', async (_req, reply) =>
+    serveChecksumsSignature(['SHA256SUMS.sig', 'checksums.txt.sig'], reply),
+  );
 
   // 6. Cross-OS agy-connect binary download (strict allowlist + path containment)
   app.get<{ Params: { os: string; arch: string } }>(
@@ -3100,7 +3825,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const mode: MdmBundleMode = rawMode;
     const rawIncludeToolPolicies = req.query.includeToolPolicies?.trim().toLowerCase();
     const includeToolPolicies = rawIncludeToolPolicies === 'true' || rawIncludeToolPolicies === '1';
-    const managedToolPolicies = includeToolPolicies ? buildMdmManagedToolPolicies(os) : undefined;
 
     const isRelay = await isAuthenticatedBrokerRelay(req, services);
     reply.header('Cache-Control', 'private, no-store');
@@ -3155,6 +3879,21 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
     const resolvedOrgId = scopedTeam?.orgId ?? scopedBu?.orgId ?? orgs[0]?.orgId ?? '';
+    const [orgPolicy, buPolicy, teamPolicy] = await Promise.all([
+      resolvedOrgId ? services.repo.getBudgetPolicy('org', resolvedOrgId) : Promise.resolve(null),
+      scopedBu ? services.repo.getBudgetPolicy('bu', scopedBu.buId) : Promise.resolve(null),
+      scopedTeam ? services.repo.getBudgetPolicy('team', scopedTeam.teamId) : Promise.resolve(null),
+    ]);
+    const effectiveAllowedMcpServers = includeToolPolicies
+      ? computeEffectiveAllowedMcpServers([
+          orgPolicy?.allowedMcpServers,
+          buPolicy?.allowedMcpServers,
+          teamPolicy?.allowedMcpServers,
+        ])
+      : null;
+    const managedToolPolicies = includeToolPolicies
+      ? buildMdmManagedToolPolicies(os, effectiveAllowedMcpServers)
+      : undefined;
 
     if (mode === 'extension_only' || mode === 'extension_and_agent') {
       const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
@@ -3193,17 +3932,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         'agyConnect.defaultGatewayUrl': safeGatewayUrl,
         'agyConnect.trustedBrokerHosts': trustedBrokerHosts,
         'agyConnect.requirePinnedHost': true,
-        'agyConnect.autoUpdate': 'auto',
+        'agyConnect.autoUpdate': 'notify',
       };
       const adminSettingsJson = `${JSON.stringify(managedExtensionSettings, null, 2)}\n`;
 
       const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-      const vsixResolved = await resolveVsixArtifactForRequest(
-        downloadsDir,
-        opsSettings,
-        services,
-        isRelay,
-      );
+      const vsixResolved = await resolveVsixArtifactForRequest(downloadsDir);
       const vsixSha256 = vsixResolved.status === 'ok' ? vsixResolved.result.sha256 : null;
       const extensionVersion =
         vsixResolved.status === 'ok'
@@ -3236,7 +3970,10 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           ]
         : bundleCore.notes;
 
-      const response: MdmBundleResponse = {
+      const response: MdmBundleResponse & {
+        userInstallScriptFilename?: string;
+        userInstallScriptContent?: string;
+      } = {
         ...bundleCore,
         installScriptContent,
         notes,
@@ -3309,12 +4046,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         ...(safetySettings ?? {}),
       };
     } else {
-      const [orgPolicy, buPolicy, teamPolicy] = await Promise.all([
-        resolvedOrgId ? services.repo.getBudgetPolicy('org', resolvedOrgId) : Promise.resolve(null),
-        scopedBu ? services.repo.getBudgetPolicy('bu', scopedBu.buId) : Promise.resolve(null),
-        scopedTeam ? services.repo.getBudgetPolicy('team', scopedTeam.teamId) : Promise.resolve(null),
-      ]);
-
       const effectiveAllowed = computeEffectiveAllowedModelSet([
         orgPolicy?.allowedModelIds,
         buPolicy?.allowedModelIds,

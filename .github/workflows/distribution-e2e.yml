@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -49,7 +51,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -74,6 +76,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -81,7 +85,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - name: Build linux/amd64 Go binary and .rpm packages (Node builder + nFPM)
@@ -94,19 +98,19 @@ jobs:
             cd client/agy-connect
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
               -trimpath \
-              -ldflags "-s -w -X main.Version=1.1.0" \
+              -ldflags "-s -w -X main.Version=2.0.0" \
               -o "${OUT_DIR}/agy-connect-linux-amd64" .
           )
 
           node packaging/linux/build_linux_pkgs.mjs \
             --binary "${OUT_DIR}/agy-connect-linux-amd64" \
             --arch amd64 \
-            --version 1.1.0 \
+            --version 2.0.0 \
             --out-dir "${OUT_DIR}/node-pkg"
 
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
           NFPM_BIN="$(go env GOPATH)/bin/nfpm"
-          export ARCH=amd64 VERSION=1.1.0 BINARY_PATH="${OUT_DIR}/agy-connect-linux-amd64" GPG_KEY_FILE=""
+          export ARCH=amd64 VERSION=2.0.0 BINARY_PATH="${OUT_DIR}/agy-connect-linux-amd64" GPG_KEY_FILE=""
           python3 -c 'import os, pathlib; pathlib.Path(os.environ["RUNNER_TEMP"] + "/nfpm-rendered.yaml").write_text(os.path.expandvars(pathlib.Path("packaging/linux/nfpm.yaml").read_text()))'
           "${NFPM_BIN}" package \
             --config "${RUNNER_TEMP}/nfpm-rendered.yaml" \
@@ -129,6 +133,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -141,7 +147,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - name: Install workspace dependencies & build Control Plane
@@ -159,6 +165,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -171,7 +179,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -215,6 +223,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -225,12 +235,15 @@ jobs:
         env:
           # The last commit with 1.2.2. This code lives in two repositories with separate histories.
           PREVIOUS_COMMITS: 3fe47a383f259d07d2803e6070dffa02fb443229 04e0cf08bacd1f2f564b04d35e4118b13f455cd4
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          auth_b64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
           found=""
           for commit in ${PREVIOUS_COMMITS}; do
-            if git fetch --no-tags --depth=1 origin "${commit}"; then found="${commit}"; break; fi
+            if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" fetch --no-tags --depth=1 origin "${commit}"; then found="${commit}"; break; fi
           done
+          unset auth_b64
           [ -n "${found}" ] || { echo "Version 1.2.2 was not found in this repository."; exit 1; }
           git worktree add --detach "${RUNNER_TEMP}/previous" FETCH_HEAD
           node "${RUNNER_TEMP}/previous/client/agy-connect-vscode/scripts/build_vsix.mjs" --out "${RUNNER_TEMP}/previous.vsix"

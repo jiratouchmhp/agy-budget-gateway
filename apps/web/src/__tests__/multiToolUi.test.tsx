@@ -450,9 +450,9 @@ const MANIFEST = {
   gatewayUrl: 'https://gateway.acme.example',
   controlPlaneUrl: 'https://console.acme.example',
   checksumsUrl: 'https://console.acme.example/api/v1/setup/checksums.txt',
-  extensionVersion: '1.9.0',
+  extensionVersion: '2.0.0',
   extensionBuildHash: 'abcdef123456',
-  minClientVersion: '1.9.0',
+  minClientVersion: '2.0.0',
   vsixSha256: 'a'.repeat(64),
   autoUpdateSupported: true,
   artifacts: BINARY_ARTIFACTS,
@@ -855,8 +855,9 @@ describe('ManagedKitsCard mode toggle', () => {
 
     await page.press('mdm-bundle-mode-extension_and_agent');
     expect(page.get('mdm-bundle-mode-extension_and_agent').props['aria-pressed']).toBe(true);
-    expect(page.text('mdm-kit-agent-service-note')).not.toContain('agy-connect service install');
+    expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect service install');
     expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect login');
+    expect(page.text('mdm-kit-agent-service-note')).toContain('user-context');
     await page.check('mdm-include-tool-policies', true);
     await page.press('btn-preview-mdm-json');
     expect(
@@ -889,9 +890,9 @@ describe('ConnectLaptopCard 2-mode pill toggle', () => {
       cloudIdeUrl: '',
       marketplaceUrl: '',
       checksumsUrl: 'https://console.acme.example/api/v1/setup/checksums.txt',
-      extensionVersion: '1.9.0',
+      extensionVersion: '2.0.0',
       extensionBuildHash: 'abcdef1234',
-      minClientVersion: '1.9.0',
+      minClientVersion: '2.0.0',
       vsixSha256: 'a'.repeat(64),
       autoUpdateSupported: true,
       artifacts: BINARY_ARTIFACTS,

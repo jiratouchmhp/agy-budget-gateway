@@ -22,8 +22,8 @@ import (
 )
 
 func TestReleaseVersionIs130(t *testing.T) {
-	if Version != "1.9.0" {
-		t.Fatalf("Version = %q, want 1.9.0", Version)
+	if Version != "2.0.0" {
+		t.Fatalf("Version = %q, want 2.0.0", Version)
 	}
 }
 
@@ -344,7 +344,7 @@ func TestRelease1DevicePoll429RetryAfterAndCancellation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		res, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true)
+		res, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true, nil, true)
 		if err != nil {
 			t.Fatalf("runInteractiveDeviceEnrollment failed after 429 retries: %v", err)
 		}
@@ -388,7 +388,7 @@ func TestRelease1DevicePoll429RetryAfterAndCancellation(t *testing.T) {
 		defer srv.Close()
 
 		started := time.Now()
-		_, err := runInteractiveDeviceEnrollment(ctx, srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true)
+		_, err := runInteractiveDeviceEnrollment(ctx, srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true, nil, true)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
@@ -419,7 +419,7 @@ func TestRelease1DevicePoll429RetryAfterAndCancellation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		if _, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true); err == nil {
+		if _, err := runInteractiveDeviceEnrollment(context.Background(), srv.Client(), srv.URL+"/api/v1/broker", priv, pubJWK, "workstation", true, nil, true); err == nil {
 			t.Fatal("expected error on HTTP 500 poll response")
 		}
 		if polls.Load() != 1 {
@@ -699,7 +699,7 @@ func TestRelease1ServiceProxyEnvAndLoginConnectivityCheck(t *testing.T) {
 			}
 		}
 
-		// Re-install with no proxy vars removes stale service.env and omits EnvironmentFile=.
+		// Re-install with no proxy vars removes stale service.env while keeping optional EnvironmentFile=-.
 		serviceGetenv = func(string) string { return "" }
 		if _, err := installLinuxSystemdService("/usr/local/bin/agy-connect", 8787, home); err != nil {
 			t.Fatalf("re-install installLinuxSystemdService: %v", err)
@@ -708,8 +708,8 @@ func TestRelease1ServiceProxyEnvAndLoginConnectivityCheck(t *testing.T) {
 			t.Fatalf("expected stale service.env removed, err=%v", err)
 		}
 		unitRaw2, _ := os.ReadFile(linuxSystemdUnitPath(home))
-		if strings.Contains(string(unitRaw2), "EnvironmentFile=") {
-			t.Fatalf("expected EnvironmentFile= omitted when no proxy vars are set:\n%s", string(unitRaw2))
+		if !strings.Contains(string(unitRaw2), "EnvironmentFile=-"+envPath+"\n") {
+			t.Fatalf("expected optional EnvironmentFile=- retained when no proxy vars are set:\n%s", string(unitRaw2))
 		}
 	})
 

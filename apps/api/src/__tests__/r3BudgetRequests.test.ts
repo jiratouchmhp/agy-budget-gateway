@@ -1131,10 +1131,10 @@ describe('Release 3: Asking for more budget (B1, B2, B5, B6, B7, B8, B9, M7)', (
     ]);
   });
 
-  it('keeps PG DDL, SQLite upgrade migration, 72-placeholder ops_settings insert, and 1.9.0 version in sync', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.9.0');
+  it('keeps PG DDL, SQLite upgrade migration, 72-placeholder ops_settings insert, and 2.0.0 version in sync', async () => {
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('2.0.0');
     const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.9\.0/g)).toHaveLength(2);
+    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=2\.0\.0/g)).toHaveLength(2);
 
     const schemaSql = fs.readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8');
     const pgSrc = fs.readFileSync(new URL('../db/pgRepository.ts', import.meta.url), 'utf8');

@@ -17,8 +17,8 @@ import (
 )
 
 func TestRelease3VersionAndHelpText(t *testing.T) {
-	if Version != "1.9.0" {
-		t.Fatalf("Version = %q, want 1.9.0", Version)
+	if Version != "2.0.0" {
+		t.Fatalf("Version = %q, want 2.0.0", Version)
 	}
 	var buf bytes.Buffer
 	printUsage(&buf)

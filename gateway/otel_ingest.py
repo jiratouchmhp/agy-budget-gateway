@@ -4571,6 +4571,22 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/checksums.txt"
         )
 
+    @router.api_route("/setup/checksums.txt.sig", methods=["GET", "HEAD"])
+    async def relay_setup_checksums_txt_sig(request: Request) -> Any:
+        return await _guarded_forward(
+            request,
+            method=_req_method_or_get(request),
+            upstream_path="/api/v1/setup/checksums.txt.sig",
+        )
+
+    @router.api_route("/setup/SHA256SUMS.sig", methods=["GET", "HEAD"])
+    async def relay_setup_sha256sums_sig(request: Request) -> Any:
+        return await _guarded_forward(
+            request,
+            method=_req_method_or_get(request),
+            upstream_path="/api/v1/setup/SHA256SUMS.sig",
+        )
+
     @router.api_route("/setup/manifest", methods=["GET", "HEAD"])
     async def relay_setup_manifest(request: Request) -> Any:
         return await _guarded_forward(

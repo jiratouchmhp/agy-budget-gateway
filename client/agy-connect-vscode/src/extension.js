@@ -10,6 +10,7 @@ const {
   createDpopProof,
   generateDeviceKeypair,
   generateLocalSecret,
+  timingSafeEqualStrings,
 } = require('./dpopCrypto');
 const {
   ENROLL_CODE_RE,
@@ -23,8 +24,10 @@ const {
 const {
   DEFAULT_CHECK_INTERVAL_MS,
   DEFAULT_INITIAL_DELAY_MS,
+  PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64,
   compareSemver,
   createAutoUpdater,
+  isHostRuleAuthorizedByPolicy,
 } = require('./autoUpdater');
 const {
   LOCAL_BROKER_MANAGED_API_KEY,
@@ -55,6 +58,7 @@ const {
 const {
   acquireSessionLease,
   pruneDeadLeases,
+  refreshSessionLeaseHeartbeat,
   releaseSessionLease,
 } = require('./sessionLease');
 const {
@@ -63,10 +67,12 @@ const {
 } = require('./workspaceAttribution');
 const {
   DEFAULT_PORT,
+  computeHealthProof,
   createLoopbackProxy,
+  deriveOtlpKey,
   postJsonBuiltin,
 } = require('./loopbackProxy');
-const { createOutboundRequest } = require('./netTransport');
+const { createOutboundRequest, setVscodeHttpProxyConfig } = require('./netTransport');
 const {
   TRANSIENT_RATE_LIMIT_TTL_MS,
   ThresholdAlertEvaluator,
@@ -92,6 +98,7 @@ const {
   addToCopilotCli,
   getCopilotCliCommand,
   isInCopilotCli,
+  removeFromCopilotCli,
 } = require('./copilotCli');
 const {
   applyAdminCopilotModels,
@@ -119,7 +126,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.9.0';
+let PACKAGE_VERSION = '2.0.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -165,11 +172,14 @@ const DEVICE_POLL_RETRY_AFTER_DEFAULT_SEC = 5;
 const DEVICE_POLL_RETRY_AFTER_MIN_SEC = 2;
 const DEVICE_POLL_RETRY_AFTER_MAX_SEC = 30;
 const SIBLING_WATCH_INTERVAL_MS = 5000;
+const OWNER_LEASE_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 const ROUTING_WATCH_INTERVAL_MS = 3000;
 const PROXY_HANDOVER_WAIT_MS = 6000;
 const WINDOW_RESTART_GRACE_MS = 5000;
-const ROUTING_LOCK_WAIT_MS = 400;
-const ROUTING_LOCK_STALE_MS = 2000;
+const ROUTING_LOCK_WAIT_MS = 2500;
+const ROUTING_LOCK_STALE_MS = 5000;
+const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024;
+const MAX_MANAGED_SETTINGS_BYTES = 256 * 1024;
 const POST_ENROLL_VERIFY_WAIT_MS = 2000;
 const STARTUP_VERIFY_DELAY_MS = 50;
 const COPILOT_LIST_MAX_AGE_MS = 5 * 60 * 1000;
@@ -188,9 +198,15 @@ const BROKER_DOMAIN_404_CODES = new Set([
 const TERMINAL_REVOCATION_ERROR_CODES = new Set([
   'DEVICE_REVOKED',
   'DEVICE_NOT_FOUND',
+  'DEVICE_REAUTH_REQUIRED',
+  'INVALID_REFRESH_TOKEN',
   'REFRESH_TOKEN_REUSE',
   'TOKEN_REUSE_DETECTED',
   'USER_INACTIVE',
+  'COHORT_EXPIRED',
+  'TEAM_INACTIVE',
+  'LOCAL_AUTH_DISABLED',
+  'BROKER_DISABLED',
 ]);
 
 function isTerminalRevocationError(err) {
@@ -222,6 +238,18 @@ function formatTerminalRevocationNotice(err) {
   }
   if (code === 'USER_INACTIVE') {
     return 'Your account is inactive. Contact your administrator, then sign in again.';
+  }
+  if (code === 'DEVICE_REAUTH_REQUIRED') {
+    return 'Your sign-in reached its identity provider session limit. Sign in again to reconnect.';
+  }
+  if (code === 'COHORT_EXPIRED') {
+    return 'Your program or team access cohort has expired. Contact your administrator.';
+  }
+  if (code === 'TEAM_INACTIVE') {
+    return 'Your team or business unit is inactive. Contact your administrator.';
+  }
+  if (code === 'LOCAL_AUTH_DISABLED' || code === 'BROKER_DISABLED') {
+    return 'Device sign-in is disabled by your administrator.';
   }
   return (
     (err && (err.shortMessage || err.fix || err.message)) ||
@@ -289,6 +317,8 @@ let notifiedTopUpDecisionsByStore = new WeakMap();
 const FALLBACK_TOPUP_STORE_KEY = {};
 let refreshedApprovedTopUpIds = new Set();
 let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
+let activeManagedSettingsPath;
+let activeManagedSettingsExpectedUid = 0;
 let activePendingSignIn = null;
 let routingState = createDefaultRoutingState();
 let activeWindowId = crypto.randomUUID();
@@ -296,6 +326,8 @@ let activeLeaseHomeDir = null;
 let hasActiveLease = false;
 let adoptedSiblingProxy = false;
 let siblingProxyTimer = null;
+let ownerLeaseHeartbeatTimer = null;
+let ownerLeaseHeartbeatIntervalMs = OWNER_LEASE_HEARTBEAT_INTERVAL_MS;
 let backgroundVerifyTimer = null;
 let extensionSelfObserved = false;
 let uninstallCleanupTriggered = false;
@@ -596,29 +628,206 @@ function readGlobalOnlyTeamId(wsCfg, reason) {
   return '';
 }
 
+/**
+ * Returns the OS-standard root/SYSTEM-owned `managed_extension_settings.json` path deployed by MDM.
+ * @param {string} [platform=process.platform]
+ * @param {Record<string, string | undefined>} [env=process.env]
+ * @returns {string}
+ */
+function getDefaultManagedSettingsPath(platform = process.platform, env = process.env) {
+  if (platform === 'darwin') {
+    return '/Library/Application Support/Antigravity/managed_extension_settings.json';
+  }
+  if (platform === 'win32') {
+    const programData =
+      env && typeof env.ProgramData === 'string' && env.ProgramData.trim()
+        ? env.ProgramData.trim()
+        : 'C:\\ProgramData';
+    return path.win32.join(programData, 'Antigravity', 'managed_extension_settings.json');
+  }
+  return '/etc/antigravity/managed_extension_settings.json';
+}
+
+/**
+ * Safely loads and validates OS-managed `managed_extension_settings.json` (`CLI-03`).
+ * - Rejects symlinks on both the parent directory and the policy file (`lstatSync` + `O_NOFOLLOW`).
+ * - On POSIX, requires `uid === expectedOwnerUid` (default `0` / root) on both the policy file
+ *   and its parent directory, and rejects group- or world-writable files or parent directories
+ *   (`mode & 0o022`).
+ * - Returns `{}` if absent, untrusted, or invalid — never throws.
+ *
+ * @param {{
+ *   managedSettingsPath?: string,
+ *   expectedOwnerUid?: number,
+ *   platform?: string,
+ *   env?: Record<string, string | undefined>
+ * }} [options={}]
+ */
+function loadManagedExtensionSettings(options = {}) {
+  const platform = options.platform || process.platform;
+  const env = options.env || process.env;
+  const filePath =
+    typeof options.managedSettingsPath === 'string'
+      ? options.managedSettingsPath.trim()
+      : activeManagedSettingsPath !== undefined
+        ? String(activeManagedSettingsPath || '').trim()
+        : getDefaultManagedSettingsPath(platform, env);
+  if (!filePath) return {};
+  const expectedUid =
+    typeof options.expectedOwnerUid === 'number' && Number.isInteger(options.expectedOwnerUid)
+      ? options.expectedOwnerUid
+      : activeManagedSettingsExpectedUid;
+
+  let fd = null;
+  try {
+    const parentDir = path.dirname(filePath);
+    const parentStat = fs.lstatSync(parentDir);
+    if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+      logMessage('WARN', `[SECURITY] Ignored managed policy file inside non-directory or symlink: ${filePath}`);
+      return {};
+    }
+    if (platform !== 'win32') {
+      if (parentStat.uid !== expectedUid) {
+        logMessage('WARN', `[SECURITY] Ignored managed policy file whose parent directory is not owned by uid ${expectedUid}: ${filePath}`);
+        return {};
+      }
+      if ((parentStat.mode & 0o022) !== 0) {
+        logMessage('WARN', `[SECURITY] Ignored managed policy file inside group- or world-writable directory: ${filePath}`);
+        return {};
+      }
+    }
+
+    const linkStat = fs.lstatSync(filePath);
+    if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+      logMessage('WARN', `[SECURITY] Ignored symlinked or non-regular managed policy file: ${filePath}`);
+      return {};
+    }
+
+    const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return {};
+    }
+    if (platform !== 'win32') {
+      if (stat.uid !== expectedUid) {
+        logMessage('WARN', `[SECURITY] Ignored managed policy file not owned by uid ${expectedUid}: ${filePath}`);
+        return {};
+      }
+      if ((stat.mode & 0o022) !== 0) {
+        logMessage('WARN', `[SECURITY] Ignored group- or world-writable managed policy file: ${filePath}`);
+        return {};
+      }
+    }
+    if (stat.size <= 0 || stat.size > MAX_MANAGED_SETTINGS_BYTES) {
+      return {};
+    }
+    const raw = fs.readFileSync(fd, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const pick = (dotted, plain) =>
+      Object.prototype.hasOwnProperty.call(parsed, dotted) ? parsed[dotted] : parsed[plain];
+
+    const out = { _loaded: true };
+    const portal = pick('agyConnect.defaultPortalUrl', 'defaultPortalUrl');
+    if (typeof portal === 'string' && portal.trim()) out.defaultPortalUrl = portal.trim();
+    const broker = pick('agyConnect.defaultBrokerUrl', 'defaultBrokerUrl');
+    if (typeof broker === 'string' && broker.trim()) out.defaultBrokerUrl = broker.trim();
+    const gw = pick('agyConnect.defaultGatewayUrl', 'defaultGatewayUrl');
+    if (typeof gw === 'string' && gw.trim()) out.defaultGatewayUrl = gw.trim();
+    const trusted = normalizeTrustedBrokerHosts(
+      pick('agyConnect.trustedBrokerHosts', 'trustedBrokerHosts'),
+    );
+    if (trusted.length > 0) out.trustedBrokerHosts = trusted;
+    const reqPin = pick('agyConnect.requirePinnedHost', 'requirePinnedHost');
+    if (reqPin === true) out.requirePinnedHost = true;
+    const rawAuto = pick('agyConnect.autoUpdate', 'autoUpdate');
+    if (typeof rawAuto === 'string') {
+      const norm = rawAuto.trim().toLowerCase();
+      if (['auto', 'notify', 'off'].includes(norm)) {
+        out.autoUpdate = norm;
+      }
+    }
+    return out;
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      logMessage(
+        'WARN',
+        `[SECURITY] Failed to read managed policy file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return {};
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+/**
+ * Intersects/narrows user-level `trustedBrokerHosts` against a non-empty managed/bundled policy.
+ * User settings may ONLY narrow (e.g. `sub.acme.example` inside `*.acme.example`), never widen
+ * or replace the enterprise allowlist. If every user entry is outside policy, retains `baseHosts`.
+ */
+function intersectTrustedBrokerHosts(userHosts, baseHosts) {
+  const base = normalizeTrustedBrokerHosts(baseHosts);
+  const user = normalizeTrustedBrokerHosts(userHosts);
+  if (base.length === 0) return user;
+  if (user.length === 0) return base;
+  const narrowed = [];
+  const rejected = [];
+  for (const rule of user) {
+    if (isHostRuleAuthorizedByPolicy(rule, base)) {
+      narrowed.push(rule);
+    } else {
+      rejected.push(rule);
+    }
+  }
+  if (rejected.length > 0) {
+    logMessage(
+      'WARN',
+      `[SECURITY] Ignored user trustedBrokerHosts outside managed/bundled policy: ${rejected.join(', ')}`,
+    );
+  }
+  return narrowed.length > 0 ? narrowed : base;
+}
+
 function getExtensionConfig(options = {}) {
   const cfg = vscode.workspace.getConfiguration('agyConnect');
   const bundled = loadBundledDefaults(options.defaultsPath || activeBundledDefaultsPath);
+  const managed = loadManagedExtensionSettings({
+    managedSettingsPath: options.managedSettingsPath,
+    expectedOwnerUid: options.expectedOwnerUid,
+  });
 
   const configuredTrusted = normalizeTrustedBrokerHosts(
     readApplicationOnlySetting(cfg, 'trustedBrokerHosts', []),
   );
-  const trustedBrokerHosts =
-    configuredTrusted.length > 0
-      ? configuredTrusted
-      : Array.isArray(bundled.trustedBrokerHosts)
+  const baseTrusted =
+    Array.isArray(managed.trustedBrokerHosts) && managed.trustedBrokerHosts.length > 0
+      ? managed.trustedBrokerHosts
+      : Array.isArray(bundled.trustedBrokerHosts) && bundled.trustedBrokerHosts.length > 0
         ? bundled.trustedBrokerHosts
         : [];
+  const trustedBrokerHosts = intersectTrustedBrokerHosts(configuredTrusted, baseTrusted);
 
   const configuredBrokerUrl = String(
     readApplicationOnlySetting(cfg, 'defaultBrokerUrl', '') || '',
   ).trim();
-  const defaultBrokerUrl = configuredBrokerUrl || bundled.defaultBrokerUrl || '';
+  const defaultBrokerUrl =
+    managed.defaultBrokerUrl || configuredBrokerUrl || bundled.defaultBrokerUrl || '';
 
   const configuredGatewayUrl = String(
     readApplicationOnlySetting(cfg, 'defaultGatewayUrl', '') || '',
   ).trim();
-  const defaultGatewayUrl = configuredGatewayUrl || bundled.defaultGatewayUrl || '';
+  const defaultGatewayUrl =
+    managed.defaultGatewayUrl || configuredGatewayUrl || bundled.defaultGatewayUrl || '';
 
   const configuredPortalUrl = String(
     readApplicationOnlySetting(cfg, 'defaultPortalUrl', '') || '',
@@ -631,7 +840,8 @@ function getExtensionConfig(options = {}) {
       savedPortalUrl = rawSaved.trim();
     }
   }
-  const defaultPortalUrl = configuredPortalUrl || bundled.defaultPortalUrl || savedPortalUrl || '';
+  const defaultPortalUrl =
+    managed.defaultPortalUrl || configuredPortalUrl || bundled.defaultPortalUrl || savedPortalUrl || '';
 
   let preconfiguredHost = bundled.preconfiguredHost || '';
   if (!preconfiguredHost && (bundled.defaultPortalUrl || bundled.defaultBrokerUrl)) {
@@ -674,12 +884,24 @@ function getExtensionConfig(options = {}) {
     readApplicationOnlySetting(cfg, 'autoRestartAntigravity', true) !== false;
   const configuredRequirePinnedHost =
     readApplicationOnlySetting(cfg, 'requirePinnedHost', false) === true;
-  // Enterprise stamped defaults.json `requirePinnedHost: true` can NEVER be weakened by user or workspace settings.
-  const requirePinnedHost = bundled.requirePinnedHost === true || configuredRequirePinnedHost;
-  const rawAutoUpdate = String(readApplicationOnlySetting(cfg, 'autoUpdate', 'auto') || 'auto')
+  // MDM-managed policy and stamped defaults.json `requirePinnedHost: true` can NEVER be weakened.
+  const requirePinnedHost =
+    managed.requirePinnedHost === true ||
+    bundled.requirePinnedHost === true ||
+    configuredRequirePinnedHost;
+  const rawAutoUpdate = String(
+    managed.autoUpdate !== undefined
+      ? managed.autoUpdate
+      : readApplicationOnlySetting(cfg, 'autoUpdate', 'notify') || 'notify',
+  )
     .trim()
     .toLowerCase();
-  const autoUpdate = ['auto', 'notify', 'off'].includes(rawAutoUpdate) ? rawAutoUpdate : 'auto';
+  const autoUpdate = ['auto', 'notify', 'off'].includes(rawAutoUpdate) ? rawAutoUpdate : 'notify';
+  const managedPolicyPinned = Boolean(
+    managed._loaded &&
+      (managed.requirePinnedHost === true ||
+        (Array.isArray(managed.trustedBrokerHosts) && managed.trustedBrokerHosts.length > 0)),
+  );
   const extensionBuildHash = bundled.extensionBuildHash || null;
 
   return {
@@ -699,6 +921,7 @@ function getExtensionConfig(options = {}) {
     teamId,
     autoRestartAntigravity,
     requirePinnedHost,
+    managedPolicyPinned,
     autoUpdate,
     extensionBuildHash,
   };
@@ -1011,9 +1234,15 @@ function fetchExternalDaemonVerifyRoute(port, localSecret, { timeoutMs = 15000 }
 /**
  * Probes `http://127.0.0.1:<port>/healthz` (and `/_agy_connect/health` for standalone Go
  * `agy-connect` daemon) to detect if a loopback proxy is already healthy.
+ *
+ * Uses HMAC-SHA256 challenge-response (`X-AGY-Health-Nonce` -> `X-AGY-Health-Proof`) so the
+ * raw `X-AGY-Local-Secret` is NEVER transmitted to an unverified listener on a shared host,
+ * and caps health response reads strictly at 64 KiB (`CLI-04`).
+ *
  * @param {number} port
  * @param {number} [timeoutMs=1500]
- * @returns {Promise<{ healthy: boolean, endpoint: string | null, data: any }>}
+ * @param {string | null} [localSecret=null]
+ * @returns {Promise<{ healthy: boolean, verified: boolean, endpoint: string | null, data: any }>}
  */
 async function probeLocalHealth(port, timeoutMs = 1500, localSecret = null) {
   let effectiveSecret =
@@ -1034,38 +1263,51 @@ async function probeLocalHealth(port, timeoutMs = 1500, localSecret = null) {
       }
     }
   }
-  for (const healthPath of ['/healthz', '/_agy_connect/health']) {
-    const result = await new Promise((resolve) => {
+
+  const fetchHealthOnce = (healthPath, headers) =>
+    new Promise((resolve) => {
       const req = http.request(
         {
           hostname: '127.0.0.1',
           port,
           path: healthPath,
           method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            ...(effectiveSecret ? { 'X-AGY-Local-Secret': effectiveSecret } : {}),
-          },
+          headers,
           timeout: timeoutMs,
         },
         (res) => {
           const chunks = [];
-          res.on('data', (c) => chunks.push(c));
+          let totalBytes = 0;
+          let overflowed = false;
+          res.on('data', (c) => {
+            if (overflowed) return;
+            totalBytes += c.length;
+            if (totalBytes > MAX_HEALTH_RESPONSE_BYTES) {
+              overflowed = true;
+              req.destroy();
+              resolve(null);
+              return;
+            }
+            chunks.push(c);
+          });
           res.on('end', () => {
-            if (res.statusCode !== 200) {
+            if (overflowed || res.statusCode !== 200) {
               resolve(null);
               return;
             }
             try {
               const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-              if (parsed && (parsed.ok === true || parsed.status === 'ok')) {
-                resolve({ healthy: true, endpoint: healthPath, data: parsed });
+              if (parsed && typeof parsed === 'object' && (parsed.ok === true || parsed.status === 'ok')) {
+                resolve({ headers: res.headers || {}, parsed });
                 return;
               }
             } catch {
               // Ignore non-JSON response
             }
             resolve(null);
+          });
+          res.on('error', () => {
+            if (!overflowed) resolve(null);
           });
         },
       );
@@ -1076,11 +1318,49 @@ async function probeLocalHealth(port, timeoutMs = 1500, localSecret = null) {
       req.on('error', () => resolve(null));
       req.end();
     });
-    if (result && result.healthy) {
-      return result;
+
+  let foreignHealthy = null;
+  for (const healthPath of ['/healthz', '/_agy_connect/health']) {
+    if (!effectiveSecret) {
+      const resp = await fetchHealthOnce(healthPath, { Accept: 'application/json' });
+      if (resp) {
+        return { healthy: true, verified: false, endpoint: healthPath, data: { ok: true } };
+      }
+      continue;
     }
+
+    // Step 1: Challenge listener with a fresh nonce (NEVER send X-AGY-Local-Secret first).
+    const nonce = crypto.randomBytes(24).toString('hex');
+    const challengeResp = await fetchHealthOnce(healthPath, {
+      Accept: 'application/json',
+      'X-AGY-Health-Nonce': nonce,
+    });
+    if (!challengeResp) continue;
+
+    const expectedProof = computeHealthProof(effectiveSecret, nonce);
+    const rawProof = challengeResp.headers['x-agy-health-proof'];
+    const providedProof = (Array.isArray(rawProof) ? rawProof[0] : rawProof || '')
+      .trim()
+      .toLowerCase();
+    if (!providedProof || !timingSafeEqualStrings(providedProof, expectedProof)) {
+      // Listener did not prove knowledge of effectiveSecret; do NOT send secret or trust metadata.
+      if (!foreignHealthy) {
+        foreignHealthy = { healthy: true, verified: false, endpoint: healthPath, data: { ok: true } };
+      }
+      continue;
+    }
+
+    // Step 2: Listener proved it holds effectiveSecret; now fetch full health metadata.
+    const detailResp = await fetchHealthOnce(healthPath, {
+      Accept: 'application/json',
+      'X-AGY-Local-Secret': effectiveSecret,
+    });
+    if (detailResp) {
+      return { healthy: true, verified: true, endpoint: healthPath, data: detailResp.parsed };
+    }
+    return { healthy: true, verified: true, endpoint: healthPath, data: { ok: true } };
   }
-  return { healthy: false, endpoint: null, data: null };
+  return foreignHealthy || { healthy: false, verified: false, endpoint: null, data: null };
 }
 
 /**
@@ -1844,47 +2124,100 @@ function clearCodexIfUnheld(homeDir, { force = false } = {}) {
   }
 }
 
+function clearCopilotCliIfUnheld(homeDir, { force = false } = {}) {
+  if (!homeDir || isOwnedByStandaloneCli(homeDir)) return;
+  if (!force) {
+    try {
+      if (pruneDeadLeases({ homeDir }).length > 0) return;
+    } catch {
+      // Proceed to cleanup if lease dir cannot be read
+    }
+  }
+  try {
+    removeFromCopilotCli({ homeDir, env: process.env });
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Copilot CLI: could not remove settings (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
 /**
  * Runs `fn` under a short lock shared by all windows. Synchronous, because activate() and
- * deactivate() need it before their first await. Goes ahead without the lock rather than wait long.
+ * deactivate() need it before their first await. Fails closed on timeout or symlink instead
+ * of running `fn` unlocked (`CLI-22`), and never falls back to `/tmp`.
  */
 function withRoutingLock(homeDir, fn) {
+  if (typeof homeDir !== 'string' || !homeDir.trim()) {
+    throw Object.assign(new Error('Cannot acquire vscode-routing.lock without a home directory'), {
+      code: 'ROUTING_LOCK_NO_HOME',
+    });
+  }
   const lockPath = path.join(getBackupPaths(homeDir).antigravityConfigDir, 'vscode-routing.lock');
+  const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow;
   const deadline = Date.now() + ROUTING_LOCK_WAIT_MS;
   let held = false;
   while (!held && Date.now() < deadline) {
     try {
-      fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-      fs.closeSync(fs.openSync(lockPath, 'wx', 0o600));
+      const lockDir = path.dirname(lockPath);
+      if (fs.existsSync(lockDir) && fs.lstatSync(lockDir).isSymbolicLink()) {
+        throw Object.assign(new Error(`Refusing to use symlinked lock directory: ${lockDir}`), {
+          code: 'SYMLINK_FORBIDDEN',
+        });
+      }
+      fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+      const fd = fs.openSync(lockPath, openFlags, 0o600);
+      fs.closeSync(fd);
       held = true;
     } catch (err) {
+      if (err && err.code === 'SYMLINK_FORBIDDEN') throw err;
       // Windows reports EPERM for a lock file that is just being deleted
-      if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM')) break;
+      if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM')) {
+        if (err && err.code === 'ELOOP') {
+          throw Object.assign(new Error(`Refusing to follow symlink lock file: ${lockPath}`), {
+            code: 'SYMLINK_FORBIDDEN',
+          });
+        }
+        break;
+      }
       try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > ROUTING_LOCK_STALE_MS) {
+        const st = fs.lstatSync(lockPath);
+        if (st.isSymbolicLink()) {
+          throw Object.assign(new Error(`Refusing to follow symlink lock file: ${lockPath}`), {
+            code: 'SYMLINK_FORBIDDEN',
+          });
+        }
+        if (Date.now() - st.mtimeMs > ROUTING_LOCK_STALE_MS) {
           fs.unlinkSync(lockPath); // left behind by a crash
           continue;
         }
-      } catch {
+      } catch (statErr) {
+        if (statErr && statErr.code === 'SYMLINK_FORBIDDEN') throw statErr;
         // Released in the meantime
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
+  if (!held) {
+    throw Object.assign(new Error(`Timed out acquiring vscode-routing.lock after ${ROUTING_LOCK_WAIT_MS}ms`), {
+      code: 'ROUTING_LOCK_TIMEOUT',
+    });
+  }
   try {
     return fn();
   } finally {
-    if (held) {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Already gone
-      }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Already gone
     }
   }
 }
 
 function releaseWindowLease(homeDir) {
+  stopOwnerLeaseHeartbeat();
   let remaining = 0;
   try {
     remaining = releaseSessionLease({
@@ -1905,22 +2238,30 @@ function releaseWindowLease(homeDir) {
 
 /** Releases this window's lease and restores the user's settings once no other window needs them. */
 function restoreConfigIfLastWindow(homeDir, { alwaysRevert = false } = {}) {
-  withRoutingLock(homeDir, () => {
-    const remaining = releaseWindowLease(homeDir);
-    if ((remaining === 0 || alwaysRevert) && isManagedByExtension({ homeDir })) {
-      try {
-        revertGatewayConfig({ homeDir });
-      } catch (err) {
-        logMessage(
-          'WARN',
-          `Failed to restore ~/.gemini/config/config.json: ${err instanceof Error ? err.message : String(err)}`,
-        );
+  try {
+    withRoutingLock(homeDir, () => {
+      const remaining = releaseWindowLease(homeDir);
+      if ((remaining === 0 || alwaysRevert) && isManagedByExtension({ homeDir })) {
+        try {
+          revertGatewayConfig({ homeDir });
+        } catch (err) {
+          logMessage(
+            'WARN',
+            `Failed to restore ~/.gemini/config/config.json: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } else if (remaining === 0 || alwaysRevert) {
+        clearClaudeCodeIfUnheld(homeDir, { force: alwaysRevert });
+        clearCodexIfUnheld(homeDir, { force: alwaysRevert });
+        clearCopilotCliIfUnheld(homeDir, { force: alwaysRevert });
       }
-    } else if (remaining === 0 || alwaysRevert) {
-      clearClaudeCodeIfUnheld(homeDir, { force: alwaysRevert });
-      clearCodexIfUnheld(homeDir, { force: alwaysRevert });
-    }
-  });
+    });
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Skipped config restore because routing lock could not be acquired: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 function readSavedSession(context) {
@@ -2525,6 +2866,50 @@ async function handleInstallAntigravity() {
   return antigravityBridge.openInstallExtension(vscode);
 }
 
+function stopOwnerLeaseHeartbeat() {
+  if (ownerLeaseHeartbeatTimer) {
+    clearInterval(ownerLeaseHeartbeatTimer);
+    ownerLeaseHeartbeatTimer = null;
+  }
+}
+
+function startOwnerLeaseHeartbeat({ intervalMs = ownerLeaseHeartbeatIntervalMs } = {}) {
+  stopOwnerLeaseHeartbeat();
+  const effectiveInterval =
+    typeof intervalMs === 'number' && Number.isFinite(intervalMs) && intervalMs > 0
+      ? intervalMs
+      : OWNER_LEASE_HEARTBEAT_INTERVAL_MS;
+  const gen = sessionGeneration;
+  ownerLeaseHeartbeatTimer = setInterval(() => {
+    if (
+      gen !== sessionGeneration ||
+      !activeProxy ||
+      activeProxy.isRunning === false ||
+      !hasActiveLease ||
+      !activeLeaseHomeDir ||
+      !activeWindowId
+    ) {
+      stopOwnerLeaseHeartbeat();
+      return;
+    }
+    try {
+      refreshSessionLeaseHeartbeat({
+        homeDir: activeLeaseHomeDir,
+        windowId: activeWindowId,
+        pid: process.pid,
+      });
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to refresh owner session lease heartbeat: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }, effectiveInterval);
+  if (typeof ownerLeaseHeartbeatTimer.unref === 'function') {
+    ownerLeaseHeartbeatTimer.unref();
+  }
+}
+
 function stopSiblingProxyWatcher() {
   if (siblingProxyTimer) {
     clearTimeout(siblingProxyTimer);
@@ -2561,9 +2946,16 @@ function startSiblingProxyWatcher(
       }
 
       try {
+        if (hasActiveLease && activeLeaseHomeDir && activeWindowId) {
+          refreshSessionLeaseHeartbeat({
+            homeDir: activeLeaseHomeDir,
+            windowId: activeWindowId,
+            pid: process.pid,
+          });
+        }
         const probeSecret = activeLocalSecret || readConfiguredLocalSecret({ homeDir });
         const probe = await probeLocalHealth(port, 1500, probeSecret);
-        if (probe.healthy && probe.data && probe.data.deviceId === creds.deviceId) {
+        if (probe.healthy && probe.verified && probe.data && probe.data.deviceId === creds.deviceId) {
           if (gen === sessionGeneration && adoptedSiblingProxy && !activeProxy) {
             scheduleNext();
           }
@@ -2630,6 +3022,7 @@ async function handleLiveUninstallDetected(context) {
   sessionGeneration += 1;
   terminalRevocationInFlight = null;
   stopBackgroundVerifyTimer();
+  stopOwnerLeaseHeartbeat();
   stopSiblingProxyWatcher();
   stopRoutingWatch();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
@@ -2686,6 +3079,7 @@ async function handleLiveUninstallDetected(context) {
   } else if (!externalDaemonHealthy || adoptedSiblingProxy) {
     clearClaudeCodeIfUnheld(leaseHomeDir);
     clearCodexIfUnheld(leaseHomeDir);
+    clearCopilotCliIfUnheld(leaseHomeDir);
   }
 
   clearOtlpEnvironmentCollection(ctx);
@@ -2804,14 +3198,20 @@ async function handleTerminalRevocation(context, err, options = {}) {
       );
     }
   }
+  stopOwnerLeaseHeartbeat();
   hasActiveLease = false;
   activeLeaseHomeDir = null;
   adoptedSiblingProxy = false;
 
+  const remainingOtherDeviceLeases = Array.isArray(leaseRes.activeLeases)
+    ? leaseRes.activeLeases.filter(
+        (l) => !expectedDeviceId || (l.deviceId && l.deviceId !== expectedDeviceId),
+      )
+    : [];
+  const shouldRevertForRevocation =
+    leaseRes.remainingActiveLeases === 0 || remainingOtherDeviceLeases.length === 0;
   const canRevert = Boolean(
-    leaseHomeDir &&
-      isManagedByExtension({ homeDir: leaseHomeDir }) &&
-      leaseRes.remainingActiveLeases === 0,
+    leaseHomeDir && isManagedByExtension({ homeDir: leaseHomeDir }) && shouldRevertForRevocation,
   );
 
   await stopActiveProxy();
@@ -2829,9 +3229,10 @@ async function handleTerminalRevocation(context, err, options = {}) {
         `Failed to restore ~/.gemini/config/config.json on terminal revocation [${code}]: ${revertErr instanceof Error ? revertErr.message : String(revertErr)}`,
       );
     }
-  } else if (leaseRes.remainingActiveLeases === 0) {
-    clearClaudeCodeIfUnheld(leaseHomeDir);
-    clearCodexIfUnheld(leaseHomeDir);
+  } else if (shouldRevertForRevocation) {
+    clearClaudeCodeIfUnheld(leaseHomeDir, { force: true });
+    clearCodexIfUnheld(leaseHomeDir, { force: true });
+    clearCopilotCliIfUnheld(leaseHomeDir, { force: true });
   }
   clearOtlpEnvironmentCollection(ctx);
 
@@ -3155,13 +3556,20 @@ function createExtensionAutoUpdater(context, options = {}) {
         gatewayUrl: (creds && creds.gatewayUrl) || cfg.defaultGatewayUrl || null,
         trustedBrokerHosts: cfg.trustedBrokerHosts,
         requirePinnedHost: cfg.requirePinnedHost,
+        managedPolicyPinned: Boolean(cfg.managedPolicyPinned),
         allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
         autoUpdateMode: cfg.autoUpdate,
         currentVersion: EXTENSION_VERSION,
         currentBuildHash: cfg.extensionBuildHash || null,
       };
     },
+    homeDir: options.homeDir || activeHomeDir || os.homedir(),
+    pinnedPublicKeyB64:
+      options.pinnedPublicKeyB64 !== undefined
+        ? options.pinnedPublicKeyB64
+        : PINNED_UPDATE_SIGNING_PUBLIC_KEY_B64,
     fetchManifest: options.fetchManifest,
+    fetchBuffer: options.fetchBuffer,
     downloadVsix: options.downloadVsix,
     nowFn: options.nowFn,
     installExtensionFn:
@@ -5264,14 +5672,17 @@ async function pollExternalDaemonOnce(
  * (`readConfiguredGatewayInfo` / `readConfiguredLocalSecret`) when VS Code SecretStorage has
  * no extension-owned credentials, adopting the daemon seamlessly without port collisions.
  */
-async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } = {}) {
+async function adoptExternalDaemonIfRunning(
+  context,
+  { homeDir = os.homedir(), allowInsecureLocalhost = false, expectedDeviceId = null } = {},
+) {
   const gwInfo = readConfiguredGatewayInfo({ homeDir });
   const configuredSecret = gwInfo && gwInfo.localSecret ? gwInfo.localSecret : null;
   if (!configuredSecret) {
     return { adopted: false };
   }
 
-  const cfg = getExtensionConfig();
+  const cfg = getExtensionConfig({ context });
   let targetPort = cfg.localPort;
   if (gwInfo && gwInfo.url) {
     try {
@@ -5291,16 +5702,50 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
   }
 
   const probe = await probeLocalHealth(targetPort, 1500, configuredSecret);
-  if (!probe.healthy || !probe.data || !probe.data.deviceId) {
-    return { adopted: false };
+  if (!probe.healthy || !probe.verified || !probe.data || !probe.data.deviceId) {
+    return { adopted: false, reason: probe.healthy && !probe.verified ? 'unverified_proxy' : 'unhealthy' };
   }
 
-  const gwUrl =
+  const probedDeviceId = String(probe.data.deviceId).trim();
+  if (!probedDeviceId) {
+    return { adopted: false, reason: 'missing_device_id' };
+  }
+  if (expectedDeviceId && probedDeviceId !== String(expectedDeviceId)) {
+    logMessage(
+      'WARN',
+      `[SECURITY] Refused adopting external daemon on 127.0.0.1:${targetPort}: deviceId mismatch (${probedDeviceId} !== ${expectedDeviceId}).`,
+    );
+    return { adopted: false, reason: 'device_id_mismatch' };
+  }
+
+  const rawGwUrl =
     typeof probe.data.gatewayUrl === 'string' && probe.data.gatewayUrl.trim()
       ? probe.data.gatewayUrl.trim().replace(/\/+$/, '')
       : '';
+  let gwUrl = '';
+  if (rawGwUrl) {
+    try {
+      gwUrl = validateTrustedExternalUrl(rawGwUrl, 'gatewayUrl', {
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost: Boolean(allowInsecureLocalhost),
+      }).url;
+    } catch (gwErr) {
+      logMessage(
+        'WARN',
+        `[SECURITY] Refused adopting external daemon on 127.0.0.1:${targetPort} with untrusted gatewayUrl (${rawGwUrl}): ${gwErr instanceof Error ? gwErr.message : String(gwErr)}`,
+      );
+      return { adopted: false, reason: 'untrusted_gateway_url' };
+    }
+  } else if (cfg.requirePinnedHost) {
+    logMessage(
+      'WARN',
+      `[SECURITY] Refused adopting external daemon on 127.0.0.1:${targetPort}: missing gatewayUrl while requirePinnedHost is enabled.`,
+    );
+    return { adopted: false, reason: 'missing_gateway_url' };
+  }
   const adoptedCreds = {
-    deviceId: String(probe.data.deviceId),
+    deviceId: probedDeviceId,
     userEmail: String(probe.data.userEmail || ''),
     teamName: String(probe.data.teamName || ''),
     gatewayUrl: gwUrl,
@@ -5370,6 +5815,7 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
 
 async function stopActiveProxy() {
   stopExternalUsagePoller();
+  stopOwnerLeaseHeartbeat();
   stopSiblingProxyWatcher();
   stopBackgroundVerifyTimer();
   if (usageUnsubscribe) {
@@ -5447,6 +5893,7 @@ async function ensureLoopbackProxyRunning(
     );
 
   const adoptExistingHealthyProxy = async (probeData, adoptedPort) => {
+    stopOwnerLeaseHeartbeat();
     const liveLeases = pruneDeadLeases({ homeDir });
     const siblingOwner = liveLeases.find(
       (lease) =>
@@ -5574,7 +6021,8 @@ async function ensureLoopbackProxyRunning(
         ? configuredInfo.localSecret
         : null;
     let probe = await probeLocalHealth(wantedPort, 1500, wantedSecret);
-    const isOurs = () => Boolean(probe.data && probe.data.deviceId === creds.deviceId);
+    const isOurs = () =>
+      Boolean(probe.verified && probe.data && probe.data.deviceId === creds.deviceId);
     if (probe.healthy && !isOurs() && session && siblingOwnsPort(wantedPort)) {
       // Another window still runs the shared proxy for the previous account. It switches over when
       // it sees the new device, which keeps the port and key.
@@ -5587,7 +6035,9 @@ async function ensureLoopbackProxyRunning(
     }
     if (probe.healthy) {
       const probeDeviceId =
-        probe.data && typeof probe.data.deviceId === 'string' ? probe.data.deviceId : '';
+        probe.verified && probe.data && typeof probe.data.deviceId === 'string'
+          ? probe.data.deviceId
+          : '';
       if (probeDeviceId && probeDeviceId === creds.deviceId) {
         return adoptExistingHealthyProxy(probe.data, wantedPort);
       }
@@ -5636,7 +6086,9 @@ async function ensureLoopbackProxyRunning(
       userEmail: creds.userEmail,
       teamName: creds.teamName,
       cohortExpiresAt: creds.cohortExpiresAt,
+      homeDir,
       clientVersion: EXTENSION_VERSION,
+      shouldSendWorkspaceAttribution: () => getExtensionConfig({ context }).sendWorkspaceAttribution,
       attributionProvider: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
       secretStore: {
         loadLatest: () => loadStoredCredentials(context, targetProfile),
@@ -5842,7 +6294,10 @@ async function ensureLoopbackProxyRunning(
         raceInfo && raceInfo.url === `http://127.0.0.1:${bindPort}` ? raceInfo.localSecret : null;
       const raceProbe = await probeLocalHealth(bindPort, 800, raceSecret);
       const raceDeviceId =
-        raceProbe.healthy && raceProbe.data && typeof raceProbe.data.deviceId === 'string'
+        raceProbe.healthy &&
+        raceProbe.verified &&
+        raceProbe.data &&
+        typeof raceProbe.data.deviceId === 'string'
           ? raceProbe.data.deviceId
           : '';
       if (raceDeviceId && raceDeviceId === creds.deviceId) {
@@ -5908,7 +6363,7 @@ async function ensureLoopbackProxyRunning(
   const winner = publish(portConflict);
   if (winner) {
     const probe = await probeLocalHealth(winner.port, 1500, winner.localSecret);
-    if (probe.healthy && probe.data && probe.data.deviceId === creds.deviceId) {
+    if (probe.healthy && probe.verified && probe.data && probe.data.deviceId === creds.deviceId) {
       await proxy.stop();
       return adoptExistingHealthyProxy(probe.data, winner.port);
     }
@@ -5929,6 +6384,11 @@ async function ensureLoopbackProxyRunning(
   activeLocalSecret = localSecret;
   externalDaemonHealthy = false;
   adoptedSiblingProxy = false;
+  if (hasActiveLease) {
+    startOwnerLeaseHeartbeat({
+      intervalMs: options.ownerLeaseHeartbeatIntervalMs || ownerLeaseHeartbeatIntervalMs,
+    });
+  }
   lastAuthError = null;
   latestUsageSnapshot = proxy.getUsageSnapshot();
 
@@ -6148,7 +6608,11 @@ async function openPortalInBrowser(context, options = {}) {
       ignoreFocusOut: true,
       validateInput: (val) => {
         try {
-          validateEndpointUrl(val, 'portal', { allowInsecureLocalhost });
+          validateTrustedExternalUrl(val, 'portalUrl', {
+            trustedBrokerHosts: cfg.trustedBrokerHosts,
+            requirePinnedHost: cfg.requirePinnedHost,
+            allowInsecureLocalhost,
+          });
           return null;
         } catch (err) {
           return err instanceof Error ? err.message : String(err);
@@ -6163,7 +6627,11 @@ async function openPortalInBrowser(context, options = {}) {
 
   let validated;
   try {
-    validated = validateEndpointUrl(candidateUrl, 'portal', { allowInsecureLocalhost });
+    validated = validateTrustedExternalUrl(candidateUrl, 'portalUrl', {
+      trustedBrokerHosts: cfg.trustedBrokerHosts,
+      requirePinnedHost: cfg.requirePinnedHost,
+      allowInsecureLocalhost,
+    });
   } catch (err) {
     vscode.window.showErrorMessage(
       `Invalid portal URL: ${err instanceof Error ? err.message : String(err)}`,
@@ -7408,6 +7876,8 @@ function buildTopUpPortalUrl({
   defaultBrokerUrl = '',
   scope = null,
   teamId = null,
+  trustedBrokerHosts = [],
+  requirePinnedHost = false,
   allowInsecureLocalhost = false,
 } = {}) {
   let rawBase = '';
@@ -7463,7 +7933,9 @@ function buildTopUpPortalUrl({
     parsed.searchParams.set('teamId', cleanedTeamId);
   }
 
-  const validated = validateEndpointUrl(parsed.toString(), 'topUpUrl', {
+  const validated = validateTrustedExternalUrl(parsed.toString(), 'topUpUrl', {
+    trustedBrokerHosts,
+    requirePinnedHost,
     allowInsecureLocalhost,
   });
   return validated.url;
@@ -7949,6 +8421,8 @@ async function handleRequestTopUp(context, options = {}) {
         defaultBrokerUrl: cfg.defaultBrokerUrl,
         scope: effectiveScope,
         teamId: effectiveScopeLower === 'team_monthly' ? resolvedTeamId : null,
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
       });
     } catch (err) {
       vscode.window.showErrorMessage(
@@ -8433,6 +8907,7 @@ async function handleRevert(context, options = {}) {
 async function disconnectAndRestore(context, cfg, homeDir) {
   sessionGeneration += 1;
   stopBackgroundVerifyTimer();
+  stopOwnerLeaseHeartbeat();
   stopSiblingProxyWatcher();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
     activePendingSignIn.cancel();
@@ -8526,6 +9001,7 @@ async function disconnectAndRestore(context, cfg, homeDir) {
       }
       clearClaudeCodeIfUnheld(homeDir);
       clearCodexIfUnheld(homeDir);
+      clearCopilotCliIfUnheld(homeDir);
       return null;
     });
     revertSummary = revertResult
@@ -8589,6 +9065,27 @@ async function activate(context, options = {}) {
     options && typeof options.defaultsPath === 'string'
       ? options.defaultsPath
       : DEFAULT_BUNDLED_DEFAULTS_PATH;
+  activeManagedSettingsPath =
+    options && options.managedSettingsPath !== undefined
+      ? options.managedSettingsPath
+      : undefined;
+  activeManagedSettingsExpectedUid =
+    options && typeof options.expectedOwnerUid === 'number'
+      ? options.expectedOwnerUid
+      : 0;
+  try {
+    if (vscode.workspace && typeof vscode.workspace.getConfiguration === 'function') {
+      const httpCfg = vscode.workspace.getConfiguration('http');
+      if (httpCfg && typeof httpCfg.get === 'function') {
+        setVscodeHttpProxyConfig({
+          proxy: httpCfg.get('proxy', ''),
+          proxySupport: httpCfg.get('proxySupport', 'override'),
+        });
+      }
+    }
+  } catch {
+    setVscodeHttpProxyConfig(null);
+  }
   activePendingSignIn = null;
   if (typeof vscode.window.createOutputChannel === 'function') {
     outputChannel = vscode.window.createOutputChannel(BRAND_NAME);
@@ -8596,8 +9093,11 @@ async function activate(context, options = {}) {
   }
 
   stopRoutingWatch();
+  stopOwnerLeaseHeartbeat();
   clearWindowRestart();
   siblingWatchIntervalMs = options.siblingWatchIntervalMs || SIBLING_WATCH_INTERVAL_MS;
+  ownerLeaseHeartbeatIntervalMs =
+    options.ownerLeaseHeartbeatIntervalMs || OWNER_LEASE_HEARTBEAT_INTERVAL_MS;
   windowRestartGraceMs = options.windowRestartGraceMs || WINDOW_RESTART_GRACE_MS;
   proxyHandoverWaitMs = options.proxyHandoverWaitMs || PROXY_HANDOVER_WAIT_MS;
   promptedRouting = undefined;
@@ -8889,7 +9389,22 @@ async function activate(context, options = {}) {
   if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === 'function') {
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e && typeof e.affectsConfiguration === 'function' && !e.affectsConfiguration('agyConnect')) {
+        const affectsHttp =
+          e && typeof e.affectsConfiguration === 'function' && e.affectsConfiguration('http');
+        const affectsAgy =
+          !e || typeof e.affectsConfiguration !== 'function' || e.affectsConfiguration('agyConnect');
+        if (affectsHttp) {
+          try {
+            const httpCfg = vscode.workspace.getConfiguration('http');
+            setVscodeHttpProxyConfig({
+              proxy: httpCfg.get('proxy', ''),
+              proxySupport: httpCfg.get('proxySupport', 'override'),
+            });
+          } catch {
+            // Ignore
+          }
+        }
+        if (!affectsAgy) {
           return;
         }
         const cfg = getExtensionConfig({ context });
@@ -9066,7 +9581,10 @@ async function activate(context, options = {}) {
     // A running agy-connect CLI daemon that owns config.json keeps it
     const cliDaemon =
       existingCreds && isConfigOwnedByCli(startupHomeDir)
-        ? await adoptExternalDaemonIfRunning(context, { homeDir: startupHomeDir })
+        ? await adoptExternalDaemonIfRunning(context, {
+            homeDir: startupHomeDir,
+            allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
+          })
         : { adopted: false };
     if (cliDaemon.adopted && cliDaemon.creds.deviceId === existingCreds.deviceId) {
       activeCreds = existingCreds;
@@ -9112,6 +9630,7 @@ async function activate(context, options = {}) {
       }
       const adopted = await adoptExternalDaemonIfRunning(context, {
         homeDir: startupHomeDir,
+        allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
       });
       if (adopted && adopted.adopted) {
         startupCreds = adopted.creds;
@@ -9135,6 +9654,7 @@ async function activate(context, options = {}) {
         codexStatus = null;
         clearClaudeCodeIfUnheld(startupHomeDir);
         clearCodexIfUnheld(startupHomeDir);
+        clearCopilotCliIfUnheld(startupHomeDir);
         await leaveCopilot(context);
       }
     }
@@ -9161,9 +9681,12 @@ async function activate(context, options = {}) {
   }
   reloadPromptShownVersion = null;
   activeAutoUpdater = createExtensionAutoUpdater(context, {
+    homeDir: startupHomeDir,
     startupCreds,
     allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
+    pinnedPublicKeyB64: options.pinnedPublicKeyB64,
     fetchManifest: options.fetchManifest,
+    fetchBuffer: options.fetchBuffer,
     downloadVsix: options.downloadVsix,
     installExtensionFn: options.installExtensionFn,
   });
@@ -9187,12 +9710,17 @@ async function deactivate() {
   sessionGeneration += 1;
   terminalRevocationInFlight = null;
   stopBackgroundVerifyTimer();
+  stopOwnerLeaseHeartbeat();
   stopSiblingProxyWatcher();
+  ownerLeaseHeartbeatIntervalMs = OWNER_LEASE_HEARTBEAT_INTERVAL_MS;
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
     activePendingSignIn.cancel();
   }
   activePendingSignIn = null;
   activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
+  activeManagedSettingsPath = undefined;
+  activeManagedSettingsExpectedUid = 0;
+  setVscodeHttpProxyConfig(null);
   if (updateCheckTimer) {
     clearTimeout(updateCheckTimer);
     updateCheckTimer = null;
@@ -9314,7 +9842,12 @@ module.exports = {
   getLastAuthError: () => lastAuthError,
   waitForTerminalRevocation: () => terminalRevocationInFlight,
   loadBundledDefaults,
+  getDefaultManagedSettingsPath,
+  loadManagedExtensionSettings,
+  intersectTrustedBrokerHosts,
   readApplicationOnlySetting,
+  deriveOtlpKey,
+  computeHealthProof,
   getExtensionConfig,
   generatePkcePair,
   deriveBrokerUrlFromPortal,
@@ -9331,6 +9864,9 @@ module.exports = {
   getAutoUpdateState,
   getRoutingState: () => ({ ...routingState, modelIds: [...routingState.modelIds] }),
   getActiveWindowId: () => activeWindowId,
+  OWNER_LEASE_HEARTBEAT_INTERVAL_MS,
+  ROUTING_LOCK_WAIT_MS,
+  isOwnerLeaseHeartbeatActive: () => ownerLeaseHeartbeatTimer !== null,
   createExtensionAutoUpdater,
   notifyUpdateInstalledReloadRequired,
   handleCheckForUpdates,

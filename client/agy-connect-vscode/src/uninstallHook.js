@@ -3,6 +3,7 @@
 const os = require('node:os');
 const { removeClaudeCodeConfig } = require('./claudeCode');
 const { removeCodexConfig } = require('./codexCli');
+const { removeFromCopilotCli } = require('./copilotCli');
 const { getBackupPaths, isManagedByExtension, revertGatewayConfig } = require('./configBackup');
 const { readFileOrNull } = require('./jsonFiles');
 const { clearAllSessionLeases } = require('./sessionLease');
@@ -53,6 +54,15 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
             );
           }
         }
+        try {
+          removeFromCopilotCli({ homeDir });
+        } catch (copilotErr) {
+          if (logger && typeof logger.warn === 'function') {
+            logger.warn(
+              `[agy-connect] Uninstall cleanup could not remove Copilot CLI config: ${copilotErr instanceof Error ? copilotErr.message : String(copilotErr)}`,
+            );
+          }
+        }
       }
       if (clearedLeases > 0 && logger && typeof logger.info === 'function') {
         logger.info(
@@ -86,6 +96,17 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
         if (logger && typeof logger.warn === 'function') {
           logger.warn(
             `[agy-connect] Uninstall cleanup could not remove Codex config: ${codexErr instanceof Error ? codexErr.message : String(codexErr)}`,
+          );
+        }
+      }
+    }
+    if (!result.copilotCliWarning) {
+      try {
+        removeFromCopilotCli({ homeDir });
+      } catch (copilotErr) {
+        if (logger && typeof logger.warn === 'function') {
+          logger.warn(
+            `[agy-connect] Uninstall cleanup could not remove Copilot CLI config: ${copilotErr instanceof Error ? copilotErr.message : String(copilotErr)}`,
           );
         }
       }

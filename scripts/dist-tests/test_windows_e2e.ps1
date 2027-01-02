@@ -24,14 +24,14 @@
          `-Uninstall` verifying `detect_antigravity_intune.ps1` exits `1`.
       5. Fetches & executes all 3 server-generated `/api/v1/ops/mdm-bundle/windows` bundles
          (`broker`, `mtls`, `direct_paygo`) and their detect scripts.
-      6. Tests `client/setup/setup_laptop_windows.ps1` (`env`, `broker`, `-Reset`) plus hosted
-         `/api/v1/setup/install.ps1` and `/uninstall.ps1` (including post-delete fallback restore).
-      7. Validates `packaging/winget/Antigravity.AgyConnect.yaml` via Python `yaml.safe_load`.
+      6. Tests hosted `/api/v1/setup/install.ps1` and `/uninstall.ps1` (including post-delete
+         fallback restore) and validates `packaging/winget/Antigravity.AgyConnect.yaml` via
+         Python `yaml.safe_load`. (Legacy `setup_laptop_windows.ps1` was retired in v2.0.0.)
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$Version = '1.1.0'
+    [string]$Version = '2.0.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -146,6 +146,7 @@ try {
     }
     & wix --version
     if ($LASTEXITCODE -ne 0) { throw "wix --version failed" }
+    & wix extension add -g WixToolset.Util.wixext/4.0.5
 
     Write-Host "==> Cross-compiling windows/amd64 and windows/arm64 Go binaries..." -ForegroundColor Cyan
     Push-Location (Join-Path $RepoRoot 'client\agy-connect')
@@ -226,7 +227,7 @@ try {
     # --------------------------------------------------------------------------
     # 2. Real MSI install -> enroll-uri (DPAPI) -> doctor/status -> MSI uninstall
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 1/7] Real MSI install -> enroll-uri (DPAPI) -> doctor/status -> MSI uninstall..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 1/6] Real MSI install -> enroll-uri (DPAPI) -> doctor/status -> MSI uninstall..." -ForegroundColor Cyan
     Remove-Item -LiteralPath (Join-Path $env:USERPROFILE '.config\antigravity') -Recurse -Force -ErrorAction SilentlyContinue
     Write-Utf8NoBom -Path $UserConfigPath -Content "{`n  `"theme`": `"dark`",`n  `"userPreference`": `"preserve-win-msi-uninstall`"`n}`n"
     $msiOrigSha = Get-FileSha256Lower -Path $UserConfigPath
@@ -300,11 +301,11 @@ try {
     # --------------------------------------------------------------------------
     # 3. Intune broker mode + icacls Users:(RX) + detect + REAL non-admin user test
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 2/7] Real Intune broker install + Users:(RX) + detect + non-admin standard user test..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 2/6] Real Intune broker install + Users:(RX) + detect + non-admin standard user test..." -ForegroundColor Cyan
     $intuneInstall = Join-Path $RepoRoot 'client\mdm\intune\install_antigravity_intune.ps1'
     $intuneDetect  = Join-Path $RepoRoot 'client\mdm\intune\detect_antigravity_intune.ps1'
 
-    & $intuneInstall -Mode broker -GatewayUrl $gatewayUrl -Version $Version
+    & $intuneInstall -Mode broker -AllowInsecureLocalhost -GatewayUrl $gatewayUrl -Version $Version
     if ($LASTEXITCODE -ne 0) { throw "install_antigravity_intune.ps1 -Mode broker failed (exit $LASTEXITCODE)" }
 
     $pfExe = Join-Path $env:ProgramFiles 'Antigravity\agy-connect.exe'
@@ -387,7 +388,7 @@ New-Item -ItemType Directory -Path (Join-Path `$uHome 'AppData\Roaming') -Force 
 `$env:HOME         = `$uHome
 `$env:LOCALAPPDATA = Join-Path `$uHome 'AppData\Local'
 `$env:APPDATA      = Join-Path `$uHome 'AppData\Roaming'
-& '$pfExe' login --broker-url '$brokerUrl' --gateway-url '$gatewayUrl' --code '$stdCode' --no-browser
+& '$pfExe' login --broker-url '$brokerUrl' --gateway-url '$gatewayUrl' --code '$stdCode' --allow-insecure-localhost --no-browser
 `$rc = `$LASTEXITCODE
 if (`$rc -ne 0) { exit `$rc }
 & '$pfExe' revert --yes | Out-Null
@@ -412,7 +413,7 @@ exit 0
     # --------------------------------------------------------------------------
     # 4. Intune mTLS mode with real Windows SCEP cert export + -Uninstall
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 3/7] Real Intune mTLS + -ExportScepCert + -Uninstall..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 3/6] Real Intune mTLS + -ExportScepCert + -Uninstall..." -ForegroundColor Cyan
     $CreatedCert = New-SelfSignedCertificate `
         -Subject 'CN=e2e-workstation' `
         -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.2', '2.5.29.17={text}email=test@example.com') `
@@ -422,7 +423,7 @@ exit 0
         -CertStoreLocation 'Cert:\CurrentUser\My' `
         -NotAfter (Get-Date).AddDays(7)
 
-    & $intuneInstall -Mode mtls -GatewayUrl $gatewayUrl -ExportScepCert -SanEmailDomain 'example.com' -Version $Version
+    & $intuneInstall -Mode mtls -AllowInsecureLocalhost -GatewayUrl $gatewayUrl -ExportScepCert -SanEmailDomain 'example.com' -Version $Version
     if ($LASTEXITCODE -ne 0) { throw "install_antigravity_intune.ps1 -Mode mtls -ExportScepCert failed (exit $LASTEXITCODE)" }
 
     $clientPem = Join-Path $env:ProgramData 'Antigravity\certs\client.pem'
@@ -456,7 +457,7 @@ exit 0
     # --------------------------------------------------------------------------
     # 5. Server-generated /api/v1/ops/mdm-bundle/windows (broker, mtls, direct_paygo)
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 4/7] Executing all 3 server-generated Windows MDM bundles..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 4/6] Executing all 3 server-generated Windows MDM bundles..." -ForegroundColor Cyan
     foreach ($bMode in @('broker', 'mtls', 'direct_paygo')) {
         $q = "mode=$bMode"
         if ($bMode -eq 'direct_paygo') {
@@ -510,43 +511,9 @@ exit 0
     }
 
     # --------------------------------------------------------------------------
-    # 6. setup_laptop_windows.ps1 (env, broker, -Reset) + hosted install.ps1/uninstall.ps1
+    # 6. Hosted install.ps1/uninstall.ps1 (legacy setup_laptop_windows.ps1 retired in v2.0.0)
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 5/7] Testing setup_laptop_windows.ps1 (env, broker, -Reset)..." -ForegroundColor Cyan
-    $setupWin = Join-Path $RepoRoot 'client\setup\setup_laptop_windows.ps1'
-    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Antigravity\backups') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $env:USERPROFILE '.config\antigravity') -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Utf8NoBom -Path $UserConfigPath -Content "{`n  `"theme`": `"win-light`",`n  `"userPreference`": `"preserve-win-setup`"`n}`n"
-    $setupOrigSha = Get-FileSha256Lower -Path $UserConfigPath
-
-    & $setupWin -Mode env -GatewayUrl $gatewayUrl -ApiKey 'sk-e2e-win-key' -SkipTest
-    if ($LASTEXITCODE -ne 0) { throw "setup_laptop_windows.ps1 -Mode env failed" }
-    if ([Environment]::GetEnvironmentVariable('AGY_LLM_GATEWAY_URL', 'User') -ne $gatewayUrl) {
-        throw "User env var AGY_LLM_GATEWAY_URL was not set by setup_laptop_windows.ps1"
-    }
-
-    & $setupWin -Reset
-    if ($LASTEXITCODE -ne 0) { throw "setup_laptop_windows.ps1 -Reset (after env) failed" }
-    if ((Get-FileSha256Lower -Path $UserConfigPath) -ne $setupOrigSha) {
-        throw "setup_laptop_windows.ps1 -Reset did not restore exact config.json after env mode"
-    }
-    if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('AGY_LLM_GATEWAY_URL', 'User'))) {
-        throw "AGY_LLM_GATEWAY_URL User env var still set after -Reset"
-    }
-
-    $brokerCode = Invoke-MintCode -Field 'bootstrapCode'
-    $setupPort = Get-FreeLoopbackPort
-    & $setupWin -Mode broker -GatewayUrl $gatewayUrl -BrokerUrl $brokerUrl -ControlPlaneUrl $cpUrl -Code $brokerCode -Port $setupPort -NoBrowser -NoService -SkipTest
-    if ($LASTEXITCODE -ne 0) { throw "setup_laptop_windows.ps1 -Mode broker failed" }
-
-    & $setupWin -Reset
-    if ($LASTEXITCODE -ne 0) { throw "setup_laptop_windows.ps1 -Reset (after broker) failed" }
-    if ((Get-FileSha256Lower -Path $UserConfigPath) -ne $setupOrigSha) {
-        throw "setup_laptop_windows.ps1 -Reset did not restore exact config.json after broker mode"
-    }
-    Write-Host "[PASS] setup_laptop_windows.ps1 (env, broker, -Reset) verified" -ForegroundColor Green
-
-    Write-Host "`n==> [Windows 6/7] Testing hosted /setup/install.ps1 + post-delete /uninstall.ps1 fallback..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 5/6] Testing hosted /setup/install.ps1 + post-delete /uninstall.ps1 fallback..." -ForegroundColor Cyan
     Set-PipeToShell -Enabled $true
     Remove-Item -LiteralPath (Join-Path $env:USERPROFILE '.config\antigravity') -Recurse -Force -ErrorAction SilentlyContinue
     Write-Utf8NoBom -Path $UserConfigPath -Content "{`n  `"theme`": `"win-nord`",`n  `"userPreference`": `"preserve-win-hosted`"`n}`n"
@@ -556,8 +523,18 @@ exit 0
     $hostedInstPath = Join-Path $WorkDir 'hosted-install.ps1'
     $hostedUninstPath = Join-Path $WorkDir 'hosted-uninstall.ps1'
     Invoke-WebRequest -UseBasicParsing -Uri "$setupBaseUrl/install.ps1?code=$hostedCode" -OutFile $hostedInstPath
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $hostedInstPath
-    if ($LASTEXITCODE -ne 0) { throw "Hosted install.ps1 failed (exit $LASTEXITCODE)" }
+    $prevAllowInsecure = $env:AGY_ALLOW_INSECURE_LOCALHOST
+    try {
+        $env:AGY_ALLOW_INSECURE_LOCALHOST = '1'
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $hostedInstPath
+        if ($LASTEXITCODE -ne 0) { throw "Hosted install.ps1 failed (exit $LASTEXITCODE)" }
+    } finally {
+        if ($null -eq $prevAllowInsecure) {
+            Remove-Item Env:AGY_ALLOW_INSECURE_LOCALHOST -ErrorAction SilentlyContinue
+        } else {
+            $env:AGY_ALLOW_INSECURE_LOCALHOST = $prevAllowInsecure
+        }
+    }
 
     $hostedExe = Join-Path $env:LOCALAPPDATA 'Antigravity\bin\agy-connect.exe'
     if (-not (Test-Path -LiteralPath $hostedExe)) {
@@ -588,7 +565,7 @@ exit 0
     # --------------------------------------------------------------------------
     # 7. Validate Winget manifest YAML
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 7/7] Validating packaging/winget/Antigravity.AgyConnect.yaml..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 6/6] Validating packaging/winget/Antigravity.AgyConnect.yaml..." -ForegroundColor Cyan
     $pyCmd = if (Get-Command 'python' -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
     & $pyCmd -c "import pathlib, yaml; d = yaml.safe_load(pathlib.Path('packaging/winget/Antigravity.AgyConnect.yaml').read_text(encoding='utf-8')); assert d['ManifestType'] == 'singleton' and len(d['Installers']) == 2; print('[PASS] Validated Winget YAML manifest')"
     if ($LASTEXITCODE -ne 0) { throw "Winget YAML validation failed" }

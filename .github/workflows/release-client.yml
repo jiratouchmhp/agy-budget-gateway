@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: ""
+      require_signing:
+        description: "Fail the release workflow if Apple, Windows, Linux GPG, or Ed25519 update signing keys are missing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,8 +53,11 @@ jobs:
       download_base_url: ${{ steps.meta.outputs.download_base_url }}
       winget_package_id: ${{ steps.meta.outputs.winget_package_id }}
       winget_publisher: ${{ steps.meta.outputs.winget_publisher }}
+      require_signing: ${{ steps.meta.outputs.require_signing }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Resolve and validate release inputs
         id: meta
@@ -59,10 +67,12 @@ jobs:
           INPUT_DOWNLOAD_BASE: ${{ inputs.download_base_url }}
           INPUT_WINGET_PACKAGE_ID: ${{ inputs.winget_package_id }}
           INPUT_WINGET_PUBLISHER: ${{ inputs.winget_publisher }}
+          INPUT_REQUIRE_SIGNING: ${{ inputs.require_signing }}
           VAR_PINNED_HOSTS: ${{ vars.AGY_PINNED_BROKER_HOSTS }}
           VAR_DOWNLOAD_BASE: ${{ vars.AGY_OFFICIAL_DOWNLOAD_BASE_URL }}
           VAR_WINGET_PACKAGE_ID: ${{ vars.AGY_WINGET_PACKAGE_ID }}
           VAR_WINGET_PUBLISHER: ${{ vars.AGY_WINGET_PUBLISHER }}
+          VAR_REQUIRE_SIGNING: ${{ vars.AGY_REQUIRE_SIGNING }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -114,6 +124,11 @@ jobs:
             exit 1
           fi
 
+          REQUIRE_SIGNING="false"
+          if [ "${INPUT_REQUIRE_SIGNING}" = "true" ] || [ "${VAR_REQUIRE_SIGNING}" = "true" ]; then
+            REQUIRE_SIGNING="true"
+          fi
+
           {
             echo "version=${VERSION}"
             echo "tag=${TAG}"
@@ -121,9 +136,10 @@ jobs:
             echo "download_base_url=${DOWNLOAD_BASE}"
             echo "winget_package_id=${WINGET_PACKAGE_ID}"
             echo "winget_publisher=${WINGET_PUBLISHER}"
+            echo "require_signing=${REQUIRE_SIGNING}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Resolved release version=${VERSION} tag=${TAG}"
+          echo "Resolved release version=${VERSION} tag=${TAG} require_signing=${REQUIRE_SIGNING}"
           echo "Download base URL=${DOWNLOAD_BASE}"
           echo "PinnedBrokerHosts=${PINNED_HOSTS:-<unpinned>}"
           echo "Winget=${WINGET_PACKAGE_ID} (${WINGET_PUBLISHER})"
@@ -136,24 +152,49 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - name: Cross-compile darwin/arm64 and darwin/amd64 binaries
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+          REQUIRE_SIGNING: ${{ needs.prepare.outputs.require_signing }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_DEV_ID_APP: ${{ secrets.APPLE_DEV_ID_APP }}
+          APPLE_DEV_ID_INSTALLER: ${{ secrets.APPLE_DEV_ID_INSTALLER }}
+          SECRET_UPDATE_SIGNING_PUB: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
+          VAR_UPDATE_SIGNING_PUB: ${{ vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
         working-directory: client/agy-connect
         run: |
           set -euo pipefail
+          UPDATE_SIGNING_PUB="$(printf '%s' "${SECRET_UPDATE_SIGNING_PUB}" | tr -d '[:space:]')"
+          if [ -z "${UPDATE_SIGNING_PUB}" ]; then
+            UPDATE_SIGNING_PUB="$(printf '%s' "${VAR_UPDATE_SIGNING_PUB}" | tr -d '[:space:]')"
+          fi
+          if [ "${REQUIRE_SIGNING}" = "true" ]; then
+            if [ -z "${APPLE_CERT_P12_BASE64}" ] || [ -z "${APPLE_DEV_ID_APP}" ] || [ -z "${APPLE_DEV_ID_INSTALLER}" ] || [ -z "${UPDATE_SIGNING_PUB}" ]; then
+              echo "ERROR: require_signing=true but required Apple Developer ID or AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 credentials are missing." >&2
+              exit 1
+            fi
+          fi
           OUT_DIR="${RUNNER_TEMP}/macos-out"
           mkdir -p "${OUT_DIR}"
           LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION}"
           if [ -n "${PINNED_BROKER_HOSTS}" ]; then
             LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"
+          fi
+          if [ -n "${UPDATE_SIGNING_PUB}" ]; then
+            if ! printf '%s' "${UPDATE_SIGNING_PUB}" | grep -Eq '^[A-Za-z0-9+/=]{40,88}$'; then
+              echo "ERROR: AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 must be standard base64 (A-Z, a-z, 0-9, +, /, =)." >&2
+              exit 1
+            fi
+            LDFLAGS="${LDFLAGS} -X main.PinnedUpdateSigningPublicKeyB64=${UPDATE_SIGNING_PUB}"
           fi
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/agy-connect-darwin-arm64" .
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/agy-connect-darwin-amd64" .
@@ -221,6 +262,22 @@ jobs:
             --version "${RELEASE_VERSION}" \
             --out "${OUT_DIR}/agy-connect-macos-universal.pkg"
 
+      - name: Sign standalone macOS binaries when Developer ID Application cert is present
+        env:
+          APPLE_DEV_ID_APP: ${{ secrets.APPLE_DEV_ID_APP }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/macos-out"
+          if [ -n "${APPLE_DEV_ID_APP}" ]; then
+            for bin in "${OUT_DIR}/agy-connect-darwin-arm64" "${OUT_DIR}/agy-connect-darwin-amd64"; do
+              echo "==> Signing standalone binary ${bin} with Hardened Runtime..."
+              codesign --force --options runtime --timestamp --sign "${APPLE_DEV_ID_APP}" "${bin}"
+              codesign --verify --strict --verbose=2 "${bin}"
+            done
+          else
+            echo "[INFO] APPLE_DEV_ID_APP not set; standalone macOS binaries left unsigned."
+          fi
+
       - name: Smoke-test universal macOS .pkg install, lipo, version & clean uninstall
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -262,10 +319,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - name: Install WiX v4 CLI
@@ -276,6 +335,7 @@ jobs:
           $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
           Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
           & (Join-Path $toolsDir 'wix.exe') --version
+          & (Join-Path $toolsDir 'wix.exe') extension add -g WixToolset.Util.wixext/4.0.5
 
       - name: Cross-compile windows/amd64 and windows/arm64 binaries
         shell: pwsh
@@ -283,14 +343,34 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+          REQUIRE_SIGNING: ${{ needs.prepare.outputs.require_signing }}
+          WINDOWS_SIGN_CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_PFX_BASE64 }}
+          WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}
+          SECRET_UPDATE_SIGNING_PUB: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
+          VAR_UPDATE_SIGNING_PUB: ${{ vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $secretPub = if ($null -ne $env:SECRET_UPDATE_SIGNING_PUB) { $env:SECRET_UPDATE_SIGNING_PUB -replace '\s+', '' } else { '' }
+          $varPub = if ($null -ne $env:VAR_UPDATE_SIGNING_PUB) { $env:VAR_UPDATE_SIGNING_PUB -replace '\s+', '' } else { '' }
+          $updateSigningPub = if ($secretPub) { $secretPub } else { $varPub }
+          if ($env:REQUIRE_SIGNING -eq 'true') {
+            $hasWinCert = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX_BASE64)) -or (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_THUMBPRINT))
+            if (-not $hasWinCert -or [string]::IsNullOrWhiteSpace($updateSigningPub)) {
+              throw "require_signing=true but required Windows Authenticode or AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 credentials are missing."
+            }
+          }
           $outDir = Join-Path $env:RUNNER_TEMP 'windows-out'
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
           $ldflags = "-s -w -X main.Version=$env:RELEASE_VERSION"
           if (-not [string]::IsNullOrWhiteSpace($env:PINNED_BROKER_HOSTS)) {
             $ldflags = "$ldflags -X main.PinnedBrokerHosts=$env:PINNED_BROKER_HOSTS"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($updateSigningPub)) {
+            if ($updateSigningPub -notmatch '^[A-Za-z0-9+/=]{40,88}$') {
+              throw "AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 must be standard base64 (A-Z, a-z, 0-9, +, /, =)."
+            }
+            $ldflags = "$ldflags -X main.PinnedUpdateSigningPublicKeyB64=$updateSigningPub"
           }
 
           $env:CGO_ENABLED = '0'
@@ -409,10 +489,12 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -437,18 +519,49 @@ jobs:
           name: windows-artifacts
           path: ${{ runner.temp }}/release-dist
 
+      - name: Validate required signing secrets
+        if: needs.prepare.outputs.require_signing == 'true'
+        env:
+          HAS_LINUX_GPG_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY_BASE64 != '' }}
+          HAS_UPDATE_SIGNING_PRIV: ${{ secrets.AGY_UPDATE_SIGNING_PRIVATE_KEY_B64 != '' }}
+          HAS_UPDATE_SIGNING_PUB: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 != '' || vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_LINUX_GPG_KEY}" != "true" ] || [ "${HAS_UPDATE_SIGNING_PRIV}" != "true" ] || [ "${HAS_UPDATE_SIGNING_PUB}" != "true" ]; then
+            echo "ERROR: require_signing=true but required Linux GPG or Ed25519 update signing credentials are missing." >&2
+            exit 1
+          fi
+
       - name: Cross-compile linux/amd64 and linux/arm64 binaries
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+          REQUIRE_SIGNING: ${{ needs.prepare.outputs.require_signing }}
+          SECRET_UPDATE_SIGNING_PUB: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
+          VAR_UPDATE_SIGNING_PUB: ${{ vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
         working-directory: client/agy-connect
         run: |
           set -euo pipefail
+          UPDATE_SIGNING_PUB="$(printf '%s' "${SECRET_UPDATE_SIGNING_PUB}" | tr -d '[:space:]')"
+          if [ -z "${UPDATE_SIGNING_PUB}" ]; then
+            UPDATE_SIGNING_PUB="$(printf '%s' "${VAR_UPDATE_SIGNING_PUB}" | tr -d '[:space:]')"
+          fi
+          if [ "${REQUIRE_SIGNING}" = "true" ] && [ -z "${UPDATE_SIGNING_PUB}" ]; then
+            echo "ERROR: require_signing=true but AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 is missing or empty." >&2
+            exit 1
+          fi
           DIST_DIR="${RUNNER_TEMP}/release-dist"
           mkdir -p "${DIST_DIR}"
           LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION}"
           if [ -n "${PINNED_BROKER_HOSTS}" ]; then
             LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"
+          fi
+          if [ -n "${UPDATE_SIGNING_PUB}" ]; then
+            if ! printf '%s' "${UPDATE_SIGNING_PUB}" | grep -Eq '^[A-Za-z0-9+/=]{40,88}$'; then
+              echo "ERROR: AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 must be standard base64 (A-Z, a-z, 0-9, +, /, =)." >&2
+              exit 1
+            fi
+            LDFLAGS="${LDFLAGS} -X main.PinnedUpdateSigningPublicKeyB64=${UPDATE_SIGNING_PUB}"
           fi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "${DIST_DIR}/agy-connect-linux-amd64" .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o "${DIST_DIR}/agy-connect-linux-arm64" .
@@ -541,6 +654,7 @@ jobs:
       - name: Build and verify IDE extension (.vsix)
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          AGY_UPDATE_SIGNING_PUBLIC_KEY_B64: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 || vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
@@ -559,7 +673,8 @@ jobs:
           else:
               print(f"[OK] client/agy-connect-vscode/package.json already at {pkg.get('version')}")
           PY
-          node --test client/agy-connect-vscode/test/extension.test.mjs client/agy-connect-vscode/test/copilot.test.mjs client/agy-connect-vscode/test/copilotCli.test.mjs
+          npm --prefix client/agy-connect-vscode test
+          node client/conformance/run_js.mjs
           node client/agy-connect-vscode/scripts/build_vsix.mjs --out "${DIST_DIR}/agy-connect.vsix"
           python3 - "${DIST_DIR}/agy-connect.vsix" "${RELEASE_VERSION}" <<'PY'
           import json, sys, zipfile
@@ -656,6 +771,58 @@ jobs:
           print(f"[OK] Rendered {winget_out_name} and agy-connect.rb")
           PY
 
+      - name: Sign SHA256SUMS with optional offline Ed25519 key
+        env:
+          REQUIRE_SIGNING: ${{ needs.prepare.outputs.require_signing }}
+          AGY_UPDATE_SIGNING_PRIVATE_KEY_B64: ${{ secrets.AGY_UPDATE_SIGNING_PRIVATE_KEY_B64 }}
+          AGY_UPDATE_SIGNING_PUBLIC_KEY_B64: ${{ secrets.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 || vars.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          if [ -z "${AGY_UPDATE_SIGNING_PRIVATE_KEY_B64}" ]; then
+            if [ "${REQUIRE_SIGNING}" = "true" ]; then
+              echo "ERROR: require_signing=true but AGY_UPDATE_SIGNING_PRIVATE_KEY_B64 is not set." >&2
+              exit 1
+            fi
+            echo "[INFO] AGY_UPDATE_SIGNING_PRIVATE_KEY_B64 not set; skipping Ed25519 SHA256SUMS.sig signing (clients keep autoUpdate=notify and reject unsigned installs)."
+            exit 0
+          fi
+          node - "${DIST_DIR}/SHA256SUMS" "${DIST_DIR}/SHA256SUMS.sig" <<'NODE_EOF'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const [sumsPath, sigPath] = process.argv.slice(2);
+          const rawPrivB64 = (process.env.AGY_UPDATE_SIGNING_PRIVATE_KEY_B64 || '').trim();
+          const decoded = Buffer.from(rawPrivB64, 'base64');
+          const asUtf8 = decoded.toString('utf8');
+          let privKey;
+          if (asUtf8.includes('-----BEGIN ')) {
+            privKey = crypto.createPrivateKey({ key: decoded, format: 'pem' });
+          } else if (decoded.length === 32) {
+            const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+            privKey = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Prefix, decoded]), format: 'der', type: 'pkcs8' });
+          } else {
+            privKey = crypto.createPrivateKey({ key: decoded, format: 'der', type: 'pkcs8' });
+          }
+          if (privKey.asymmetricKeyType !== 'ed25519') {
+            throw new Error(`Expected ed25519 signing key, got ${privKey.asymmetricKeyType}`);
+          }
+          const pubKey = crypto.createPublicKey(privKey);
+          const spkiDer = pubKey.export({ format: 'der', type: 'spki' });
+          const rawPub32 = spkiDer.subarray(spkiDer.length - 32);
+          const derivedPubB64 = rawPub32.toString('base64');
+          const expectedPubB64 = (process.env.AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 || '').trim();
+          if (expectedPubB64 && expectedPubB64 !== derivedPubB64 && expectedPubB64 !== spkiDer.toString('base64')) {
+            throw new Error('AGY_UPDATE_SIGNING_PUBLIC_KEY_B64 does not match the configured signing key.');
+          }
+          const data = fs.readFileSync(sumsPath);
+          const sig = crypto.sign(null, data, privKey);
+          if (sig.length !== 64 || !crypto.verify(null, data, pubKey, sig)) {
+            throw new Error('Generated Ed25519 signature failed self-verification.');
+          }
+          fs.writeFileSync(sigPath, `${sig.toString('base64')}\n`, 'utf8');
+          console.log(`[OK] Signed SHA256SUMS -> ${sigPath} (Ed25519, pub=${derivedPubB64.slice(0, 12)}...)`);
+          NODE_EOF
+
       - name: Sign SHA256SUMS with Sigstore cosign keyless OIDC
         env:
           REPO: ${{ github.repository }}
@@ -663,7 +830,7 @@ jobs:
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
           cosign sign-blob --yes \
-            --output-signature "${DIST_DIR}/SHA256SUMS.sig" \
+            --output-signature "${DIST_DIR}/SHA256SUMS.cosign.sig" \
             --output-certificate "${DIST_DIR}/SHA256SUMS.pem" \
             --bundle "${DIST_DIR}/SHA256SUMS.sigstore.json" \
             "${DIST_DIR}/SHA256SUMS"
@@ -716,7 +883,7 @@ jobs:
           - **Linux Native Packages:** \`agy-connect-linux-amd64.{deb,rpm}\`, \`agy-connect-linux-arm64.{deb,rpm}\`
           - **Standalone CLI Binaries:** \`agy-connect-{darwin,linux,windows}-*\`
           - **Package Manager Manifests:** \`${WINGET_PACKAGE_ID}.yaml\` (Winget), \`agy-connect.rb\` (Homebrew)
-          - **Verification:** \`SHA256SUMS\` + Sigstore keyless OIDC bundle (\`SHA256SUMS.sigstore.json\`, \`SHA256SUMS.sig\`, \`SHA256SUMS.pem\`)
+          - **Verification:** \`SHA256SUMS\` + optional detached Ed25519 signature (\`SHA256SUMS.sig\`) + Sigstore keyless OIDC bundle (\`SHA256SUMS.sigstore.json\`, \`SHA256SUMS.cosign.sig\`, \`SHA256SUMS.pem\`)
           - **Compile-time PinnedBrokerHosts:** \`${PINNED_BROKER_HOSTS:-unpinned}\`
           EOF
 

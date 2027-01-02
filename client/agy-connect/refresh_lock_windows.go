@@ -20,6 +20,10 @@ const (
 	winErrLockViolation        = syscall.Errno(33)
 )
 
+func openRefreshLockFileNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+}
+
 func tryAcquireOSFileLock(f *os.File) (bool, error) {
 	var ol syscall.Overlapped
 	r1, _, e1 := procLockFileEx.Call(

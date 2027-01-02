@@ -616,9 +616,9 @@ func TestUnpinnedHostWarningAndDefaultCancelDialogs(t *testing.T) {
 	if !strings.Contains(macArgsUnpinned, `default button "Cancel"`) || !strings.Contains(macArgsUnpinned, "with icon caution") {
 		t.Errorf("macOS unpinned dialog must default to Cancel with caution icon: %s", macArgsUnpinned)
 	}
-	winScriptUnpinned := buildWindowsConfirmScript(true)
-	if !strings.Contains(winScriptUnpinned, "MessageBoxResult]::No") || !strings.Contains(winScriptUnpinned, "MessageBoxImage]::Warning") {
-		t.Errorf("Windows unpinned dialog must default to No with Warning icon: %s", winScriptUnpinned)
+	winFlagsUnpinned := windowsConfirmMessageBoxFlags(true)
+	if winFlagsUnpinned&winMBDefButton2 == 0 || winFlagsUnpinned&winMBIconWarning != winMBIconWarning {
+		t.Errorf("Windows unpinned dialog must default to No with Warning icon: %#x", winFlagsUnpinned)
 	}
 	zenityArgsUnpinned := strings.Join(buildLinuxZenityConfirmArgs(unpinnedMsg, true), " ")
 	if !strings.Contains(zenityArgsUnpinned, "--default-cancel") {
@@ -645,9 +645,9 @@ func TestUnpinnedHostWarningAndDefaultCancelDialogs(t *testing.T) {
 	if !strings.Contains(macArgsPinned, `default button "Enroll"`) {
 		t.Errorf("macOS pinned dialog should default to Enroll: %s", macArgsPinned)
 	}
-	winScriptPinned := buildWindowsConfirmScript(false)
-	if !strings.Contains(winScriptPinned, "MessageBoxResult]::Yes") {
-		t.Errorf("Windows pinned dialog should default to Yes: %s", winScriptPinned)
+	winFlagsPinned := windowsConfirmMessageBoxFlags(false)
+	if winFlagsPinned&winMBDefButton2 != 0 || winFlagsPinned&winMBYesNo != winMBYesNo {
+		t.Errorf("Windows pinned dialog should default to Yes: %#x", winFlagsPinned)
 	}
 }
 

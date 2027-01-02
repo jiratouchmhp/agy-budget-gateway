@@ -114,14 +114,15 @@ func cmdAdmin(args []string) error {
 
 func printAdminUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  agy-connect admin export --url <control-plane-url> [--token <pat_agy_...>] [--out <file>]
-  agy-connect admin apply  --file <config.json> --url <control-plane-url> [--token <pat_agy_...>] [--dry-run] [--prune] [--json]
+  agy-connect admin export --url <control-plane-url> [--token-file <path|->] [--out <file>]
+  agy-connect admin apply  --file <config.json> --url <control-plane-url> [--token-file <path|->] [--dry-run] [--prune] [--json]
 
-Declarative GitOps management for Antigravity Control Plane configuration.
+Declarative GitOps management for AI Enterprise Gateway Control Plane configuration.
 
 Authentication:
-  Pass an Org Admin Personal Access Token via --token <pat_agy_...> or set
-  the AGY_ADMIN_TOKEN environment variable (sent as Authorization: Bearer <token>).
+  Set the AGY_ADMIN_TOKEN environment variable (recommended) or pass --token-file <path|->
+  (sent as Authorization: Bearer <token>). The legacy --token CLI flag is deprecated because
+  process arguments are visible to other users and requires --allow-insecure-cli-token.
 
 Subcommands:
   export   Fetch sanitized declarative config from GET /api/v1/ops/export-config.
@@ -161,7 +162,9 @@ func runAdminExportCLI(args []string, deps adminCommandDeps) error {
 	fs := flag.NewFlagSet("admin export", flag.ContinueOnError)
 	fs.SetOutput(deps.Stderr)
 	urlFlag := fs.String("url", "", "Control Plane base URL (e.g. https://ai-portal.example.com; falls back to AGY_CONTROL_PLANE_URL)")
-	tokenFlag := fs.String("token", "", "Org Admin Bearer PAT (pat_agy_...; falls back to AGY_ADMIN_TOKEN)")
+	tokenFlag := fs.String("token", "", "DEPRECATED: Org Admin Bearer PAT on CLI args (requires --allow-insecure-cli-token; prefer AGY_ADMIN_TOKEN or --token-file)")
+	tokenFileFlag := fs.String("token-file", "", "Read Org Admin Bearer PAT from a file (or '-' for stdin)")
+	allowCLITokenFlag := fs.Bool("allow-insecure-cli-token", false, "Explicitly permit the deprecated --token CLI flag")
 	outFlag := fs.String("out", "", "Optional output file path (writes pretty-printed JSON to stdout when omitted or '-')")
 
 	if err := fs.Parse(args); err != nil {
@@ -174,12 +177,17 @@ func runAdminExportCLI(args []string, deps adminCommandDeps) error {
 		return fmt.Errorf("unexpected positional arguments for admin export: %s", strings.Join(fs.Args(), " "))
 	}
 
+	cliToken, err := readAdminTokenFromCLI(*tokenFlag, *tokenFileFlag, *allowCLITokenFlag, deps.Stdin, deps.Stderr)
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), adminRequestTimeout)
 	defer cancel()
 
 	return runAdminExport(ctx, adminExportOptions{
 		ControlPlaneURL: *urlFlag,
-		Token:           *tokenFlag,
+		Token:           cliToken,
 		OutFile:         *outFlag,
 	}, deps)
 }
@@ -189,7 +197,9 @@ func runAdminApplyCLI(args []string, deps adminCommandDeps) error {
 	fs.SetOutput(deps.Stderr)
 	fileFlag := fs.String("file", "", "Path to declarative tenant config JSON file (use '-' for stdin)")
 	urlFlag := fs.String("url", "", "Control Plane base URL (e.g. https://ai-portal.example.com; falls back to AGY_CONTROL_PLANE_URL)")
-	tokenFlag := fs.String("token", "", "Org Admin Bearer PAT (pat_agy_...; falls back to AGY_ADMIN_TOKEN)")
+	tokenFlag := fs.String("token", "", "DEPRECATED: Org Admin Bearer PAT on CLI args (requires --allow-insecure-cli-token; prefer AGY_ADMIN_TOKEN or --token-file)")
+	tokenFileFlag := fs.String("token-file", "", "Read Org Admin Bearer PAT from a file (or '-' for stdin)")
+	allowCLITokenFlag := fs.Bool("allow-insecure-cli-token", false, "Explicitly permit the deprecated --token CLI flag")
 	dryRunFlag := fs.Bool("dry-run", false, "Preview declarative diff without mutating Control Plane state")
 	pruneFlag := fs.Bool("prune", false, "Prune resources absent from the declarative config file")
 	asJSONFlag := fs.Bool("json", false, "Print raw JSON response instead of human-readable summary")
@@ -203,13 +213,21 @@ func runAdminApplyCLI(args []string, deps adminCommandDeps) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected positional arguments for admin apply: %s", strings.Join(fs.Args(), " "))
 	}
+	if strings.TrimSpace(*fileFlag) == "-" && strings.TrimSpace(*tokenFileFlag) == "-" {
+		return errors.New("cannot read both --file and --token-file from stdin ('-')")
+	}
+
+	cliToken, err := readAdminTokenFromCLI(*tokenFlag, *tokenFileFlag, *allowCLITokenFlag, deps.Stdin, deps.Stderr)
+	if err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), adminRequestTimeout)
 	defer cancel()
 
-	_, err := runAdminApply(ctx, adminApplyOptions{
+	_, err = runAdminApply(ctx, adminApplyOptions{
 		ControlPlaneURL: *urlFlag,
-		Token:           *tokenFlag,
+		Token:           cliToken,
 		FilePath:        *fileFlag,
 		DryRun:          *dryRunFlag,
 		Prune:           *pruneFlag,
@@ -390,6 +408,40 @@ func runAdminApply(ctx context.Context, opts adminApplyOptions, deps adminComman
 	return &parsed, nil
 }
 
+func readAdminTokenFromCLI(tokenFlag, tokenFileFlag string, allowCLIToken bool, stdin io.Reader, stderr io.Writer) (string, error) {
+	tok := strings.TrimSpace(tokenFlag)
+	tokFile := strings.TrimSpace(tokenFileFlag)
+	if tok != "" && tokFile != "" {
+		return "", errors.New("specify only one of --token or --token-file")
+	}
+	if tok != "" {
+		if !allowCLIToken {
+			return "", fmt.Errorf("--token on the command line is deprecated and disabled by default (exposes PATs in process lists and shell history); set %s, use --token-file, or pass --allow-insecure-cli-token", AdminTokenEnvVar)
+		}
+		if stderr != nil {
+			fmt.Fprintf(stderr, "[WARN] --token is deprecated and may expose credentials in process arguments; prefer %s or --token-file.\n", AdminTokenEnvVar)
+		}
+		return tok, nil
+	}
+	if tokFile != "" {
+		var raw []byte
+		var err error
+		if tokFile == "-" {
+			if stdin == nil {
+				stdin = os.Stdin
+			}
+			raw, err = readBoundedBody(stdin, 64*1024)
+		} else {
+			raw, err = os.ReadFile(tokFile)
+		}
+		if err != nil {
+			return "", fmt.Errorf("read admin token file %s: %w", tokFile, err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return "", nil
+}
+
 func resolveAdminBaseURL(flagVal string, envLookup func(string) string) (string, error) {
 	raw := strings.TrimSpace(flagVal)
 	if raw == "" && envLookup != nil {
@@ -409,8 +461,12 @@ func resolveAdminBaseURL(flagVal string, envLookup func(string) string) (string,
 	if strings.TrimSpace(u.Host) == "" {
 		return "", fmt.Errorf("invalid --url %q: missing host", raw)
 	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if scheme == "http" && !isLoopbackLocalhostName(host) && host != "::1" {
+		return "", fmt.Errorf("invalid --url %q: refusing plaintext http:// for non-loopback host %q (use https://)", raw, host)
+	}
 	if u.User != nil {
-		return "", errors.New("invalid --url: embedded credentials are not allowed; use --token or AGY_ADMIN_TOKEN")
+		return "", fmt.Errorf("invalid --url: embedded credentials are not allowed; use %s or --token-file", AdminTokenEnvVar)
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("invalid --url %q: base URL must not contain query parameters or fragments", raw)
@@ -424,7 +480,7 @@ func resolveAdminToken(flagVal string, envLookup func(string) string) (string, e
 		tok = strings.TrimSpace(envLookup(AdminTokenEnvVar))
 	}
 	if tok == "" {
-		return "", fmt.Errorf("admin token is required (pass --token <pat_agy_...> or set %s)", AdminTokenEnvVar)
+		return "", fmt.Errorf("admin token is required (set %s or pass --token-file <path|->)", AdminTokenEnvVar)
 	}
 	if strings.ContainsAny(tok, "\r\n") {
 		return "", errors.New("invalid admin token: must not contain newline characters")

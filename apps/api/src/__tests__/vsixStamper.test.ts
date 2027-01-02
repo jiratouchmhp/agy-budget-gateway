@@ -21,6 +21,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const EXT_ROOT = path.join(REPO_ROOT, 'client', 'agy-connect-vscode');
+const EXT_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8')) as { version: string }
+).version;
 const BUILD_VSIX_URL = pathToFileURL(path.join(EXT_ROOT, 'scripts', 'build_vsix.mjs')).href;
 
 async function buildRealBaseVsix(outPath: string): Promise<{
@@ -96,7 +99,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       crypto.createHash('sha256').update(base.buffer).digest('hex'),
     );
     expect(stamped1.extensionBuildHash).toBe(stamped1.baseVsixSha256.slice(0, 16));
-    expect(stamped1.extensionVersion).toBe('1.9.0');
+    expect(stamped1.extensionVersion).toBe(EXT_VERSION);
 
     // Our pure-Node PKZIP parser reads every original entry intact + extension/defaults.json
     const stampedEntries = parseZipEntries(stamped1.buffer);
@@ -264,7 +267,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
     });
   });
 
-  it('serves exact matching SHA-256 and byte length across /extension.vsix, /manifest, and /checksums.txt (even with static SHA256SUMS on disk)', async () => {
+  it('serves the immutable release .vsix, verbatim SHA256SUMS, and optional signature across /extension.vsix, /manifest, and /checksums.txt', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsix-e2e-'));
     tempDirs.push(tmpDir);
 
@@ -276,15 +279,13 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
     const fakeBinSha = crypto.createHash('sha256').update(fakeBin).digest('hex');
     fs.writeFileSync(path.join(tmpDir, 'agy-connect-linux-amd64'), fakeBin);
 
-    // Seed a static SHA256SUMS file containing the OLD unstamped VSIX hash
-    fs.writeFileSync(
-      path.join(tmpDir, 'SHA256SUMS'),
+    // Seed a static SHA256SUMS file containing the immutable release VSIX hash
+    const rawSums =
       [
         `${fakeBinSha}  agy-connect-linux-amd64`,
         `${unstampedSha}  agy-connect.vsix`,
-      ].join('\n') + '\n',
-      'utf8',
-    );
+      ].join('\n') + '\n';
+    fs.writeFileSync(path.join(tmpDir, 'SHA256SUMS'), rawSums, 'utf8');
 
     built = await buildApp({
       sqlitePath: ':memory:',
@@ -296,40 +297,34 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       clientDownloadsDir: tmpDir,
     });
 
-    const [vsixRes, manifestRes, checksumsRes] = await Promise.all([
+    const [vsixRes, manifestRes, checksumsRes, missingSigRes] = await Promise.all([
       built.app.inject({ method: 'GET', url: '/api/v1/setup/extension.vsix' }),
       built.app.inject({ method: 'GET', url: '/api/v1/setup/manifest' }),
       built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt' }),
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt.sig' }),
     ]);
 
     expect(vsixRes.statusCode).toBe(200);
     expect(manifestRes.statusCode).toBe(200);
     expect(checksumsRes.statusCode).toBe(200);
+    expect(missingSigRes.statusCode).toBe(404);
 
+    // Immutable VSIX: exact bytes and SHA-256 preserved, no extension/defaults.json injected
     const downloadedBuf = vsixRes.rawPayload;
     const downloadedSha = crypto.createHash('sha256').update(downloadedBuf).digest('hex');
-    expect(downloadedSha).not.toBe(unstampedSha);
+    expect(downloadedSha).toBe(unstampedSha);
+    expect(downloadedBuf.equals(base.buffer)).toBe(true);
     expect(Number(vsixRes.headers['content-length'])).toBe(downloadedBuf.length);
 
-    // Verify stamped extension/defaults.json inside downloaded .vsix
     const entries = parseZipEntries(downloadedBuf);
-    const defaultsEntry = entries.find((e) => e.name === 'extension/defaults.json');
-    expect(defaultsEntry).toBeDefined();
-    expect(JSON.parse(readZipEntryBuffer(defaultsEntry!).toString('utf8'))).toEqual({
-      defaultPortalUrl: 'https://portal.platform.acme.dev/me',
-      defaultBrokerUrl: 'https://gw.platform.acme.dev/agy-broker',
-      defaultGatewayUrl: 'https://gw.platform.acme.dev',
-      trustedBrokerHosts: ['gw.platform.acme.dev', 'portal.platform.acme.dev'],
-      preconfiguredHost: 'portal.platform.acme.dev',
-      requirePinnedHost: true,
-      extensionBuildHash: unstampedSha.slice(0, 16),
-    });
+    expect(entries.find((e) => e.name === 'extension/defaults.json')).toBeUndefined();
 
-    // Verify /api/v1/setup/manifest reports the EXACT same sha256, buildHash, version, and sizeBytes
+    // Verify /api/v1/setup/manifest reports the immutable sha256, buildHash, version, and sizeBytes
     const manifestJson = manifestRes.json();
-    expect(manifestJson.extensionVersion).toBe('1.9.0');
+    expect(manifestJson.extensionVersion).toBe(EXT_VERSION);
     expect(manifestJson.extensionBuildHash).toBe(unstampedSha.slice(0, 16));
-    expect(manifestJson.vsixSha256).toBe(downloadedSha);
+    expect(manifestJson.vsixSha256).toBe(unstampedSha);
+    expect(manifestJson.checksumsSigUrl).toBeNull();
     expect(manifestJson.autoUpdateSupported).toBe(true);
     const vsixArt = manifestJson.artifacts.find(
       (a: { id: string }) => a.id === 'extension-vsix',
@@ -338,13 +333,27 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       id: 'extension-vsix',
       available: true,
       sizeBytes: downloadedBuf.length,
-      sha256: downloadedSha,
-      preconfiguredForHost: 'portal.platform.acme.dev',
+      sha256: unstampedSha,
+      preconfiguredForHost: null,
     });
 
-    // Verify /api/v1/setup/checksums.txt replaced the static SHA256SUMS line with exact stamped SHA-256
-    expect(checksumsRes.body).toContain(`${downloadedSha}  agy-connect.vsix`);
-    expect(checksumsRes.body).not.toContain(`${unstampedSha}  agy-connect.vsix`);
-    expect(checksumsRes.body).toContain(`${fakeBinSha}  agy-connect-linux-amd64`);
+    // Verify /api/v1/setup/checksums.txt serves SHA256SUMS verbatim
+    expect(checksumsRes.body).toBe(rawSums);
+
+    // Optional detached signature is served verbatim when SHA256SUMS.sig exists
+    const fakeSig = Buffer.from('dGVzdC1lZDI1NTE5LXNpZ25hdHVyZQ==\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'SHA256SUMS.sig'), fakeSig);
+    const [sigRes1, sigRes2, signedManifestRes] = await Promise.all([
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt.sig' }),
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/SHA256SUMS.sig' }),
+      built.app.inject({ method: 'GET', url: '/api/v1/setup/manifest' }),
+    ]);
+    expect(sigRes1.statusCode).toBe(200);
+    expect(sigRes1.rawPayload.equals(fakeSig)).toBe(true);
+    expect(sigRes2.statusCode).toBe(200);
+    expect(sigRes2.rawPayload.equals(fakeSig)).toBe(true);
+    expect(signedManifestRes.json().checksumsSigUrl).toBe(
+      'https://gw.platform.acme.dev/agy-broker/setup/checksums.txt.sig',
+    );
   });
 });

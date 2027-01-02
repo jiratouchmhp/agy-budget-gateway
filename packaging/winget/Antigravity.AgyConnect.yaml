@@ -10,10 +10,10 @@ PublisherUrl: __DOWNLOAD_BASE_URL__
 PackageName: Antigravity Connect
 PackageUrl: __DOWNLOAD_BASE_URL__
 License: Apache-2.0
-ShortDescription: Zero-key-exposure local DPoP broker and agy-connect:// URL handler for Antigravity workstations.
+ShortDescription: Zero-key-exposure local DPoP broker and agy-connect:// URL handler for AI Enterprise Gateway.
 Description: >-
-  Antigravity Connect enrolls citizen and enterprise developer workstations using
-  hardware-backed ES256 RFC 9449 DPoP tokens stored in Windows DPAPI, with zero
+  AI Enterprise Gateway (Antigravity Connect) enrolls enterprise developer workstations using
+  ES256 RFC 9449 DPoP tokens stored in Windows DPAPI (OS-encrypted user-profile storage), with zero
   static API keys on disk, automatic pre-install config backup, and clean revert on uninstall.
 Moniker: agy-connect
 Tags:
