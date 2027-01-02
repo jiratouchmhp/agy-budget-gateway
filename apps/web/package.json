@@ -18,7 +18,7 @@
     "@fontsource/inter": "6.0.3",
     "@fontsource/jetbrains-mono": "6.0.3",
     "@fontsource/noto-sans-thai": "6.0.1",
-    "framer-motion": "^11.18.2",
+    "framer-motion": "^15.0.3",
     "lucide-react": "^0.475.0",
     "react": "19.1.0",
     "react-dom": "19.1.0"
