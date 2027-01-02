@@ -446,7 +446,11 @@ class EffortTests(unittest.IsolatedAsyncioTestCase):
         async def _receive() -> Dict[str, Any]:
             return {"type": "http.request", "body": raw, "more_body": False}
 
-        scope = {"type": "http", "path": f"/v1beta/models/{model}:streamGenerateContent", "headers": []}
+        scope = {
+            "type": "http",
+            "path": f"/v1beta/models/{model}:streamGenerateContent",
+            "headers": [(b"authorization", b"Bearer sk-test-eval")],
+        }
         scope, receive = await otel_ingest._rewrite_genai_effort_asgi_request(
             scope, _receive, redis_client=redis
         )
@@ -479,6 +483,19 @@ class EffortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(callbacks._resolve_request_effort(data), "max")
         data = await self._through_gateway("claude-opus-5-5-low", "claude-opus-5-5", {"contents": []})
         self.assertEqual(callbacks._resolve_request_effort(data), "low")
+
+        # Unauthenticated effort-suffixed GenAI POST fails closed with HTTP 401 (GW-04).
+        async def _empty_receive() -> Dict[str, Any]:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        unauth_scope = {
+            "type": "http",
+            "path": "/v1beta/models/gemini-4-neon-low:streamGenerateContent",
+            "headers": [],
+        }
+        with self.assertRaises(HTTPException) as cm_unauth:
+            await otel_ingest._rewrite_genai_effort_asgi_request(unauth_scope, _empty_receive)
+        self.assertEqual(cm_unauth.exception.status_code, 401)
 
     async def test_streaming_keeps_the_usage_frame_and_records_the_effort(self) -> None:
         bq = _BigQuery()

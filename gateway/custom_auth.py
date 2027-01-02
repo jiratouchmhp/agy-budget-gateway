@@ -19,7 +19,7 @@ How it works (zero static API keys, zero Google login on developer laptops):
    JWKS (`agy:broker:jwks`, 60s cache + 1x cache-miss reload + optional
    `BROKER_JWKS_JSON` fallback), validates per-request RFC 9449 ES256 DPoP
    proof (`typ=dpop+jwt`, `cnf.jkt` RFC 7638 thumbprint match, `htm`, `htu` path,
-   `ath`, `iat` +-120s, Redis `SET NX EX 180` anti-replay), checks instant Redis
+   `ath`, `iat` +-120s, Redis `SET NX EX 300` anti-replay), checks instant Redis
    device revocation (`agy:revoked:device:<did>`), live user status/cohort expiry/
    velocity limits (`agy:user_id:<sub>`), managed tool switches
    (`agy:ops:settings.copilot_enabled`, `agy:ops:settings.claude_code_enabled`),
@@ -37,16 +37,20 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import sys
 import tempfile
 import time
+import types
+import weakref
 from typing import Any, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger("agy.gateway.custom_auth")
 
@@ -262,39 +266,111 @@ _DN_ATTR_RE = re.compile(
 # Short in-process caches
 _IDENTITY_CACHE_TTL_SEC = float(os.getenv("MTLS_IDENTITY_CACHE_TTL_SEC", "5"))
 _JWKS_CACHE_TTL_SEC = float(os.getenv("BROKER_JWKS_CACHE_TTL_SEC", "60"))
+_JWKS_REFRESH_COOLDOWN_SEC = max(1.0, float(os.getenv("BROKER_JWKS_REFRESH_COOLDOWN_SEC", "5")))
 _OPS_SETTINGS_CACHE_TTL_SEC = float(os.getenv("BROKER_OPS_SETTINGS_CACHE_TTL_SEC", "15"))
 
-_identity_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
-_jwks_cache: Optional[Tuple[float, Dict[str, Any]]] = None
-_enforce_client_cache: Optional[Tuple[float, bool]] = None
-_broker_enabled_cache: Optional[Tuple[float, bool]] = None
-_copilot_enabled_cache: Optional[Tuple[float, bool]] = None
-_copilot_cache_synced: Optional[Tuple[float, bool]] = None
-_tool_enabled_cache: Dict[str, Tuple[float, bool]] = {}
-_redis_client: Any = None
-_redis_lock = asyncio.Lock()
-_temp_ca_path: Optional[str] = None
+# LiteLLM Proxy may load `custom_auth.py` via `importlib.util.spec_from_file_location`
+# + `exec_module` outside `sys.modules["custom_auth"]`. Anchor all mutable caches, locks,
+# cooldown timestamps, and the shared Redis client in `sys.__dict__` so every module
+# instance in the worker process shares one connection pool and invalidation view.
+_PROCESS_SHARED_STATE: Dict[str, Any] = sys.__dict__.setdefault(
+    "_agy_custom_auth_shared_state",
+    {},
+)
+_SHARED_SCALAR_SPECS: Dict[str, Tuple[str, Any]] = {
+    "_jwks_cache": ("jwks_cache", None),
+    "_enforce_client_cache": ("enforce_client_cache", None),
+    "_broker_enabled_cache": ("broker_enabled_cache", None),
+    "_copilot_enabled_cache": ("copilot_enabled_cache", None),
+    "_copilot_cache_synced": ("copilot_cache_synced", None),
+    "_redis_client": ("redis_client", None),
+    "_temp_ca_path": ("temp_ca_path", None),
+    "_jwks_last_force_refresh_mono": ("jwks_last_force_refresh_mono", None),
+}
+for _attr_name, (_state_key, _default_val) in _SHARED_SCALAR_SPECS.items():
+    _PROCESS_SHARED_STATE.setdefault(_state_key, _default_val)
+    globals().pop(_attr_name, None)
+
+_identity_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = _PROCESS_SHARED_STATE.setdefault(
+    "identity_cache",
+    {},
+)
+_tool_enabled_cache: Dict[str, Tuple[float, bool]] = _PROCESS_SHARED_STATE.setdefault(
+    "tool_enabled_cache",
+    {},
+)
+_redis_lock: asyncio.Lock = _PROCESS_SHARED_STATE.setdefault("redis_lock", asyncio.Lock())
+_jwks_refresh_lock: asyncio.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "jwks_refresh_lock",
+    asyncio.Lock(),
+)
+_MODULE_GLOBALS: List[Dict[str, Any]] = _PROCESS_SHARED_STATE.setdefault("module_globals", [])
+_THIS_GLOBALS = globals()
+if not any(g is _THIS_GLOBALS for g in _MODULE_GLOBALS):
+    _MODULE_GLOBALS.append(_THIS_GLOBALS)
+
+
+def _sync_shared_scalar_from_modules(attr_name: str, state_key: str) -> None:
+    """Drain any direct attribute assignment made on an unhooked `exec_module` copy."""
+    for mod_dict in _MODULE_GLOBALS:
+        if attr_name in mod_dict:
+            val = mod_dict.pop(attr_name)
+            _PROCESS_SHARED_STATE[state_key] = val
+            if state_key == "jwks_cache" and val is None:
+                _PROCESS_SHARED_STATE["jwks_last_force_refresh_mono"] = None
+
+
+def _get_shared_scalar(attr_name: str) -> Any:
+    state_key, default_val = _SHARED_SCALAR_SPECS[attr_name]
+    _sync_shared_scalar_from_modules(attr_name, state_key)
+    return _PROCESS_SHARED_STATE.get(state_key, default_val)
+
+
+def _set_shared_scalar(attr_name: str, value: Any) -> None:
+    state_key, _ = _SHARED_SCALAR_SPECS[attr_name]
+    for mod_dict in _MODULE_GLOBALS:
+        mod_dict.pop(attr_name, None)
+    _PROCESS_SHARED_STATE[state_key] = value
+    if state_key == "jwks_cache" and value is None:
+        _PROCESS_SHARED_STATE["jwks_last_force_refresh_mono"] = None
+
+
+def _get_loop_lock(state_key: str, fallback_key: str) -> asyncio.Lock:
+    """Return a shared `asyncio.Lock` scoped to the active event loop in `_PROCESS_SHARED_STATE`."""
+    locks_map = _PROCESS_SHARED_STATE.setdefault(state_key, weakref.WeakKeyDictionary())
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _PROCESS_SHARED_STATE.setdefault(fallback_key, asyncio.Lock())
+    lock = locks_map.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks_map[loop] = lock
+    return lock
+
+
+def invalidate_caches() -> None:
+    """Clear all process-shared identity, JWKS, cooldown, and ops-settings caches."""
+    _identity_cache.clear()
+    _tool_enabled_cache.clear()
+    _set_shared_scalar("_jwks_cache", None)
+    _set_shared_scalar("_jwks_last_force_refresh_mono", None)
+    _set_shared_scalar("_enforce_client_cache", None)
+    _set_shared_scalar("_broker_enabled_cache", None)
+    _set_shared_scalar("_copilot_enabled_cache", None)
+    _set_shared_scalar("_copilot_cache_synced", None)
 
 
 def _reset_caches_for_tests(redis_override: Any = None) -> None:
     """Reset module caches (and optionally inject a mock async Redis client) for unit tests."""
-    global _redis_client, _jwks_cache, _enforce_client_cache, _broker_enabled_cache
-    global _copilot_enabled_cache, _copilot_cache_synced
-    _identity_cache.clear()
-    _jwks_cache = None
-    _enforce_client_cache = None
-    _broker_enabled_cache = None
-    _copilot_enabled_cache = None
-    _copilot_cache_synced = None
-    _tool_enabled_cache.clear()
-    _redis_client = redis_override
+    invalidate_caches()
+    _set_shared_scalar("_redis_client", redis_override)
 
 
 def _cleanup_temp_ca() -> None:
     """Remove any temporary inline Redis CA PEM file created by this module."""
-    global _temp_ca_path
-    path = _temp_ca_path
-    _temp_ca_path = None
+    path = _get_shared_scalar("_temp_ca_path")
+    _set_shared_scalar("_temp_ca_path", None)
     if path and os.path.isfile(path):
         try:
             os.unlink(path)
@@ -304,9 +380,8 @@ def _cleanup_temp_ca() -> None:
 
 async def shutdown() -> None:
     """Cleanly close the module Redis client and delete temporary CA files on shutdown."""
-    global _redis_client
-    client = _redis_client
-    _redis_client = None
+    client = _get_shared_scalar("_redis_client")
+    _set_shared_scalar("_redis_client", None)
     if client is not None:
         close_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
         if callable(close_fn):
@@ -319,13 +394,102 @@ async def shutdown() -> None:
     _cleanup_temp_ca()
 
 
+_PROCESS_SHARED_STATE["invalidate_caches"] = invalidate_caches
+_PROCESS_SHARED_STATE["reset_hook"] = invalidate_caches
+_PROCESS_SHARED_STATE["shutdown"] = shutdown
+
+
+def _hash_identifier(value: str, *, length: int = 24) -> str:
+    """Return a deterministic lowercase SHA-256 hex digest prefix to prevent truncation collisions."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+
+
+def _is_production_env() -> bool:
+    """Return True when running on Cloud Run or with an explicit production environment flag."""
+    if (os.getenv("K_SERVICE") or "").strip():
+        return True
+    for var in ("NODE_ENV", "ENV", "ENVIRONMENT"):
+        if (os.getenv(var) or "").strip().lower() in ("prod", "production"):
+            return True
+    return False
+
+
+def _allow_unconfigured_public_host() -> bool:
+    return (os.getenv("AGY_ALLOW_UNCONFIGURED_PUBLIC_HOST") or "").strip().lower() == "true"
+
+
+def _has_verified_edge_secret(headers: Mapping[str, str]) -> bool:
+    expected = (os.getenv("MTLS_EDGE_SECRET") or "").strip()
+    presented = str(headers.get(EDGE_SECRET_HEADER) or "")
+    return bool(expected and presented and hmac.compare_digest(presented, expected))
+
+
+def _is_explicit_false(val: Any) -> bool:
+    """Return True when a Redis/JSON boolean flag is explicitly false (`False`, `'false'`, `'0'`, `0`)."""
+    if val is False:
+        return True
+    if isinstance(val, (bytes, bytearray)):
+        val = val.decode("utf-8", errors="replace")
+    if isinstance(val, str):
+        return val.strip().lower() in ("false", "0")
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val == 0
+    return False
+
+
+def _decode_header_part(raw: Any) -> str:
+    if isinstance(raw, (bytes, bytearray)):
+        return raw.decode("latin-1")
+    return str(raw)
+
+
 def _normalize_headers(request: Any) -> Dict[str, str]:
     raw_headers = getattr(request, "headers", None)
     if raw_headers is None and isinstance(request, Mapping):
         raw_headers = request
     if raw_headers is None:
         return {}
-    return {str(k).strip().lower(): str(v).strip() for k, v in raw_headers.items()}
+
+    multi_items = getattr(raw_headers, "multi_items", None)
+    if callable(multi_items):
+        pairs = multi_items()
+    elif isinstance(raw_headers, (list, tuple)):
+        pairs = raw_headers
+    else:
+        pairs = raw_headers.items()
+
+    out: Dict[str, str] = {}
+    xff_parts: List[str] = []
+    for raw_k, raw_v in pairs:
+        name = _decode_header_part(raw_k).strip().lower()
+        val = _decode_header_part(raw_v).strip()
+        if not name:
+            continue
+        if name == "x-forwarded-for":
+            if val:
+                xff_parts.append(val)
+            elif name not in out:
+                out[name] = ""
+            continue
+        if name in out:
+            continue
+        out[name] = val
+
+    if xff_parts:
+        out["x-forwarded-for"] = ", ".join(xff_parts)
+
+    # Also support header containers exposing `getlist` without `multi_items`.
+    if not callable(multi_items):
+        getlist = getattr(raw_headers, "getlist", None)
+        if callable(getlist):
+            listed = [
+                _decode_header_part(v).strip()
+                for v in getlist("x-forwarded-for")
+                if _decode_header_part(v).strip()
+            ]
+            if listed:
+                out["x-forwarded-for"] = ", ".join(listed)
+    return out
 
 
 def _is_valid_email(value: str) -> bool:
@@ -429,15 +593,15 @@ def extract_email_from_dn_and_uris(subject_dn: str, uri_sans: str) -> Optional[s
 
 
 def _resolve_redis_ca_cert_path() -> Optional[str]:
-    global _temp_ca_path
     ca_path = (os.getenv("REDIS_CA_CERT_PATH") or os.getenv("REDIS_SSL_CA_CERTS") or "").strip()
     if ca_path:
         return ca_path
     inline_ca = (os.getenv("REDIS_CA_CERT") or "").strip()
     if not inline_ca:
         return None
-    if _temp_ca_path and os.path.isfile(_temp_ca_path):
-        return _temp_ca_path
+    cached_ca_path = _get_shared_scalar("_temp_ca_path")
+    if cached_ca_path and os.path.isfile(cached_ca_path):
+        return cached_ca_path
     pem_text = inline_ca.replace("\\r\\n", "\n").replace("\\n", "\n")
     if not pem_text.endswith("\n"):
         pem_text += "\n"
@@ -445,17 +609,18 @@ def _resolve_redis_ca_cert_path() -> Optional[str]:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(pem_text)
     os.chmod(tmp_path, 0o600)
-    _temp_ca_path = tmp_path
+    _set_shared_scalar("_temp_ca_path", tmp_path)
     return tmp_path
 
 
 async def _get_redis() -> Any:
-    global _redis_client
-    if _redis_client is not None:
-        return _redis_client
-    async with _redis_lock:
-        if _redis_client is not None:
-            return _redis_client
+    client = _get_shared_scalar("_redis_client")
+    if client is not None:
+        return client
+    async with _get_loop_lock("redis_locks", "redis_lock"):
+        client = _get_shared_scalar("_redis_client")
+        if client is not None:
+            return client
         if aioredis is None:
             raise RuntimeError("redis.asyncio package is not installed")
         host = os.getenv("REDIS_HOST", "127.0.0.1")
@@ -477,8 +642,9 @@ async def _get_redis() -> Any:
             if ca_path:
                 kwargs["ssl_ca_certs"] = ca_path
                 kwargs["ssl_cert_reqs"] = "required"
-        _redis_client = aioredis.Redis(**kwargs)
-        return _redis_client
+        client = aioredis.Redis(**kwargs)
+        _set_shared_scalar("_redis_client", client)
+        return client
 
 
 async def _lookup_redis_user_json(redis_key: str) -> Optional[Dict[str, Any]]:
@@ -738,7 +904,65 @@ async def _check_team_policy_not_expired(
 
 
 def _is_numeric_timestamp(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _validate_broker_token_timestamps(
+    tok_payload: Mapping[str, Any],
+    now: float,
+    *,
+    label: str,
+) -> Tuple[float, float]:
+    """Validate required `iat`/`exp`, lifetime bounds, future `iat`, and optional `nbf`."""
+    iat = tok_payload.get("iat")
+    exp = tok_payload.get("exp")
+    if not _is_numeric_timestamp(iat) or not _is_numeric_timestamp(exp):
+        raise ProxyException(
+            message=f"{label} missing valid iat/exp timestamps.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    iat_f = float(iat)
+    exp_f = float(exp)
+    if now > exp_f + TOKEN_EXP_CLOCK_SKEW_SEC:
+        raise ProxyException(
+            message=f"{label} has expired.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    if exp_f <= iat_f or (exp_f - iat_f) > MAX_TOKEN_LIFETIME_SEC:
+        raise ProxyException(
+            message=f"{label} lifetime exceeds maximum allowed duration.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    if iat_f > now + TOKEN_EXP_CLOCK_SKEW_SEC:
+        raise ProxyException(
+            message=f"{label} iat timestamp is in the future.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    if "nbf" in tok_payload and tok_payload.get("nbf") is not None:
+        nbf = tok_payload.get("nbf")
+        if not _is_numeric_timestamp(nbf):
+            raise ProxyException(
+                message=f"{label} contains invalid nbf timestamp.",
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
+        if float(nbf) > now + TOKEN_EXP_CLOCK_SKEW_SEC:
+            raise ProxyException(
+                message=f"{label} is not yet valid (nbf).",
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
+    return iat_f, exp_f
 
 
 def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
@@ -918,62 +1142,90 @@ async def _fetch_broker_jwks_http_fallback() -> Optional[str]:
     return None
 
 
-async def _load_broker_jwks(*, force_refresh: bool = False) -> Dict[str, Any]:
-    """Fetch and cache Control Plane ES256 public JWKS from Redis (60s TTL), `BROKER_JWKS_JSON`, or HTTP fallback."""
-    global _jwks_cache
+async def _load_broker_jwks(
+    *,
+    force_refresh: bool = False,
+    missing_kid: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch and cache Control Plane ES256 public JWKS with single-flight lock and refresh cooldown."""
     now_mono = time.monotonic()
+    cached = _get_shared_scalar("_jwks_cache")
     if (
         not force_refresh
-        and _jwks_cache is not None
-        and (now_mono - _jwks_cache[0]) < _JWKS_CACHE_TTL_SEC
+        and cached is not None
+        and (now_mono - cached[0]) < _JWKS_CACHE_TTL_SEC
     ):
-        return _jwks_cache[1]
+        return cached[1]
 
-    env_jwks = (os.getenv("BROKER_JWKS_JSON") or "").strip()
-    raw_jwks: Any = None
-    redis_err: Optional[Exception] = None
-    try:
-        r = await _get_redis()
-        raw_jwks = await r.get(BROKER_JWKS_REDIS_KEY)
-    except Exception as exc:
-        redis_err = exc
-
-    if raw_jwks is None or (isinstance(raw_jwks, (str, bytes)) and not raw_jwks.strip()):
-        if env_jwks:
-            raw_jwks = env_jwks
+    async with _get_loop_lock("jwks_locks", "jwks_refresh_lock"):
+        now_mono = time.monotonic()
+        cached = _get_shared_scalar("_jwks_cache")
+        if not force_refresh:
+            if cached is not None and (now_mono - cached[0]) < _JWKS_CACHE_TTL_SEC:
+                return cached[1]
         else:
-            http_jwks = await _fetch_broker_jwks_http_fallback()
-            if http_jwks:
-                raw_jwks = http_jwks
-            elif redis_err is not None:
-                logger.exception("Redis JWKS lookup failed (%s): %s", BROKER_JWKS_REDIS_KEY, redis_err)
-                raise ProxyException(
-                    message="Broker JWKS store is temporarily unavailable (fail-closed).",
-                    type="service_unavailable",
-                    param=None,
-                    code=503,
-                ) from redis_err
+            if missing_kid and cached is not None and missing_kid in cached[1]:
+                return cached[1]
+            last_force = _get_shared_scalar("_jwks_last_force_refresh_mono")
+            if (
+                cached is not None
+                and last_force is not None
+                and (now_mono - float(last_force)) < _JWKS_REFRESH_COOLDOWN_SEC
+            ):
+                return cached[1]
 
-    keys_by_kid: Dict[str, Any] = {}
-    if raw_jwks is not None:
+        env_jwks = (os.getenv("BROKER_JWKS_JSON") or "").strip()
+        raw_jwks: Any = None
+        redis_err: Optional[Exception] = None
         try:
-            keys_by_kid = _parse_jwks_payload(raw_jwks)
-        except Exception as exc:
-            logger.warning("Failed to parse broker JWKS payload: %s", exc)
-            keys_by_kid = {}
+            try:
+                r = await _get_redis()
+                raw_jwks = await r.get(BROKER_JWKS_REDIS_KEY)
+            except Exception as exc:
+                redis_err = exc
 
-    _jwks_cache = (now_mono, keys_by_kid)
-    return keys_by_kid
+            if raw_jwks is None or (isinstance(raw_jwks, (str, bytes)) and not raw_jwks.strip()):
+                if env_jwks:
+                    raw_jwks = env_jwks
+                else:
+                    http_jwks = await _fetch_broker_jwks_http_fallback()
+                    if http_jwks:
+                        raw_jwks = http_jwks
+                    elif redis_err is not None:
+                        logger.exception(
+                            "Redis JWKS lookup failed (%s): %s", BROKER_JWKS_REDIS_KEY, redis_err
+                        )
+                        raise ProxyException(
+                            message="Broker JWKS store is temporarily unavailable (fail-closed).",
+                            type="service_unavailable",
+                            param=None,
+                            code=503,
+                        ) from redis_err
+        finally:
+            if force_refresh:
+                _set_shared_scalar("_jwks_last_force_refresh_mono", time.monotonic())
+
+        keys_by_kid: Dict[str, Any] = {}
+        if raw_jwks is not None:
+            try:
+                keys_by_kid = _parse_jwks_payload(raw_jwks)
+            except Exception as exc:
+                logger.warning("Failed to parse broker JWKS payload: %s", exc)
+                keys_by_kid = {}
+
+        _set_shared_scalar("_jwks_cache", (time.monotonic(), keys_by_kid))
+        return keys_by_kid
 
 
 async def _get_broker_signing_key(kid: str) -> Any:
-    """Resolve ES256 public key for `kid`, with instant 1x cache-miss reload on unknown `kid`."""
+    """Resolve ES256 public key for `kid`, with single-flight cooldown-guarded reload on miss."""
     keys_by_kid = await _load_broker_jwks(force_refresh=False)
     pub_key = keys_by_kid.get(kid)
     if pub_key is not None:
         return pub_key
-    # Instant 1x cache-miss reload for seamless Control Plane key rotation
-    keys_by_kid = await _load_broker_jwks(force_refresh=True)
+    # Single-flight 1x cache-miss reload for seamless Control Plane key rotation,
+    # rate-limited by `_JWKS_REFRESH_COOLDOWN_SEC` against unknown-kid refresh storms.
+    keys_by_kid = await _load_broker_jwks(force_refresh=True, missing_kid=kid)
     return keys_by_kid.get(kid)
 
 
@@ -1012,13 +1264,10 @@ def _extract_request_path(request: Any) -> Optional[str]:
 
 async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
     """Read `agy:ops:settings.enforce_antigravity_client_only` from Redis (15s TTL cache, fail-closed)."""
-    global _enforce_client_cache
     now_mono = time.monotonic()
-    if (
-        _enforce_client_cache is not None
-        and (now_mono - _enforce_client_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
-    ):
-        return _enforce_client_cache[1]
+    cached = _get_shared_scalar("_enforce_client_cache")
+    if cached is not None and (now_mono - cached[0]) < _OPS_SETTINGS_CACHE_TTL_SEC:
+        return cached[1]
 
     enforced = False
     if hasattr(r, "hget"):
@@ -1039,19 +1288,16 @@ async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
                 code=503,
             ) from exc
 
-    _enforce_client_cache = (now_mono, enforced)
+    _set_shared_scalar("_enforce_client_cache", (now_mono, enforced))
     return enforced
 
 
 async def _is_zero_exposure_broker_enabled(r: Any) -> bool:
     """Read `agy:ops:settings.zero_exposure_broker_enabled` from Redis (15s TTL cache, fail-closed)."""
-    global _broker_enabled_cache
     now_mono = time.monotonic()
-    if (
-        _broker_enabled_cache is not None
-        and (now_mono - _broker_enabled_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
-    ):
-        return _broker_enabled_cache[1]
+    cached = _get_shared_scalar("_broker_enabled_cache")
+    if cached is not None and (now_mono - cached[0]) < _OPS_SETTINGS_CACHE_TTL_SEC:
+        return cached[1]
 
     enabled = True
     if hasattr(r, "hget"):
@@ -1074,7 +1320,7 @@ async def _is_zero_exposure_broker_enabled(r: Any) -> bool:
                 code=503,
             ) from exc
 
-    _broker_enabled_cache = (now_mono, enabled)
+    _set_shared_scalar("_broker_enabled_cache", (now_mono, enabled))
     return enabled
 
 
@@ -1134,7 +1380,6 @@ def _safe_request_id_for_log(headers: Optional[Mapping[str, str]]) -> Optional[s
 
 async def _is_tool_enabled(r: Any, tool_id: str) -> bool:
     """Read a managed tool switch from `agy:ops:settings` (15s TTL cache, fail-closed 503)."""
-    global _copilot_enabled_cache, _copilot_cache_synced
     cfg = _TOOL_SWITCH_CONFIG.get(tool_id)
     if cfg is None:
         return False
@@ -1142,9 +1387,10 @@ async def _is_tool_enabled(r: Any, tool_id: str) -> bool:
     now_mono = time.monotonic()
     if tool_id == "copilot":
         t_cached = _tool_enabled_cache.get("copilot")
-        c_cached = _copilot_enabled_cache
-        t_changed = t_cached != _copilot_cache_synced
-        c_changed = c_cached != _copilot_cache_synced
+        c_cached = _get_shared_scalar("_copilot_enabled_cache")
+        synced = _get_shared_scalar("_copilot_cache_synced")
+        t_changed = t_cached != synced
+        c_changed = c_cached != synced
         if t_changed and not c_changed:
             cached = t_cached
         elif c_changed and not t_changed:
@@ -1157,8 +1403,8 @@ async def _is_tool_enabled(r: Any, tool_id: str) -> bool:
             _tool_enabled_cache.pop("copilot", None)
         else:
             _tool_enabled_cache["copilot"] = cached
-        _copilot_enabled_cache = cached
-        _copilot_cache_synced = cached
+        _set_shared_scalar("_copilot_enabled_cache", cached)
+        _set_shared_scalar("_copilot_cache_synced", cached)
     else:
         cached = _tool_enabled_cache.get(tool_id)
 
@@ -1201,8 +1447,8 @@ async def _is_tool_enabled(r: Any, tool_id: str) -> bool:
     entry = (now_mono, enabled)
     _tool_enabled_cache[tool_id] = entry
     if tool_id == "copilot":
-        _copilot_enabled_cache = entry
-        _copilot_cache_synced = entry
+        _set_shared_scalar("_copilot_enabled_cache", entry)
+        _set_shared_scalar("_copilot_cache_synced", entry)
     return enabled
 
 
@@ -1215,8 +1461,8 @@ async def _is_copilot_enabled(r: Any) -> bool:
     return await _is_tool_enabled(r, "copilot")
 
 
-def _detect_managed_tool(headers: Mapping[str, str]) -> Optional[str]:
-    """Identify a managed third-party tool (`copilot`, `claude_code`, or `codex`) by header or User-Agent."""
+def _detect_all_managed_tools(headers: Mapping[str, str]) -> List[str]:
+    """Return every distinct managed tool signaled by `X-AGY-Client-Surface` or `User-Agent`."""
     surface = ""
     user_agent = ""
     for k, v in headers.items():
@@ -1225,15 +1471,22 @@ def _detect_managed_tool(headers: Mapping[str, str]) -> Optional[str]:
             surface = str(v or "").strip().lower()
         elif kl == "user-agent":
             user_agent = str(v or "").lower()
+    detected: List[str] = []
     if surface:
         for tool_id, cfg in _TOOL_SWITCH_CONFIG.items():
-            if surface in cfg["surfaces"]:
-                return tool_id
+            if surface in cfg["surfaces"] and tool_id not in detected:
+                detected.append(tool_id)
     if user_agent:
         for tool_id, cfg in _TOOL_SWITCH_CONFIG.items():
-            if any(ind in user_agent for ind in cfg["ua_indicators"]):
-                return tool_id
-    return None
+            if any(ind in user_agent for ind in cfg["ua_indicators"]) and tool_id not in detected:
+                detected.append(tool_id)
+    return detected
+
+
+def _detect_managed_tool(headers: Mapping[str, str]) -> Optional[str]:
+    """Identify a managed third-party tool (`copilot`, `claude_code`, or `codex`) by header or User-Agent."""
+    detected = _detect_all_managed_tools(headers)
+    return detected[0] if detected else None
 
 
 def _is_copilot_request(headers: Mapping[str, str]) -> bool:
@@ -1333,6 +1586,7 @@ def _validate_dpop_htu_origin(
         )
 
     htu_scheme, htu_netloc = _normalize_scheme_and_netloc(parsed_htu.scheme, parsed_htu.netloc)
+    is_prod = _is_production_env()
     public_host_env = (os.getenv("GATEWAY_PUBLIC_HOST") or "").strip()
     if public_host_env:
         candidate = public_host_env if "://" in public_host_env else f"https://{public_host_env}"
@@ -1340,6 +1594,18 @@ def _validate_dpop_htu_origin(
         exp_scheme, exp_netloc = _normalize_scheme_and_netloc(
             parsed_pub.scheme or "https", parsed_pub.netloc
         )
+        if is_prod and (exp_scheme != "https" or htu_scheme != "https"):
+            logger.error(
+                "Rejected DPoP htu with non-HTTPS scheme in production (expected=%s, got=%s).",
+                exp_scheme,
+                htu_scheme,
+            )
+            raise ProxyException(
+                message="DPoP htu must use https scheme in production.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
         if not exp_netloc or htu_netloc != exp_netloc or htu_scheme != exp_scheme:
             raise ProxyException(
                 message="DPoP htu scheme or host does not match GATEWAY_PUBLIC_HOST.",
@@ -1349,7 +1615,35 @@ def _validate_dpop_htu_origin(
             )
         return
 
-    xfh = str(headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if is_prod and not _allow_unconfigured_public_host():
+        logger.error(
+            "GATEWAY_PUBLIC_HOST is unset in production; rejecting DPoP request (fail-closed). "
+            "Configure GATEWAY_PUBLIC_HOST (or set AGY_ALLOW_UNCONFIGURED_PUBLIC_HOST=true only "
+            "for controlled non-production overrides)."
+        )
+        raise ProxyException(
+            message="Gateway public host is not configured for DPoP validation (fail-closed).",
+            type="service_unavailable",
+            param="dpop",
+            code=503,
+        )
+
+    if is_prod and htu_scheme != "https":
+        raise ProxyException(
+            message="DPoP htu must use https scheme in production.",
+            type="auth_error",
+            param="dpop",
+            code=401,
+        )
+
+    # Ignore untrusted leftmost `X-Forwarded-Host` (GFE passes client-supplied values through).
+    # In production, never trust `X-Forwarded-Host`; outside production, only honor it when
+    # authenticated by the load balancer's `MTLS_EDGE_SECRET`.
+    xfh = ""
+    if not is_prod and _has_verified_edge_secret(headers):
+        xfh_parts = [p.strip() for p in str(headers.get("x-forwarded-host") or "").split(",") if p.strip()]
+        if xfh_parts:
+            xfh = xfh_parts[-1]
     host_hdr = str(headers.get("host") or "").strip()
     req_host = xfh or host_hdr
     xfp = str(headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
@@ -1397,6 +1691,14 @@ def _validate_dpop_htu_origin(
                 code=401,
             )
         return
+
+    if is_prod and not req_host and (not url_netloc or _is_loopback_netloc(url_netloc)):
+        raise ProxyException(
+            message="DPoP htu host cannot be verified in production without Host header.",
+            type="auth_error",
+            param="dpop",
+            code=401,
+        )
 
     if url_netloc and not _is_loopback_netloc(url_netloc):
         if htu_netloc != url_netloc or htu_scheme != url_scheme:
@@ -1450,6 +1752,303 @@ async def _check_user_revoked_in_redis(
         )
 
 
+async def _check_device_revoked_in_redis(r: Any, device_id: str) -> None:
+    """Check `agy:revoked:device:<did>` directly in Redis (fail-closed)."""
+    did = str(device_id or "").strip()
+    if not did:
+        return
+    try:
+        revoked_val = await r.get(f"agy:revoked:device:{did}")
+    except Exception as exc:
+        logger.exception("Redis device revocation lookup failed for device '%s': %s", _hash_identifier(did), exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    if isinstance(revoked_val, bytes):
+        revoked_val = revoked_val.decode("utf-8", errors="replace")
+    if revoked_val is not None and str(revoked_val).strip().lower() not in ("", "0", "false"):
+        raise ProxyException(
+            message="DEVICE_REVOKED: This enrolled device has been revoked.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+
+async def _check_cert_revoked_in_redis(r: Any, fingerprints: List[Optional[str]]) -> None:
+    """Check `agy:revoked:cert:<fingerprint>` directly in Redis (fail-closed)."""
+    seen: List[str] = []
+    for raw_fp in fingerprints:
+        norm = str(raw_fp or "").strip().replace(":", "").lower()
+        if norm and norm not in seen:
+            seen.append(norm)
+    for norm_fp in seen:
+        try:
+            revoked_val = await r.get(f"agy:revoked:cert:{norm_fp}")
+        except Exception as exc:
+            logger.exception(
+                "Redis cert revocation lookup failed for cert '%s': %s",
+                _hash_identifier(norm_fp),
+                exc,
+            )
+            raise ProxyException(
+                message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+                type="service_unavailable",
+                param=None,
+                code=503,
+            ) from exc
+        if isinstance(revoked_val, bytes):
+            revoked_val = revoked_val.decode("utf-8", errors="replace")
+        if revoked_val is not None and str(revoked_val).strip().lower() not in ("", "0", "false"):
+            raise ProxyException(
+                message="CERT_REVOKED: This workstation client certificate has been revoked.",
+                type="auth_error",
+                param="client_certificate",
+                code=401,
+            )
+
+
+def _clean_policy_path(effective_path: Optional[str]) -> Optional[str]:
+    if not isinstance(effective_path, str):
+        return None
+    cleaned = effective_path.split("?", 1)[0].strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 1:
+        cleaned = cleaned.rstrip("/")
+    if "//" in cleaned or ".." in cleaned.split("/") or "\\" in cleaned:
+        return None
+    decoded = unquote(cleaned)
+    if "//" in decoded or ".." in decoded.split("/") or "\\" in decoded:
+        return None
+    return cleaned
+
+
+def _is_antigravity_allowed_path(clean_path: str) -> bool:
+    for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES:
+        if prefix in ("/v1/models", "/models"):
+            if clean_path == prefix or clean_path.startswith(prefix + "/"):
+                return True
+        elif clean_path.startswith(prefix):
+            return True
+    return False
+
+
+def _normalize_token_tool_id(raw_tool_id: Any) -> Optional[str]:
+    """Normalize an optional broker JWT `tool_id` claim; fail closed on invalid/unknown values."""
+    if raw_tool_id is None:
+        return None
+    if not isinstance(raw_tool_id, str):
+        raise ProxyException(
+            message="TOKEN_TOOL_MISMATCH: Broker token contains an invalid tool_id claim.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+    cleaned = raw_tool_id.strip().lower()
+    if not cleaned:
+        raise ProxyException(
+            message="TOKEN_TOOL_MISMATCH: Broker token tool_id claim must not be empty.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+    if cleaned in _TOOL_SWITCH_CONFIG:
+        return cleaned
+    for tool_id, cfg in _TOOL_SWITCH_CONFIG.items():
+        if cleaned == tool_id.replace("_", "-") or cleaned in cfg["surfaces"]:
+            return tool_id
+    if cleaned in ("antigravity", "agy", "jetski"):
+        return "antigravity"
+    raise ProxyException(
+        message="TOKEN_TOOL_MISMATCH: Broker token tool_id is not recognized.",
+        type="auth_error",
+        param="authorization",
+        code=403,
+    )
+
+
+def _is_master_api_key(candidate: str) -> bool:
+    cleaned = (candidate or "").strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    if not cleaned:
+        return False
+    master_key = (os.getenv("LITELLM_MASTER_KEY") or "").strip()
+    if not master_key:
+        proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+        if proxy_server is not None:
+            master_key = str(getattr(proxy_server, "master_key", "") or "").strip()
+    if not master_key:
+        return False
+    return hmac.compare_digest(cleaned.encode("utf-8"), master_key.encode("utf-8"))
+
+
+def _raise_policy_rejection(
+    *,
+    error_code: str,
+    message: str,
+    log_message: str,
+    param: str,
+    headers: Mapping[str, str],
+    clean_path: Optional[str],
+    tool_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    sa_id: Optional[str] = None,
+) -> None:
+    _log_structured(
+        "WARNING",
+        log_message,
+        agy_siem_event="policy_rejection",
+        http_status=403,
+        error_code=error_code,
+        client_surface=_safe_client_surface_for_log(headers, tool_id=tool_id),
+        path=_safe_path_for_log(clean_path),
+        user_id=_safe_actor_id_for_log(user_id),
+        device_id=_safe_actor_id_for_log(device_id),
+        sa_id=_safe_actor_id_for_log(sa_id),
+        request_id=_safe_request_id_for_log(headers),
+    )
+    raise ProxyException(
+        message=message,
+        type="auth_error",
+        param=param,
+        code=403,
+    )
+
+
+async def _enforce_managed_tool_policy(
+    r: Any,
+    headers: Mapping[str, str],
+    clean_path: Optional[str],
+    *,
+    user_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    sa_id: Optional[str] = None,
+    token_tool_id: Optional[str] = None,
+) -> Optional[str]:
+    """Enforce managed tool switches, header consistency, `allowed_paths`, and optional `tool_id` binding."""
+    detected_tools = _detect_all_managed_tools(headers)
+    for tool_id in detected_tools:
+        await _refuse_disabled_tool(
+            r,
+            tool_id,
+            headers=headers,
+            path=clean_path,
+            user_id=user_id,
+            device_id=device_id,
+            sa_id=sa_id,
+        )
+
+    if len(detected_tools) > 1:
+        _raise_policy_rejection(
+            error_code="CLIENT_TOOL_MISMATCH",
+            message="CLIENT_TOOL_MISMATCH: Conflicting client tool identifiers in request headers.",
+            log_message="Blocked request with conflicting managed tool signals",
+            param=CLIENT_SURFACE_HEADER,
+            headers=headers,
+            clean_path=clean_path,
+            tool_id=detected_tools[0],
+            user_id=user_id,
+            device_id=device_id,
+            sa_id=sa_id,
+        )
+
+    managed_tool = detected_tools[0] if detected_tools else None
+    is_otel_path = bool(clean_path and clean_path.startswith("/agy-otel/"))
+
+    if token_tool_id is not None:
+        if token_tool_id in _TOOL_SWITCH_CONFIG and token_tool_id not in detected_tools:
+            await _refuse_disabled_tool(
+                r,
+                token_tool_id,
+                headers=headers,
+                path=clean_path,
+                user_id=user_id,
+                device_id=device_id,
+                sa_id=sa_id,
+            )
+        surface = ""
+        user_agent = ""
+        for k, v in headers.items():
+            kl = str(k).lower()
+            if kl == CLIENT_SURFACE_HEADER:
+                surface = str(v or "").strip().lower()
+            elif kl == "user-agent":
+                user_agent = str(v or "").lower()
+
+        if token_tool_id == "antigravity":
+            surface_ok = (
+                not surface
+                or surface in ("desktop", "vscode", "cli", "hub", "acp")
+                or any(ind in surface for ind in ANTIGRAVITY_CLIENT_INDICATORS)
+            )
+            path_ok = clean_path is not None and _is_antigravity_allowed_path(clean_path)
+            if managed_tool is not None or not surface_ok or not path_ok:
+                _raise_policy_rejection(
+                    error_code="TOKEN_TOOL_MISMATCH",
+                    message="TOKEN_TOOL_MISMATCH: Broker token is bound to Antigravity and cannot be used for this tool or endpoint.",
+                    log_message="Blocked broker token tool_id mismatch (antigravity)",
+                    param="authorization",
+                    headers=headers,
+                    clean_path=clean_path,
+                    tool_id=managed_tool or token_tool_id,
+                    user_id=user_id,
+                    device_id=device_id,
+                    sa_id=sa_id,
+                )
+        else:
+            cfg = _TOOL_SWITCH_CONFIG[token_tool_id]
+            allowed_surfaces = set(cfg["surfaces"]) | {
+                token_tool_id,
+                token_tool_id.replace("_", "-"),
+            }
+            surface_ok = not surface or surface in allowed_surfaces
+            ua_claims_agy = managed_tool is None and any(
+                ind in user_agent for ind in ANTIGRAVITY_CLIENT_INDICATORS
+            )
+            path_ok = is_otel_path or (clean_path is not None and clean_path in cfg["allowed_paths"])
+            if (
+                (managed_tool is not None and managed_tool != token_tool_id)
+                or not surface_ok
+                or ua_claims_agy
+                or not path_ok
+            ):
+                _raise_policy_rejection(
+                    error_code="TOKEN_TOOL_MISMATCH",
+                    message=f"TOKEN_TOOL_MISMATCH: Broker token is bound to '{token_tool_id}' and cannot be used for this tool or endpoint.",
+                    log_message=f"Blocked broker token tool_id mismatch ({token_tool_id})",
+                    param="authorization",
+                    headers=headers,
+                    clean_path=clean_path,
+                    tool_id=managed_tool or token_tool_id,
+                    user_id=user_id,
+                    device_id=device_id,
+                    sa_id=sa_id,
+                )
+
+    if managed_tool is not None and not is_otel_path:
+        if clean_path is None or clean_path not in _TOOL_SWITCH_CONFIG[managed_tool]["allowed_paths"]:
+            _raise_policy_rejection(
+                error_code="NON_ANTIGRAVITY_CLIENT_BLOCKED",
+                message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Only approved tools can use this gateway.",
+                log_message="Blocked unapproved client or disallowed client path",
+                param="user-agent",
+                headers=headers,
+                clean_path=clean_path,
+                tool_id=managed_tool,
+                user_id=user_id,
+                device_id=device_id,
+                sa_id=sa_id,
+            )
+
+    return managed_tool
+
+
 async def _enforce_antigravity_client_policy(
     r: Any,
     headers: Dict[str, str],
@@ -1458,35 +2057,28 @@ async def _enforce_antigravity_client_policy(
     user_id: Optional[str] = None,
     device_id: Optional[str] = None,
     sa_id: Optional[str] = None,
+    token_tool_id: Optional[str] = None,
 ) -> None:
     """
-    Enforce managed tool switches and "approved tools only" consistently across DPoP & mTLS.
+    Enforce managed tool switches, `allowed_paths`, header consistency, optional `tool_id` binding,
+    and "approved tools only" consistently across DPoP, mTLS, and delegated virtual keys.
 
     - Managed tool switch (`copilot_enabled`, `claude_code_enabled`, `codex_enabled`) off: refused in every mode.
+    - Detected managed tool `allowed_paths` and conflicting surface/UA signals: enforced in every mode.
     - `agy:ops:settings.enforce_antigravity_client_only` on: only Antigravity may call the gateway,
       plus enabled managed tools on their configured `allowed_paths` (`COPILOT_ALLOWED_PATHS`,
-      `CLAUDE_CODE_ALLOWED_PATHS`, `CODEX_ALLOWED_PATHS`).
-
-    `User-Agent` / `X-AGY-Client-Surface` are policy guardrails while DPoP identity, revocation,
-    RBAC, budgets, route allowlist, and Model Armor are the server-side security boundary.
+      `CLAUDE_CODE_ALLOWED_PATHS`, `CODEX_ALLOWED_PATHS`), failing closed when `clean_path is None`.
     """
-    clean_path: Optional[str] = None
-    if isinstance(effective_path, str):
-        clean_path = effective_path.split("?", 1)[0]
-        if len(clean_path) > 1:
-            clean_path = clean_path.rstrip("/")
-
-    managed_tool = _detect_managed_tool(headers)
-    if managed_tool is not None:
-        await _refuse_disabled_tool(
-            r,
-            managed_tool,
-            headers=headers,
-            path=clean_path,
-            user_id=user_id,
-            device_id=device_id,
-            sa_id=sa_id,
-        )
+    clean_path = _clean_policy_path(effective_path)
+    managed_tool = await _enforce_managed_tool_policy(
+        r,
+        headers,
+        clean_path,
+        user_id=user_id,
+        device_id=device_id,
+        sa_id=sa_id,
+        token_tool_id=token_tool_id,
+    )
     if not await _is_strict_antigravity_client_enforced(r):
         return
     # Strongly authenticated OTLP telemetry ingestion (`/agy-otel/*`) is exempt from User-Agent
@@ -1496,11 +2088,7 @@ async def _enforce_antigravity_client_policy(
         return
     if managed_tool is not None and clean_path in _TOOL_SWITCH_CONFIG[managed_tool]["allowed_paths"]:
         return
-    path_allowed = (
-        True
-        if clean_path is None
-        else any(clean_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES)
-    )
+    path_allowed = False if clean_path is None else _is_antigravity_allowed_path(clean_path)
     client_signal = (
         f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
     ).lower()
@@ -1508,25 +2096,111 @@ async def _enforce_antigravity_client_policy(
         ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS
     )
     if not path_allowed or not client_allowed:
-        _log_structured(
-            "WARNING",
-            "Blocked unapproved client or disallowed client path",
-            agy_siem_event="policy_rejection",
-            http_status=403,
+        _raise_policy_rejection(
             error_code="NON_ANTIGRAVITY_CLIENT_BLOCKED",
-            client_surface=_safe_client_surface_for_log(headers, tool_id=managed_tool),
-            path=_safe_path_for_log(clean_path),
-            user_id=_safe_actor_id_for_log(user_id),
-            device_id=_safe_actor_id_for_log(device_id),
-            sa_id=_safe_actor_id_for_log(sa_id),
-            request_id=_safe_request_id_for_log(headers),
-        )
-        raise ProxyException(
             message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Only approved tools can use this gateway.",
-            type="auth_error",
+            log_message="Blocked unapproved client or disallowed client path",
             param="user-agent",
-            code=403,
+            headers=headers,
+            clean_path=clean_path,
+            tool_id=managed_tool,
+            user_id=user_id,
+            device_id=device_id,
+            sa_id=sa_id,
         )
+
+
+_EXEMPT_INTERNAL_VK_AUTH_PHASES = frozenset({"eval_runner", "model_preflight"})
+
+
+def _is_truthy_metadata_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw == 1
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1")
+    return False
+
+
+async def _is_verified_internal_service_vk(raw_token: str) -> bool:
+    """Return True only when `raw_token` resolves to an active, unexpired LiteLLM virtual key
+    whose server-side metadata marks it as `eval_runner` or `model_preflight`.
+
+    Never inspects spoofable request headers (such as `X-AGY-Client-Surface`).
+    Fails closed (`False`) whenever LiteLLM key metadata cannot be verified.
+    """
+    candidate = str(raw_token or "").strip()
+    if candidate.lower().startswith("bearer "):
+        candidate = candidate[7:].strip()
+    if not candidate:
+        return False
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        return False
+    prisma_client = getattr(proxy_server, "prisma_client", None)
+    user_api_key_cache = getattr(proxy_server, "user_api_key_cache", None)
+    if prisma_client is None and user_api_key_cache is None:
+        return False
+    proxy_logging_obj = getattr(proxy_server, "proxy_logging_obj", None)
+    hashed = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    try:
+        from litellm.proxy.auth.auth_checks import get_key_object  # type: ignore[import-not-found]
+
+        sig = inspect.signature(get_key_object)
+        call_kwargs: Dict[str, Any] = {
+            "hashed_token": hashed,
+            "prisma_client": prisma_client,
+            "user_api_key_cache": user_api_key_cache,
+            "parent_otel_span": None,
+            "proxy_logging_obj": proxy_logging_obj,
+        }
+        filtered = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+        key_obj = get_key_object(**filtered)
+        if inspect.isawaitable(key_obj):
+            key_obj = await key_obj
+    except Exception:
+        return False
+    if key_obj is None:
+        return False
+    is_map = isinstance(key_obj, Mapping)
+    blocked = key_obj.get("blocked") if is_map else getattr(key_obj, "blocked", None)
+    if _is_truthy_metadata_flag(blocked):
+        return False
+    expires = key_obj.get("expires") if is_map else getattr(key_obj, "expires", None)
+    if expires is not None:
+        exp_dt: Optional[dt.datetime] = None
+        if isinstance(expires, dt.datetime):
+            exp_dt = expires if expires.tzinfo else expires.replace(tzinfo=dt.timezone.utc)
+        elif isinstance(expires, str):
+            exp_str = expires.strip()
+            if exp_str:
+                try:
+                    parsed_exp = dt.datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                    exp_dt = parsed_exp if parsed_exp.tzinfo else parsed_exp.replace(tzinfo=dt.timezone.utc)
+                except ValueError:
+                    return False
+        else:
+            return False
+        if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
+            return False
+    meta = (key_obj.get("metadata") if is_map else getattr(key_obj, "metadata", None)) or {}
+    auth_phase = (
+        str(meta.get("auth_phase") or "").strip().lower()
+        if isinstance(meta, Mapping)
+        else ""
+    )
+    if auth_phase in _EXEMPT_INTERNAL_VK_AUTH_PHASES:
+        return True
+    top_eval = key_obj.get("is_eval_runner") if is_map else getattr(key_obj, "is_eval_runner", None)
+    if _is_truthy_metadata_flag(top_eval):
+        return True
+    if isinstance(meta, Mapping) and (
+        _is_truthy_metadata_flag(meta.get("is_eval_runner"))
+        or _is_truthy_metadata_flag(meta.get("is_eval_key"))
+    ):
+        return True
+    return False
 
 
 def _strip_ip_port(candidate: str) -> str:
@@ -1601,7 +2275,24 @@ def _extract_caller_ip(
 ) -> Optional[Any]:
     """Extract normalized caller IP (`IPv4Address`/`IPv6Address`) from X-Forwarded-For or client host."""
     raw_ip = ""
-    xff = _read_xff_header(headers)
+    raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
+    configured_hops: Optional[int] = None
+    if raw_hops:
+        try:
+            parsed_hops = int(raw_hops)
+            if parsed_hops >= 1:
+                configured_hops = min(10, parsed_hops)
+        except ValueError:
+            configured_hops = None
+
+    raw_req_headers = getattr(request, "headers", None)
+    if raw_req_headers is not None and (
+        callable(getattr(raw_req_headers, "getlist", None))
+        or callable(getattr(raw_req_headers, "multi_items", None))
+    ):
+        xff = _read_xff_header(raw_req_headers) or _read_xff_header(headers)
+    else:
+        xff = _read_xff_header(headers)
     if xff:
         candidates: List[str] = []
         for raw_tok in xff.split(","):
@@ -1614,16 +2305,6 @@ def _extract_caller_ip(
             except ValueError:
                 continue
         if candidates:
-            raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
-            configured_hops: Optional[int] = None
-            if raw_hops:
-                try:
-                    parsed_hops = int(raw_hops)
-                    if parsed_hops >= 1:
-                        configured_hops = min(10, parsed_hops)
-                except ValueError:
-                    configured_hops = None
-
             if configured_hops is not None:
                 # Match Control Plane / Terraform `TRUSTED_PROXY_HOPS` (1 = direct Cloud Run GFE,
                 # 2 = Cloud Run behind one additional external or internal load balancer). Count
@@ -1641,7 +2322,7 @@ def _extract_caller_ip(
                 if not raw_ip:
                     raw_ip = candidates[-1]
 
-    if not raw_ip and headers:
+    if not raw_ip and not raw_hops and headers:
         for alt_hdr in ("x-real-ip", "x-envoy-external-address"):
             cand = _strip_ip_port(headers.get(alt_hdr, ""))
             if cand:
@@ -1815,30 +2496,11 @@ async def _authenticate_workload_broker_token(
             code=401,
         )
 
-    iat = tok_payload.get("iat")
-    exp = tok_payload.get("exp")
-    if not _is_numeric_timestamp(iat) or not _is_numeric_timestamp(exp):
-        raise ProxyException(
-            message="Workload broker token missing valid iat/exp timestamps.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
     now = time.time()
-    if now > float(exp) + TOKEN_EXP_CLOCK_SKEW_SEC:
-        raise ProxyException(
-            message="Workload broker token has expired.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
-    if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
-        raise ProxyException(
-            message="Workload broker token lifetime exceeds maximum allowed duration.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
+    iat, _ = _validate_broker_token_timestamps(
+        tok_payload, now, label="Workload broker token"
+    )
+    bound_tool_id = _normalize_token_tool_id(tok_payload.get("tool_id"))
 
     raw_cohort_exp = tok_payload.get("cohort_exp")
     if raw_cohort_exp is not None:
@@ -1986,54 +2648,14 @@ async def _authenticate_workload_broker_token(
     await _check_user_revoked_in_redis(r, mapped_user_id, param="authorization")
 
     # Verify team active status and cohort expiration from Redis when published
+    await _check_team_not_revoked_in_redis(r, team_id, param="authorization")
+    await _check_team_policy_not_expired(r, team_id, param="authorization", now=now)
     try:
-        revoked_team = await r.get(f"agy:revoked:team:{team_id}")
-        if isinstance(revoked_team, bytes):
-            revoked_team = revoked_team.decode("utf-8", errors="replace")
-        if revoked_team is not None and str(revoked_team).strip().lower() not in ("", "0", "false"):
-            raise ProxyException(
-                message=f"TEAM_INACTIVE: Team '{team_id}' has been deactivated.",
-                type="auth_error",
-                param="authorization",
-                code=403,
-            )
-        if hasattr(r, "hgetall"):
-            team_pol = await r.hgetall(f"agy:policy:team:{team_id}")
-            if isinstance(team_pol, Mapping) and team_pol:
-                raw_ta = team_pol.get("team_active")
-                if isinstance(raw_ta, bytes):
-                    raw_ta = raw_ta.decode("utf-8", errors="replace")
-                raw_ts = team_pol.get("status")
-                if isinstance(raw_ts, bytes):
-                    raw_ts = raw_ts.decode("utf-8", errors="replace")
-                if str(raw_ta or "").strip().lower() == "false" or str(raw_ts or "").strip().lower() in (
-                    "inactive",
-                    "suspended",
-                    "disabled",
-                ):
-                    raise ProxyException(
-                        message=f"TEAM_INACTIVE: Team '{team_id}' is inactive.",
-                        type="auth_error",
-                        param="authorization",
-                        code=403,
-                    )
-                raw_team_exp = team_pol.get("cohort_expires_at") or team_pol.get("expires_at")
-                if isinstance(raw_team_exp, bytes):
-                    raw_team_exp = raw_team_exp.decode("utf-8", errors="replace")
-                if raw_team_exp is not None and str(raw_team_exp).strip():
-                    parsed_team_exp = _parse_cohort_expiry_epoch(raw_team_exp)
-                    if parsed_team_exp is None or now > parsed_team_exp:
-                        raise ProxyException(
-                            message="COHORT_EXPIRED: Workload team cohort access period has expired.",
-                            type="auth_error",
-                            param="authorization",
-                            code=403,
-                        )
         sa_record = await _lookup_user_by_id(mapped_user_id)
         live_sa_allowed_models: Optional[List[str]] = None
         if isinstance(sa_record, Mapping):
             sa_status = str(sa_record.get("status") or "active").strip().lower()
-            if sa_status != "active" or sa_record.get("team_active") is False:
+            if sa_status != "active" or _is_explicit_false(sa_record.get("team_active")):
                 raise ProxyException(
                     message=f"TEAM_INACTIVE: Workload '{sa_id}' or team '{team_id}' is inactive.",
                     type="auth_error",
@@ -2071,6 +2693,7 @@ async def _authenticate_workload_broker_token(
                 if live_sa_team and live_sa_team != team_id:
                     team_id = live_sa_team
                     await _check_team_not_revoked_in_redis(r, team_id, param="authorization")
+                    await _check_team_policy_not_expired(r, team_id, param="authorization", now=now)
             live_sa_allowed_models = _parse_string_list_any(
                 sa_record.get("allowed_models")
                 if sa_record.get("allowed_models") is not None
@@ -2087,25 +2710,23 @@ async def _authenticate_workload_broker_token(
             code=503,
         ) from exc
 
-    managed_tool = _detect_managed_tool(headers)
-    if managed_tool is not None:
-        await _refuse_disabled_tool(
-            r,
-            managed_tool,
-            headers=headers,
-            path=_extract_request_path(request),
-            user_id=mapped_user_id,
-            sa_id=sa_id,
-        )
+    await _enforce_managed_tool_policy(
+        r,
+        headers,
+        _clean_policy_path(_extract_request_path(request)),
+        user_id=mapped_user_id,
+        sa_id=sa_id,
+        token_tool_id=bound_tool_id,
+    )
 
     tok_allowed_models = _parse_string_list_any(tok_payload.get("allowed_models"))
     effective_sa_allowed_models: Optional[List[str]] = None
-    if tok_allowed_models and live_sa_allowed_models:
+    if tok_allowed_models is not None and live_sa_allowed_models is not None:
         live_lower = {m.lower() for m in live_sa_allowed_models}
         effective_sa_allowed_models = [m for m in tok_allowed_models if m.lower() in live_lower]
-    elif live_sa_allowed_models:
+    elif live_sa_allowed_models is not None:
         effective_sa_allowed_models = list(live_sa_allowed_models)
-    elif tok_allowed_models:
+    elif tok_allowed_models is not None:
         effective_sa_allowed_models = list(tok_allowed_models)
 
     tpm_limit = _opt_positive_int(tok_payload.get("tpm_limit"))
@@ -2123,11 +2744,13 @@ async def _authenticate_workload_broker_token(
         "auth_phase": "ci_workload",
         "client_surface": "ci_workload",
     }
+    if bound_tool_id is not None:
+        sa_metadata["token_tool_id"] = bound_tool_id
     if effective_sa_allowed_models is not None:
         sa_metadata["allowed_models"] = effective_sa_allowed_models
 
     return UserAPIKeyAuth(
-        api_key=f"sa:{sa_id[:24]}",
+        api_key=f"sa:{_hash_identifier(sa_id)}",
         user_id=mapped_user_id,
         team_id=team_id,
         end_user_id=end_user_id,
@@ -2231,30 +2854,9 @@ async def _authenticate_dpop_broker_token(
             code=401,
         )
 
-    iat = tok_payload.get("iat")
-    exp = tok_payload.get("exp")
-    if not _is_numeric_timestamp(iat) or not _is_numeric_timestamp(exp):
-        raise ProxyException(
-            message="Broker access token missing valid iat/exp timestamps.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
     now = time.time()
-    if now > float(exp) + TOKEN_EXP_CLOCK_SKEW_SEC:
-        raise ProxyException(
-            message="Broker access token has expired.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
-    if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
-        raise ProxyException(
-            message="Broker access token lifetime exceeds maximum allowed duration.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
+    _validate_broker_token_timestamps(tok_payload, now, label="Broker access token")
+    bound_tool_id = _normalize_token_tool_id(tok_payload.get("tool_id"))
 
     sub = str(tok_payload.get("sub") or "").strip()
     did = str(tok_payload.get("did") or "").strip()
@@ -2446,32 +3048,15 @@ async def _authenticate_dpop_broker_token(
         )
 
     # 1. Instant device revocation check
-    try:
-        revoked_val = await r.get(f"agy:revoked:device:{did}")
-    except Exception as exc:
-        logger.exception("Redis device revocation lookup failed for device '%s': %s", did, exc)
-        raise ProxyException(
-            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
-            type="service_unavailable",
-            param=None,
-            code=503,
-        ) from exc
-    if isinstance(revoked_val, bytes):
-        revoked_val = revoked_val.decode("utf-8", errors="replace")
-    if revoked_val is not None and str(revoked_val).strip().lower() not in ("", "0", "false"):
-        raise ProxyException(
-            message="DEVICE_REVOKED: This enrolled device has been revoked.",
-            type="auth_error",
-            param="authorization",
-            code=401,
-        )
+    await _check_device_revoked_in_redis(r, did)
 
     # 1b. Instant user-level revocation check (bypasses 5s _identity_cache window)
     await _check_user_revoked_in_redis(r, sub, param="authorization", email=email)
 
-    # 2. Anti-replay via atomic Redis SET NX EX 180
+    # 2. Anti-replay via atomic Redis SET NX EX 300 (scoped by SHA-256 of device ID)
+    did_sha256 = hashlib.sha256(did.encode("utf-8")).hexdigest()
     jti_sha256 = hashlib.sha256(dpop_jti.encode("utf-8")).hexdigest()
-    replay_key = f"agy:dpop:jti:{jti_sha256}"
+    replay_key = f"agy:dpop:jti:{did_sha256}:{jti_sha256}"
     try:
         replay_ok = await r.set(replay_key, "1", ex=DPOP_JTI_TTL_SEC, nx=True)
     except Exception as exc:
@@ -2491,9 +3076,11 @@ async def _authenticate_dpop_broker_token(
         )
 
     # 3. Live user status, cohort expiration & velocity limits from Redis
+    used_email_fallback = False
     try:
         record = await _lookup_user_by_id(sub)
         if record is None:
+            used_email_fallback = True
             record = await _lookup_user_by_email(email)
     except Exception as exc:
         logger.exception("Redis live user status lookup failed for user '%s': %s", sub, exc)
@@ -2520,8 +3107,19 @@ async def _authenticate_dpop_broker_token(
             code=403,
         )
 
+    resolved_user_id = str(record.get("user_id") or "").strip()
+    if used_email_fallback:
+        await _check_device_revoked_in_redis(r, did)
+        await _check_user_revoked_in_redis(
+            r, resolved_user_id or sub, param="authorization", email=email
+        )
+    elif resolved_user_id and resolved_user_id != sub:
+        await _check_user_revoked_in_redis(
+            r, resolved_user_id, param="authorization", email=email
+        )
+
     user_status = str(record.get("status") or "active").strip().lower()
-    if user_status != "active" or record.get("team_active") is False:
+    if user_status != "active" or _is_explicit_false(record.get("team_active")):
         raise ProxyException(
             message=f"Access denied: user '{effective_email}' is '{user_status}'.",
             type="auth_error",
@@ -2553,14 +3151,19 @@ async def _authenticate_dpop_broker_token(
         secondary_team_ids,
         team_bu_map,
     ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
-    if effective_team_id != primary_team_id:
-        await _check_team_not_revoked_in_redis(r, effective_team_id, param=TEAM_OVERRIDE_HEADER)
-        await _check_team_policy_not_expired(r, effective_team_id, param=TEAM_OVERRIDE_HEADER, now=now)
+    team_param = TEAM_OVERRIDE_HEADER if effective_team_id != primary_team_id else "authorization"
+    await _check_team_not_revoked_in_redis(r, effective_team_id, param=team_param)
+    await _check_team_policy_not_expired(r, effective_team_id, param=team_param, now=now)
 
-    # 4. Optional strict Antigravity client enforcement
+    # 4. Managed tool isolation, optional token tool_id binding & strict client enforcement
     effective_path = req_path if req_path is not None else htu_path
     await _enforce_antigravity_client_policy(
-        r, headers, effective_path, user_id=sub, device_id=did
+        r,
+        headers,
+        effective_path,
+        user_id=sub,
+        device_id=did,
+        token_tool_id=bound_tool_id,
     )
 
     dpop_metadata: Dict[str, Any] = {
@@ -2573,13 +3176,15 @@ async def _authenticate_dpop_broker_token(
         "auth_phase": "citizen_dpop",
         "device_id": did,
     }
+    if bound_tool_id is not None:
+        dpop_metadata["token_tool_id"] = bound_tool_id
     if secondary_team_ids:
         dpop_metadata["secondary_team_ids"] = secondary_team_ids
     if team_bu_map:
         dpop_metadata["team_bu_map"] = team_bu_map
 
     return UserAPIKeyAuth(
-        api_key=f"dpop:{did[:16]}",
+        api_key=f"dpop:{_hash_identifier(did)}",
         user_id=sub,
         team_id=effective_team_id,
         tpm_limit=tpm_limit,
@@ -2677,14 +3282,29 @@ async def _authenticate_mtls_workstation(
         )
 
     user_id = str(record.get("user_id") or "")
-    # Instant user-level revocation check BEFORE trusting cached active status
+    # Instant user-level and certificate-level revocation checks BEFORE trusting cached active status
     if user_id:
         await _check_user_revoked_in_redis(r, user_id, param="client_certificate", email=email)
+
+    raw_hdr_fingerprint = headers.get(CERT_FINGERPRINT_HEADER, "").strip()
+    fingerprint = (
+        raw_hdr_fingerprint
+        or leaf_fingerprint
+        or hashlib.sha256(email.encode("utf-8")).hexdigest()
+    )
+    await _check_cert_revoked_in_redis(r, [raw_hdr_fingerprint, leaf_fingerprint, fingerprint])
 
     user_status = str(record.get("status") or "active").strip().lower()
     if user_status != "active":
         raise ProxyException(
             message=f"Access denied: workstation identity '{email}' is '{user_status}'.",
+            type="auth_error",
+            param="client_certificate",
+            code=403,
+        )
+    if _is_explicit_false(record.get("team_active")):
+        raise ProxyException(
+            message=f"TEAM_INACTIVE: Access denied for workstation identity '{email}' (team is inactive).",
             type="auth_error",
             param="client_certificate",
             code=403,
@@ -2701,11 +3321,6 @@ async def _authenticate_mtls_workstation(
                 code=403,
             )
 
-    fingerprint = (
-        headers.get(CERT_FINGERPRINT_HEADER, "")
-        or leaf_fingerprint
-        or hashlib.sha256(email.encode("utf-8")).hexdigest()
-    )
     primary_team_id = str(record.get("team_id") or "")
     primary_bu_id = str(record.get("bu_id") or "bu-unassigned")
     org_id = str(record.get("org_id") or "org-default")
@@ -2723,9 +3338,9 @@ async def _authenticate_mtls_workstation(
         secondary_team_ids,
         team_bu_map,
     ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
-    if team_id != primary_team_id:
-        await _check_team_not_revoked_in_redis(r, team_id, param=TEAM_OVERRIDE_HEADER)
-        await _check_team_policy_not_expired(r, team_id, param=TEAM_OVERRIDE_HEADER)
+    team_param = TEAM_OVERRIDE_HEADER if team_id != primary_team_id else "client_certificate"
+    await _check_team_not_revoked_in_redis(r, team_id, param=team_param)
+    await _check_team_policy_not_expired(r, team_id, param=team_param)
 
     # Enforce strict Antigravity client-only policy on mTLS workstations (parity with DPoP)
     await _enforce_antigravity_client_policy(
@@ -2752,7 +3367,7 @@ async def _authenticate_mtls_workstation(
         mtls_metadata["team_bu_map"] = team_bu_map
 
     return UserAPIKeyAuth(
-        api_key=f"mtls:{fingerprint[:16]}",
+        api_key=f"mtls:{_hash_identifier(fingerprint)}",
         user_id=user_id,
         team_id=team_id,
         tpm_limit=tpm_limit,
@@ -2782,6 +3397,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         if candidate.startswith(BROKER_TOKEN_PREFIX):
             token = candidate
     has_delegated_key_header = False
+    delegated_header_token = ""
     if not token:
         auth_hdr = headers.get("authorization", "")
         auth_lower = auth_hdr.lower()
@@ -2791,6 +3407,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
                 token = candidate
             elif candidate and candidate != MTLS_SENTINEL_API_KEY:
                 has_delegated_key_header = True
+                delegated_header_token = candidate
         elif auth_lower.startswith("dpop "):
             candidate = auth_hdr[5:].strip()
             if candidate.startswith(BROKER_TOKEN_PREFIX):
@@ -2803,6 +3420,8 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
                     break
                 if candidate and candidate != MTLS_SENTINEL_API_KEY:
                     has_delegated_key_header = True
+                    if not delegated_header_token:
+                        delegated_header_token = candidate
 
     # Zero-Exposure DPoP Citizen/Broker authentication path (`agy_bt_<es256-jwt>`)
     if token.startswith(BROKER_TOKEN_PREFIX):
@@ -2814,21 +3433,21 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
 
     # If caller presented a real LiteLLM virtual key / master key (not our mTLS sentinel),
     # or supplied a non-broker key header that LiteLLM could delegate when `api_key` is absent,
-    # enforce managed-tool kill-switches before letting LiteLLM built-in auth validate it.
+    # enforce managed-tool kill-switches, `allowed_paths`, and strict client policy for all
+    # non-master keys before letting LiteLLM built-in auth validate the key.
     if (token and not is_mtls_sentinel) or (
         not is_mtls_sentinel
         and not cert_present
         and not has_edge_header
         and has_delegated_key_header
     ):
-        managed_tool = _detect_managed_tool(headers)
-        if managed_tool is not None:
+        delegated_token = token or delegated_header_token
+        if not _is_master_api_key(delegated_token):
             try:
                 r = await _get_redis()
             except Exception as exc:
                 logger.exception(
-                    "Redis connection unavailable during %s switch check: %s",
-                    managed_tool,
+                    "Redis connection unavailable during delegated key policy check: %s",
                     exc,
                 )
                 raise ProxyException(
@@ -2837,9 +3456,10 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
                     param=None,
                     code=503,
                 ) from exc
-            await _refuse_disabled_tool(
-                r, managed_tool, headers=headers, path=_extract_request_path(request)
-            )
+            if not await _is_verified_internal_service_vk(delegated_token):
+                await _enforce_antigravity_client_policy(
+                    r, headers, _extract_request_path(request)
+                )
         if token:
             raise ValueError("delegate_to_litellm_virtual_key")
         raise ValueError("no_mtls_credentials_present")
@@ -2849,3 +3469,42 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ValueError("no_mtls_credentials_present")
 
     return await _authenticate_mtls_workstation(request, headers)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SHARED_SCALAR_SPECS:
+        return _get_shared_scalar(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals().keys()) | set(_SHARED_SCALAR_SPECS.keys()))
+
+
+class _SharedStateModule(types.ModuleType):
+    """Module proxy redirecting scalar cache/client attributes to `_PROCESS_SHARED_STATE`."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in _SHARED_SCALAR_SPECS:
+            return _get_shared_scalar(name)
+        return types.ModuleType.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _SHARED_SCALAR_SPECS:
+            _set_shared_scalar(name, value)
+            return
+        types.ModuleType.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _SHARED_SCALAR_SPECS:
+            _, default_val = _SHARED_SCALAR_SPECS[name]
+            _set_shared_scalar(name, default_val)
+            return
+        types.ModuleType.__delattr__(self, name)
+
+
+_SHARED_MODULE_CLS = _PROCESS_SHARED_STATE.setdefault("shared_module_cls", _SharedStateModule)
+_registered_mod = sys.modules.get(__name__)
+if _registered_mod is not None and getattr(_registered_mod, "__dict__", None) is _THIS_GLOBALS:
+    if isinstance(_registered_mod, types.ModuleType) and type(_registered_mod) is not _SHARED_MODULE_CLS:
+        _registered_mod.__class__ = _SHARED_MODULE_CLS

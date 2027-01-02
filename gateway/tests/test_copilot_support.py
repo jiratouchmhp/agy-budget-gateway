@@ -276,7 +276,8 @@ class CopilotPolicyTests(unittest.IsolatedAsyncioTestCase):
         ), self.assertLogs(custom_auth.logger, "ERROR"):
             refusal = await self._refusal(self._with_virtual_key(FROM_COPILOT["extension header"]))
             self.assertEqual(refusal.code, 503)
-            self.assertTrue(await self._with_virtual_key({}))
+            refusal_other = await self._refusal(self._with_virtual_key({}))
+            self.assertEqual(refusal_other.code, 503)
 
     async def test_the_switch_is_remembered_for_15_seconds_or_until_the_caches_are_cleared(self) -> None:
         copilot = FROM_COPILOT["extension header"]

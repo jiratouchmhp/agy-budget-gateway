@@ -289,6 +289,7 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
         # Even when monthly_uncapped="1", rpm_limit must still enforce!
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {
             "limit_micro_usd": "100000000",
             "monthly_uncapped": "1",
@@ -353,8 +354,9 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1", "rpm_limit": "5"}
-        vm.hashes["agy:policy:team:t1"] = {"tpm_limit": "1000"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1", "tpm_limit": "1000"}
 
         now_ts = 1_797_912_015  # 15s into minute -> retry_after = 45
         minute_bucket = now_ts // 60
@@ -404,6 +406,8 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {
             "limit_micro_usd": "100000000",
             "max_parallel_requests": "2",
@@ -475,7 +479,8 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r5[0], "BLOCK")
         self.assertEqual(r5[1], "team_monthly")
-        self.assertEqual(len(r5), 5)  # Budget block preserves 5-tuple augmented format
+        self.assertEqual(len(r5), 11)  # Budget block returns 11-tuple with empty rate_limit_reason
+        self.assertEqual(r5[5], "")
         self.assertEqual(vm.kv[rpm_key], "3")
         self.assertEqual(vm.kv[tpm_key], "900")
 

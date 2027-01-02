@@ -234,7 +234,8 @@ class ClaudeCodePolicyTests(unittest.IsolatedAsyncioTestCase):
                 self._with_virtual_key(FROM_CLAUDE_CODE["UA claude-code"])
             )
             self.assertEqual(refusal.code, 503)
-            self.assertTrue(await self._with_virtual_key({}))
+            refusal_other = await self._refusal(self._with_virtual_key({}))
+            self.assertEqual(refusal_other.code, 503)
 
     async def test_strict_antigravity_mode_allows_only_claude_code_paths(self) -> None:
         self._set_ops(enforce_antigravity_client_only="true", claude_code_enabled="true")
@@ -277,7 +278,11 @@ class ClaudeCodePolicyTests(unittest.IsolatedAsyncioTestCase):
         headers = FROM_CLAUDE_CODE["surface claude-code"]
         self._set_ops(claude_code_enabled="true", copilot_enabled="true")
         self.assertTrue(await self._with_certificate(headers))
-        self.assertTrue(await self._with_certificate({"X-AGY-Client-Surface": "copilot-cli"}))
+        self.assertTrue(
+            await self._with_certificate(
+                {"X-AGY-Client-Surface": "copilot-cli"}, path="/v1/chat/completions"
+            )
+        )
         self.assertIn("claude_code", custom_auth._tool_enabled_cache)
         self.assertIsNotNone(custom_auth._copilot_enabled_cache)
 
@@ -845,16 +850,21 @@ class AnthropicEnvelopeAndCountTokensTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.detail["type"], "error")
         self.assertEqual(caught.exception.detail["error"]["type"], "rate_limit_error")
 
-        # In-memory fallback when Redis is not connected.
+        # Fail closed with 503 when Redis is unavailable and allowlists are uncached (GW-13).
         budget_local = callbacks.HierarchicalBudgetCallback()
         with mock.patch.dict(
             os.environ, {"COUNT_TOKENS_RPM_LIMIT": "1", "REDIS_HOST": ""}, clear=False
         ):
-            await budget_local.async_pre_call_hook(user, None, dict(req), "acount_tokens")
             with self.assertRaises(HTTPException) as caught_local:
                 await budget_local.async_pre_call_hook(user, None, dict(req), "acount_tokens")
-        self.assertEqual(caught_local.exception.status_code, 429)
-        self.assertEqual(caught_local.exception.headers["X-AGY-Error-Code"], "RATE_LIMITED")
+            self.assertEqual(caught_local.exception.status_code, 503)
+            self.assertEqual(caught_local.exception.detail["type"], "error")
+            self.assertEqual(caught_local.exception.detail["error"]["type"], "overloaded_error")
+
+            # Direct rate-limit helper still falls back to its bounded in-memory counter.
+            count1, _ = await budget_local._check_count_tokens_rate_limit(user.metadata)
+            count2, _ = await budget_local._check_count_tokens_rate_limit(user.metadata)
+        self.assertEqual((count1, count2), (1, 2))
 
     async def test_count_tokens_safe_in_model_armor_pre_call(self) -> None:
         cache = _ma_tests._RichCacheRedis(

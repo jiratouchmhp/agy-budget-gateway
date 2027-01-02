@@ -353,6 +353,9 @@ class FallbackSelectionTests(_GatewayTestCase):
 
     async def test_fallbacks_are_off_while_policy_cannot_be_read(self) -> None:
         self.gateway._fail_open = True
+        # Keep the 15s config cache warm so security controls (allowlist/MCP) verified on the
+        # first request stay fresh while budget metering fails open after the circuit opens (GW-13).
+        self.gateway._config_cache_ttl_sec = 15.0
 
         async def _down(*_args: Any) -> Any:
             raise ConnectionError("redis is down")

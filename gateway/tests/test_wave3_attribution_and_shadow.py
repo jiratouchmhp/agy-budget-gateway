@@ -535,7 +535,7 @@ class AttributionHeaderExtractionAndPersistenceTests(unittest.IsolatedAsyncioTes
 class ShadowEnforcementModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_shadow_mode_suppresses_block_429_attaches_header_and_logs_shadow_block(self) -> None:
         fake_redis = _Wave3FakeRedis(
-            check_result=["BLOCK", "team_monthly", 105, ""],
+            check_result=["ALLOW", "", 105, "", "", "", 0, "SHADOW_BLOCK", "team_monthly", "", ""],
             hashes={
                 "agy:policy:team:team-platform": {
                     "limit_micro_usd": "50000000",
@@ -561,7 +561,7 @@ class ShadowEnforcementModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx["served_model"], "claude-opus-5-5")
         self.assertEqual(ctx["triggered_scope"], "team_monthly")
         self.assertFalse(ctx["downgraded"])
-        self.assertEqual(ctx["reserved_micro_usd"], 0)  # Lua did not commit inflight on BLOCK
+        self.assertGreater(ctx["reserved_micro_usd"], 0)  # Lua committed inflight on ALLOW + shadow_action
 
         # Response headers emit X-AGY-Shadow-Decision: SHADOW_BLOCK
         headers = await cb.async_post_call_response_headers_hook(out, user, None)
@@ -603,15 +603,15 @@ class ShadowEnforcementModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed_logs[0]["budget_action"], "SHADOW_BLOCK")
         self.assertEqual(completed_logs[0]["shadow_decision"], "SHADOW_BLOCK")
 
-        # Verify SETTLE still ran with actual spend > 0 and reserved = 0
+        # Verify SETTLE still ran with actual spend > 0 and matching reserved amount
         settle_calls = [c for c in fake_redis.eval_calls if c["argv"][0] == "SETTLE"]
         self.assertEqual(len(settle_calls), 1)
-        self.assertEqual(settle_calls[0]["argv"][1], "0")
+        self.assertEqual(settle_calls[0]["argv"][1], str(ctx["reserved_micro_usd"]))
         self.assertGreater(int(settle_calls[0]["argv"][2]), 0)
 
     async def test_shadow_mode_suppresses_downgrade_rewrite_and_logs_shadow_downgrade(self) -> None:
         fake_redis = _Wave3FakeRedis(
-            check_result=["DOWNGRADE", "bu_monthly", 93, ""],
+            check_result=["ALLOW", "", 93, "", "", "", 0, "SHADOW_DOWNGRADE", "bu_monthly", "", ""],
             hashes={
                 "agy:policy:bu:bu-eng": {
                     "limit_micro_usd": "100000000",
@@ -676,9 +676,9 @@ class ShadowEnforcementModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.status_code, 429)
 
     async def test_shadow_mode_on_user_daily_and_rate_limit_block(self) -> None:
-        # 1. user_daily policy in shadow mode suppresses BLOCK
+        # 1. user_daily policy in shadow mode returns ALLOW + native shadow_action/shadow_scope from Lua (GW-13)
         fake_redis_daily = _Wave3FakeRedis(
-            check_result=["BLOCK", "user_daily", 110, ""],
+            check_result=["ALLOW", "", 110, "", "", "", 0, "SHADOW_BLOCK", "user_daily", "", ""],
             hashes={"agy:policy:user_daily:u-alice": {"enforcement_mode": "shadow"}},
         )
         cb_daily = _make_budget_cb(fake_redis_daily)

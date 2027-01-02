@@ -489,6 +489,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = var.soc_audit_table_fqn
       }
       env {
+        name  = "GATEWAY_PUBLIC_HOST"
+        value = var.gateway_public_url
+      }
+      env {
         name  = "CONTROL_PLANE_PORTAL_URL"
         value = var.control_plane_public_url
       }

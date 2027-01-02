@@ -444,15 +444,17 @@ class SecondaryTeamPolicyEnforcementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm_rev.exception.code, 403)
         self.assertIn("TEAM_INACTIVE", cm_rev.exception.message)
 
-        # Primary team unaffected when X-AGY-Team-Id is omitted (no extra team-policy lookup)
+        # Inactive/expired primary team is also rejected with 403 TEAM_INACTIVE (GW-08)
         fake_redis.hashes["agy:policy:team:team-primary"] = {
             "team_active": "false",
             "cohort_expires_at": self.past_iso,
         }
         fake_redis.hgetall_calls.clear()
-        auth_primary = await custom_auth.user_api_key_auth(make_req(None), tok)
-        self.assertEqual(auth_primary.team_id, "team-primary")
-        self.assertNotIn("agy:policy:team:team-primary", fake_redis.hgetall_calls)
+        with self.assertRaises(custom_auth.ProxyException) as cm_primary:
+            await custom_auth.user_api_key_auth(make_req(None), tok)
+        self.assertEqual(cm_primary.exception.code, 403)
+        self.assertIn("TEAM_INACTIVE", cm_primary.exception.message)
+        self.assertIn("agy:policy:team:team-primary", fake_redis.hgetall_calls)
 
         # Transient Redis error on hgetall -> fail-closed 503 ProxyException (no unhandled crash)
         fake_redis.kv.pop("agy:revoked:team:team-proj-a", None)
@@ -521,18 +523,20 @@ class SecondaryTeamPolicyEnforcementTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cm_rev.exception.code, 403)
             self.assertIn("TEAM_INACTIVE", cm_rev.exception.message)
 
-            # Primary team unaffected when X-AGY-Team-Id is omitted
+            # Inactive/expired primary team is also rejected with 403 TEAM_INACTIVE (GW-08)
             fake_redis.hashes["agy:policy:team:team-primary"] = {
                 "team_active": "false",
                 "cohort_expires_at": self.past_iso,
             }
             fake_redis.hgetall_calls.clear()
-            auth_primary = await custom_auth.user_api_key_auth(
-                self._make_mtls_req(None),
-                custom_auth.MTLS_SENTINEL_API_KEY,
-            )
-            self.assertEqual(auth_primary.team_id, "team-primary")
-            self.assertNotIn("agy:policy:team:team-primary", fake_redis.hgetall_calls)
+            with self.assertRaises(custom_auth.ProxyException) as cm_primary:
+                await custom_auth.user_api_key_auth(
+                    self._make_mtls_req(None),
+                    custom_auth.MTLS_SENTINEL_API_KEY,
+                )
+            self.assertEqual(cm_primary.exception.code, 403)
+            self.assertIn("TEAM_INACTIVE", cm_primary.exception.message)
+            self.assertIn("agy:policy:team:team-primary", fake_redis.hgetall_calls)
 
             # Redis stub without hgetall -> allowed unless revoked
             min_redis = _NoHgetallRedis(

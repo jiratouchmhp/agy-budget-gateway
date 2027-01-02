@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import datetime as dt
 import gzip
 import hashlib
@@ -38,6 +39,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
@@ -122,6 +124,10 @@ if not _structured_logger.handlers:
 
 _PROCESS_SHARED_STATE: Dict[str, Any] = sys.__dict__.setdefault(
     "_agy_gateway_process_shared_state",
+    {},
+)
+_OTEL_SHARED_STATE: Dict[str, Any] = sys.__dict__.setdefault(
+    "_agy_otel_ingest_shared_state",
     {},
 )
 _BQ_EXECUTOR_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
@@ -450,8 +456,10 @@ def _log_relay_upstream_failed(
 MAX_OTLP_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap (compressed & decompressed)
 MAX_RECORDS_PER_BATCH = 512
 
-# Tool classification rules — kept strictly synchronized with
-# `packages/shared/src/toolAnalyticsEngine.ts`.
+# Tool classification rules — kept synchronized with
+# `packages/shared/src/toolAnalyticsEngine.ts` and canonical `ToolCategory` values
+# (`filesystem`, `terminal`, `code_search`, `web_browser`, `mcp`, `subagent`,
+# `planning`, `hook`, `command`, `other`). All entries are matched lowercased.
 _FILESYSTEM_TOOLS = frozenset({
     "read_file",
     "view_file",
@@ -460,16 +468,44 @@ _FILESYSTEM_TOOLS = frozenset({
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
+    "insert_edit_into_file",
     "list_dir",
     "list_directory",
     "view_file_outline",
     "view_code_item",
     "create_file",
+    "create_directory",
+    "create_new_workspace",
+    "create_new_jupyter_notebook",
     "delete_file",
     "move_file",
     "apply_patch",
     "read_notebook",
     "edit_notebook",
+    "edit_notebook_file",
+    "get_notebook_summary",
+    "notebook_read",
+    "notebook_edit",
+    "view",
+    "create",
+    "edit",
+    "show_file",
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "copilot_readfile",
+    "copilot_replacestring",
+    "copilot_multireplacestring",
+    "copilot_insertedit",
+    "copilot_createfile",
+    "copilot_createdirectory",
+    "copilot_createnewworkspace",
+    "copilot_createnewjupyternotebook",
+    "copilot_editnotebook",
+    "copilot_getnotebooksummary",
+    "copilot_listdirectory",
+    "copilot_applypatch",
 })
 
 _TERMINAL_TOOLS = frozenset({
@@ -478,22 +514,77 @@ _TERMINAL_TOOLS = frozenset({
     "send_command_input",
     "read_terminal",
     "bash",
+    "read_bash",
+    "write_bash",
+    "stop_bash",
+    "list_bash",
     "shell",
     "execute_command",
     "terminal",
     "manage_task",
+    "run_in_terminal",
+    "get_terminal_output",
+    "get_terminal_selection",
+    "get_terminal_last_command",
+    "terminal_selection",
+    "terminal_last_command",
+    "kill_terminal",
+    "send_to_terminal",
+    "await_terminal",
+    "runtask",
+    "run_task",
+    "gettaskoutput",
+    "get_task_output",
+    "createandruntask",
+    "create_and_run_task",
+    "runtests",
+    "run_tests",
+    "run_notebook_cell",
+    "test_failure",
+    "copilot_runinterminal",
+    "copilot_getterminaloutput",
+    "copilot_getterminalselection",
+    "copilot_getterminallastcommand",
+    "copilot_runtests",
+    "copilot_runnotebookcell",
+    "copilot_testfailure",
+    "copilot_runtask",
+    "copilot_gettaskoutput",
+    "copilot_createandruntask",
 })
 
 _CODE_SEARCH_TOOLS = frozenset({
     "grep_search",
+    "grep",
     "find_by_name",
     "code_search",
     "codebase_search",
+    "lexical_code_search",
+    "semantic_code_search",
+    "semantic_search",
+    "file_search",
     "ripgrep",
+    "rg",
     "glob",
     "search_files",
     "find_files",
+    "find_test_files",
+    "get_search_view_results",
+    "usages",
+    "list_code_usages",
+    "github_repo",
+    "get_errors",
+    "get_changed_files",
     "cs",
+    "copilot_findfiles",
+    "copilot_findtextinfiles",
+    "copilot_searchcodebase",
+    "copilot_searchworkspacesymbols",
+    "copilot_listcodeusages",
+    "copilot_githubrepo",
+    "copilot_geterrors",
+    "copilot_getchangedfiles",
+    "copilot_getsearchresults",
 })
 
 _WEB_BROWSER_TOOLS = frozenset({
@@ -502,10 +593,27 @@ _WEB_BROWSER_TOOLS = frozenset({
     "read_url_content",
     "fetch_url",
     "web_fetch",
+    "fetch_webpage",
+    "fetch_copilot_cli_documentation",
     "open_browser_url",
+    "open_simple_browser",
     "browser_subagent",
     "read_browser_page",
+    "get_doc_info",
     "moma_search",
+    "openbrowserpage",
+    "readpage",
+    "screenshotpage",
+    "navigatepage",
+    "clickelement",
+    "dragelement",
+    "hoverelement",
+    "typeinpage",
+    "runplaywrightcode",
+    "handledialog",
+    "copilot_fetchwebpage",
+    "copilot_opensimplebrowser",
+    "copilot_getvscodeapi",
 })
 
 _SUBAGENT_TOOLS = frozenset({
@@ -515,24 +623,84 @@ _SUBAGENT_TOOLS = frozenset({
     "manage_subagents",
     "swarm",
     "run_workflow",
+    "run_dynamic_workflow",
+    "dynamic_workflows_manage",
     "spawn_agent",
+    "task",
+    "read_agent",
+    "write_agent",
+    "list_agents",
+    "runsubagent",
+    "run_subagent",
+    "search_code_subagent",
+    "search_subagent",
+    "copilot_runsubagent",
 })
 
 _PLANNING_TOOLS = frozenset({
     "update_steps",
     "update_focus",
     "ask_question",
+    "ask_user",
     "schedule",
     "skill_search",
+    "skill",
+    "tool_search_tool",
     "search_marketplace",
     "list_resources",
     "read_resource",
     "task_boundary",
     "notify_user",
+    "sql",
+    "session_store_sql",
+    "store_memory",
+    "memory",
+    "report_intent",
+    "update_todo",
+    "manage_todo_list",
+    "list_canvas_capabilities",
+    "listautomations",
+    "configureautomation",
+    "deleteautomation",
+    "addcomment",
+    "listcomments",
+    "replytocomment",
+    "deletecomments",
+    "resolvecomments",
+    "viewunreviewedcomments",
+    "list_sessions",
+    "get_current_session",
+    "create_session",
+    "archive_chat",
+    "get_session_context",
+    "delete_session",
+    "add_artifact_or_reference",
+    "remove_artifact_or_reference",
+    "list_artifacts_and_references",
+    "isolate_session",
+    "get_project_setup_info",
+    "copilot_memory",
+    "copilot_getprojectsetupinfo",
+    "copilot_managetodolist",
 })
 
-# GitHub Copilot built-in tools (Chat and CLI). Exclude MCP-backed servers such as
-# `github-mcp-server-*` so allowlist/blocklist MCP rules still match them.
+_COMMAND_TOOLS = frozenset({
+    "open_canvas",
+    "invoke_canvas_action",
+    "extensions_reload",
+    "extensions_manage",
+    "runautomation",
+    "set_workspace",
+    "checkout_pr_session",
+    "run_vscode_command",
+    "install_extension",
+    "vscode_searchextensions_internal",
+    "copilot_runvscodecommand",
+    "copilot_installextension",
+})
+
+# GitHub Copilot built-in tools (Chat and CLI, lowercased). Exclude MCP-backed
+# servers such as `github-mcp-server-*` so allowlist/blocklist MCP rules match them.
 COPILOT_BUILTIN_TOOLS: frozenset[str] = frozenset({
     "view",
     "create",
@@ -553,19 +721,112 @@ COPILOT_BUILTIN_TOOLS: frozenset[str] = frozenset({
     "session_store_sql",
     "ask_user",
     "web_fetch",
+    "fetch_webpage",
     "fetch_copilot_cli_documentation",
     "store_memory",
+    "memory",
     "report_intent",
     "skill",
+    "tool_search_tool",
     "update_todo",
+    "manage_todo_list",
     "show_file",
     "search_code_subagent",
+    "search_subagent",
+    "runsubagent",
+    "run_subagent",
     "run_in_terminal",
+    "get_terminal_output",
+    "get_terminal_selection",
+    "get_terminal_last_command",
+    "terminal_selection",
+    "terminal_last_command",
+    "kill_terminal",
     "lexical_code_search",
     "semantic_code_search",
+    "semantic_search",
+    "file_search",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
+    "insert_edit_into_file",
+    "create_directory",
+    "create_new_workspace",
+    "create_new_jupyter_notebook",
+    "edit_notebook_file",
+    "run_notebook_cell",
+    "get_notebook_summary",
+    "get_errors",
+    "get_changed_files",
+    "runtests",
+    "run_tests",
+    "test_failure",
+    "github_repo",
+    "list_code_usages",
+    "usages",
     "run_dynamic_workflow",
     "dynamic_workflows_manage",
+    "list_canvas_capabilities",
+    "open_canvas",
+    "invoke_canvas_action",
+    "extensions_reload",
+    "extensions_manage",
+    "runtask",
+    "run_task",
+    "gettaskoutput",
+    "get_task_output",
+    "createandruntask",
+    "create_and_run_task",
+    "openbrowserpage",
+    "readpage",
+    "screenshotpage",
+    "navigatepage",
+    "clickelement",
+    "dragelement",
+    "hoverelement",
+    "typeinpage",
+    "runplaywrightcode",
+    "handledialog",
+    "open_simple_browser",
+    "listautomations",
+    "configureautomation",
+    "runautomation",
+    "deleteautomation",
+    "addcomment",
+    "listcomments",
+    "replytocomment",
+    "deletecomments",
+    "resolvecomments",
+    "viewunreviewedcomments",
+    "list_sessions",
+    "get_current_session",
+    "set_workspace",
+    "create_session",
+    "archive_chat",
+    "get_session_context",
+    "delete_session",
+    "add_artifact_or_reference",
+    "remove_artifact_or_reference",
+    "list_artifacts_and_references",
+    "isolate_session",
+    "checkout_pr_session",
+    "run_vscode_command",
+    "install_extension",
+    "get_project_setup_info",
+    "find_test_files",
+    "get_search_view_results",
+    "get_doc_info",
 })
+
+_ALL_BUILTIN_TOOLS: frozenset[str] = (
+    _FILESYSTEM_TOOLS
+    | _TERMINAL_TOOLS
+    | _CODE_SEARCH_TOOLS
+    | _WEB_BROWSER_TOOLS
+    | _SUBAGENT_TOOLS
+    | _PLANNING_TOOLS
+    | _COMMAND_TOOLS
+    | COPILOT_BUILTIN_TOOLS
+)
 
 _MCP_DOUBLE_UNDERSCORE_RE = re.compile(r"^mcp__([^_][^/]*?)__(.+)$", re.IGNORECASE)
 _MCP_COLON_RE = re.compile(r"^mcp:([^:]+):(.+)$", re.IGNORECASE)
@@ -772,6 +1033,8 @@ def classify_tool_name(
         return "subagent", None
     if base in _PLANNING_TOOLS:
         return "planning", None
+    if base in _COMMAND_TOOLS:
+        return "command", None
 
     # Generic `server:tool` namespace often used by MCP adapters
     m_generic = _SERVER_COLON_RE.match(name)
@@ -837,10 +1100,11 @@ def match_mcp_server_policy(
         if base.startswith(f"{srv}-"):
             return (srv, "blocked")
 
+    # Apply `<server>-<tool>` MCP allowlist regardless of spoofable `client_surface`
+    # so callers cannot bypass allowlists by altering `X-AGY-Client-Surface`.
     if (
         allowed_set is not None
-        and "copilot" in str(client_surface or "").lower()
-        and base not in COPILOT_BUILTIN_TOOLS
+        and base not in _ALL_BUILTIN_TOOLS
     ):
         for srv in sorted(allowed_set, key=len, reverse=True):
             if base.startswith(f"{srv}-"):
@@ -1126,9 +1390,100 @@ _TOOL_EXECUTION_EVENT_NAMES = frozenset({
 
 _SPOOFABLE_TRACE_USER_ATTR_KEYS = frozenset({
     "enduser.id",
+    "user.id",
     "user.email",
+    "user.name",
     "antigravity.user.email",
 })
+
+_OVERWRITE_TRACE_USER_ID_KEYS: Tuple[str, ...] = ("enduser.id", "user.id")
+
+# Strict allowlist of non-sensitive operational OTLP trace attribute keys (GW-14).
+# Excludes prompts, completions, `gen_ai.content.*`, tool arguments/results,
+# exception messages/stacktraces, DB statements, HTTP headers/URLs, and user emails.
+_ALLOWED_TRACE_ATTR_KEYS = frozenset({
+    "service.name",
+    "service.version",
+    "service.namespace",
+    "service.instance.id",
+    "telemetry.sdk.name",
+    "telemetry.sdk.language",
+    "telemetry.sdk.version",
+    "os.type",
+    "host.arch",
+    "process.runtime.name",
+    "process.runtime.version",
+    "cloud.provider",
+    "cloud.region",
+    "deployment.environment",
+    "deployment.environment.name",
+    "antigravity.surface",
+    "antigravity.ide",
+    "antigravity.ide.name",
+    "antigravity.client.version",
+    "antigravity.tool.name",
+    "antigravity.step.type",
+    "antigravity.step.status",
+    "antigravity.duration_ms",
+    "antigravity.trajectory_id",
+    "antigravity.execution_id",
+    "antigravity.arg_bytes",
+    "antigravity.result_bytes",
+    "antigravity.result_est_tokens",
+    "antigravity.mcp.server",
+    "gen_ai.operation.name",
+    "gen_ai.system",
+    "gen_ai.provider.name",
+    "gen_ai.request.model",
+    "gen_ai.response.model",
+    "gen_ai.response.id",
+    "gen_ai.response.finish_reasons",
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.output_tokens",
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.tool.name",
+    "gen_ai.tool.type",
+    "gen_ai.tool.call.id",
+    "gen_ai.tool.status",
+    "gen_ai.tool.duration_ms",
+    "gen_ai.tool.arg_bytes",
+    "gen_ai.tool.result_bytes",
+    "gen_ai.tool.result_est_tokens",
+    "gen_ai.client.operation.duration",
+    "gen_ai.client.operation.duration_ms",
+    "gen_ai.client.tool.call.duration",
+    "gen_ai.conversation.id",
+    "mcp.server.name",
+    "mcp.method.name",
+    "tool.name",
+    "tool.call.id",
+    "error.type",
+    "error.code",
+    "status",
+    "http.request.method",
+    "http.response.status_code",
+    "http.method",
+    "http.status_code",
+    "rpc.system",
+    "rpc.service",
+    "rpc.method",
+    "rpc.grpc.status_code",
+    "otel.scope.name",
+    "otel.scope.version",
+    "otel.status_code",
+})
+
+_BLOCKED_TRACE_EVENT_NAMES = frozenset({
+    "gen_ai.user.message",
+    "gen_ai.assistant.message",
+    "gen_ai.system.message",
+    "gen_ai.tool.message",
+    "gen_ai.choice",
+    "gen_ai.client.inference.operation.details",
+})
+_BLOCKED_TRACE_EVENT_PREFIXES = ("gen_ai.content.",)
+_MAX_SANITIZED_TRACE_ATTR_STR_LEN = 1024
 
 
 def _sanitize_mcp_server_label(raw: Any) -> Optional[str]:
@@ -1693,33 +2048,134 @@ def build_tool_rows_from_otlp_metrics(
     return rows
 
 
-def parse_otlp_traces_payload(
+def _encode_proto_varint(value: int) -> bytes:
+    """Encode a non-negative integer as an unsigned protobuf base-128 varint."""
+    n = max(0, int(value))
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _encode_otlp_logs_partial_success_proto(rejected_count: int, error_message: str) -> bytes:
+    """Serialize `ExportLogsServiceResponse` carrying `partial_success` for OTLP/HTTP protobuf."""
+    count = max(0, int(rejected_count))
+    err_msg = str(error_message or "")
+    if count == 0 and not err_msg:
+        return b""
+    if logs_service_pb2 is not None and hasattr(logs_service_pb2, "ExportLogsServiceResponse"):
+        resp_msg = logs_service_pb2.ExportLogsServiceResponse()
+        resp_msg.partial_success.rejected_log_records = count
+        if err_msg:
+            resp_msg.partial_success.error_message = err_msg
+        return bytes(resp_msg.SerializeToString())
+    # Canonical proto3 wire fallback (ExportLogsServiceResponse.partial_success = 1;
+    # ExportLogsPartialSuccess.rejected_log_records = 1, error_message = 2).
+    inner = bytearray()
+    if count > 0:
+        inner.append(0x08)
+        inner.extend(_encode_proto_varint(count))
+    if err_msg:
+        msg_bytes = err_msg.encode("utf-8", errors="replace")
+        inner.append(0x12)
+        inner.extend(_encode_proto_varint(len(msg_bytes)))
+        inner.extend(msg_bytes)
+    outer = bytearray([0x0A])
+    outer.extend(_encode_proto_varint(len(inner)))
+    outer.extend(inner)
+    return bytes(outer)
+
+
+def _is_blocked_trace_event_name(raw_name: Any) -> bool:
+    lower = str(raw_name or "").strip().lower()
+    if not lower:
+        return False
+    return lower in _BLOCKED_TRACE_EVENT_NAMES or any(
+        lower.startswith(pfx) for pfx in _BLOCKED_TRACE_EVENT_PREFIXES
+    )
+
+
+def _sanitize_json_any_value(av: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(av, dict):
+        return None
+    if "stringValue" in av:
+        return {"stringValue": str(av["stringValue"])[:_MAX_SANITIZED_TRACE_ATTR_STR_LEN]}
+    if "boolValue" in av:
+        return {"boolValue": bool(av["boolValue"])}
+    if "intValue" in av:
+        return {"intValue": str(av["intValue"])[:64]}
+    if "doubleValue" in av:
+        try:
+            val = float(av["doubleValue"])
+            if math.isfinite(val):
+                return {"doubleValue": val}
+        except (TypeError, ValueError):
+            pass
+        return None
+    if "arrayValue" in av and isinstance(av["arrayValue"], dict):
+        vals = av["arrayValue"].get("values") or []
+        if isinstance(vals, list):
+            cleaned_vals: List[Dict[str, Any]] = []
+            for item in vals[:32]:
+                if isinstance(item, dict) and "stringValue" in item:
+                    cleaned_vals.append(
+                        {"stringValue": str(item["stringValue"])[:_MAX_SANITIZED_TRACE_ATTR_STR_LEN]}
+                    )
+                elif isinstance(item, dict) and "intValue" in item:
+                    cleaned_vals.append({"intValue": str(item["intValue"])[:64]})
+                elif isinstance(item, dict) and "boolValue" in item:
+                    cleaned_vals.append({"boolValue": bool(item["boolValue"])})
+            return {"arrayValue": {"values": cleaned_vals}}
+    return None
+
+
+def _sanitize_trace_user_id(user_id: Optional[str]) -> str:
+    if not user_id:
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", str(user_id).strip())
+    return cleaned[:128]
+
+
+def _parse_otlp_traces_payload_full(
     raw_body: bytes,
     content_type: str,
     content_encoding: str = "",
-) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[Dict[str, Any]]]:
-    """Parse OTLP ExportTraceServiceRequest into `(spans_list, parsed_json_dict_or_none)`."""
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[Dict[str, Any]], Any, bool]:
+    """Parse OTLP ExportTraceServiceRequest into `(spans, parsed_json, proto_msg, is_protobuf)`."""
     body = _decompress_and_bound(raw_body, content_encoding)
-    if not body:
-        return [], None
-
     ct = (content_type or "").split(";", 1)[0].strip().lower()
+    is_protobuf = ct == "application/x-protobuf" or (bool(body) and not ct and body[:1] not in (b"{", b"["))
+    if not body:
+        return [], None, None, is_protobuf
+
     spans: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    if ct == "application/x-protobuf" or (not ct and body[:1] not in (b"{", b"[")):
+    if is_protobuf:
         if trace_service_pb2 is None:
-            return [], None
+            raise HTTPException(
+                status_code=415,
+                detail="Protobuf OTLP trace parser unavailable; set OTLP protocol to application/json so traces can be sanitized.",
+            )
         msg = trace_service_pb2.ExportTraceServiceRequest()
         try:
             msg.ParseFromString(body)
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Malformed OTLP protobuf traces payload.") from exc
+        if callable(getattr(msg, "DiscardUnknownFields", None)):
+            msg.DiscardUnknownFields()
+        capped = False
         for rs in msg.resource_spans:
             res_attrs = _attrs_from_proto_list(rs.resource.attributes)
             for ss in rs.scope_spans:
                 for sp in ss.spans:
                     if len(spans) >= MAX_RECORDS_PER_BATCH:
-                        return spans, None
+                        capped = True
+                        break
                     sp_status = getattr(sp, "status", None)
                     spans.append(
                         (
@@ -1738,7 +2194,11 @@ def parse_otlp_traces_payload(
                             },
                         )
                     )
-        return spans, None
+                if capped:
+                    break
+            if capped:
+                break
+        return spans, None, msg, True
 
     try:
         parsed = json.loads(body.decode("utf-8"))
@@ -1758,7 +2218,7 @@ def parse_otlp_traces_payload(
                 if not isinstance(sp, dict):
                     continue
                 if len(spans) >= MAX_RECORDS_PER_BATCH:
-                    return spans, parsed
+                    return spans, parsed, None, False
                 st_obj = sp.get("status") if isinstance(sp.get("status"), dict) else {}
                 spans.append(
                     (
@@ -1775,41 +2235,215 @@ def parse_otlp_traces_payload(
                         },
                     )
                 )
-    return spans, parsed
+    return spans, parsed, None, False
 
 
-def sanitize_otlp_traces_json(parsed: Dict[str, Any]) -> bytes:
-    """Strip spoofable client-supplied `enduser.id` / user email attributes before forwarding JSON traces."""
-    def _filter_attrs(items: Any) -> Any:
-        if not isinstance(items, list):
-            return items
-        return [
-            kv
-            for kv in items
-            if not (
-                isinstance(kv, dict)
-                and str(kv.get("key") or "").strip().lower() in _SPOOFABLE_TRACE_USER_ATTR_KEYS
-            )
-        ]
+def parse_otlp_traces_payload(
+    raw_body: bytes,
+    content_type: str,
+    content_encoding: str = "",
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    """Parse OTLP ExportTraceServiceRequest into `(spans_list, parsed_json_dict_or_none)`."""
+    spans, parsed_json, _, _ = _parse_otlp_traces_payload_full(
+        raw_body, content_type, content_encoding
+    )
+    return spans, parsed_json
+
+
+def sanitize_otlp_traces_json(
+    parsed: Dict[str, Any],
+    *,
+    user_id: Optional[str] = None,
+) -> bytes:
+    """Allowlist-sanitize JSON OTLP traces and stamp authenticated `enduser.id` / `user.id`."""
+    clean_uid = _sanitize_trace_user_id(user_id)
+
+    def _filter_attrs(
+        items: Any,
+        *,
+        always_stamp_user_id: bool = False,
+        overwrite_present_user_id: bool = False,
+    ) -> List[Dict[str, Any]]:
+        kept: List[Dict[str, Any]] = []
+        present_uid_keys: Set[str] = set()
+        if isinstance(items, list):
+            for kv in items:
+                if not isinstance(kv, dict):
+                    continue
+                raw_key = str(kv.get("key") or "").strip()
+                low_key = raw_key.lower()
+                if not low_key:
+                    continue
+                if low_key in _OVERWRITE_TRACE_USER_ID_KEYS:
+                    present_uid_keys.add(low_key)
+                    continue
+                if low_key in _SPOOFABLE_TRACE_USER_ATTR_KEYS or low_key not in _ALLOWED_TRACE_ATTR_KEYS:
+                    continue
+                sanitized_val = _sanitize_json_any_value(kv.get("value"))
+                if sanitized_val is not None:
+                    kept.append({"key": low_key, "value": sanitized_val})
+        if clean_uid:
+            for uid_key in _OVERWRITE_TRACE_USER_ID_KEYS:
+                if always_stamp_user_id or (overwrite_present_user_id and uid_key in present_uid_keys):
+                    kept.append({"key": uid_key, "value": {"stringValue": clean_uid}})
+        return kept
 
     for rs in parsed.get("resourceSpans") or []:
         if not isinstance(rs, dict):
             continue
         res = rs.get("resource")
-        if isinstance(res, dict) and "attributes" in res:
-            res["attributes"] = _filter_attrs(res.get("attributes"))
+        if not isinstance(res, dict):
+            res = {}
+            rs["resource"] = res
+        res["attributes"] = _filter_attrs(
+            res.get("attributes"),
+            always_stamp_user_id=bool(clean_uid),
+        )
         for ss in rs.get("scopeSpans") or []:
             if not isinstance(ss, dict):
                 continue
+            scope_obj = ss.get("scope")
+            if isinstance(scope_obj, dict) and "attributes" in scope_obj:
+                scope_obj["attributes"] = _filter_attrs(scope_obj.get("attributes"))
             for sp in ss.get("spans") or []:
                 if not isinstance(sp, dict):
                     continue
-                if "attributes" in sp:
-                    sp["attributes"] = _filter_attrs(sp.get("attributes"))
-                for ev in sp.get("events") or []:
-                    if isinstance(ev, dict) and "attributes" in ev:
-                        ev["attributes"] = _filter_attrs(ev.get("attributes"))
+                sp["attributes"] = _filter_attrs(
+                    sp.get("attributes"),
+                    overwrite_present_user_id=bool(clean_uid),
+                )
+                st_obj = sp.get("status")
+                if isinstance(st_obj, dict) and "message" in st_obj:
+                    st_obj["message"] = ""
+                if isinstance(sp.get("events"), list):
+                    safe_events: List[Dict[str, Any]] = []
+                    for ev in sp["events"]:
+                        if not isinstance(ev, dict) or _is_blocked_trace_event_name(ev.get("name")):
+                            continue
+                        if "attributes" in ev:
+                            ev["attributes"] = _filter_attrs(ev.get("attributes"))
+                        safe_events.append(ev)
+                    sp["events"] = safe_events
+                for lnk in sp.get("links") or []:
+                    if isinstance(lnk, dict) and "attributes" in lnk:
+                        lnk["attributes"] = _filter_attrs(lnk.get("attributes"))
     return json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+
+
+def _filter_proto_attrs_in_place(
+    attrs: Any,
+    *,
+    clean_uid: str = "",
+    always_stamp_user_id: bool = False,
+    overwrite_present_user_id: bool = False,
+) -> None:
+    if attrs is None:
+        return
+    present_uid_keys: Set[str] = set()
+    for idx in range(len(attrs) - 1, -1, -1):
+        kv = attrs[idx]
+        low_key = str(getattr(kv, "key", "") or "").strip().lower()
+        if low_key in _OVERWRITE_TRACE_USER_ID_KEYS:
+            present_uid_keys.add(low_key)
+            del attrs[idx]
+            continue
+        if low_key in _SPOOFABLE_TRACE_USER_ATTR_KEYS or low_key not in _ALLOWED_TRACE_ATTR_KEYS:
+            del attrs[idx]
+            continue
+        val_obj = getattr(kv, "value", None)
+        which_fn = getattr(val_obj, "WhichOneof", None)
+        kind = which_fn("value") if callable(which_fn) else None
+        if kind == "string_value":
+            if len(val_obj.string_value) > _MAX_SANITIZED_TRACE_ATTR_STR_LEN:
+                val_obj.string_value = val_obj.string_value[:_MAX_SANITIZED_TRACE_ATTR_STR_LEN]
+        elif kind in ("bytes_value", "kvlist_value"):
+            del attrs[idx]
+            continue
+        elif kind == "array_value":
+            arr_vals = getattr(getattr(val_obj, "array_value", None), "values", None)
+            if arr_vals is not None:
+                for a_idx in range(len(arr_vals) - 1, -1, -1):
+                    if a_idx >= 32:
+                        del arr_vals[a_idx]
+                        continue
+                    item = arr_vals[a_idx]
+                    item_which = getattr(item, "WhichOneof", None)
+                    item_kind = item_which("value") if callable(item_which) else None
+                    if item_kind == "string_value":
+                        if len(item.string_value) > _MAX_SANITIZED_TRACE_ATTR_STR_LEN:
+                            item.string_value = item.string_value[:_MAX_SANITIZED_TRACE_ATTR_STR_LEN]
+                    elif item_kind not in ("int_value", "bool_value"):
+                        del arr_vals[a_idx]
+        if callable(getattr(kv, "DiscardUnknownFields", None)):
+            kv.DiscardUnknownFields()
+    if clean_uid:
+        for uid_key in _OVERWRITE_TRACE_USER_ID_KEYS:
+            if always_stamp_user_id or (overwrite_present_user_id and uid_key in present_uid_keys):
+                entry = attrs.add()
+                entry.key = uid_key
+                entry.value.string_value = clean_uid
+
+
+def sanitize_otlp_traces_proto(
+    msg: Any,
+    *,
+    user_id: Optional[str] = None,
+) -> bytes:
+    """Allowlist-sanitize a parsed protobuf `ExportTraceServiceRequest` and serialize it."""
+    clean_uid = _sanitize_trace_user_id(user_id)
+    try:
+        if callable(getattr(msg, "DiscardUnknownFields", None)):
+            msg.DiscardUnknownFields()
+        for rs in getattr(msg, "resource_spans", ()) or ():
+            if callable(getattr(rs, "DiscardUnknownFields", None)):
+                rs.DiscardUnknownFields()
+            res = getattr(rs, "resource", None)
+            if res is not None:
+                if callable(getattr(res, "DiscardUnknownFields", None)):
+                    res.DiscardUnknownFields()
+                _filter_proto_attrs_in_place(
+                    getattr(res, "attributes", None),
+                    clean_uid=clean_uid,
+                    always_stamp_user_id=bool(clean_uid),
+                )
+            for ss in getattr(rs, "scope_spans", ()) or ():
+                if callable(getattr(ss, "DiscardUnknownFields", None)):
+                    ss.DiscardUnknownFields()
+                has_scope = ss.HasField("scope") if callable(getattr(ss, "HasField", None)) else bool(getattr(ss, "scope", None))
+                if has_scope:
+                    scope_obj = ss.scope
+                    if callable(getattr(scope_obj, "DiscardUnknownFields", None)):
+                        scope_obj.DiscardUnknownFields()
+                    _filter_proto_attrs_in_place(getattr(scope_obj, "attributes", None))
+                for sp in getattr(ss, "spans", ()) or ():
+                    if callable(getattr(sp, "DiscardUnknownFields", None)):
+                        sp.DiscardUnknownFields()
+                    _filter_proto_attrs_in_place(
+                        getattr(sp, "attributes", None),
+                        clean_uid=clean_uid,
+                        overwrite_present_user_id=bool(clean_uid),
+                    )
+                    has_status = sp.HasField("status") if callable(getattr(sp, "HasField", None)) else (getattr(sp, "status", None) is not None)
+                    if has_status and sp.status is not None:
+                        sp.status.message = ""
+                    events = getattr(sp, "events", None)
+                    if events is not None:
+                        for e_idx in range(len(events) - 1, -1, -1):
+                            ev = events[e_idx]
+                            if _is_blocked_trace_event_name(getattr(ev, "name", "")):
+                                del events[e_idx]
+                                continue
+                            _filter_proto_attrs_in_place(getattr(ev, "attributes", None))
+                    for lnk in getattr(sp, "links", ()) or ():
+                        _filter_proto_attrs_in_place(getattr(lnk, "attributes", None))
+        return bytes(msg.SerializeToString())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to sanitize OTLP protobuf traces payload.",
+        ) from exc
 
 
 def build_tool_rows_from_otlp_spans(
@@ -2361,9 +2995,18 @@ class OtlpToolIngestSink:
                     pass
 
 
-_default_sink = OtlpToolIngestSink()
+if "default_sink" not in _OTEL_SHARED_STATE:
+    _OTEL_SHARED_STATE["default_sink"] = OtlpToolIngestSink()
+_default_sink: OtlpToolIngestSink = _OTEL_SHARED_STATE["default_sink"]
 _routes_registered = False
-_trace_bg_tasks: Set[asyncio.Task[Any]] = set()
+_trace_bg_tasks: Set[asyncio.Task[Any]] = _OTEL_SHARED_STATE.setdefault("trace_bg_tasks", set())
+_TRACE_FORWARD_STATS: Dict[str, int] = _OTEL_SHARED_STATE.setdefault(
+    "trace_forward_stats", {"enqueued": 0, "dropped": 0}
+)
+_LOOP_SEMAPHORES: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = (
+    _OTEL_SHARED_STATE.setdefault("loop_semaphores", {})
+)
+_RATE_COUNTERS: Dict[str, Any] = _OTEL_SHARED_STATE.setdefault("rate_counters", {})
 _trace_forward_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
 _otel_concurrency_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
 _broker_concurrency_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
@@ -2372,6 +3015,7 @@ _broker_rate_counter: Optional[Any] = None
 OTEL_INGEST_RATE_LIMIT_PER_MIN = int(os.getenv("OTEL_INGEST_RATE_LIMIT_PER_MIN", "600"))
 OTEL_INGEST_MAX_CONCURRENCY = max(1, int(os.getenv("OTEL_INGEST_MAX_CONCURRENCY", "64")))
 TRACE_FORWARD_MAX_CONCURRENCY = max(1, int(os.getenv("TRACE_FORWARD_MAX_CONCURRENCY", "32")))
+TRACE_FORWARD_MAX_PENDING = max(1, int(os.getenv("TRACE_FORWARD_MAX_PENDING", "64")))
 BROKER_RELAY_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_RELAY_RATE_LIMIT_PER_MIN", "600"))
 BROKER_TOKEN_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_TOKEN_RATE_LIMIT_PER_MIN", "3000"))
 BROKER_ENROLL_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_ENROLL_RATE_LIMIT_PER_MIN", "1800"))
@@ -2379,16 +3023,35 @@ BROKER_USAGE_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_USAGE_RATE_LIMIT_PER_MIN
 BROKER_RELAY_MAX_CONCURRENCY = max(1, int(os.getenv("BROKER_RELAY_MAX_CONCURRENCY", "64")))
 
 
+def get_trace_forward_dropped_count() -> int:
+    """Return total OTLP trace batches dropped/rejected because the forward queue was full."""
+    return int(_TRACE_FORWARD_STATS.get("dropped", 0))
+
+
+def _get_trace_forward_queue(max_pending: int) -> asyncio.Queue[Tuple[Any, bytes, str, str]]:
+    """Return the process-shared, event-loop-scoped bounded OTLP trace forwarding queue."""
+    loop = asyncio.get_running_loop()
+    cap = max(1, int(max_pending))
+    cur = _OTEL_SHARED_STATE.get("trace_forward_queue")
+    if cur is not None and cur[0] is loop and (cur[1] == cap or not cur[2].empty()):
+        return cur[2]
+    q: asyncio.Queue[Tuple[Any, bytes, str, str]] = asyncio.Queue(maxsize=cap)
+    _OTEL_SHARED_STATE["trace_forward_queue"] = (loop, cap, q)
+    return q
+
+
 def _get_loop_semaphore(
     slot_name: str,
     limit: int,
 ) -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
-    cur = globals().get(slot_name)
+    cur = _LOOP_SEMAPHORES.get(slot_name)
     if cur is None or cur[0] is not loop:
         sem = asyncio.Semaphore(max(1, limit))
+        _LOOP_SEMAPHORES[slot_name] = (loop, sem)
         globals()[slot_name] = (loop, sem)
         return sem
+    globals()[slot_name] = cur
     return cur[1]
 
 
@@ -2421,8 +3084,10 @@ async def _enforce_endpoint_rate_limit(
         return
     counter = globals().get(counter_slot)
     if counter is None:
-        counter = RelayRateCounter()
-        globals()[counter_slot] = counter
+        counter = _RATE_COUNTERS.get(counter_slot)
+        if counter is None:
+            counter = RelayRateCounter(key_prefix="agy:rl:relay")
+            _RATE_COUNTERS[counter_slot] = counter
     caller = _relay_caller_key(request)
     count, wait_sec = await counter.count(f"{bucket_prefix}:{caller}", 60, add=True)
     if count > limit_per_min:
@@ -2516,10 +3181,15 @@ def build_otel_router(
                     "X-AGY-OTLP-Accepted": str(len(rows)),
                     "X-AGY-OTLP-Persisted": str(accepted),
                 }
+                resp_bytes = b""
                 if total_rejected > 0:
                     resp_headers["X-AGY-OTLP-Rejected"] = str(total_rejected)
+                    resp_bytes = _encode_otlp_logs_partial_success_proto(
+                        total_rejected,
+                        str(partial_success.get("errorMessage") or ""),
+                    )
                 return Response(
-                    content=b"",
+                    content=resp_bytes,
                     status_code=200,
                     media_type="application/x-protobuf",
                     headers=resp_headers,
@@ -2562,12 +3232,26 @@ def build_otel_router(
                 attribution=header_attribution,
             )
             if rows:
+                sink_configured = (
+                    active_sink.is_configured()
+                    if callable(getattr(active_sink, "is_configured", None))
+                    else True
+                )
                 try:
-                    await _run_in_bq_executor(
+                    accepted = await _run_in_bq_executor(
                         lambda: active_sink.insert_rows_sync(rows)
                     )
                 except Exception as exc:
-                    logger.warning("Non-fatal OTLP metrics tool row insert failed: %s", exc)
+                    logger.warning("BigQuery insert failed on /agy-otel/v1/metrics: %s", exc)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BigQuery telemetry sink unavailable; please retry OTLP metrics batch.",
+                    ) from exc
+                if sink_configured and accepted == 0:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BigQuery telemetry sink rejected all OTLP metrics rows; please retry.",
+                    )
             if ct == "application/x-protobuf" and Response is not None:
                 return Response(content=b"", status_code=200, media_type="application/x-protobuf")
             return {}
@@ -2593,9 +3277,32 @@ def build_otel_router(
             ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
             content_type_hdr = request.headers.get("content-type", "")
             content_encoding_hdr = request.headers.get("content-encoding", "")
-            spans, parsed_json = parse_otlp_traces_payload(
-                raw_body, content_type_hdr, content_encoding_hdr
+            decompressed_body = _decompress_and_bound(raw_body, content_encoding_hdr)
+            spans, parsed_json, parsed_proto, _is_proto = _parse_otlp_traces_payload_full(
+                decompressed_body, content_type_hdr, ""
             )
+            auth_user_id = (
+                str(hierarchy.get("user_id") or "").strip()
+                if isinstance(hierarchy, Mapping)
+                else ""
+            )
+
+            # Never forward raw unsanitized trace bytes (GW-14): sanitize before queueing.
+            forward_body = b""
+            forward_ct = "application/json"
+            forward_ce = ""
+            if parsed_json is not None:
+                forward_body = sanitize_otlp_traces_json(parsed_json, user_id=auth_user_id or None)
+                forward_ct = "application/json"
+            elif parsed_proto is not None:
+                forward_body = sanitize_otlp_traces_proto(parsed_proto, user_id=auth_user_id or None)
+                forward_ct = "application/x-protobuf"
+            elif decompressed_body:
+                raise HTTPException(
+                    status_code=415,
+                    detail="Unsupported OTLP traces payload; cannot forward without sanitization.",
+                )
+
             if spans:
                 header_attribution = extract_attribution_from_headers(request.headers)
                 span_rows = build_tool_rows_from_otlp_spans(
@@ -2605,32 +3312,95 @@ def build_otel_router(
                     attribution=header_attribution,
                 )
                 if span_rows:
+                    sink_configured = (
+                        active_sink.is_configured()
+                        if callable(getattr(active_sink, "is_configured", None))
+                        else True
+                    )
                     try:
-                        await _run_in_bq_executor(
+                        accepted = await _run_in_bq_executor(
                             lambda: active_sink.insert_rows_sync(span_rows)
                         )
                     except Exception as exc:
-                        logger.warning("Non-fatal OTLP trace tool row insert failed: %s", exc)
+                        logger.warning("BigQuery insert failed on /agy-otel/v1/traces: %s", exc)
+                        raise HTTPException(
+                            status_code=503,
+                            detail="BigQuery telemetry sink unavailable; please retry OTLP traces batch.",
+                        ) from exc
+                    if sink_configured and accepted == 0:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="BigQuery telemetry sink rejected all OTLP trace rows; please retry.",
+                        )
 
-            forward_body = raw_body
-            forward_ct = content_type_hdr
-            forward_ce = content_encoding_hdr
-            if parsed_json is not None:
-                forward_body = sanitize_otlp_traces_json(parsed_json)
-                forward_ct = "application/json"
-                forward_ce = ""
-
-            fwd_sem = _get_loop_semaphore("_trace_forward_sem", TRACE_FORWARD_MAX_CONCURRENCY)
-
-            async def _bounded_forward() -> None:
-                async with fwd_sem:
-                    await active_sink.forward_traces_to_sidecar(
-                        forward_body, forward_ct, forward_ce
+            if forward_body:
+                max_pending = max(1, int(TRACE_FORWARD_MAX_PENDING))
+                fwd_queue = _get_trace_forward_queue(max_pending)
+                if len(_trace_bg_tasks) >= max_pending or fwd_queue.full():
+                    _TRACE_FORWARD_STATS["dropped"] = int(_TRACE_FORWARD_STATS.get("dropped", 0)) + 1
+                    _log_structured(
+                        "WARNING",
+                        "OTLP trace forwarding queue full; rejecting batch",
+                        event="otel_trace_forward_dropped",
+                        http_status=503,
+                        pending=len(_trace_bg_tasks),
+                        max_pending=max_pending,
+                        dropped_total=_TRACE_FORWARD_STATS["dropped"],
                     )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="OTLP trace forwarding queue is full; please retry.",
+                        headers={"Retry-After": "1"},
+                    )
+                try:
+                    fwd_queue.put_nowait((active_sink, forward_body, forward_ct, forward_ce))
+                except asyncio.QueueFull as exc:
+                    _TRACE_FORWARD_STATS["dropped"] = int(_TRACE_FORWARD_STATS.get("dropped", 0)) + 1
+                    raise HTTPException(
+                        status_code=503,
+                        detail="OTLP trace forwarding queue is full; please retry.",
+                        headers={"Retry-After": "1"},
+                    ) from exc
+                _TRACE_FORWARD_STATS["enqueued"] = int(_TRACE_FORWARD_STATS.get("enqueued", 0)) + 1
+                fwd_sem = _get_loop_semaphore("_trace_forward_sem", TRACE_FORWARD_MAX_CONCURRENCY)
 
-            task = asyncio.create_task(_bounded_forward(), name="agy-otel-trace-forward")
-            _trace_bg_tasks.add(task)
-            task.add_done_callback(_trace_bg_tasks.discard)
+                async def _bounded_forward() -> None:
+                    popped = False
+                    try:
+                        async with fwd_sem:
+                            try:
+                                item_sink, item_body, item_ct, item_ce = fwd_queue.get_nowait()
+                                popped = True
+                            except asyncio.QueueEmpty:
+                                return
+                            try:
+                                await item_sink.forward_traces_to_sidecar(
+                                    item_body, item_ct, item_ce
+                                )
+                            finally:
+                                fwd_queue.task_done()
+                    except asyncio.CancelledError:
+                        if not popped:
+                            try:
+                                fwd_queue.get_nowait()
+                                fwd_queue.task_done()
+                            except asyncio.QueueEmpty:
+                                pass
+                        raise
+                    except Exception as exc:
+                        logger.debug("Bounded OTLP trace forward task failed: %s", exc)
+
+                try:
+                    task = asyncio.create_task(_bounded_forward(), name="agy-otel-trace-forward")
+                except BaseException:
+                    try:
+                        fwd_queue.get_nowait()
+                        fwd_queue.task_done()
+                    except asyncio.QueueEmpty:
+                        pass
+                    raise
+                _trace_bg_tasks.add(task)
+                task.add_done_callback(_trace_bg_tasks.discard)
             if ct == "application/x-protobuf" and Response is not None:
                 return Response(content=b"", status_code=200, media_type="application/x-protobuf")
             return {"partialSuccess": {}}
@@ -2663,6 +3433,7 @@ _SAFE_RELAY_RESPONSE_HEADERS = (
     "etag",
     "location",
     "retry-after",
+    "vary",
     "www-authenticate",
     "x-agy-min-client-version",
     "x-content-type-options",
@@ -4032,8 +4803,9 @@ def is_scim_path(raw_path: str) -> bool:
 class RelayRateCounter:
     """Fixed-window counters in Redis, kept in this process while Redis cannot be reached."""
 
-    def __init__(self, *, redis_client: Any = None) -> None:
+    def __init__(self, *, redis_client: Any = None, key_prefix: str = "agy:rl:relay") -> None:
         self._redis_client = redis_client
+        self._key_prefix = str(key_prefix or "agy:rl:relay").strip().rstrip(":")
         self._redis_retry_at = 0.0
         self._local: Dict[str, Tuple[int, float]] = {}
 
@@ -4041,10 +4813,10 @@ class RelayRateCounter:
         """Return (events in the current window, seconds until it ends), adding one event if asked."""
         if time.monotonic() >= self._redis_retry_at:
             try:
-                return await self._count_in_redis(f"agy:rl:scim:{key}", window_sec, add)
+                return await self._count_in_redis(f"{self._key_prefix}:{key}", window_sec, add)
             except Exception as exc:
                 self._redis_retry_at = time.monotonic() + RATE_LIMIT_REDIS_RETRY_SEC
-                logger.warning("SCIM rate limits are counted in this process; Redis failed: %s", exc)
+                logger.warning("Relay rate limits are counted in this process; Redis failed: %s", exc)
         return self._count_locally(key, window_sec, add)
 
     async def _count_in_redis(self, key: str, window_sec: int, add: bool) -> Tuple[int, int]:
@@ -4142,7 +4914,7 @@ class ScimRelay:
         counter: Optional[RelayRateCounter] = None,
     ) -> None:
         self._proxy = proxy
-        self._counter = counter or RelayRateCounter()
+        self._counter = counter or RelayRateCounter(key_prefix="agy:rl:scim")
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         status, headers, body = await self.respond(_AsgiRequest(scope, receive))
@@ -4396,12 +5168,9 @@ _ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
     "/v1beta1/models",
 })
 _ALLOWED_INFERENCE_PREFIXES: Tuple[str, ...] = (
-    "/v1beta/models/",
-    "/v1beta1/models/",
     "/agy-broker/",
     "/agy-internal/",
     "/agy-otel/",
-    "/agy-otlp/",
 )
 _ALLOWED_MASTER_ONLY_PATHS = frozenset({
     "/health",
@@ -4415,10 +5184,11 @@ _ALLOWED_MASTER_ONLY_PATHS = frozenset({
     "/team/list",
     "/user/daily/activity/aggregated",
 })
-_ALLOWED_V1_GENAI_MODEL_ACTION_RE = re.compile(
-    r"^/v1/models/[^/:?]+:(?:streamgeneratecontent|generatecontent|counttokens)$",
+_ALLOWED_GENAI_MODEL_ACTION_RE = re.compile(
+    r"^/(?:v1beta1?|v1)/models/[^/:?]+:(?:streamgeneratecontent|generatecontent|counttokens)$",
     re.IGNORECASE,
 )
+_ALLOWED_V1_GENAI_MODEL_ACTION_RE = _ALLOWED_GENAI_MODEL_ACTION_RE
 
 
 def _normalize_gateway_route_path(raw_path: str) -> Tuple[str, bool]:
@@ -4458,7 +5228,7 @@ def is_allowed_gateway_path(raw_path: str, *, is_master: bool = False) -> bool:
         return True
     if any(cleaned.startswith(prefix) for prefix in _ALLOWED_INFERENCE_PREFIXES):
         return True
-    if _ALLOWED_V1_GENAI_MODEL_ACTION_RE.match(cleaned):
+    if _ALLOWED_GENAI_MODEL_ACTION_RE.match(cleaned):
         return True
     if is_master and cleaned in _ALLOWED_MASTER_ONLY_PATHS:
         return True
@@ -4531,7 +5301,7 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
             )
         raise HTTPException(status_code=404, detail="Not Found")
     if not is_scim_path(req_path):
-        tok = _extract_models_request_token(request) if hasattr(request, "headers") else ""
+        tok = _extract_bearer_token(request) if hasattr(request, "headers") else ""
         if not is_allowed_gateway_path(req_path, is_master=_is_master_key_token(tok)):
             safe_req_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(req_path).split("?", 1)[0])[:256]
             _log_structured(
@@ -4701,7 +5471,7 @@ class _AdminUiLockdownASGI:
                 await send({"type": "http.response.body", "body": body})
                 return
             allowlist_req = _AsgiRequest(scope, receive)
-            allowlist_tok = _extract_models_request_token(allowlist_req)
+            allowlist_tok = _extract_bearer_token(allowlist_req)
             if not is_allowed_gateway_path(
                 raw_path, is_master=_is_master_key_token(allowlist_tok)
             ):
@@ -4785,8 +5555,8 @@ class _AdminUiLockdownASGI:
             models_path = is_filtered_models_list_path(raw_path) if method == "GET" else None
             if models_path is not None:
                 req = _AsgiRequest(scope, receive)
-                token = _extract_models_request_token(req)
-                if _is_master_key_token(token):
+                header_token = _extract_bearer_token(req)
+                if _is_master_key_token(header_token):
                     if models_path in ("/v1/models", "/models"):
                         await _send_models_with_automatic_limits(self.app, scope, receive, send)
                         return
@@ -4821,11 +5591,42 @@ class _AdminUiLockdownASGI:
                 await send({"type": "http.response.body", "body": body})
                 return
             if method == "POST":
-                scope, receive = await _rewrite_genai_effort_asgi_request(
-                    scope,
-                    receive,
-                    redis_client=self._redis_client,
-                )
+                try:
+                    scope, receive = await _rewrite_genai_effort_asgi_request(
+                        scope,
+                        receive,
+                        redis_client=self._redis_client,
+                    )
+                except HTTPException as exc:
+                    err_status = int(exc.status_code)
+                    err_code = (
+                        "PAYLOAD_TOO_LARGE"
+                        if err_status == 413
+                        else "AUTHENTICATION_REQUIRED"
+                        if err_status == 401
+                        else "REQUEST_REJECTED"
+                    )
+                    err_body = json.dumps({
+                        "error": {
+                            "code": err_code,
+                            "message": str(exc.detail or err_code),
+                        }
+                    }).encode("utf-8")
+                    err_headers = [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(err_body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                        (b"x-agy-error-code", err_code.encode("ascii")),
+                    ]
+                    if err_status == 401:
+                        err_headers.append((b"www-authenticate", b"Bearer"))
+                    await send({
+                        "type": "http.response.start",
+                        "status": err_status,
+                        "headers": err_headers,
+                    })
+                    await send({"type": "http.response.body", "body": err_body})
+                    return
         await self.app(scope, receive, send)
 
 
@@ -4835,9 +5636,36 @@ class _AdminUiLockdownASGI:
 # ---------------------------------------------------------------------------
 
 ROUTER_SYNC_CHANNEL = "agy:router:sync"
-_WORKER_ID = str(uuid.uuid4())
-_router_sync_task: Optional[asyncio.Task[Any]] = None
+ROUTER_CACHE_EPOCH_KEY = "agy:router:cache_epoch"
+CACHE_EPOCH_POLL_INTERVAL_SEC = max(1.0, float(os.getenv("CACHE_EPOCH_POLL_INTERVAL_SEC", "5.0")))
+_WORKER_BOOT_PID = os.getpid()
+_WORKER_BOOT_UUID: str = str(
+    _OTEL_SHARED_STATE.setdefault("worker_boot_uuid", str(uuid.uuid4()))
+)
+_WORKER_INITIAL_ID = f"{_WORKER_BOOT_PID}-{_WORKER_BOOT_UUID}"
+_WORKER_ID = _WORKER_INITIAL_ID
+_CACHE_EPOCH_STATE: Dict[str, Any] = _OTEL_SHARED_STATE.setdefault(
+    "cache_epoch_state", {"last_seen": None, "last_checked": 0.0}
+)
+_router_sync_task: Optional[asyncio.Task[Any]] = _OTEL_SHARED_STATE.get("router_sync_task")
 _custom_router_reload_hook: Optional[Callable[[], Any]] = None
+
+
+def _current_worker_id() -> str:
+    """Return a PID-qualified worker ID so post-fork sibling workers never collide."""
+    if _WORKER_ID != _WORKER_INITIAL_ID:
+        return str(_WORKER_ID)
+    return f"{os.getpid()}-{_WORKER_BOOT_UUID}"
+
+
+def _is_production_env() -> bool:
+    """Mirror `callbacks._is_production_env()` for fail-fast production startup checks."""
+    return bool((os.getenv("K_SERVICE") or "").strip()) or (
+        (os.getenv("ENVIRONMENT") or os.getenv("ENV") or os.getenv("NODE_ENV") or "")
+        .strip()
+        .lower()
+        in ("prod", "production")
+    )
 
 _BLOCKED_PROBE_HOSTS = frozenset({
     "metadata.google.internal",
@@ -5245,54 +6073,455 @@ def _matches_private_host_allowlist(
     return False
 
 
-def validate_probe_api_base(
+_PINNED_DNS_LOCK: threading.RLock = _OTEL_SHARED_STATE.setdefault(
+    "pinned_dns_lock", threading.RLock()
+)
+_PINNED_DNS_STATE: Dict[str, Any] = _OTEL_SHARED_STATE.setdefault(
+    "pinned_dns_state", {"refcount": 0, "orig": None, "hosts": {}}
+)
+_PINNED_DNS_HOST_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    _OTEL_SHARED_STATE.setdefault("pinned_dns_host_locks", weakref.WeakKeyDictionary())
+)
+
+_BLOCKED_PROBE_PARAM_KEYS = frozenset({
+    "vertex_credentials",
+    "base_url",
+    "aws_endpoint_url",
+    "vertex_api_base",
+    "ollama_base_url",
+    "api_base_url",
+    "endpoint_url",
+    "client",
+    "aclient",
+    "http_client",
+    "extra_body",
+    "extra_query",
+    "metadata",
+    "mock_response",
+    "guardrails",
+    "callbacks",
+    "success_callback",
+    "failure_callback",
+    "router_settings_override",
+    "litellm_params",
+    "ssl_verify",
+    "ssl_certificate",
+    "ca_certs",
+})
+_BLOCKED_PROBE_URL_LIKE_KEY_RE = re.compile(
+    r"(?:^|_)(?:url|base|endpoint|credentials?)$",
+    re.IGNORECASE,
+)
+_ALLOWED_PROBE_INPUT_KEYS = frozenset({
+    "model",
+    "api_base",
+    "api_version",
+    "api_key",
+    "vertex_project",
+    "vertex_location",
+    "aws_region_name",
+    "custom_llm_provider",
+    "extra_headers",
+    "organization",
+    "provider",
+    "agy_secret_ref",
+    "litellm_credential_name",
+    "auth_header_name",
+    "auth_header_prefix",
+    "agy_auth_header_name",
+    "agy_auth_header_prefix",
+})
+_ALLOWED_PROBE_CREDENTIAL_KEYS = frozenset({
+    "api_key",
+    "api_version",
+    "api_base",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+    "vertex_project",
+    "vertex_location",
+})
+_ALLOWED_PROBE_FORWARD_KEYS = frozenset({
+    "model",
+    "api_base",
+    "api_version",
+    "api_key",
+    "vertex_project",
+    "vertex_location",
+    "aws_region_name",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "custom_llm_provider",
+    "extra_headers",
+    "organization",
+})
+_BLOCKED_PROBE_HEADERS = frozenset({
+    "metadata-flavor",
+    "authorization",
+    "proxy-authorization",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "x-vertex-ai-llm-shared-request-type",
+    "x-vertex-ai-llm-request-type",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-real-ip",
+    "x-goog-iap-jwt-assertion",
+    "x-client-cert-present",
+    "x-client-cert-chain-verified",
+    "x-client-cert-leaf",
+    "x-client-cert-subject-dn",
+    "x-client-cert-sha256-fingerprint",
+})
+_APPROVED_PROVIDER_PROBE_HOSTS: Dict[str, Tuple[str, ...]] = {
+    "openai": ("api.openai.com",),
+    "anthropic": ("api.anthropic.com",),
+    "google": (
+        "generativelanguage.googleapis.com",
+        "aiplatform.googleapis.com",
+        "*.aiplatform.googleapis.com",
+        "*.prediction.vertexai.goog",
+    ),
+    "vertex_ai": (
+        "aiplatform.googleapis.com",
+        "*.aiplatform.googleapis.com",
+        "*.prediction.vertexai.goog",
+        "generativelanguage.googleapis.com",
+    ),
+    "vertex_ai_beta": (
+        "aiplatform.googleapis.com",
+        "*.aiplatform.googleapis.com",
+        "*.prediction.vertexai.goog",
+    ),
+    "azure": (
+        "*.openai.azure.com",
+        "*.cognitiveservices.azure.com",
+        "*.services.ai.azure.com",
+        "*.inference.ai.azure.com",
+        "models.inference.ai.azure.com",
+    ),
+    "azure_openai": (
+        "*.openai.azure.com",
+        "*.cognitiveservices.azure.com",
+        "*.services.ai.azure.com",
+        "*.inference.ai.azure.com",
+        "models.inference.ai.azure.com",
+    ),
+    "bedrock": ("*.amazonaws.com",),
+    "aws_bedrock": ("*.amazonaws.com",),
+    "xai": ("api.x.ai",),
+    "mistral": ("api.mistral.ai",),
+    "deepseek": ("api.deepseek.com",),
+    "groq": ("api.groq.com",),
+    "together": ("api.together.xyz",),
+    "together_ai": ("api.together.xyz",),
+    "openrouter": ("openrouter.ai",),
+    "cohere": ("api.cohere.com", "api.cohere.ai"),
+    "fireworks": ("api.fireworks.ai",),
+    "fireworks_ai": ("api.fireworks.ai",),
+    "perplexity": ("api.perplexity.ai",),
+    "cerebras": ("api.cerebras.ai",),
+    "sambanova": ("api.sambanova.ai",),
+    "moonshot": ("api.moonshot.ai", "api.moonshot.cn"),
+    "qwen": ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"),
+    "zai": ("open.bigmodel.cn", "api.z.ai"),
+    "minimax": ("api.minimax.chat", "api.minimaxi.chat"),
+    "writer": ("api.writer.com",),
+    "ai21": ("api.ai21.com",),
+}
+
+
+def _get_unpinned_getaddrinfo() -> Callable[..., List[Any]]:
+    with _PINNED_DNS_LOCK:
+        orig = _PINNED_DNS_STATE.get("orig")
+        if callable(orig):
+            return orig
+        return socket.getaddrinfo
+
+
+def _pinned_getaddrinfo_wrapper(
+    q_host: Any,
+    q_port: Any,
+    family: int = 0,
+    type: int = 0,  # noqa: A002
+    proto: int = 0,
+    flags: int = 0,
+) -> List[Any]:
+    host_str = (
+        q_host.decode("ascii", errors="ignore")
+        if isinstance(q_host, (bytes, bytearray))
+        else str(q_host or "")
+    ).strip().lower().rstrip(".")
+    with _PINNED_DNS_LOCK:
+        pinned_ips = list(_PINNED_DNS_STATE["hosts"].get(host_str) or ())
+        orig = _PINNED_DNS_STATE.get("orig")
+    if pinned_ips:
+        if q_port is None:
+            port_int = 0
+        elif isinstance(q_port, int):
+            port_int = q_port
+        else:
+            p_str = (
+                q_port.decode("ascii", errors="ignore")
+                if isinstance(q_port, (bytes, bytearray))
+                else str(q_port)
+            ).strip()
+            if p_str.isdigit():
+                port_int = int(p_str)
+            elif p_str.lower() == "https":
+                port_int = 443
+            elif p_str.lower() == "http":
+                port_int = 80
+            else:
+                port_int = socket.getservbyname(p_str)
+        eff_type = type or socket.SOCK_STREAM
+        eff_proto = proto or (socket.IPPROTO_TCP if eff_type == socket.SOCK_STREAM else 0)
+        out: List[Any] = []
+        for ip_s in pinned_ips:
+            ip_obj = ipaddress.ip_address(ip_s)
+            ip_fam = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+            if family in (0, socket.AF_UNSPEC, ip_fam):
+                sockaddr = (ip_s, port_int, 0, 0) if ip_fam == socket.AF_INET6 else (ip_s, port_int)
+                out.append((ip_fam, eff_type, eff_proto, "", sockaddr))
+        if out:
+            return out
+        raise socket.gaierror(socket.EAI_NONAME, f"No pinned address matching family for '{host_str}'")
+    if callable(orig):
+        return orig(q_host, q_port, family, type, proto, flags)
+    raise socket.gaierror(socket.EAI_FAIL, "DNS resolver unavailable")
+
+
+@asynccontextmanager
+async def _pin_probe_dns(
+    host: Optional[str],
+    ips: Optional[List[str]],
+) -> AsyncIterator[None]:
+    """Pin `socket.getaddrinfo` for `host` to pre-validated `ips` (serialized per host)."""
+    norm_host = str(host or "").strip().lower().rstrip(".")
+    pin_list = [str(ip).strip() for ip in (ips or []) if str(ip).strip()]
+    if not norm_host or not pin_list:
+        yield
+        return
+    try:
+        ipaddress.ip_address(norm_host)
+        yield
+        return
+    except ValueError:
+        pass
+    loop = asyncio.get_running_loop()
+    with _PINNED_DNS_LOCK:
+        per_loop = _PINNED_DNS_HOST_LOCKS.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            _PINNED_DNS_HOST_LOCKS[loop] = per_loop
+        host_lock = per_loop.get(norm_host)
+        if host_lock is None:
+            host_lock = asyncio.Lock()
+            per_loop[norm_host] = host_lock
+    async with host_lock:
+        with _PINNED_DNS_LOCK:
+            if _PINNED_DNS_STATE["refcount"] == 0:
+                _PINNED_DNS_STATE["orig"] = socket.getaddrinfo
+                socket.getaddrinfo = _pinned_getaddrinfo_wrapper  # type: ignore[assignment]
+            _PINNED_DNS_STATE["refcount"] += 1
+            _PINNED_DNS_STATE["hosts"][norm_host] = pin_list
+        try:
+            yield
+        finally:
+            with _PINNED_DNS_LOCK:
+                _PINNED_DNS_STATE["hosts"].pop(norm_host, None)
+                _PINNED_DNS_STATE["refcount"] = max(0, int(_PINNED_DNS_STATE["refcount"]) - 1)
+                if _PINNED_DNS_STATE["refcount"] == 0 and callable(_PINNED_DNS_STATE.get("orig")):
+                    socket.getaddrinfo = _PINNED_DNS_STATE["orig"]  # type: ignore[assignment]
+                    _PINNED_DNS_STATE["orig"] = None
+
+
+def _normalize_probe_url_parts(raw_url: str) -> Optional[Tuple[str, str, int, str]]:
+    try:
+        parsed = urlparse(str(raw_url or "").strip())
+    except Exception:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if scheme not in ("https", "http") or not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    path = re.sub(r"/+", "/", parsed.path or "").rstrip("/")
+    return scheme, host, port, path
+
+
+def _api_base_matches_bound(candidate_url: str, bound_url: str) -> bool:
+    cand = _normalize_probe_url_parts(candidate_url)
+    bound = _normalize_probe_url_parts(bound_url)
+    if cand is None or bound is None:
+        return False
+    if cand[:3] != bound[:3]:
+        return False
+    return cand[3] == bound[3] or (bool(bound[3]) and cand[3].startswith(bound[3] + "/"))
+
+
+def _collect_router_bound_api_bases(
+    *,
+    secret_ref: Optional[str] = None,
+    credential_name: Optional[str] = None,
+) -> List[str]:
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    llm_router = getattr(proxy_server, "llm_router", None) if proxy_server is not None else None
+    model_list = getattr(llm_router, "model_list", None) if llm_router is not None else None
+    if not isinstance(model_list, list):
+        return []
+    out: List[str] = []
+    for entry in model_list:
+        if not isinstance(entry, Mapping):
+            continue
+        lp = entry.get("litellm_params")
+        if not isinstance(lp, Mapping):
+            continue
+        matched = False
+        if secret_ref and str(lp.get("agy_secret_ref") or "").strip() == secret_ref:
+            matched = True
+        if credential_name and str(lp.get("litellm_credential_name") or "").strip() == credential_name:
+            matched = True
+        if matched:
+            base = str(lp.get("api_base") or "").strip()
+            if base and base not in out:
+                out.append(base)
+    return out
+
+
+def _matches_host_patterns(host: str, patterns: Iterable[str]) -> bool:
+    h = host.strip().lower().rstrip(".")
+    for raw_pat in patterns:
+        pat = str(raw_pat or "").strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            suffix = pat[1:]
+            base = pat[2:]
+            if h == base or h.endswith(suffix):
+                return True
+        elif h == pat:
+            return True
+    return False
+
+
+def _verify_secret_probe_api_base(
+    api_base: str,
+    *,
+    resolved_ips: List[str],
+    model_name: str,
+    explicit_provider: Optional[str],
+    custom_llm_provider: Optional[str],
+    allow_private_vpc: bool,
+    allowed_private_hosts: List[str],
+    bound_api_bases: List[str],
+) -> Tuple[bool, str]:
+    """Refuse sending a stored vault secret to an unapproved or non-matching `api_base`."""
+    parts = _normalize_probe_url_parts(api_base)
+    if parts is None:
+        return False, "api_base is not a valid URL."
+    scheme, host, _port, _path = parts
+    ip_objs: List[Any] = []
+    for ip_s in resolved_ips:
+        try:
+            ip_objs.append(ipaddress.ip_address(ip_s))
+        except ValueError:
+            pass
+
+    if bound_api_bases:
+        if any(_api_base_matches_bound(api_base, b) for b in bound_api_bases):
+            return True, ""
+        return (
+            False,
+            f"Refusing to probe stored credential against non-matching api_base host '{host}'.",
+        )
+
+    env_approved = [
+        p.strip()
+        for p in (os.getenv("APPROVED_MODEL_API_BASE_HOSTS") or "").split(",")
+        if p.strip()
+    ]
+    if env_approved and _matches_private_host_allowlist(host, ip_objs, env_approved):
+        return True, ""
+
+    if allow_private_vpc and allowed_private_hosts:
+        if _matches_private_host_allowlist(host, ip_objs, allowed_private_hosts):
+            return True, ""
+
+    exp_prov = str(explicit_provider or "").strip().lower()
+    if exp_prov in ("custom_openai", "openai_compatible_custom"):
+        return (
+            False,
+            f"Refusing to probe stored credential against unapproved custom api_base host '{host}'.",
+        )
+
+    if scheme == "https":
+        model_prefix = str(model_name or "").strip().lower().split("/", 1)[0] if "/" in str(model_name or "") else ""
+        clp = str(custom_llm_provider or "").strip().lower()
+        provider_key = ""
+        for cand in (exp_prov, model_prefix, clp):
+            if cand and cand in _APPROVED_PROVIDER_PROBE_HOSTS:
+                provider_key = cand
+                break
+        if provider_key and _matches_host_patterns(host, _APPROVED_PROVIDER_PROBE_HOSTS[provider_key]):
+            return True, ""
+
+    return (
+        False,
+        f"Refusing to probe stored credential against unapproved api_base host '{host}'.",
+    )
+
+
+def resolve_and_validate_probe_api_base(
     raw_url: str,
     *,
     allow_private_vpc: bool = False,
     allowed_private_hosts: Optional[Iterable[str]] = None,
     resolver: Optional[Callable[[str, int], List[Any]]] = None,
-) -> Tuple[bool, str]:
-    """Validate an upstream `api_base` URL against SSRF, metadata, loopback, and DNS rebinding.
-
-    - Strips trailing dots (`metadata.google.internal.` -> `metadata.google.internal`).
-    - Unwraps IPv4-mapped IPv6 (`::ffff:169.254.169.254`, `::ffff:127.0.0.1`).
-    - Unconditionally blocks cloud metadata, loopback, link-local, unspecified, and multicast
-      even when `allow_private_vpc=True`.
-    - Performs DNS resolution via `socket.getaddrinfo` and inspects every resolved IP.
-    - Allows RFC1918 / private hosts (and `http://` for private VPC targets) ONLY when
-      `allow_private_vpc=True` (and matching `allowed_private_hosts` when non-empty).
-    """
+) -> Tuple[bool, str, Optional[str], Optional[List[str]]]:
+    """Validate an upstream `api_base` URL and return `(ok, error, host, validated_ips)`."""
     if not isinstance(raw_url, str) or not raw_url.strip():
-        return False, "api_base must be a non-empty URL string."
+        return False, "api_base must be a non-empty URL string.", None, None
     cleaned = raw_url.strip()
     if len(cleaned) > 2048 or any(ch in cleaned for ch in ("\r", "\n", "\0", "\t", " ")):
-        return False, "api_base contains invalid whitespace, control characters, or exceeds max length."
+        return False, "api_base contains invalid whitespace, control characters, or exceeds max length.", None, None
 
     try:
         parsed = urlparse(cleaned)
     except Exception:
-        return False, "api_base is not a valid URL."
+        return False, "api_base is not a valid URL.", None, None
 
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("https", "http"):
-        return False, f"Unsupported URL scheme '{scheme or 'none'}'; only https (or http for opt-in private VPC) is permitted."
+        return False, f"Unsupported URL scheme '{scheme or 'none'}'; only https (or http for opt-in private VPC) is permitted.", None, None
     if scheme == "http" and not allow_private_vpc:
-        return False, "Plaintext http:// endpoints are blocked unless allowPrivateVpc is enabled."
+        return False, "Plaintext http:// endpoints are blocked unless allowPrivateVpc is enabled.", None, None
     if parsed.username or parsed.password:
-        return False, "Embedded credentials in api_base URL are forbidden."
+        return False, "Embedded credentials in api_base URL are forbidden.", None, None
 
     raw_host = (parsed.hostname or "").strip().lower()
     host = raw_host.rstrip(".")
     if not host:
-        return False, "api_base is missing a valid hostname."
+        return False, "api_base is missing a valid hostname.", None, None
 
     if host in _BLOCKED_PROBE_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_PROBE_HOST_SUFFIXES):
-        return False, f"Host '{host}' is unconditionally blocked by SSRF protection."
+        return False, f"Host '{host}' is unconditionally blocked by SSRF protection.", None, None
 
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError:
-        return False, "api_base contains an invalid port."
+        return False, "api_base contains an invalid port.", None, None
 
     allowed_list = [str(h).strip() for h in (allowed_private_hosts or []) if str(h or "").strip()]
 
@@ -5305,29 +6534,29 @@ def validate_probe_api_base(
     if ip_literal is not None:
         cls, reason = _classify_ip_for_probe(ip_literal)
         if cls == "forbidden":
-            return False, reason
+            return False, reason, None, None
         if cls == "private":
             if not allow_private_vpc:
-                return False, reason
+                return False, reason, None, None
             if allowed_list and not _matches_private_host_allowlist(host, [ip_literal], allowed_list):
-                return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
-            return True, ""
+                return False, f"Private endpoint '{host}' is not in allowedPrivateHosts.", None, None
+            return True, "", host, [str(_unwrap_ip(ip_literal))]
         if scheme == "http":
-            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public IPs."
-        return True, ""
+            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public IPs.", None, None
+        return True, "", host, [str(_unwrap_ip(ip_literal))]
 
-    # Case 2: Hostname — check private hostname heuristics and resolve DNS
+    # Case 2: Hostname — check private hostname heuristics and resolve DNS (never via pinned wrapper)
     looks_private_host = ("." not in host) or any(host.endswith(sfx) for sfx in _PRIVATE_HOSTNAME_SUFFIXES)
     if looks_private_host and not allow_private_vpc:
-        return False, f"Private/internal hostname '{host}' requires allowPrivateVpc=true."
+        return False, f"Private/internal hostname '{host}' requires allowPrivateVpc=true.", None, None
 
     try:
         if resolver is not None:
             addr_infos = resolver(host, port)
         else:
-            addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            addr_infos = _get_unpinned_getaddrinfo()(host, port, type=socket.SOCK_STREAM)
     except Exception as exc:
-        return False, f"DNS resolution failed for host '{host}': {type(exc).__name__}."
+        return False, f"DNS resolution failed for host '{host}': {type(exc).__name__}.", None, None
 
     resolved_ips: List[Any] = []
     for info in addr_infos or []:
@@ -5342,28 +6571,46 @@ def validate_probe_api_base(
             continue
 
     if not resolved_ips:
-        return False, f"DNS resolution returned no usable IP addresses for host '{host}'."
+        return False, f"DNS resolution returned no usable IP addresses for host '{host}'.", None, None
 
     saw_private = False
     for ip_obj in resolved_ips:
         cls, reason = _classify_ip_for_probe(ip_obj)
         if cls == "forbidden":
-            return False, f"DNS for '{host}' resolved to a forbidden address: {reason}"
+            return False, f"DNS for '{host}' resolved to a forbidden address: {reason}", None, None
         if cls == "private":
             saw_private = True
 
     if saw_private:
         if not allow_private_vpc:
-            return False, f"Host '{host}' resolves to a private/RFC1918 IP address and allowPrivateVpc is disabled."
+            return False, f"Host '{host}' resolves to a private/RFC1918 IP address and allowPrivateVpc is disabled.", None, None
         if allowed_list and not _matches_private_host_allowlist(host, resolved_ips, allowed_list):
-            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
+            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts.", None, None
     else:
         if looks_private_host and allowed_list and not _matches_private_host_allowlist(host, resolved_ips, allowed_list):
-            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
+            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts.", None, None
         if scheme == "http":
-            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public hosts."
+            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public hosts.", None, None
 
-    return True, ""
+    unique_ips = list(dict.fromkeys(str(_unwrap_ip(ip)) for ip in resolved_ips))
+    return True, "", host, unique_ips
+
+
+def validate_probe_api_base(
+    raw_url: str,
+    *,
+    allow_private_vpc: bool = False,
+    allowed_private_hosts: Optional[Iterable[str]] = None,
+    resolver: Optional[Callable[[str, int], List[Any]]] = None,
+) -> Tuple[bool, str]:
+    """Validate an upstream `api_base` URL against SSRF, metadata, loopback, and DNS rebinding."""
+    ok, err, _, _ = resolve_and_validate_probe_api_base(
+        raw_url,
+        allow_private_vpc=allow_private_vpc,
+        allowed_private_hosts=allowed_private_hosts,
+        resolver=resolver,
+    )
+    return ok, err
 
 
 def _extract_exc_http_status(exc: Any) -> Optional[int]:
@@ -6334,6 +7581,12 @@ async def invalidate_local_caches(
         except Exception:
             ca_mod = None
     if ca_mod is not None:
+        ca_inv = getattr(ca_mod, "invalidate_caches", None)
+        if callable(ca_inv):
+            try:
+                ca_inv()
+            except Exception:
+                pass
         if isinstance(getattr(ca_mod, "_identity_cache", None), dict):
             ca_mod._identity_cache.clear()
         if hasattr(ca_mod, "_enforce_client_cache"):
@@ -6347,6 +7600,39 @@ async def invalidate_local_caches(
         if hasattr(ca_mod, "_jwks_cache"):
             ca_mod._jwks_cache = None
 
+    ca_shared = sys.__dict__.get("_agy_custom_auth_shared_state")
+    if isinstance(ca_shared, dict):
+        reset_hook = ca_shared.get("invalidate_caches") or ca_shared.get("reset_caches")
+        if callable(reset_hook):
+            try:
+                reset_hook()
+            except Exception:
+                pass
+        for dict_key in ("identity_cache", "tool_enabled_cache"):
+            d_val = ca_shared.get(dict_key)
+            if isinstance(d_val, dict):
+                d_val.clear()
+        for scalar_key in (
+            "jwks_cache",
+            "jwks_last_force_refresh_mono",
+            "enforce_client_cache",
+            "broker_enabled_cache",
+            "copilot_enabled_cache",
+            "copilot_cache_synced",
+        ):
+            if scalar_key in ca_shared:
+                ca_shared[scalar_key] = None
+        for mod_dict in ca_shared.get("module_globals") or ():
+            if isinstance(mod_dict, dict):
+                for attr_name in (
+                    "_jwks_cache",
+                    "_jwks_last_force_refresh_mono",
+                    "_enforce_client_cache",
+                    "_broker_enabled_cache",
+                    "_copilot_enabled_cache",
+                    "_copilot_cache_synced",
+                ):
+                    mod_dict.pop(attr_name, None)
     router_reloaded = False
     if reload_router:
         router_reloaded = await _trigger_litellm_router_reload(router_reload_fn=router_reload_fn)
@@ -6377,18 +7663,72 @@ async def _handle_router_sync_message(
     elif isinstance(raw_data, dict):
         payload = dict(raw_data)
 
-    if payload.get("origin") == _WORKER_ID:
+    msg_epoch = _safe_opt_int(payload.get("epoch"))
+    if payload.get("origin") == _current_worker_id():
+        prev_seen = _CACHE_EPOCH_STATE.get("last_seen")
+        if msg_epoch is not None and (prev_seen is None or msg_epoch > int(prev_seen)):
+            _CACHE_EPOCH_STATE["last_seen"] = msg_epoch
         return {"skippedSelf": True}
 
     secret_ref = payload.get("secretManagerRef")
     if secret_ref is not None and not isinstance(secret_ref, str):
         secret_ref = None
     reload_router = bool(payload.get("reloadRouter", True))
-    return await invalidate_local_caches(
+    res = await invalidate_local_caches(
         secret_ref=secret_ref,
         reload_router=reload_router,
         router_reload_fn=router_reload_fn,
     )
+    prev_seen = _CACHE_EPOCH_STATE.get("last_seen")
+    if msg_epoch is not None and (prev_seen is None or msg_epoch > int(prev_seen)):
+        _CACHE_EPOCH_STATE["last_seen"] = msg_epoch
+    return res
+
+
+async def check_cache_epoch(
+    redis_client: Any = None,
+    *,
+    force: bool = False,
+    reload_router: bool = True,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+) -> bool:
+    """Poll `agy:router:cache_epoch` in Redis and invalidate local caches when it advances."""
+    now_mono = time.monotonic()
+    last_checked = float(_CACHE_EPOCH_STATE.get("last_checked", 0.0) or 0.0)
+    if not force and (now_mono - last_checked) < CACHE_EPOCH_POLL_INTERVAL_SEC:
+        return False
+    _CACHE_EPOCH_STATE["last_checked"] = now_mono
+    try:
+        r = await _resolve_shared_redis_client(redis_client)
+        get_fn = getattr(r, "get", None)
+        if not callable(get_fn):
+            return False
+        raw = get_fn(ROUTER_CACHE_EPOCH_KEY)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="ignore")
+        remote_epoch = _safe_opt_int(raw)
+        raw_last_seen = _CACHE_EPOCH_STATE.get("last_seen")
+        if remote_epoch is None or remote_epoch <= 0:
+            if raw_last_seen is None:
+                _CACHE_EPOCH_STATE["last_seen"] = 0
+            return False
+        if raw_last_seen is None:
+            # Cold boot: record the current epoch without triggering a spurious router reload.
+            _CACHE_EPOCH_STATE["last_seen"] = remote_epoch
+            return False
+        last_seen = int(raw_last_seen)
+        if remote_epoch > last_seen:
+            _CACHE_EPOCH_STATE["last_seen"] = remote_epoch
+            await invalidate_local_caches(
+                reload_router=reload_router,
+                router_reload_fn=router_reload_fn,
+            )
+            return True
+    except Exception as exc:
+        logger.debug("Optional Redis cache-epoch check skipped: %s", exc)
+    return False
 
 
 async def _resolve_shared_redis_client(explicit: Any = None) -> Any:
@@ -6396,6 +7736,10 @@ async def _resolve_shared_redis_client(explicit: Any = None) -> Any:
         return explicit
     cb_mod = sys.modules.get("callbacks")
     hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    if hb is None:
+        gw_shared = sys.__dict__.get("_agy_gateway_process_shared_state")
+        if isinstance(gw_shared, dict):
+            hb = gw_shared.get("singleton_hierarchical_budget")
     if hb is not None and getattr(hb, "_redis", None) is not None:
         return hb._redis
     ca_mod = sys.modules.get("custom_auth")
@@ -6406,6 +7750,9 @@ async def _resolve_shared_redis_client(explicit: Any = None) -> Any:
             ca_mod = None
     if ca_mod is not None and getattr(ca_mod, "_redis_client", None) is not None:
         return ca_mod._redis_client
+    ca_shared = sys.__dict__.get("_agy_custom_auth_shared_state")
+    if isinstance(ca_shared, dict) and ca_shared.get("redis_client") is not None:
+        return ca_shared["redis_client"]
     if hb is not None and callable(getattr(hb, "_get_redis", None)):
         return await hb._get_redis()
     if ca_mod is not None and callable(getattr(ca_mod, "_get_redis", None)):
@@ -6465,6 +7812,15 @@ async def _router_sync_listener_loop(
             else:
                 dedicated_client = await _create_pubsub_redis_client()
                 client = dedicated_client
+            # Reconcile any missed pub/sub broadcasts before subscribing (or on reconnect).
+            epoch_client = client if callable(getattr(client, "get", None)) else None
+            if epoch_client is not None or redis_factory is None:
+                await check_cache_epoch(
+                    redis_client=epoch_client,
+                    force=True,
+                    reload_router=True,
+                    router_reload_fn=router_reload_fn,
+                )
             pubsub_fn = getattr(client, "pubsub", None)
             if not callable(pubsub_fn):
                 logger.debug("Redis client does not support pubsub(); stopping router sync listener")
@@ -6474,20 +7830,43 @@ async def _router_sync_listener_loop(
             if inspect.isawaitable(sub_res):
                 await sub_res
             backoff = 1.0
-            listen_fn = getattr(pubsub, "listen", None)
-            if callable(listen_fn):
-                async for message in listen_fn():
-                    if not isinstance(message, Mapping):
-                        continue
-                    msg_type = str(message.get("type") or "").lower()
-                    if msg_type not in ("message", "pmessage"):
-                        continue
-                    await _handle_router_sync_message(
-                        message.get("data"),
-                        router_reload_fn=router_reload_fn,
-                    )
-            else:
-                return
+            poll_task: Optional[asyncio.Task[Any]] = None
+            if epoch_client is not None or redis_factory is None:
+                async def _periodic_epoch_poll() -> None:
+                    while True:
+                        await asyncio.sleep(CACHE_EPOCH_POLL_INTERVAL_SEC)
+                        await check_cache_epoch(
+                            redis_client=epoch_client if dedicated_client is None else None,
+                            force=True,
+                            reload_router=True,
+                            router_reload_fn=router_reload_fn,
+                        )
+
+                poll_task = asyncio.create_task(
+                    _periodic_epoch_poll(), name="agy-router-cache-epoch-poll"
+                )
+            try:
+                listen_fn = getattr(pubsub, "listen", None)
+                if callable(listen_fn):
+                    async for message in listen_fn():
+                        if not isinstance(message, Mapping):
+                            continue
+                        msg_type = str(message.get("type") or "").lower()
+                        if msg_type not in ("message", "pmessage"):
+                            continue
+                        await _handle_router_sync_message(
+                            message.get("data"),
+                            router_reload_fn=router_reload_fn,
+                        )
+                else:
+                    return
+            finally:
+                if poll_task is not None and not poll_task.done():
+                    poll_task.cancel()
+                    try:
+                        await poll_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -6541,6 +7920,15 @@ async def shutdown_gateway_resources() -> None:
                 except Exception:
                     pass
         _trace_bg_tasks.clear()
+    q_box = _OTEL_SHARED_STATE.pop("trace_forward_queue", None)
+    if q_box is not None:
+        q_obj = q_box[2]
+        while True:
+            try:
+                q_obj.get_nowait()
+                q_obj.task_done()
+            except Exception:
+                break
 
     try:
         await _default_broker_relay.aclose()
@@ -6552,24 +7940,36 @@ async def shutdown_gateway_resources() -> None:
         pass
 
     cb_mod = sys.modules.get("callbacks")
-    if cb_mod is not None:
-        hb = getattr(cb_mod, "hierarchical_budget", None)
-        if hb is not None and callable(getattr(hb, "shutdown", None)):
-            try:
-                await hb.shutdown()
-            except Exception as exc:
-                logger.warning("Budget callback shutdown error: %s", exc)
-        ma_cb = getattr(cb_mod, "native_model_armor", None)
-        if ma_cb is not None and callable(getattr(ma_cb, "shutdown", None)):
-            try:
-                await ma_cb.shutdown()
-            except Exception as exc:
-                logger.warning("Model Armor callback shutdown error: %s", exc)
+    gw_shared = sys.__dict__.get("_agy_gateway_process_shared_state")
+    gw_shared_dict = gw_shared if isinstance(gw_shared, dict) else {}
+    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    if hb is None:
+        hb = gw_shared_dict.get("singleton_hierarchical_budget")
+    if hb is not None and callable(getattr(hb, "shutdown", None)):
+        try:
+            await hb.shutdown()
+        except Exception as exc:
+            logger.warning("Budget callback shutdown error: %s", exc)
+    ma_cb = getattr(cb_mod, "native_model_armor", None) if cb_mod is not None else None
+    if ma_cb is None:
+        ma_cb = gw_shared_dict.get("singleton_native_model_armor")
+    if ma_cb is not None and callable(getattr(ma_cb, "shutdown", None)):
+        try:
+            await ma_cb.shutdown()
+        except Exception as exc:
+            logger.warning("Model Armor callback shutdown error: %s", exc)
 
     ca_mod = sys.modules.get("custom_auth")
-    if ca_mod is not None and callable(getattr(ca_mod, "shutdown", None)):
+    ca_shutdown = getattr(ca_mod, "shutdown", None) if ca_mod is not None else None
+    if not callable(ca_shutdown):
+        ca_shared = sys.__dict__.get("_agy_custom_auth_shared_state")
+        if isinstance(ca_shared, dict):
+            ca_shutdown = ca_shared.get("shutdown")
+    if callable(ca_shutdown):
         try:
-            await ca_mod.shutdown()
+            res = ca_shutdown()
+            if inspect.isawaitable(res):
+                await res
         except Exception as exc:
             logger.warning("custom_auth shutdown error: %s", exc)
 
@@ -6585,24 +7985,30 @@ def start_router_sync_listener(
     global _router_sync_task
     if (os.getenv("AGY_DISABLE_ROUTER_SYNC_LISTENER") or "").strip().lower() == "true" and not force:
         return False
-    if _router_sync_task is not None and not _router_sync_task.done():
+    existing = _OTEL_SHARED_STATE.get("router_sync_task") or _router_sync_task
+    if existing is not None and not existing.done():
+        _router_sync_task = existing
         return True
 
     def _spawn_task() -> bool:
         global _router_sync_task
-        if _router_sync_task is not None and not _router_sync_task.done():
+        cur = _OTEL_SHARED_STATE.get("router_sync_task") or _router_sync_task
+        if cur is not None and not cur.done():
+            _router_sync_task = cur
             return True
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return False
-        _router_sync_task = asyncio.create_task(
+        task = asyncio.create_task(
             _router_sync_listener_loop(
                 redis_factory=redis_factory,
                 router_reload_fn=router_reload_fn,
             ),
             name="agy-router-sync-listener",
         )
+        _router_sync_task = task
+        _OTEL_SHARED_STATE["router_sync_task"] = task
         return True
 
     if force or redis_factory is not None:
@@ -6633,7 +8039,7 @@ def start_router_sync_listener(
 async def stop_router_sync_listener() -> None:
     """Cancel and await the background `agy:router:sync` listener task cleanly."""
     global _router_sync_task
-    task = _router_sync_task
+    task = _OTEL_SHARED_STATE.pop("router_sync_task", None) or _router_sync_task
     _router_sync_task = None
     if task is None or task.done():
         return
@@ -6712,10 +8118,6 @@ def build_internal_ops_router(
             else []
         )
 
-        call_params: Dict[str, Any] = dict(litellm_params)
-        if isinstance(litellm_params.get("extra_headers"), dict):
-            call_params["extra_headers"] = dict(litellm_params["extra_headers"])
-
         def _fail(
             *,
             status_code: int,
@@ -6751,15 +8153,107 @@ def build_internal_ops_router(
                 payload["rawError"] = _sanitize_error_message(raw_error)
             return payload
 
-        loop = asyncio.get_running_loop()
+        # 0. Strict allowlist of `litellmParams` keys (no arbitrary passthrough; block alternate URL/credential fields)
+        call_params: Dict[str, Any] = {}
+        for raw_k, raw_v in litellm_params.items():
+            if not isinstance(raw_k, str) or not raw_k.strip():
+                return _fail(
+                    status_code=400,
+                    error_code="INVALID_PROBE_PARAMS",
+                    error_message="litellmParams keys must be non-empty strings.",
+                    remediation="Remove malformed keys from litellmParams.",
+                )
+            k_clean = raw_k.strip()
+            k_lower = k_clean.lower()
+            if k_lower in _BLOCKED_PROBE_PARAM_KEYS or (
+                _BLOCKED_PROBE_URL_LIKE_KEY_RE.search(k_lower)
+                and k_lower not in ("api_base", "litellm_credential_name")
+            ):
+                return _fail(
+                    status_code=400,
+                    error_code="INVALID_PROBE_PARAMS",
+                    error_message=f"Parameter '{k_clean}' is blocked in model probe requests.",
+                    remediation="Use only allowlisted litellmParams fields (such as model and api_base).",
+                )
+            if k_lower not in _ALLOWED_PROBE_INPUT_KEYS:
+                return _fail(
+                    status_code=400,
+                    error_code="INVALID_PROBE_PARAMS",
+                    error_message=f"Parameter '{k_clean}' is not permitted in model probe requests.",
+                    remediation="Remove unsupported keys from litellmParams.",
+                )
+            call_params[k_lower] = raw_v
 
-        # 1. Hardened SSRF & DNS validation on `api_base`
-        api_base = call_params.get("api_base")
-        if api_base is not None and str(api_base).strip():
-            url_ok, url_err = await loop.run_in_executor(
+        if "agy_auth_header_name" in call_params and "auth_header_name" not in call_params:
+            call_params["auth_header_name"] = call_params["agy_auth_header_name"]
+        if "agy_auth_header_prefix" in call_params and "auth_header_prefix" not in call_params:
+            call_params["auth_header_prefix"] = call_params["agy_auth_header_prefix"]
+        call_params.pop("agy_auth_header_name", None)
+        call_params.pop("agy_auth_header_prefix", None)
+
+        raw_extra_headers = call_params.get("extra_headers")
+        if raw_extra_headers is not None:
+            if not isinstance(raw_extra_headers, dict):
+                return _fail(
+                    status_code=400,
+                    error_code="INVALID_PROBE_HEADERS",
+                    error_message="extra_headers must be a JSON object.",
+                    remediation="Provide extra_headers as a flat mapping of header names to strings.",
+                )
+            for hk, hv in raw_extra_headers.items():
+                if not isinstance(hk, str) or not hk.strip():
+                    return _fail(
+                        status_code=400,
+                        error_code="INVALID_PROBE_HEADERS",
+                        error_message="extra_headers contains an empty or non-string header name.",
+                        remediation="Remove invalid header names from extra_headers.",
+                    )
+                hk_lower = hk.strip().lower()
+                if hk_lower in _BLOCKED_PROBE_HEADERS or hk_lower.startswith("x-agy-"):
+                    return _fail(
+                        status_code=400,
+                        error_code="INVALID_PROBE_HEADERS",
+                        error_message=f"Header '{hk.strip()}' is blocked in model probe requests.",
+                        remediation="Remove sensitive or hop-by-hop headers (such as Metadata-Flavor or Authorization).",
+                    )
+                if isinstance(hv, (dict, list, bool)) or any(
+                    ch in str(hv or "") for ch in ("\r", "\n", "\0")
+                ):
+                    return _fail(
+                        status_code=400,
+                        error_code="INVALID_PROBE_HEADERS",
+                        error_message=f"Header '{hk.strip()}' contains an invalid value.",
+                        remediation="Provide printable single-line header values.",
+                    )
+            call_params["extra_headers"] = dict(raw_extra_headers)
+
+        raw_auth_hdr_name = call_params.get("auth_header_name")
+        if raw_auth_hdr_name is not None and str(raw_auth_hdr_name).strip():
+            ah_lower = str(raw_auth_hdr_name).strip().lower()
+            if ah_lower in _BLOCKED_PROBE_HEADERS or ah_lower.startswith("x-agy-"):
+                return _fail(
+                    status_code=400,
+                    error_code="INVALID_PROBE_HEADERS",
+                    error_message=f"auth_header_name '{str(raw_auth_hdr_name).strip()}' is blocked in model probe requests.",
+                    remediation="Use a non-sensitive custom auth header name (or omit to use the provider's default api_key handling).",
+                )
+
+        loop = asyncio.get_running_loop()
+        pinned_host: Optional[str] = None
+        pinned_ips: Optional[List[str]] = None
+
+        raw_secret_ref = call_params.pop("agy_secret_ref", None)
+        secret_ref_str = str(raw_secret_ref).strip() if raw_secret_ref is not None else ""
+        raw_cred_name = call_params.pop("litellm_credential_name", None)
+        cred_name_str = str(raw_cred_name).strip() if raw_cred_name is not None else ""
+
+        # 1. Hardened SSRF & DNS validation on `api_base` (retaining validated IPs for pinning)
+        caller_api_base = str(call_params.get("api_base") or "").strip()
+        if caller_api_base:
+            url_ok, url_err, pinned_host, pinned_ips = await loop.run_in_executor(
                 None,
-                lambda: validate_probe_api_base(
-                    str(api_base),
+                lambda: resolve_and_validate_probe_api_base(
+                    caller_api_base,
                     allow_private_vpc=allow_private_vpc,
                     allowed_private_hosts=allowed_private_hosts,
                     resolver=dns_resolver,
@@ -6773,22 +8267,59 @@ def build_internal_ops_router(
                     remediation="Provide a valid HTTPS api_base URL (or enable allowPrivateVpc with an allowlisted internal host for VPC endpoints).",
                 )
 
+        # 1b. Refuse probing stored vault secrets against an unapproved/non-matching api_base
+        router_bound_bases = (
+            _collect_router_bound_api_bases(
+                secret_ref=secret_ref_str or None,
+                credential_name=cred_name_str or None,
+            )
+            if (secret_ref_str or cred_name_str)
+            else []
+        )
+        if caller_api_base and (secret_ref_str or cred_name_str):
+            sec_base_ok, sec_base_err = _verify_secret_probe_api_base(
+                caller_api_base,
+                resolved_ips=pinned_ips or [],
+                model_name=str(call_params.get("model") or ""),
+                explicit_provider=body.get("provider") or litellm_params.get("provider"),
+                custom_llm_provider=call_params.get("custom_llm_provider"),
+                allow_private_vpc=allow_private_vpc,
+                allowed_private_hosts=allowed_private_hosts,
+                bound_api_bases=router_bound_bases,
+            )
+            if not sec_base_ok:
+                return _fail(
+                    status_code=400,
+                    error_code="SECRET_API_BASE_MISMATCH",
+                    error_message=sec_base_err,
+                    remediation="Probe stored credentials only against their bound or approved provider api_base (or allowlist the host explicitly).",
+                )
+
         # 2. Live Secret Manager resolution (use_cache=False) proving gateway_sa access
         import callbacks as cb_mod  # type: ignore[import-not-found]
 
-        raw_secret_ref = call_params.pop("agy_secret_ref", None)
-        if raw_secret_ref is not None and str(raw_secret_ref).strip():
+        if secret_ref_str:
+            expected_proj = os.getenv("GCP_PROJECT_ID", "").strip()
+            if expected_proj and callable(getattr(cb_mod, "validate_external_secret_ref", None)):
+                ref_ok, ref_err = cb_mod.validate_external_secret_ref(secret_ref_str, expected_proj)
+                if not ref_ok:
+                    return _fail(
+                        status_code=403,
+                        error_code="SECRET_ACCESS_DENIED",
+                        error_message=str(ref_err),
+                        remediation="Ensure agy_secret_ref matches projects/<GCP_PROJECT_ID>/secrets/agy-ext-<name>/versions/<version>.",
+                    )
             try:
                 if secret_resolver is not None:
                     resolved_secret = await loop.run_in_executor(
                         None,
-                        lambda: secret_resolver(str(raw_secret_ref), use_cache=False),
+                        lambda: secret_resolver(secret_ref_str, use_cache=False),
                     )
                 else:
                     resolved_secret = await loop.run_in_executor(
                         None,
                         lambda: cb_mod.resolve_external_secret_value(
-                            str(raw_secret_ref), use_cache=False
+                            secret_ref_str, use_cache=False
                         ),
                     )
             except Exception as exc:
@@ -6797,9 +8328,8 @@ def build_internal_ops_router(
             call_params["api_key"] = resolved_secret
 
         # 2b. Resolve LiteLLM encrypted vault credential (`litellm_credential_name`) if present
-        raw_cred_name = call_params.pop("litellm_credential_name", None)
-        if raw_cred_name is not None and str(raw_cred_name).strip():
-            cred_name = str(raw_cred_name).strip()
+        if cred_name_str:
+            cred_name = cred_name_str
             resolved_cred_values: Optional[Dict[str, Any]] = None
             if credential_resolver is not None:
                 try:
@@ -6843,9 +8373,42 @@ def build_internal_ops_router(
                     resolved_cred_values = None
 
             if resolved_cred_values:
+                cred_bound_base = str(resolved_cred_values.get("api_base") or "").strip()
+                if cred_bound_base and caller_api_base and not _api_base_matches_bound(
+                    caller_api_base, cred_bound_base
+                ):
+                    return _fail(
+                        status_code=400,
+                        error_code="SECRET_API_BASE_MISMATCH",
+                        error_message="Refusing to send stored credential to an api_base that differs from its bound api_base.",
+                        remediation="Omit api_base or match the api_base stored on the LiteLLM credential.",
+                    )
                 for ck, cv in resolved_cred_values.items():
-                    if ck and cv is not None and (ck not in call_params or not call_params.get(ck)):
-                        call_params[ck] = cv
+                    if not isinstance(ck, str):
+                        continue
+                    ck_lower = ck.strip().lower()
+                    if ck_lower in _ALLOWED_PROBE_CREDENTIAL_KEYS and cv is not None and (
+                        ck_lower not in call_params or not call_params.get(ck_lower)
+                    ):
+                        call_params[ck_lower] = cv
+                if not caller_api_base and str(call_params.get("api_base") or "").strip():
+                    vault_base = str(call_params["api_base"]).strip()
+                    url_ok, url_err, pinned_host, pinned_ips = await loop.run_in_executor(
+                        None,
+                        lambda: resolve_and_validate_probe_api_base(
+                            vault_base,
+                            allow_private_vpc=allow_private_vpc,
+                            allowed_private_hosts=allowed_private_hosts,
+                            resolver=dns_resolver,
+                        ),
+                    )
+                    if not url_ok:
+                        return _fail(
+                            status_code=400,
+                            error_code="ENDPOINT_UNREACHABLE",
+                            error_message=url_err,
+                            remediation="Stored credential api_base failed SSRF validation.",
+                        )
             elif not call_params.get("api_key"):
                 return _fail(
                     status_code=404,
@@ -6856,15 +8419,16 @@ def build_internal_ops_router(
 
         # 3. Apply custom auth_header_name/auth_header_prefix & sanitized extra_headers
         cb_mod._apply_deployment_auth_and_headers(call_params)
-
-        # Strip any internal-only keys that should never be passed to litellm.acompletion
-        for forbidden_key in (
-            "agy_secret_ref",
-            "litellm_credential_name",
-            "auth_header_name",
-            "auth_header_prefix",
-        ):
-            call_params.pop(forbidden_key, None)
+        if isinstance(call_params.get("extra_headers"), dict):
+            call_params["extra_headers"] = {
+                hk: hv
+                for hk, hv in call_params["extra_headers"].items()
+                if isinstance(hk, str)
+                and hk.strip().lower() not in _BLOCKED_PROBE_HEADERS
+                and not hk.strip().lower().startswith("x-agy-")
+            }
+            if not call_params["extra_headers"]:
+                call_params.pop("extra_headers", None)
 
         probe_vertex_location = (
             str(
@@ -6884,7 +8448,7 @@ def build_internal_ops_router(
             or litellm_params.get("custom_llm_provider"),
         )
 
-        # 4. Execute direct litellm.acompletion inside the Gateway worker (zero DB/budget/FinOps side effects)
+        # 4. Execute direct litellm.acompletion with strictly allowlisted kwargs & pinned DNS
         active_acompletion = acompletion_fn
         if active_acompletion is None:
             try:
@@ -6907,13 +8471,17 @@ def build_internal_ops_router(
             )
 
         completion_kwargs: Dict[str, Any] = {
-            **call_params,
+            k: call_params[k]
+            for k in _ALLOWED_PROBE_FORWARD_KEYS
+            if k in call_params
+        }
+        completion_kwargs.update({
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
             "timeout": 30,
             "num_retries": 0,
             "drop_params": True,
-        }
+        })
         if verify_streaming:
             completion_kwargs["stream"] = True
             completion_kwargs["stream_options"] = {"include_usage": True}
@@ -6927,7 +8495,8 @@ def build_internal_ops_router(
         streaming_verified = False
 
         try:
-            resp = await active_acompletion(**completion_kwargs)
+            async with _pin_probe_dns(pinned_host, pinned_ips):
+                resp = await active_acompletion(**completion_kwargs)
             if verify_streaming:
                 parts: List[str] = []
                 chunk_count = 0
@@ -7116,17 +8685,35 @@ def build_internal_ops_router(
         )
 
         published = False
+        cache_epoch: Optional[int] = None
         try:
             r = await _resolve_shared_redis_client(redis_client)
+            incr_fn = getattr(r, "incr", None)
+            if callable(incr_fn):
+                try:
+                    inc_res = incr_fn(ROUTER_CACHE_EPOCH_KEY)
+                    if inspect.isawaitable(inc_res):
+                        inc_res = await inc_res
+                    parsed_epoch = _safe_opt_int(inc_res)
+                    if parsed_epoch is not None and parsed_epoch > 0:
+                        cache_epoch = parsed_epoch
+                        prev_seen = _CACHE_EPOCH_STATE.get("last_seen")
+                        if prev_seen is None or parsed_epoch > int(prev_seen):
+                            _CACHE_EPOCH_STATE["last_seen"] = parsed_epoch
+                        _CACHE_EPOCH_STATE["last_checked"] = time.monotonic()
+                except Exception as exc:
+                    logger.debug("Optional Redis cache-epoch increment skipped: %s", exc)
             pub_fn = getattr(r, "publish", None)
             if callable(pub_fn):
-                event_json = json.dumps({
+                event_payload: Dict[str, Any] = {
                     "secretManagerRef": secret_ref,
                     "reloadRouter": reload_router,
-                    "origin": _WORKER_ID,
+                    "origin": _current_worker_id(),
                     "ts": int(time.time()),
-                })
-                pub_res = pub_fn(ROUTER_SYNC_CHANNEL, event_json)
+                }
+                if cache_epoch is not None:
+                    event_payload["epoch"] = cache_epoch
+                pub_res = pub_fn(ROUTER_SYNC_CHANNEL, json.dumps(event_payload))
                 if inspect.isawaitable(pub_res):
                     await pub_res
                 published = True
@@ -7139,6 +8726,7 @@ def build_internal_ops_router(
             "modelCacheCleared": local_res["modelCacheCleared"],
             "routerReloaded": local_res["routerReloaded"],
             "publishedSyncEvent": published,
+            "cacheEpoch": cache_epoch,
         }
 
     @router.get("/pricing-hints")
@@ -7161,16 +8749,10 @@ def build_internal_ops_router(
 
 def is_filtered_models_list_path(raw_path: str) -> Optional[str]:
     """Return canonical filtered list-models path for OpenAI, GenAI, and LiteLLM model-info aliases."""
-    cleaned = str(raw_path or "").split("?", 1)[0].strip()
-    if not cleaned:
+    cleaned, has_traversal = _normalize_gateway_route_path(raw_path)
+    if not cleaned or has_traversal:
         return None
-    if not cleaned.startswith("/"):
-        cleaned = "/" + cleaned
-    cleaned = re.sub(r"/+", "/", cleaned)
-    if len(cleaned) > 1:
-        cleaned = cleaned.rstrip("/")
-    lower = cleaned.lower()
-    if lower in (
+    if cleaned in (
         "/v1/models",
         "/models",
         "/model/info",
@@ -7178,35 +8760,127 @@ def is_filtered_models_list_path(raw_path: str) -> Optional[str]:
         "/v1beta/models",
         "/v1beta1/models",
     ):
-        return lower
+        return cleaned
     return None
 
 
-def _extract_models_request_token(request: Any) -> str:
+def _extract_models_request_token(request: Any, *, allow_query_key: bool = True) -> str:
     token = _extract_bearer_token(request)
     if token:
         return token
-    qs = _extract_query_string(request)
-    if qs:
-        parsed_qs = parse_qs(qs, keep_blank_values=False)
-        key_vals = parsed_qs.get("key")
-        if key_vals and key_vals[0].strip():
-            return key_vals[0].strip()
+    if allow_query_key:
+        qs = _extract_query_string(request)
+        if qs:
+            parsed_qs = parse_qs(qs, keep_blank_values=False)
+            key_vals = parsed_qs.get("key")
+            if key_vals and key_vals[0].strip():
+                return key_vals[0].strip()
     return ""
 
 
-async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
+async def _enforce_models_team_active_and_unexpired(
+    r: Any,
+    team_id: str,
+    custom_auth_mod: Any = None,
+    cb_mod: Any = None,
+) -> None:
+    """Fail-closed check of `agy:revoked:team:<id>` and `agy:policy:team:<id>` for `/v1/models`."""
+    tid = str(team_id or "").strip()
+    if not tid or tid == "team-unassigned":
+        return
+    if custom_auth_mod is not None:
+        check_rev = getattr(custom_auth_mod, "_check_team_not_revoked_in_redis", None)
+        check_pol = getattr(custom_auth_mod, "_check_team_policy_not_expired", None)
+        try:
+            if callable(check_rev):
+                await check_rev(r, tid, param="authorization")
+            if callable(check_pol):
+                await check_pol(r, tid, param="authorization")
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            msg = getattr(exc, "message", None)
+            if isinstance(code, int) and 400 <= code <= 599:
+                raise HTTPException(status_code=code, detail=str(msg or exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            ) from exc
+
+    get_fn = getattr(r, "get", None)
+    if callable(get_fn):
+        rev_raw = await get_fn(f"agy:revoked:team:{tid}")
+        if isinstance(rev_raw, bytes):
+            rev_raw = rev_raw.decode("utf-8", errors="replace")
+        if rev_raw is not None and str(rev_raw).strip().lower() not in ("", "0", "false"):
+            raise HTTPException(
+                status_code=403,
+                detail=f"TEAM_INACTIVE: Team '{tid}' has been deactivated.",
+            )
+    hgetall_fn = getattr(r, "hgetall", None)
+    if callable(hgetall_fn):
+        team_pol = await hgetall_fn(f"agy:policy:team:{tid}")
+        if isinstance(team_pol, Mapping) and team_pol:
+            eval_fn = getattr(cb_mod, "_evaluate_team_policy_denial", None) if cb_mod is not None else None
+            if callable(eval_fn):
+                denial = eval_fn(tid, team_pol, time.time())
+                if denial is not None:
+                    raise HTTPException(status_code=403, detail=str(denial[1]))
+            else:
+                def _dec(v: Any) -> str:
+                    if isinstance(v, bytes):
+                        return v.decode("utf-8", errors="replace")
+                    return str(v or "")
+
+                raw_ta = _dec(team_pol.get("team_active") if "team_active" in team_pol else team_pol.get(b"team_active")).strip().lower()
+                raw_ts = _dec(team_pol.get("status") if "status" in team_pol else team_pol.get(b"status")).strip().lower()
+                if raw_ta in ("false", "0") or raw_ts in ("inactive", "suspended", "disabled"):
+                    raise HTTPException(status_code=403, detail=f"TEAM_INACTIVE: Team '{tid}' is inactive.")
+
+
+async def _authenticate_models_caller(
+    request: Any,
+    *,
+    redis_client: Any = None,
+) -> Dict[str, Any]:
     """Authenticate a non-master caller for filtered `/v1/models` and `/v1beta/models`.
 
     Supports DPoP broker tokens (`agy_bt_...`), corporate mTLS certs (`custom_auth`),
-    and LiteLLM Virtual Keys (`sk-...`). Raises HTTPException(401/403/503) on failure.
+    and LiteLLM Virtual Keys (`sk-...`). Fails closed with HTTP 503 on Redis errors and
+    raises HTTPException(401/403) on auth/policy failures.
     """
-    token = _extract_models_request_token(request)
+    header_token = _extract_bearer_token(request)
+    token = header_token or _extract_models_request_token(request, allow_query_key=True)
+    if not header_token and token and _is_master_key_token(token):
+        raise HTTPException(
+            status_code=401,
+            detail="Master key must be sent in an Authorization or x-api-key header, not the query string.",
+        )
 
     try:
         import custom_auth  # type: ignore[import-not-found]
     except Exception:
         custom_auth = None  # type: ignore[assignment]
+
+    cb_mod = sys.modules.get("callbacks")
+    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    if hb is None:
+        gw_shared = sys.__dict__.get("_agy_gateway_process_shared_state")
+        if isinstance(gw_shared, dict):
+            hb = gw_shared.get("singleton_hierarchical_budget")
+    ca_redis = getattr(custom_auth, "_redis_client", None) if custom_auth is not None else None
+    if ca_redis is None:
+        ca_shared = sys.__dict__.get("_agy_custom_auth_shared_state")
+        if isinstance(ca_shared, dict):
+            ca_redis = ca_shared.get("redis_client")
+    redis_configured = bool(
+        redis_client is not None
+        or (hb is not None and getattr(hb, "_redis", None) is not None)
+        or ca_redis is not None
+        or (os.getenv("REDIS_HOST") or "").strip()
+    )
 
     if custom_auth is not None:
         try:
@@ -7233,7 +8907,27 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
                 out_h["primary_team_id"] = str(meta["primary_team_id"])
             if isinstance(meta.get("secondary_team_ids"), list):
                 out_h["secondary_team_ids"] = [str(t) for t in meta["secondary_team_ids"] if str(t).strip()]
+            if "allowed_models" in meta and isinstance(meta.get("allowed_models"), (list, tuple, set, frozenset)):
+                out_h["allowed_models"] = [
+                    str(m).strip().lower() for m in meta["allowed_models"] if str(m).strip()
+                ]
+            if redis_configured and out_h.get("team_id") and out_h["team_id"] != "team-unassigned":
+                try:
+                    r = await _resolve_shared_redis_client(redis_client)
+                    await _enforce_models_team_active_and_unexpired(
+                        r, out_h["team_id"], custom_auth_mod=custom_auth, cb_mod=cb_mod
+                    )
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    logger.warning("Redis team check failed on /v1/models (fail-closed): %s", exc)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Enterprise identity directory is temporarily unavailable (fail-closed).",
+                    ) from exc
             return out_h
+        except HTTPException:
+            raise
         except ValueError:
             pass  # Delegate to LiteLLM Virtual Key lookup
         except Exception as exc:
@@ -7286,7 +8980,7 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
     if key_obj is None:
         raise HTTPException(status_code=401, detail="Invalid or expired virtual API key.")
 
-    expires = getattr(key_obj, "expires", None)
+    expires = key_obj.get("expires") if isinstance(key_obj, dict) else getattr(key_obj, "expires", None)
     if expires is not None:
         exp_dt: Optional[dt.datetime] = None
         if isinstance(expires, dt.datetime):
@@ -7300,57 +8994,137 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
         if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
             raise HTTPException(status_code=401, detail="Virtual API key has expired.")
 
-    meta = getattr(key_obj, "metadata", None) or {}
-    if isinstance(key_obj, dict):
-        meta = key_obj.get("metadata") or {}
+    meta = (key_obj.get("metadata") if isinstance(key_obj, dict) else getattr(key_obj, "metadata", None)) or {}
     auth_phase = str(meta.get("auth_phase") or meta.get("auth_method") or "virtual_key").strip().lower()
 
-    cb_mod = sys.modules.get("callbacks")
-    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
-    if auth_phase == "phase1_portal" and hb is not None:
+    if auth_phase == "phase1_portal" and redis_configured:
         try:
-            ops_cfg = await hb._get_ops_settings()
-            if str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() == "false":
+            r = await _resolve_shared_redis_client(redis_client)
+            raw_p1 = await _read_scope_policy_field(r, "agy:ops:settings", "allow_phase1_static_keys")
+            if isinstance(raw_p1, bytes):
+                raw_p1 = raw_p1.decode("utf-8", errors="replace")
+            if str(raw_p1 if raw_p1 is not None else "false").strip().lower() == "false":
                 raise HTTPException(
                     status_code=403,
                     detail="Phase 1 static API keys are disabled by organization policy.",
                 )
         except HTTPException:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Redis Phase 1 policy lookup failed on /v1/models (fail-closed): %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Enterprise policy store is temporarily unavailable (fail-closed).",
+            ) from exc
 
-    hierarchy = {
+    key_team = key_obj.get("team_id") if isinstance(key_obj, dict) else getattr(key_obj, "team_id", None)
+    key_user = key_obj.get("user_id") if isinstance(key_obj, dict) else getattr(key_obj, "user_id", None)
+    hierarchy: Dict[str, Any] = {
         "org_id": str(meta.get("org_id", "org-default")),
         "bu_id": str(meta.get("bu_id", "bu-unassigned")),
-        "team_id": str(meta.get("team_id", getattr(key_obj, "team_id", "team-unassigned") or "team-unassigned")),
-        "user_id": str(meta.get("user_id", getattr(key_obj, "user_id", "anonymous") or "anonymous")),
+        "team_id": str(meta.get("team_id", key_team or "team-unassigned")),
+        "user_id": str(meta.get("user_id", key_user or "anonymous")),
         "user_email": str(meta.get("user_email", "unknown@corp.internal")),
     }
-    if hb is not None and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
+
+    # Preserve VK-level or metadata-level allowed_models (distinct from unrestricted).
+    vk_allowed: Optional[Set[str]] = None
+    raw_key_models = key_obj.get("models") if isinstance(key_obj, dict) else getattr(key_obj, "models", None)
+    if isinstance(raw_key_models, (list, tuple, set, frozenset)) and len(raw_key_models) > 0:
+        norm_km = {str(m).strip().lower() for m in raw_key_models if str(m).strip()}
+        if norm_km and not (norm_km & {"all-proxy-models", "*"}):
+            vk_allowed = norm_km
+    if "allowed_models" in meta and isinstance(meta.get("allowed_models"), (list, tuple, set, frozenset)):
+        norm_mm = {str(m).strip().lower() for m in meta["allowed_models"] if str(m).strip()}
+        vk_allowed = norm_mm if vk_allowed is None else (vk_allowed & norm_mm)
+    if vk_allowed is not None:
+        hierarchy["allowed_models"] = sorted(vk_allowed)
+
+    uid = hierarchy["user_id"]
+    if uid and uid != "anonymous" and redis_configured:
         try:
-            is_revoked, vk_user_rec = await hb._get_virtual_key_user_identity(hierarchy["user_id"])
-            if is_revoked:
-                raise HTTPException(
-                    status_code=403,
-                    detail="USER_INACTIVE: Your account access has been revoked or suspended.",
-                )
-            if isinstance(vk_user_rec, dict):
-                vk_status = str(vk_user_rec.get("status") or vk_user_rec.get("user_status") or "active").strip().lower()
-                if vk_status != "active":
+            r = await _resolve_shared_redis_client(redis_client)
+            get_fn = getattr(r, "get", None)
+            if callable(get_fn):
+                rev_raw = await get_fn(f"agy:revoked:user:{uid}")
+                if isinstance(rev_raw, bytes):
+                    rev_raw = rev_raw.decode("utf-8", errors="replace")
+                if rev_raw is not None and str(rev_raw).strip().lower() not in ("", "0", "false"):
                     raise HTTPException(
-                        status_code=403,
-                        detail=f"USER_INACTIVE: Your account status is '{vk_status}'.",
+                        status_code=401,
+                        detail="USER_REVOKED: This user account has been revoked.",
                     )
+                raw_user = await get_fn(f"agy:user_id:{uid}")
+                if isinstance(raw_user, bytes):
+                    raw_user = raw_user.decode("utf-8", errors="replace")
+                vk_user_rec: Optional[Dict[str, Any]] = None
+                if isinstance(raw_user, str) and raw_user.strip():
+                    parsed_rec = json.loads(raw_user)
+                    if not isinstance(parsed_rec, dict):
+                        raise ValueError("Invalid user record JSON")
+                    vk_user_rec = parsed_rec
+                elif isinstance(raw_user, dict):
+                    vk_user_rec = raw_user
+                if isinstance(vk_user_rec, dict):
+                    vk_status = str(vk_user_rec.get("status") or vk_user_rec.get("user_status") or "active").strip().lower()
+                    if vk_status != "active":
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"USER_INACTIVE: Your account status is '{vk_status}'.",
+                        )
+                    raw_ta = vk_user_rec.get("team_active")
+                    if raw_ta is False or (isinstance(raw_ta, str) and raw_ta.strip().lower() in ("false", "0")):
+                        raise HTTPException(
+                            status_code=403,
+                            detail="TEAM_INACTIVE: Your team is inactive.",
+                        )
+                    raw_exp = vk_user_rec.get("cohort_expires_at")
+                    if raw_exp is not None and str(raw_exp).strip() != "":
+                        parse_exp_fn = (
+                            getattr(custom_auth, "_parse_cohort_expiry_epoch", None)
+                            if custom_auth is not None
+                            else None
+                        ) or (
+                            getattr(cb_mod, "_parse_cohort_expiry_epoch", None)
+                            if cb_mod is not None
+                            else None
+                        )
+                        parsed_exp = parse_exp_fn(raw_exp) if callable(parse_exp_fn) else None
+                        if parsed_exp is None or time.time() > parsed_exp:
+                            raise HTTPException(
+                                status_code=403,
+                                detail="COHORT_EXPIRED: Your cohort access period has expired.",
+                            )
+                    if vk_user_rec.get("org_id"):
+                        hierarchy["org_id"] = str(vk_user_rec["org_id"]).strip() or hierarchy["org_id"]
+                    if vk_user_rec.get("bu_id"):
+                        hierarchy["bu_id"] = str(vk_user_rec["bu_id"]).strip() or hierarchy["bu_id"]
+                    if vk_user_rec.get("team_id"):
+                        hierarchy["team_id"] = str(vk_user_rec["team_id"]).strip() or hierarchy["team_id"]
+                    if vk_user_rec.get("user_email"):
+                        hierarchy["user_email"] = str(vk_user_rec["user_email"]).strip() or hierarchy["user_email"]
+                    if isinstance(vk_user_rec.get("secondary_team_ids"), list):
+                        hierarchy["secondary_team_ids"] = [
+                            str(t) for t in vk_user_rec["secondary_team_ids"] if str(t).strip()
+                        ]
+            await _enforce_models_team_active_and_unexpired(
+                r, hierarchy["team_id"], custom_auth_mod=custom_auth, cb_mod=cb_mod
+            )
         except HTTPException:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Redis user/team lookup failed on /v1/models (fail-closed): %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            ) from exc
     return hierarchy
 
 
 _MODEL_CATALOG_SCAN_CACHE_TTL_SEC = float(os.getenv("MODEL_CATALOG_SCAN_CACHE_TTL_SEC", "5.0"))
-_model_catalog_scan_cache: Dict[int, Tuple[float, Dict[str, Dict[str, str]]]] = {}
+_model_catalog_scan_cache: Dict[int, Tuple[float, Dict[str, Dict[str, str]]]] = (
+    _OTEL_SHARED_STATE.setdefault("model_catalog_scan_cache", {})
+)
 
 
 def _clear_model_catalog_scan_cache() -> None:
@@ -7383,6 +9157,8 @@ def _load_config_yaml_model_names() -> List[str]:
 
 async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
     """Fetch all `agy:model:*` hashes from Redis with pipelined HGETALL and a short 5s cache."""
+    if callable(getattr(r, "get", None)):
+        await check_cache_epoch(redis_client=r, force=False, reload_router=False)
     now_mono = time.monotonic()
     cache_key = id(r)
     cached = _model_catalog_scan_cache.get(cache_key)
@@ -7505,9 +9281,9 @@ async def _read_scope_policy_field(r: Any, pkey: str, field: str) -> Any:
 
 async def _compute_effective_allowed_for_models(
     r: Any,
-    hierarchy: Dict[str, str],
+    hierarchy: Mapping[str, Any],
 ) -> Optional[Set[str]]:
-    """Compute strict `org ∩ bu ∩ team ∩ user` `allowed_models_json` intersection from Redis."""
+    """Compute strict `org ∩ bu ∩ team ∩ user ∩ caller` `allowed_models_json` intersection from Redis."""
     import callbacks as cb_mod  # type: ignore[import-not-found]
 
     effective: Optional[Set[str]] = None
@@ -7517,6 +9293,10 @@ async def _compute_effective_allowed_for_models(
         if scope_allowed is None:
             continue
         effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
+    caller_allowed = hierarchy.get("allowed_models")
+    if isinstance(caller_allowed, (list, tuple, set, frozenset)):
+        caller_set = {str(m).strip().lower() for m in caller_allowed if str(m).strip()}
+        effective = set(caller_set) if effective is None else (effective & caller_set)
     return effective
 
 
@@ -7663,6 +9443,38 @@ def _resolve_model_effort_levels(
     return []
 
 
+def _has_genai_credential_header(raw_headers: Iterable[Tuple[bytes, bytes]]) -> bool:
+    """Lightweight pre-body check requiring Authorization / x-goog-api-key / x-api-key (or verified mTLS edge)."""
+    mtls_cert_present = False
+    mtls_edge_val = ""
+    for raw_k, raw_v in raw_headers or ():
+        k = (raw_k.decode("latin-1", errors="ignore") if isinstance(raw_k, (bytes, bytearray)) else str(raw_k)).strip().lower()
+        v = (raw_v.decode("latin-1", errors="ignore") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v)).strip()
+        if not v:
+            continue
+        if k == "authorization":
+            low_v = v.lower()
+            if low_v.startswith("bearer "):
+                if v[7:].strip():
+                    return True
+            elif low_v.startswith("dpop "):
+                if v[5:].strip():
+                    return True
+            elif low_v not in ("bearer", "dpop"):
+                return True
+        elif k in ("x-goog-api-key", "x-api-key"):
+            return True
+        elif k == "x-client-cert-present" and v.lower() == "true":
+            mtls_cert_present = True
+        elif k == "x-agy-lb-edge-secret":
+            mtls_edge_val = v
+    if mtls_cert_present and (os.getenv("MTLS_TRUST_PROXY_HEADERS") or "").strip().lower() == "true":
+        expected_edge = (os.getenv("MTLS_EDGE_SECRET") or "").strip()
+        if expected_edge and mtls_edge_val and hmac.compare_digest(mtls_edge_val, expected_edge):
+            return True
+    return False
+
+
 async def _rewrite_genai_effort_asgi_request(
     scope: Mapping[str, Any],
     receive: Any,
@@ -7674,15 +9486,56 @@ async def _rewrite_genai_effort_asgi_request(
 
     Preserves the original path on `scope["_agy_original_path"]` so RFC 9449 DPoP `htu`
     verification in `custom_auth.py` validates against the exact path signed by the client.
+    Rejects unauthenticated effort-suffixed requests with HTTP 401 before touching Redis or
+    reading the body, checks `router_map` before querying Redis, and rejects bodies over
+    `_MAX_GENAI_EFFORT_REWRITE_BODY_BYTES` with HTTP 413.
     """
     raw_path = str(scope.get("path") or "")
-    match = _GENAI_ACTION_PATH_RE.match(raw_path)
+    decoded_path = unquote(raw_path)
+    match = _GENAI_ACTION_PATH_RE.match(decoded_path)
     if not match:
         return scope, receive
 
     import callbacks as cb_mod  # type: ignore[import-not-found]
 
     raw_model_seg = match.group("model")
+    slug = cb_mod._extract_raw_model_slug(raw_model_seg)
+    base_slug, effort = cb_mod._extract_model_effort_suffix(raw_model_seg)
+    if not slug or not base_slug or not effort:
+        return scope, receive
+
+    raw_headers = list(scope.get("headers") or [])
+    if not _has_genai_credential_header(raw_headers):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required (missing Authorization, x-goog-api-key, or x-api-key header).",
+        )
+
+    # Check router_map before querying Redis so arbitrary `<random>-high` slugs never thrash Redis.
+    router_map_fn = getattr(cb_mod, "_get_router_model_name_map", None)
+    router_map = router_map_fn() if callable(router_map_fn) else None
+    if router_map is not None:
+        canonical_base_pre = cb_mod.MODEL_ALIASES.get(base_slug, base_slug)
+        raw_clean = str(raw_model_seg).strip()
+        if "/models/" in raw_clean:
+            raw_clean = raw_clean.rsplit("/models/", 1)[-1]
+        if ":" in raw_clean:
+            raw_clean = raw_clean.split(":", 1)[0]
+        raw_lower = raw_clean.strip().lower()
+        provider_prefix = (
+            raw_lower[: len(raw_lower) - len(slug)]
+            if raw_lower.endswith(slug) and len(raw_lower) > len(slug)
+            else ""
+        )
+        if slug in router_map or raw_lower in router_map:
+            return scope, receive
+        base_candidates = {base_slug, canonical_base_pre}
+        if provider_prefix:
+            base_candidates.add(f"{provider_prefix}{base_slug}")
+            base_candidates.add(f"{provider_prefix}{canonical_base_pre}")
+        if not (base_candidates & set(router_map.keys())):
+            return scope, receive
+
     adaptive_target = await cb_mod._resolve_adaptive_effort_target(
         raw_model_seg,
         redis_client=redis_client,
@@ -7704,18 +9557,28 @@ async def _rewrite_genai_effort_asgi_request(
     if action.lower() not in (":generatecontent", ":streamgeneratecontent"):
         return new_scope, receive
 
-    # Skip body rewrite if caller sent a compressed payload
-    raw_headers = list(scope.get("headers") or [])
+    # Reject oversized Content-Length before reading body; skip rewrite for compressed payloads.
+    is_compressed = False
     for k, v in raw_headers:
-        if k.lower() == b"content-encoding":
-            enc = v.decode("latin-1", errors="ignore").strip().lower()
-            if enc and enc != "identity":
-                return new_scope, receive
+        kl = (k.decode("latin-1", errors="ignore") if isinstance(k, (bytes, bytearray)) else str(k)).strip().lower()
+        vv = (v.decode("latin-1", errors="ignore") if isinstance(v, (bytes, bytearray)) else str(v)).strip()
+        if kl == "content-length" and vv:
+            try:
+                if int(vv) > _MAX_GENAI_EFFORT_REWRITE_BODY_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Request body exceeds {_MAX_GENAI_EFFORT_REWRITE_BODY_BYTES} bytes limit.",
+                    )
+            except ValueError:
+                pass
+        elif kl == "content-encoding" and vv.lower() not in ("", "identity"):
+            is_compressed = True
+    if is_compressed:
+        return new_scope, receive
 
     chunks: List[bytes] = []
     total_bytes = 0
     saw_disconnect = False
-    exceeded_cap = False
     while True:
         msg = await receive()
         if not isinstance(msg, Mapping):
@@ -7728,26 +9591,15 @@ async def _rewrite_genai_effort_asgi_request(
             continue
         chunk = bytes(msg.get("body") or b"")
         if chunk:
-            chunks.append(chunk)
             total_bytes += len(chunk)
-        if total_bytes > _MAX_GENAI_EFFORT_REWRITE_BODY_BYTES:
-            exceeded_cap = True
-            break
+            if total_bytes > _MAX_GENAI_EFFORT_REWRITE_BODY_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Request body exceeds {_MAX_GENAI_EFFORT_REWRITE_BODY_BYTES} bytes limit.",
+                )
+            chunks.append(chunk)
         if not msg.get("more_body", False):
             break
-
-    if exceeded_cap:
-        buffered_head = b"".join(chunks)
-        head_delivered = False
-
-        async def _passthrough_overflow_receive() -> Dict[str, Any]:
-            nonlocal head_delivered
-            if not head_delivered:
-                head_delivered = True
-                return {"type": "http.request", "body": buffered_head, "more_body": True}
-            return await receive()
-
-        return new_scope, _passthrough_overflow_receive
 
     raw_body = b"".join(chunks)
     out_body = raw_body
@@ -7836,8 +9688,16 @@ _DEFAULT_LAPTOP_CONTEXT_WINDOW_TOKENS = 250_000
 _DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 # Tools keep this much of the context free for the answer, so a model's full 128K would shorten the chat.
 _MAX_AUTOMATIC_OUTPUT_TOKENS = 65_536
-_litellm_model_limits_cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
-_litellm_model_limits_source: Tuple[Any, int] = (None, 0)
+_litellm_model_limits_cache: Dict[Tuple[str, ...], Dict[str, Any]] = (
+    _OTEL_SHARED_STATE.setdefault("litellm_model_limits_cache", {})
+)
+_litellm_model_limits_source_box: Dict[str, Any] = _OTEL_SHARED_STATE.setdefault(
+    "litellm_model_limits_source", {"map": None, "len": 0}
+)
+_litellm_model_limits_source: Tuple[Any, int] = (
+    _litellm_model_limits_source_box["map"],
+    int(_litellm_model_limits_source_box["len"]),
+)
 
 
 def _litellm_cost_map_keys(name: str) -> List[str]:
@@ -7867,9 +9727,13 @@ def _lookup_litellm_model_limits(names: Iterable[str]) -> Dict[str, Any]:
     if not isinstance(cost_map, Mapping):
         return {}
 
-    source = _litellm_model_limits_source
-    if source[0] is not cost_map or source[1] != len(cost_map):
+    if (
+        _litellm_model_limits_source_box.get("map") is not cost_map
+        or int(_litellm_model_limits_source_box.get("len", 0)) != len(cost_map)
+    ):
         _litellm_model_limits_cache.clear()
+        _litellm_model_limits_source_box["map"] = cost_map
+        _litellm_model_limits_source_box["len"] = len(cost_map)
         _litellm_model_limits_source = (cost_map, len(cost_map))
 
     lookup_names = tuple(dict.fromkeys(n for n in (str(raw or "").strip() for raw in names) if n))
@@ -8097,9 +9961,11 @@ async def _build_filtered_models_response(
     """Build filtered OpenAI (`/v1/models`) or Google GenAI (`/v1beta/models`) response."""
     hierarchy: Optional[Dict[str, str]] = None
     if not is_master:
-        active_auth = auth_fn or _authenticate_models_caller
         try:
-            auth_out = await active_auth(request)
+            if auth_fn is not None:
+                auth_out = await auth_fn(request)
+            else:
+                auth_out = await _authenticate_models_caller(request, redis_client=redis_client)
             if isinstance(auth_out, tuple):
                 hierarchy = auth_out[0]
             else:
@@ -8372,7 +10238,10 @@ def register_admin_lockdown_middleware(app: Any) -> bool:
                 return _AdminUiLockdownASGI(stack)
             try:
                 app.build_middleware_stack = _wrapped_build_middleware_stack
-                attached = True
+                if current_stack is None or isinstance(
+                    getattr(app, "middleware_stack", None), _AdminUiLockdownASGI
+                ):
+                    attached = True
             except Exception as exc:
                 logger.warning("Failed to wrap build_middleware_stack: %s", exc)
 
@@ -8405,10 +10274,19 @@ def try_register_routes() -> bool:
     app = getattr(proxy_server, "app", None) if proxy_server is not None else None
     if app is None or not callable(getattr(app, "include_router", None)):
         return False
+    if getattr(app, "_agy_routes_registered", False):
+        _routes_registered = True
+        return True
     try:
-        register_admin_lockdown_middleware(app)
+        lockdown_ok = register_admin_lockdown_middleware(app)
     except Exception as exc:
+        if _is_production_env():
+            logger.critical("Admin UI lockdown middleware registration failed in production: %s", exc)
+            raise
         logger.warning("Admin UI lockdown middleware registration failed (continuing route mount): %s", exc)
+        lockdown_ok = False
+    if not lockdown_ok and _is_production_env():
+        raise RuntimeError("Admin UI lockdown middleware could not be attached in production.")
     existing_paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
     if "/agy-otel/v1/logs" not in existing_paths:
         app.include_router(build_otel_router())
@@ -8430,5 +10308,9 @@ def try_register_routes() -> bool:
         start_router_sync_listener(app)
     except Exception as exc:
         logger.debug("Background agy:router:sync listener startup skipped: %s", exc)
+    try:
+        setattr(app, "_agy_routes_registered", True)
+    except Exception:
+        pass
     _routes_registered = True
     return True

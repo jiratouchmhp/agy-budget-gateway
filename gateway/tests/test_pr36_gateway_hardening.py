@@ -269,6 +269,8 @@ class LuaBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
             "hard_stop_pct": "100",
             "enforcement_mode": "enforce",
         }
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.kv["agy:spend:user_daily:u1:2026-12-24"] = "750000"
         vm.kv["agy:spend:user_monthly:u1:2026-12"] = "1150000"
         vm.kv["agy:spend:org_monthly:o1:2026-12"] = "1000000"
@@ -310,6 +312,8 @@ class LuaBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
             "hard_stop_pct": "100",
             "enforcement_mode": "enforce",
         }
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.kv["agy:spend:user_monthly:u1:2026-12"] = "1100000"
         vm.kv["agy:spend:org_monthly:o1:2026-12"] = "1100000"
 
@@ -1415,8 +1419,17 @@ class OtelIngestHardeningTests(unittest.IsolatedAsyncioTestCase):
             )
 
         entry_text = (GATEWAY_DIR / "entrypoint.sh").read_text(encoding="utf-8")
-        self.assertNotIn("asia-southeast1", entry_text)
-        self.assertIn("VERTEX_DEFAULT_LOCATION", entry_text)
+        self.assertIn('MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-${GCP_REGION:-}}"', entry_text)
+        self.assertIn("STRICT_DATA_RESIDENCY", entry_text)
+        self.assertIn('VERTEX_DEFAULT_LOCATION="${VERTEX_DEFAULT_LOCATION:-global}"', entry_text)
+        self.assertIn(
+            'VERTEX_DEFAULT_LOCATION="${VERTEX_DEFAULT_LOCATION:-${GCP_REGION:-asia-southeast1}}"',
+            entry_text,
+        )
+        non_strict_lines = [
+            ln for ln in entry_text.splitlines() if "GCP_REGION:-asia-southeast1" not in ln
+        ]
+        self.assertNotIn("asia-southeast1", "\n".join(non_strict_lines))
 
     async def test_lifespan_otlp_limits_revocation_trace_refs_and_broker_stream_overflow(self) -> None:
         # 1. ASGI lifespan hooks invoke router sync startup and gateway shutdown

@@ -278,6 +278,7 @@ class ThinkingTokenTelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["estimated_usd"], 0.008)
 
     async def test_anthropic_separate_counts_not_subtracted(self) -> None:
+        """Anthropic output_tokens includes thinking_tokens; guard against double-counting (GW-20)."""
         redis = _make_redis()
         bq = _RecordingBigQuery()
         cb = _make_gateway(redis, bq)
@@ -298,9 +299,10 @@ class ThinkingTokenTelemetryTests(unittest.IsolatedAsyncioTestCase):
             end_time=1.0,
         )
 
-        self.assertEqual(redis.spend()["org_monthly"], 8_000)
+        # 1,000 * $2 + (300 - 200) * $10 + 200 * $15 = 2,000 + 1,000 + 3,000 = 6,000 micro-USD
+        self.assertEqual(redis.spend()["org_monthly"], 6_000)
         row = bq.usage_rows()[0]
-        self.assertEqual(row["output_tokens"], 300)
+        self.assertEqual(row["output_tokens"], 100)
         self.assertEqual(row["thinking_tokens"], 200)
 
     async def test_stopped_stream_estimated_row_not_double_subtracted(self) -> None:

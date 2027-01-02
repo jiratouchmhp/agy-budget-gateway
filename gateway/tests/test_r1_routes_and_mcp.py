@@ -368,15 +368,16 @@ class TestMatchMcpServerPolicyC2(unittest.TestCase):
                 client_surface="copilot-vscode",
             )
         )
-        # Non-Copilot surface does not apply hyphen inference for allowlists.
-        self.assertIsNone(
+        # Hyphen-prefixed MCP allowlist applies regardless of spoofable client_surface (GW-23).
+        self.assertEqual(
             otel_ingest.match_mcp_server_policy(
                 "jira-search_issues",
                 None,
                 blocked_servers=(),
                 allowed_servers={"wiki"},
                 client_surface="vscode",
-            )
+            ),
+            ("jira", "not_allowed"),
         )
         # Built-in Copilot tools stay allowed even with empty allowlist.
         for builtin in ("bash", "view", "create", "edit", "read_bash", "web_fetch", "task", "ask_user"):

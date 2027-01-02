@@ -130,8 +130,9 @@ router_settings:
 # GenAI (/v1beta/models/*:streamGenerateContent) and classifies raw Gemini SSE streams as
 # OPAQUE_SSE (failing closed with HTTP 500 when default_on: true).
 # Therefore:
-#   - Built-in `gcp-model-armor-sdp` is kept opt-in (`default_on: false`) for OpenAI/Anthropic
-#     routes that explicitly request it via `guardrails: ["gcp-model-armor-sdp"]`.
+#   - Built-in `gcp-model-armor-sdp` is kept `default_on: false` and reserved for server-side
+#     configuration only; caller-supplied `guardrails` overrides are stripped from requests
+#     for security in `callbacks.antigravity_compat`.
 #   - Native Google GenAI requests (:generateContent & :streamGenerateContent) are scanned
 #     directly fail-closed via `callbacks.native_model_armor` using regional Model Armor REST
 #     (:sanitizeUserPrompt + :sanitizeModelResponse).
@@ -147,7 +148,8 @@ guardrails:
       mask_response_content: true
       fail_on_error: true
       sanitize_error_detail: true
-      skip_unscannable_attachments: true
+      # Fail closed on unscannable binary attachments when this opt-in guardrail is invoked (GW-27).
+      skip_unscannable_attachments: false
       default_on: false
 
 litellm_settings:
@@ -178,6 +180,9 @@ general_settings:
   # LiteLLM encrypts DB-stored provider credentials using `LITELLM_SALT_KEY`; rotating it
   # permanently breaks decryption of all existing DB-backed model credentials.
   store_model_in_db: true
+  # Kept true so Redis-backed DPoP/mTLS auth and baseline 1P `model_list` models remain available
+  # during transient Cloud SQL outages. Delegated `sk-...` virtual keys remain bounded by LiteLLM's
+  # `user_api_key_cache` plus fail-closed Redis revocation/identity checks in `callbacks.py` (GW-27).
   allow_requests_on_db_unavailable: true
   # Hybrid auth: verifies corporate mTLS workstation certificates via GCP ALB headers
   # (gated by MTLS_TRUST_PROXY_HEADERS=true + X-AGY-LB-Edge-Secret), and falls back cleanly

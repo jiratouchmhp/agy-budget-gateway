@@ -477,9 +477,10 @@ export const FALLBACK_LUA_SCRIPT = `-- Atomic Multi-Scope Hierarchical Budget Lu
 --
 -- Fail-Closed Bootstrap Guard:
 --   CHECK_AND_RESERVE requires \`agy:bootstrap:policies_ready == "1"\` AND existing
---   \`agy:policy:org:<org_id>\` and \`agy:policy:user:<user_id>\` hashes (each containing
---   \`limit_micro_usd\` or \`monthly_uncapped == "1"\`). Missing keys return
---   \`{ "BLOCK", scope, 100, "", "", "POLICIES_NOT_READY", 5 }\` -> HTTP 503.
+--   policy hashes for \`org_monthly\` and every active \`bu_monthly\`, \`team_monthly\`,
+--   and \`user_monthly\` scope (each containing numeric \`limit_micro_usd >= 0\` or
+--   \`monthly_uncapped\` equal to \`"1"\` / \`"true"\`). \`user_daily\` remains optional.
+--   Missing keys return \`{ "BLOCK", scope, 100, "", "", "POLICIES_NOT_READY", 5 }\` -> HTTP 503.
 --
 -- Optional per-scope rate limit fields in policy hash \`agy:policy:<scope>:<id>\`:
 --   - max_parallel_requests (positive int): O(1) HLEN check on \`<inflight_key>:inflight_req\`
@@ -488,10 +489,15 @@ export const FALLBACK_LUA_SCRIPT = `-- Atomic Multi-Scope Hierarchical Budget Lu
 --   - tpm_limit (positive int): O(1) minute bucket \`agy:rl:tpm:<scope>:<id>:<min>\` (EXPIRE 120)
 --   Counters are incremented ONLY after all 5 scopes pass both rate-limit and budget checks.
 --
--- Returns array:
---   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
---   With shadow decision:  { action, triggered_scope, max_pct_int, newly_crossed_alerts_csv, "", "", 0, shadow_action, shadow_scope }
---   Rate-Limit / NotReady: { "BLOCK", triggered_scope, 100, "", "", reason, retry_after_sec }
+-- Returns array (1-based Lua / 0-based Python & JS; existing indices [1..9] preserved):
+--   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv, user_snap, "", 0, "", "", min_remaining_micro, min_remaining_scope }
+--   With shadow decision:  { action, triggered_scope, max_pct_int, newly_crossed_alerts_csv, user_snap, "", 0, shadow_action, shadow_scope, min_remaining_micro, min_remaining_scope }
+--   Rate-Limit / Inflight: { "BLOCK", triggered_scope, rl_pct, "", user_snap, reason, retry_after_sec, "", "", min_remaining_micro, min_remaining_scope }
+--   NotReady (early exit): { "BLOCK", triggered_scope, 100, "", "", "POLICIES_NOT_READY", 5 }
+--   min_remaining_micro ([10] / 0-based [9]): tightest post-reservation max(0, hard_stop - spend - inflight_after)
+--     across all 5 active enforcing scopes formatted with string.format("%.0f", ...), or "-1" when all
+--     active enforcing scopes are uncapped (or Pass 1 blocked before Pass 2).
+--   min_remaining_scope ([11] / 0-based [10]): scope label owning min_remaining_micro, or "".
 
 local MAX_PRUNE_PER_CALL = 100
 
@@ -499,7 +505,8 @@ local MAX_PRUNE_PER_CALL = 100
 local function active_scope_positions(stride)
   local positions = {}
   for i = 0, 4 do
-    if KEYS[(i * stride) + 1] ~= "" then
+    local k = KEYS[(i * stride) + 1]
+    if k ~= nil and k ~= "" then
       table.insert(positions, i)
     end
   end
@@ -532,6 +539,15 @@ local function derive_rl_scope_from_spend_key(spend_key)
   return norm_scope .. ":" .. entity_id
 end
 
+local function is_monthly_uncapped(policy_key)
+  local raw = redis.call("HGET", policy_key, "monthly_uncapped")
+  if raw == false or raw == nil then
+    return false
+  end
+  local norm = string.lower(tostring(raw))
+  return norm == "1" or norm == "true"
+end
+
 local function policy_hash_has_budget_fields(policy_key)
   if type(policy_key) ~= "string" or policy_key == "" then
     return false
@@ -540,10 +556,15 @@ local function policy_hash_has_budget_fields(policy_key)
   if field_count == 0 then
     return false
   end
-  if redis.call("HGET", policy_key, "monthly_uncapped") == "1" then
+  if is_monthly_uncapped(policy_key) then
     return true
   end
-  return redis.call("HGET", policy_key, "limit_micro_usd") ~= false
+  local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
+  if raw_limit == false or raw_limit == nil or raw_limit == "" then
+    return false
+  end
+  local parsed = tonumber(raw_limit)
+  return parsed ~= nil and parsed == parsed and parsed ~= math.huge and parsed >= 0
 end
 
 local function derive_rl_scope_id(policy_key, scope_label, scope_tag)
@@ -571,9 +592,19 @@ end
 
 local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
   if total_micro > 0 then
-    local formatted = string.format("%.0f", total_micro)
-    redis.call("SET", sum_key, formatted, "EX", key_ttl)
-    redis.call("SET", inflight_key, formatted, "EX", key_ttl)
+    local formatted = string.format("%.0f", math.floor(total_micro))
+    local eff_ttl = math.floor(key_ttl)
+    local sum_cur_ttl = tonumber(redis.call("TTL", sum_key)) or -2
+    if sum_cur_ttl > eff_ttl then
+      eff_ttl = sum_cur_ttl
+    end
+    local mirror_cur_ttl = tonumber(redis.call("TTL", inflight_key)) or -2
+    if mirror_cur_ttl > eff_ttl then
+      eff_ttl = mirror_cur_ttl
+    end
+    local ttl_str = string.format("%.0f", eff_ttl)
+    redis.call("SET", sum_key, formatted, "EX", ttl_str)
+    redis.call("SET", inflight_key, formatted, "EX", ttl_str)
   else
     redis.call("DEL", sum_key)
     redis.call("DEL", inflight_key)
@@ -596,7 +627,7 @@ local function prune_and_get_inflight(inflight_key, now_sec, key_ttl)
       "ZRANGEBYSCORE",
       exp_key,
       "-inf",
-      now_sec,
+      string.format("%.0f", math.floor(now_sec)),
       "LIMIT",
       0,
       MAX_PRUNE_PER_CALL
@@ -664,18 +695,29 @@ if mode == "CHECK_AND_RESERVE" then
   if policies_ready ~= "1" then
     return { "BLOCK", "redis_bootstrap", 100, "", "", "POLICIES_NOT_READY", 5 }
   end
+  local user_spend_key = KEYS[4]
   local user_policy_key = KEYS[6]
+  local team_spend_key = KEYS[7]
+  local team_policy_key = KEYS[9]
+  local bu_spend_key = KEYS[10]
+  local bu_policy_key = KEYS[12]
   local org_policy_key = KEYS[15]
   if not policy_hash_has_budget_fields(org_policy_key) then
     return { "BLOCK", ARGV[9] or "org_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
   end
-  if user_policy_key ~= "" and not policy_hash_has_budget_fields(user_policy_key) then
+  if bu_spend_key ~= nil and bu_spend_key ~= "" and not policy_hash_has_budget_fields(bu_policy_key) then
+    return { "BLOCK", ARGV[8] or "bu_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  if team_spend_key ~= nil and team_spend_key ~= "" and not policy_hash_has_budget_fields(team_policy_key) then
+    return { "BLOCK", ARGV[7] or "team_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  if user_spend_key ~= nil and user_spend_key ~= "" and not policy_hash_has_budget_fields(user_policy_key) then
     return { "BLOCK", ARGV[6] or "user_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
   end
 
   local active_scopes = active_scope_positions(3)
   local est_micro = tonumber(ARGV[2]) or 0
-  if est_micro < 0 then
+  if est_micro ~= est_micro or est_micro == math.huge or est_micro < 0 then
     est_micro = 0
   end
   est_micro = math.floor(est_micro)
@@ -683,12 +725,14 @@ if mode == "CHECK_AND_RESERVE" then
   local alert_prefix = ARGV[4]
   local request_id = ARGV[15] or ""
   local reservation_ttl = tonumber(ARGV[16]) or 3600
-  if reservation_ttl < 60 then
+  if reservation_ttl ~= reservation_ttl or reservation_ttl < 60 then
     reservation_ttl = 60
   end
+  reservation_ttl = math.floor(reservation_ttl)
   local key_ttl = reservation_ttl + 300
+  local key_ttl_str = string.format("%.0f", key_ttl)
   local est_tokens = tonumber(ARGV[17]) or 0
-  if est_tokens < 0 then
+  if est_tokens ~= est_tokens or est_tokens == math.huge or est_tokens < 0 then
     est_tokens = 0
   end
   est_tokens = math.floor(est_tokens)
@@ -720,6 +764,9 @@ if mode == "CHECK_AND_RESERVE" then
   local rpm_keys_seen = {}
   local tpm_keys_to_inc = {}
   local tpm_keys_seen = {}
+  local scope_remaining_before = {}
+  local scope_labels_by_idx = {}
+  local scope_committed_delta = {}
 
   -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes.
   -- Evaluated before budget alert dedup keys or counter increments so blocked requests
@@ -805,11 +852,11 @@ if mode == "CHECK_AND_RESERVE" then
       local scope_tag = ARGV[10 + i]
 
       local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
-      local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
+      local uncapped = is_monthly_uncapped(policy_key)
       local limit_val = tonumber(raw_limit)
-      -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1").
-      -- Explicit limit_micro_usd == 0 (when monthly_uncapped ~= "1") enforces a $0 Hard-Stop freeze.
-      if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
+      -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1"/"true").
+      -- Explicit limit_micro_usd == 0 (when not uncapped) enforces a $0 Hard-Stop freeze.
+      if limit_val and limit_val == limit_val and limit_val >= 0 and not uncapped then
         local topup_val = sum_active_topups(policy_key, now_sec)
         local effective_limit = limit_val + topup_val
 
@@ -845,13 +892,15 @@ if mode == "CHECK_AND_RESERVE" then
         -- (not held in-flight reservations), and the dedup key embeds effective_limit so
         -- raising or topping up a budget starts a fresh set of warnings.
         local eff_limit_str = string.format("%.0f", math.floor(effective_limit))
+        local settled_pct_str = string.format("%.0f", math.floor(settled_pct))
         local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
         for _, th in ipairs(thresholds) do
           if settled_pct >= th then
+            local th_str = string.format("%.0f", math.floor(th))
             table.insert(pending_alerts, {
               scope_label = scope_label,
-              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. eff_limit_str .. ":" .. tostring(th),
-              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(settled_pct),
+              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. eff_limit_str .. ":" .. th_str,
+              entry = scope_label .. ":" .. th_str .. ":" .. settled_pct_str,
               is_hard_stop = (th == hard_stop_pct),
             })
           end
@@ -859,6 +908,14 @@ if mode == "CHECK_AND_RESERVE" then
 
         local is_settled_exhausted = (effective_limit <= 0) or (settled_pct >= hard_stop_pct)
         local hard_stop_micro = (hard_stop_pct == 100) and effective_limit or math.floor((effective_limit * hard_stop_pct) / 100)
+        if enf_mode ~= "shadow" then
+          local rem_before = hard_stop_micro - spend - inflight
+          if is_settled_exhausted or rem_before < 0 then
+            rem_before = 0
+          end
+          scope_remaining_before[i] = rem_before
+          scope_labels_by_idx[i] = scope_label
+        end
         local is_over_hard_stop = (not is_settled_exhausted) and (projected > hard_stop_micro)
         -- Only return BUDGET_RESERVED_IN_FLIGHT when active in-flight holds are what prevent
         -- this call from fitting; otherwise (inflight == 0 or spend + est > hard_stop) retrying
@@ -932,6 +989,7 @@ if mode == "CHECK_AND_RESERVE" then
         local base_sum = 0
         if not pruned_scopes[i] then
           base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+          pruned_scopes[i] = true
         else
           base_sum = tonumber(redis.call("GET", sum_key)) or 0
         end
@@ -940,23 +998,27 @@ if mode == "CHECK_AND_RESERVE" then
         if req_member == "" then
           local seq_key = inflight_key .. ":anon_seq"
           local seq = redis.call("INCR", seq_key)
-          redis.call("EXPIRE", seq_key, key_ttl)
-          req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
+          local seq_ttl = tonumber(redis.call("TTL", seq_key)) or -2
+          if seq_ttl < key_ttl then
+            redis.call("EXPIRE", seq_key, key_ttl_str)
+          end
+          req_member = "anon:" .. string.format("%.0f", math.floor(now_sec)) .. ":" .. string.format("%.0f", math.floor(seq))
         end
 
         local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
         local delta = est_micro - prev_amt
+        scope_committed_delta[i] = delta
 
         redis.call("HSET", req_key, req_member, string.format("%.0f", est_micro))
-        redis.call("ZADD", exp_key, expires_at, req_member)
+        redis.call("ZADD", exp_key, string.format("%.0f", math.floor(expires_at)), req_member)
 
-        local req_ttl = redis.call("TTL", req_key)
+        local req_ttl = tonumber(redis.call("TTL", req_key)) or -2
         if req_ttl < key_ttl then
-          redis.call("EXPIRE", req_key, key_ttl)
+          redis.call("EXPIRE", req_key, key_ttl_str)
         end
-        local exp_ttl = redis.call("TTL", exp_key)
+        local exp_ttl = tonumber(redis.call("TTL", exp_key)) or -2
         if exp_ttl < key_ttl then
-          redis.call("EXPIRE", exp_key, key_ttl)
+          redis.call("EXPIRE", exp_key, key_ttl_str)
         end
 
         local new_sum = base_sum + delta
@@ -972,19 +1034,80 @@ if mode == "CHECK_AND_RESERVE" then
       redis.call("EXPIRE", rpm_key, 120)
     end
     for _, tpm_key in ipairs(tpm_keys_to_inc) do
-      redis.call("INCRBY", tpm_key, est_tokens)
+      redis.call("INCRBY", tpm_key, string.format("%.0f", est_tokens))
       redis.call("EXPIRE", tpm_key, 120)
     end
   end
 
+  local min_remaining_micro = nil
+  local min_remaining_scope = ""
+  for _, i in ipairs(active_scopes) do
+    local rem_before = scope_remaining_before[i]
+    if rem_before ~= nil then
+      local rem_after = rem_before
+      if action ~= "BLOCK" then
+        rem_after = rem_before - (scope_committed_delta[i] or 0)
+      end
+      if rem_after < 0 then
+        rem_after = 0
+      end
+      if min_remaining_micro == nil or rem_after < min_remaining_micro then
+        min_remaining_micro = rem_after
+        min_remaining_scope = scope_labels_by_idx[i] or ""
+      end
+    end
+  end
+  local min_rem_str = "-1"
+  if min_remaining_micro ~= nil then
+    min_rem_str = string.format("%.0f", math.floor(min_remaining_micro))
+  end
+
+  local user_snap = ""
+  if KEYS[1] ~= nil and KEYS[1] ~= "" and KEYS[4] ~= nil and KEYS[4] ~= "" then
+    local function read_user_scope_snapshot(spend_key, inflight_key, policy_key, idx)
+      local spend_m = tonumber(redis.call("GET", spend_key)) or 0
+      local inflight_m = 0
+      if pruned_scopes[idx] or (action ~= "BLOCK" and (est_micro > 0 or any_concurrency_limit)) then
+        inflight_m = tonumber(redis.call("GET", inflight_key)) or 0
+      else
+        inflight_m = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+        pruned_scopes[idx] = true
+      end
+      local raw_lim = redis.call("HGET", policy_key, "limit_micro_usd")
+      local uncapped = is_monthly_uncapped(policy_key)
+      local lim_val = tonumber(raw_lim)
+      local eff_lim = -1
+      if uncapped then
+        eff_lim = -1
+      elseif lim_val and lim_val == lim_val and lim_val >= 0 then
+        eff_lim = lim_val + sum_active_topups(policy_key, now_sec)
+      end
+      local total_m = spend_m + inflight_m
+      if action == "BLOCK" and rate_limit_reason == "" and triggered_scope == ARGV[5 + idx] and eff_lim > 0 then
+        total_m = spend_m
+      end
+      return total_m, eff_lim, (uncapped and 1 or 0)
+    end
+    local ud_spend, ud_limit, ud_uncapped = read_user_scope_snapshot(KEYS[1], KEYS[2], KEYS[3], 0)
+    local um_spend, um_limit, um_uncapped = read_user_scope_snapshot(KEYS[4], KEYS[5], KEYS[6], 1)
+    user_snap = table.concat({
+      string.format("%.0f", math.floor(um_spend)),
+      string.format("%.0f", math.floor(um_limit)),
+      tostring(um_uncapped),
+      string.format("%.0f", math.floor(ud_spend)),
+      string.format("%.0f", math.floor(ud_limit)),
+      tostring(ud_uncapped),
+    }, "|")
+  end
+
   if rate_limit_reason ~= "" then
     local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100
-    return { "BLOCK", triggered_scope, rl_pct, "", "", rate_limit_reason, retry_after }
+    return { "BLOCK", triggered_scope, rl_pct, "", user_snap, rate_limit_reason, retry_after, "", "", min_rem_str, min_remaining_scope }
   end
   if shadow_action ~= "" then
-    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }
+    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap, "", 0, shadow_action, shadow_scope, min_rem_str, min_remaining_scope }
   end
-  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
+  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap, "", 0, "", "", min_rem_str, min_remaining_scope }
 
 elseif mode == "SETTLE" then
   -- KEYS = 5 pairs (10 keys): (spend_key, inflight_key) per scope
@@ -996,22 +1119,23 @@ elseif mode == "SETTLE" then
   -- ARGV[11] = optional positive tpm_delta_tokens (actual_tokens - reserved_est_tokens)
   -- ARGV[12] = optional minute_bucket string matching CHECK_AND_RESERVE TPM bucket
   local reserved = tonumber(ARGV[2]) or 0
-  if reserved < 0 then
+  if reserved ~= reserved or reserved == math.huge or reserved < 0 then
     reserved = 0
   end
   reserved = math.floor(reserved)
   local actual = tonumber(ARGV[3]) or 0
-  if actual < 0 then
+  if actual ~= actual or actual == math.huge or actual < 0 then
     actual = 0
   end
   actual = math.floor(actual)
   local request_id = ARGV[9] or ""
   local key_ttl = tonumber(ARGV[10]) or 3900
-  if key_ttl < 60 then
+  if key_ttl ~= key_ttl or key_ttl < 60 then
     key_ttl = 60
   end
+  key_ttl = math.floor(key_ttl)
   local tpm_delta = tonumber(ARGV[11]) or 0
-  if tpm_delta < 0 then
+  if tpm_delta ~= tpm_delta or tpm_delta == math.huge or tpm_delta < 0 then
     tpm_delta = 0
   end
   tpm_delta = math.floor(tpm_delta)
@@ -1039,8 +1163,8 @@ elseif mode == "SETTLE" then
 
     if not already_settled then
       if actual > 0 then
-        redis.call("INCRBY", spend_key, actual)
-        redis.call("EXPIRE", spend_key, ttl)
+        redis.call("INCRBY", spend_key, string.format("%.0f", actual))
+        redis.call("EXPIRE", spend_key, string.format("%.0f", math.floor(ttl)))
       end
       if tpm_delta > 0 and tpm_minute_str ~= "" then
         local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
@@ -1049,7 +1173,7 @@ elseif mode == "SETTLE" then
           local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
           local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
           if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
-            redis.call("INCRBY", tpm_key, tpm_delta)
+            redis.call("INCRBY", tpm_key, string.format("%.0f", tpm_delta))
             redis.call("EXPIRE", tpm_key, 120)
           end
         end

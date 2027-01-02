@@ -1151,12 +1151,23 @@ class TestOtelAndCustomAuthHardening(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sp_row["user_email"], "alice@corp.example")
         self.assertEqual(sorted(set(sp_row.keys()) - _terraform_tool_columns()), [])
 
-        # Forwarded JSON stripped spoofed enduser.id everywhere
+        # Forwarded JSON replaced spoofed enduser.id with authenticated user_id everywhere (GW-14)
         self.assertEqual(len(forwarded), 1)
         fwd_str = forwarded[0][0].decode("utf-8")
         self.assertNotIn("spoofed@evil.example", fwd_str)
         self.assertNotIn("spoofed-span@evil.example", fwd_str)
-        self.assertNotIn("enduser.id", fwd_str)
+        fwd_obj = json.loads(fwd_str)
+        res_attrs = {
+            a["key"]: a["value"].get("stringValue")
+            for a in fwd_obj["resourceSpans"][0]["resource"]["attributes"]
+        }
+        self.assertEqual(res_attrs.get("enduser.id"), "u-alice")
+        self.assertEqual(res_attrs.get("user.id"), "u-alice")
+        span_attrs = {
+            a["key"]: a["value"].get("stringValue")
+            for a in fwd_obj["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+        }
+        self.assertEqual(span_attrs.get("enduser.id"), "u-alice")
 
     async def test_otlp_logs_relays_to_control_plane_when_bq_unset_and_reports_persisted_rows(
         self,

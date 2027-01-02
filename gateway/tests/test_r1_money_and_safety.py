@@ -256,26 +256,39 @@ class TestM1M2M3M5BudgetAndRouting(unittest.IsolatedAsyncioTestCase):
         cb = callbacks.HierarchicalBudgetCallback
         self.assertEqual(callbacks._chat_id({"labels": {"trajectory_id": "traj-abc_123"}}), "traj-abc_123")
         self.assertEqual(callbacks._chat_id({}), "")
-        self.assertEqual(
-            cb._cache_share_redis_key({"user_id": "u-1", "chat_id": "traj-1"}, "vertex_ai/gemini-4-neon"),
-            "agy:cache_share:u-1:traj-1:gemini-4-neon",
+        self.assertIsNone(
+            cb._cache_share_redis_key({"user_id": "u-1", "chat_id": "traj-1"}, "vertex_ai/gemini-4-neon")
         )
         self.assertEqual(
-            cb._cache_share_redis_key({"user_id": "u-1", "chat_id": "traj-1"}, "claude-opus-5-5"),
-            "agy:cache_share:u-1:traj-1:claude-opus-5-5",
+            cb._cache_share_redis_key(
+                {"user_id": "u-1", "chat_id": "traj-1", "prompt_prefix_hash": "deadbeef01234567"},
+                "vertex_ai/gemini-4-neon",
+            ),
+            "agy:cache_share:u-1:traj-1:gemini-4-neon:deadbeef01234567",
         )
-        self.assertEqual(cb._extract_requested_base_output_tokens({"generationConfig": {"maxOutputTokens": 65536}}), 8192)
-        self.assertEqual(cb._extract_requested_base_output_tokens({"generationConfig": {"maxOutputTokens": 32768}}), 8192)
+        self.assertEqual(
+            cb._cache_share_redis_key(
+                {"user_id": "u-1", "chat_id": "traj-1", "prompt_prefix_hash": "deadbeef01234567"},
+                "claude-opus-5-5",
+            ),
+            "agy:cache_share:u-1:traj-1:claude-opus-5-5:deadbeef01234567",
+        )
+        self.assertEqual(cb._extract_requested_base_output_tokens({"generationConfig": {"maxOutputTokens": 65536}}), 32768)
+        self.assertEqual(cb._extract_requested_base_output_tokens({"generationConfig": {"maxOutputTokens": 32768}}), 32768)
         self.assertEqual(cb._extract_requested_base_output_tokens({"generationConfig": {"maxOutputTokens": 4096}}), 4096)
         self.assertEqual(cb._extract_requested_base_output_tokens({}), 8192)
 
     async def test_m2_cached_share_discounts_hold_and_resets_on_downgrade(self) -> None:
+        long_prompt = "token " * 10_000  # ~60 KB >= 4 * 4096 bytes
+        long_contents = [{"role": "user", "parts": [{"text": long_prompt}]}]
+        long_prefix = callbacks._compute_prompt_prefix_hash({"contents": long_contents})
+        cache_key = f"agy:cache_share:u-alice:traj-42:gemini-4-neon:{long_prefix}"
+        cache_val = json.dumps({"share": 0.9, "cached_tokens": 50_000, "input_tokens": 55_000})
         redis = _R1FakeRedis(
-            kv={"agy:cache_share:u-alice:traj-42:gemini-4-neon": "0.9"},
+            kv={cache_key: cache_val},
             check_result=["ALLOW", "", 20, ""],
         )
         cb = _make_budget_cb(redis)
-        long_prompt = "token " * 10_000  # ~60 KB >= 4 * 4096 bytes
         out = await cb.async_pre_call_hook(
             _make_user(),
             None,
@@ -283,7 +296,7 @@ class TestM1M2M3M5BudgetAndRouting(unittest.IsolatedAsyncioTestCase):
                 "model": "gemini-4-neon",
                 "labels": {"trajectory_id": "traj-42"},
                 "generationConfig": {"maxOutputTokens": 65536},
-                "contents": [{"role": "user", "parts": [{"text": long_prompt}]}],
+                "contents": long_contents,
             },
             "agenerate_content",
         )
@@ -310,7 +323,11 @@ class TestM1M2M3M5BudgetAndRouting(unittest.IsolatedAsyncioTestCase):
         self.assertLess(held_cached, held_cold)
 
         # Short prompt (< 4 * 4096 bytes) skips cache share lookup -> cached_share == 0.0
-        redis_short = _R1FakeRedis(kv={"agy:cache_share:u-alice:traj-42:gemini-4-neon": "0.9"})
+        short_contents = [{"role": "user", "parts": [{"text": "hello"}]}]
+        short_prefix = callbacks._compute_prompt_prefix_hash({"contents": short_contents})
+        redis_short = _R1FakeRedis(
+            kv={f"agy:cache_share:u-alice:traj-42:gemini-4-neon:{short_prefix}": cache_val}
+        )
         cb_short = _make_budget_cb(redis_short)
         out_short = await cb_short.async_pre_call_hook(
             _make_user(),
@@ -318,7 +335,7 @@ class TestM1M2M3M5BudgetAndRouting(unittest.IsolatedAsyncioTestCase):
             {
                 "model": "gemini-4-neon",
                 "labels": {"trajectory_id": "traj-42"},
-                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "contents": short_contents,
             },
             "agenerate_content",
         )
@@ -326,7 +343,7 @@ class TestM1M2M3M5BudgetAndRouting(unittest.IsolatedAsyncioTestCase):
 
         # Downgraded to gemini-4-hydrogen -> ctx.cached_share resets to 0.0
         redis_dg = _R1FakeRedis(
-            kv={"agy:cache_share:u-alice:traj-42:gemini-4-neon": "0.9"},
+            kv={cache_key: cache_val},
             check_result=["DOWNGRADE", "user_daily", 92, ""],
         )
         cb_dg = _make_budget_cb(redis_dg)
@@ -413,11 +430,13 @@ class TestM4M10M6M9PricingAndSettlement(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(callbacks._resolve_cache_write_rate("gemini-4-carbon", None, now_ts=at))
         self.assertIsNone(callbacks._resolve_cache_write_rate("gemini-4-argon", None, now_ts=at))
 
-        # Override without key falls back to built-in; explicit empty string clears it
+        # Override without key or with empty string falls back to built-in; explicit "0" disables it
         legacy_ovr = {"input_usd_per_1m": "3.0", "output_usd_per_1m": "15.0"}
         self.assertEqual(callbacks._resolve_cache_write_rate("gemini-4-neon", legacy_ovr, now_ts=at), 3.75)
         cleared_ovr = {**legacy_ovr, "cache_write_usd_per_1m": "", "cache_write_effective_at": ""}
-        self.assertIsNone(callbacks._resolve_cache_write_rate("gemini-4-neon", cleared_ovr, now_ts=at))
+        self.assertEqual(callbacks._resolve_cache_write_rate("gemini-4-neon", cleared_ovr, now_ts=at), 3.75)
+        disabled_ovr = {**legacy_ovr, "cache_write_usd_per_1m": "0", "cache_write_effective_at": ""}
+        self.assertIsNone(callbacks._resolve_cache_write_rate("gemini-4-neon", disabled_ovr, now_ts=at))
 
         # Immediate override (empty effective_at) works before 2027-01-12
         imm_ovr = {**legacy_ovr, "cache_write_usd_per_1m": "4.5", "cache_write_effective_at": ""}
@@ -622,7 +641,15 @@ class TestM4M10M6M9PricingAndSettlement(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cache_creation_tokens", bq.inserts[1]["rows"][0])
 
     async def test_m9_client_cancel_before_first_word_books_prompt_cost(self) -> None:
-        redis = _R1FakeRedis(kv={"agy:cache_share:u-alice:traj-9:claude-opus-5-5": "0.5"})
+        contents = [{"role": "user", "parts": [{"text": "word " * 8_000}]}]
+        prefix_hash = callbacks._compute_prompt_prefix_hash({"contents": contents})
+        redis = _R1FakeRedis(
+            kv={
+                f"agy:cache_share:u-alice:traj-9:claude-opus-5-5:{prefix_hash}": json.dumps(
+                    {"share": 0.5, "cached_tokens": 50_000, "input_tokens": 100_000}
+                )
+            }
+        )
         bq = _FakeBQ()
         cb = _make_budget_cb(redis, bq)
         req = await cb.async_pre_call_hook(
@@ -631,7 +658,7 @@ class TestM4M10M6M9PricingAndSettlement(unittest.IsolatedAsyncioTestCase):
             {
                 "model": "claude-opus-5-5",
                 "labels": {"trajectory_id": "traj-9"},
-                "contents": [{"role": "user", "parts": [{"text": "word " * 8_000}]}],
+                "contents": contents,
             },
             "agenerate_content",
         )
@@ -859,8 +886,14 @@ class TestS1S2S3SafetyAndA13C2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(redis_only_claude.eval_calls, [])
 
         # 2. Claude + gemini-4-neon allowed -> reroutes to gemini-4-neon, cached_share=0.0, keeps googleSearch
+        ws_contents = [{"role": "user", "parts": [{"text": "search " * 5_000}]}]
+        ws_prefix = callbacks._compute_prompt_prefix_hash({"contents": ws_contents})
         redis_both = _R1FakeRedis(
-            kv={"agy:cache_share:u-alice:traj-s:claude-opus-5-5": "0.9"},
+            kv={
+                f"agy:cache_share:u-alice:traj-s:claude-opus-5-5:{ws_prefix}": json.dumps(
+                    {"share": 0.9, "cached_tokens": 50_000, "input_tokens": 55_000}
+                )
+            },
             hashes={
                 "agy:policy:team:team-platform": {
                     "allowed_models_json": json.dumps(["claude-opus-5-5", "gemini-4-neon"])

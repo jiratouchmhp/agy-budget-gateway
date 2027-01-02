@@ -40,6 +40,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
+import difflib
 import fnmatch
 import functools
 import hashlib
@@ -54,6 +55,7 @@ import pathlib
 import random
 import re
 import secrets
+import socket
 import string
 import sys
 import tempfile
@@ -143,11 +145,35 @@ if not _structured_logger.handlers:
     _structured_logger.setLevel(logging.INFO)
     _structured_logger.propagate = False
 
+def _parse_positive_int_env(name: str, default: int) -> int:
+    """Parse a positive integer environment variable, falling back to `default` when absent/invalid."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _parse_nonneg_int_env(name: str, default: int) -> int:
+    """Parse a non-negative integer environment variable, falling back to `default` when absent/invalid."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
 MICRO_USD = 1_000_000
 RESERVATION_FLOOR_MICRO_USD = 10_000  # $0.01 floor
 RESERVATION_CEILING_MICRO_USD = 500_000  # Legacy reference constant; deterministic input + bounded output never clamped below prompt cost
 DEFAULT_OMITTED_MAX_OUTPUT_TOKENS = 8192
-MAX_RESERVATION_OUTPUT_TOKENS = 32768
+MAX_RESERVATION_OUTPUT_TOKENS = _parse_positive_int_env("MAX_RESERVATION_OUTPUT_TOKENS", 32768)
 MIN_DYNAMIC_OUTPUT_CAP_TOKENS = 256
 DEFAULT_USER_MAX_PARALLEL_REQUESTS = 12
 _CLIENT_BLOCKED_INTERNAL_METADATA_KEYS = frozenset({
@@ -196,6 +222,11 @@ _AUTH_EXECUTOR_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
 BQ_WRITE_EXECUTOR_MAX_WORKERS = 4
 BQ_WRITE_MAX_IN_FLIGHT = 128
 BQ_WRITE_TIMEOUT_SEC = 10.0
+BQ_BATCH_MAX_ROWS = _parse_positive_int_env("BQ_BATCH_MAX_ROWS", 50)
+BQ_BATCH_FLUSH_INTERVAL_SEC = max(
+    0.05, float(os.getenv("BQ_BATCH_FLUSH_INTERVAL_SEC", "0.5") or "0.5")
+)
+TELEMETRY_WORKER_COUNT = _parse_positive_int_env("TELEMETRY_WORKER_COUNT", 4)
 BQ_DROPPED_ROWS_KEY_PREFIX = "agy:metrics:bq_dropped_rows"
 BQ_DROPPED_ROWS_TTL_SEC = 30 * 86400
 MODEL_ARMOR_TOKEN_REFRESH_LEAD_SEC = 300.0
@@ -266,16 +297,23 @@ def _bq_insert_rows_json(
     table: str,
     rows: List[Dict[str, Any]],
     *,
+    row_ids: Optional[List[str]] = None,
     timeout_sec: Optional[float] = None,
 ) -> Any:
-    """Call `client.insert_rows_json` with bounded timeout and retry deadline when supported."""
+    """Call `client.insert_rows_json` with bounded timeout, retry deadline, and optional `row_ids`."""
     eff_timeout = float(BQ_WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec)
     insert_fn = client.insert_rows_json
     kwargs: Dict[str, Any] = {}
+    has_var_kw = False
     try:
         params = inspect.signature(insert_fn).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
     except (TypeError, ValueError):
         params = {}
+    if row_ids is not None and ("row_ids" in params or has_var_kw):
+        kwargs["row_ids"] = list(row_ids)
     if "timeout" in params:
         kwargs["timeout"] = eff_timeout
     if "retry" in params:
@@ -327,6 +365,9 @@ CACHE_SHARE_TTL_SEC = 7_200
 MIN_CACHED_PROMPT_TOKENS = 4_096
 WEB_SEARCH_FREE_QUERIES_PER_MONTH = 5_000
 WEB_SEARCH_COST_MICRO_USD_PER_QUERY = 14_000  # $14 per 1,000 queries
+WEB_SEARCH_RESERVATION_MICRO_USD = _parse_nonneg_int_env(
+    "WEB_SEARCH_RESERVATION_MICRO_USD", 35_000
+)  # Conservative 1-query grounding hold ($0.035 = 35,000 micro-USD)
 WEB_SEARCH_COUNTER_TTL_SEC = 45 * 86_400
 _WEB_SEARCH_MAX_TRACKED_QUERIES = 500
 _FIELDS_THAT_CHANGE_A_REQUEST: Tuple[str, ...] = (
@@ -336,6 +377,104 @@ _FIELDS_THAT_CHANGE_A_REQUEST: Tuple[str, ...] = (
     "service_tier",
     "router_settings_override",
 )
+_CALLER_OVERRIDE_FIELDS: Tuple[str, ...] = (
+    "auth_header_name",
+    "auth_header_prefix",
+    "api_base",
+    "base_url",
+    "api_key",
+    "custom_llm_provider",
+    "vertex_location",
+    "vertex_project",
+    "vertex_credentials",
+    "guardrails",
+    "mock_response",
+    "best_of",
+)
+_EGRESS_BOUNDARY_RANK: Dict[str, int] = {
+    "sovereign": 0,
+    "sovereign_cloud": 0,
+    "sovereign_vertex": 0,
+    "regional": 1,
+    "regional_vertex": 1,
+    "in_region": 1,
+    "in_perimeter_gcp": 1,
+    "global": 2,
+    "global_vertex": 2,
+    "external": 3,
+    "external_api": 3,
+    "external_egress": 3,
+}
+_STRICT_EGRESS_BOUNDARIES = frozenset({
+    "sovereign",
+    "sovereign_cloud",
+    "sovereign_vertex",
+    "regional",
+    "regional_vertex",
+    "in_region",
+    "in_perimeter_gcp",
+})
+
+
+class _SecurityPolicyUnavailableError(RuntimeError):
+    """Raised when a fail-closed security control (revocation/allowlist/MCP) cannot be verified."""
+
+    def __init__(self, scope: str, detail: str) -> None:
+        super().__init__(detail)
+        self.scope = scope
+        self.detail = detail
+
+
+def _is_strict_data_residency(
+    *,
+    egress_boundary: Optional[str] = None,
+    ops_cfg: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """True when strict data residency is enabled via env, ops settings, or a strict egress boundary."""
+    if os.getenv("STRICT_DATA_RESIDENCY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if isinstance(ops_cfg, Mapping):
+        raw_ops = str(ops_cfg.get("strict_data_residency", "") or "").strip().lower()
+        if raw_ops in ("1", "true", "yes", "on"):
+            return True
+    if egress_boundary is not None:
+        norm = str(egress_boundary).strip().lower()
+        if norm in _STRICT_EGRESS_BOUNDARIES or norm.startswith(("regional:", "sovereign:")):
+            return True
+    return False
+
+
+def _is_egress_boundary_compatible(
+    source_boundary: Optional[str],
+    target_boundary: Optional[str],
+    *,
+    strict: bool = False,
+) -> bool:
+    """Return True if falling back from `source_boundary` to `target_boundary` never widens egress."""
+    src = str(source_boundary or "").strip().lower()
+    tgt = str(target_boundary or "").strip().lower()
+    if not src:
+        if not strict:
+            return True
+        src = "regional"
+    if src == tgt:
+        return True
+    if src.startswith(("regional:", "sovereign:")):
+        return False
+    src_rank = _EGRESS_BOUNDARY_RANK.get(src)
+    if src_rank is None:
+        return bool(tgt) and tgt == src
+    if not tgt:
+        # Cannot prove an unlabeled target remains inside a sovereign/regional/in-perimeter boundary.
+        return src_rank >= 2 and not strict
+    if tgt.startswith("sovereign:"):
+        return True
+    if tgt.startswith("regional:"):
+        return src_rank >= 1
+    tgt_rank = _EGRESS_BOUNDARY_RANK.get(tgt)
+    if tgt_rank is None:
+        return False
+    return tgt_rank <= src_rank
 _BLOCKED_VERTEX_ROUTING_HEADERS = frozenset({
     "x-vertex-ai-llm-shared-request-type",
     "x-vertex-ai-llm-request-type",
@@ -348,6 +487,7 @@ _GOOGLE_SEARCH_TOOL_KEYS = frozenset({
 })
 _MODEL_ARMOR_INLINE_TEXT_MAX_BYTES = 256 * 1024
 _MODEL_ARMOR_INLINE_TEXT_MAX_B64_CHARS = ((_MODEL_ARMOR_INLINE_TEXT_MAX_BYTES * 4) // 3) + 16
+_MODEL_ARMOR_INLINE_TEXT_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 _MODEL_ARMOR_TEXT_MIME_TYPES = frozenset({
     "application/json",
     "application/xml",
@@ -420,22 +560,38 @@ def _build_rejection_headers(
     if extra:
         headers.update(extra)
     return headers
-def _parse_positive_int_env(name: str, default: int) -> int:
-    """Parse a positive integer environment variable, falling back to `default` when absent/invalid."""
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-        return val if val > 0 else default
-    except ValueError:
-        return default
 
 
 MODEL_ARMOR_SYS_CACHE_TTL_SEC = _parse_positive_int_env(
     "MODEL_ARMOR_VERDICT_CACHE_TTL_SEC", 86_400
-)  # 24-hour Redis verdict cache for system instructions and prior turns
+)  # 24-hour absolute Redis verdict cache for system instructions and prior turns
 MODEL_ARMOR_VERDICT_TTL_SEC = MODEL_ARMOR_SYS_CACHE_TTL_SEC
+MODEL_ARMOR_MASKED_CACHE_TTL_SEC = _parse_nonneg_int_env(
+    "MODEL_ARMOR_MASKED_CACHE_TTL_SEC", 300
+)  # Short absolute non-sliding TTL for MASKED offset-edit entries (0 disables caching MASKED verdicts)
+MODEL_ARMOR_STREAM_MAX_BUFFER_BYTES = _parse_positive_int_env(
+    "MODEL_ARMOR_STREAM_MAX_BUFFER_BYTES", 2 * 1024 * 1024
+)  # 2 MiB hard cap on buffered SSE/held/waiting bytes during streaming response inspection
+MODEL_ARMOR_AUDIT_TEXT_MAX_CHARS = 65_536
+MODEL_ARMOR_PROMPT_OVERLAP_CHARS = 128
+MODEL_ARMOR_MAX_OVERLAP_SCANS = _parse_nonneg_int_env(
+    "MODEL_ARMOR_MAX_OVERLAP_SCANS", 64
+)
+_TRIVIAL_JSON_KEY_RE = re.compile(r"^[a-z_$][a-zA-Z0-9_]{0,23}\Z")
+_SECRET_JSON_KEY_PREFIXES = (
+    "sk_",
+    "pk_",
+    "rk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "glpat_",
+    "xox",
+    "ya29",
+    "aiza",
+)
 MODEL_ARMOR_MAX_CONCURRENCY = 4
 MODEL_ARMOR_TOOL_BATCH_MAX_CHARS = 200_000  # Safely under Model Armor's 65,536-token filter limit
 MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS = 60_000
@@ -466,7 +622,10 @@ REDIS_CIRCUIT_BREAKER_SEC = float(os.getenv("REDIS_CIRCUIT_BREAKER_SEC", "5.0"))
 TELEMETRY_QUEUE_MAXSIZE = int(os.getenv("TELEMETRY_QUEUE_MAXSIZE", "1000"))
 MAX_CACHE_ENTRIES = 4096
 _DEFAULT_CLIENT_IP_HASH_SALT = "agy-soc-v1"
-_EPHEMERAL_PROD_IP_SALT = secrets.token_hex(32)
+_EPHEMERAL_PROD_IP_SALT: str = _PROCESS_SHARED_STATE.setdefault(
+    "ephemeral_prod_ip_salt",
+    secrets.token_hex(32),
+)
 # Require non-digit boundaries around periods and reject IPs, emails, URLs, and JWTs
 # via `_is_sentence_boundary` so mid-token dots never cause premature SSE flushes.
 _SENTENCE_BOUNDARY_RE = re.compile(r'(?:(?:(?<!\d)\.(?!\d)|[!?])["\')\]]*\s*$|\n\s*$)')
@@ -802,10 +961,19 @@ _ENV_INTERPOLATION_RE = re.compile(r"os\.environ\s*[/.\[]|\$\{[^}]*\}", re.IGNOR
 _SAFE_PROJECT_ID_RE = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{2,62}\Z"
 )
-_EXTERNAL_SECRET_CACHE: Dict[str, Tuple[float, str]] = {}
-_EXTERNAL_SECRET_CACHE_LOCK = threading.Lock()
-_EXTERNAL_SECRET_ADC_CREDS: Any = None
-_EXTERNAL_SECRET_ADC_LOCK = threading.Lock()
+_EXTERNAL_SECRET_CACHE: Dict[str, Tuple[float, str]] = _PROCESS_SHARED_STATE.setdefault(
+    "external_secret_cache",
+    {},
+)
+_EXTERNAL_SECRET_CACHE_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "external_secret_cache_lock",
+    threading.Lock(),
+)
+_EXTERNAL_SECRET_ADC_CREDS: Any = _PROCESS_SHARED_STATE.get("external_secret_adc_creds")
+_EXTERNAL_SECRET_ADC_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "external_secret_adc_lock",
+    threading.Lock(),
+)
 
 
 def invalidate_external_secret_cache(secret_ref: Optional[str] = None) -> int:
@@ -896,20 +1064,20 @@ def _get_secret_manager_access_token_sync() -> str:
     """Obtain a GCP OAuth2 access token via Gateway ADC (`google.auth.default`)."""
     global _EXTERNAL_SECRET_ADC_CREDS
     with _EXTERNAL_SECRET_ADC_LOCK:
-        if _EXTERNAL_SECRET_ADC_CREDS is None:
+        creds = _PROCESS_SHARED_STATE.get("external_secret_adc_creds")
+        if creds is None:
             if google is None:
                 raise RuntimeError("google-auth package is not installed")
             creds, _ = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
-            _EXTERNAL_SECRET_ADC_CREDS = creds
-        if not getattr(_EXTERNAL_SECRET_ADC_CREDS, "valid", False) or getattr(
-            _EXTERNAL_SECRET_ADC_CREDS, "expired", True
-        ):
+            _PROCESS_SHARED_STATE["external_secret_adc_creds"] = creds
+        _EXTERNAL_SECRET_ADC_CREDS = creds
+        if not getattr(creds, "valid", False) or getattr(creds, "expired", True):
             if GoogleAuthRequest is None:
                 raise RuntimeError("google.auth.transport.requests is not available")
-            _EXTERNAL_SECRET_ADC_CREDS.refresh(GoogleAuthRequest())
-        token = getattr(_EXTERNAL_SECRET_ADC_CREDS, "token", None)
+            creds.refresh(GoogleAuthRequest())
+        token = getattr(creds, "token", None)
         if not token:
             raise RuntimeError("Unable to obtain GCP access token for Secret Manager")
         return str(token)
@@ -1022,6 +1190,8 @@ _BLOCKED_DEPLOYMENT_HEADERS = frozenset({
     "te",
     "trailer",
     "upgrade",
+    "metadata-flavor",
+    *_BLOCKED_VERTEX_ROUTING_HEADERS,
 })
 
 
@@ -2888,13 +3058,14 @@ def _exclusive_output_tokens(
 ) -> int:
     """Return non-thinking output tokens for telemetry storage.
 
-    OpenAI-shaped usage (including LiteLLM's Gemini translation) folds reasoning tokens
-    into `completion_tokens`/`output_tokens`, matching `_compute_cost_micro_usd`.
-    GenAI, Anthropic, and character-estimated counts already keep them separate.
+    OpenAI-shaped usage (including LiteLLM's Gemini translation) and Anthropic Messages
+    API `output_tokens` fold reasoning/thinking tokens into `completion_tokens`/`output_tokens`,
+    matching `_compute_cost_micro_usd` so thinking tokens are never double-counted.
+    GenAI (`candidatesTokenCount`) and character-estimated counts keep them separate.
     """
     safe_out = max(0, int(output_tokens or 0))
     safe_think = max(0, int(thinking_tokens or 0))
-    if str(usage_format or "genai").strip().lower() == "openai":
+    if str(usage_format or "genai").strip().lower() in ("openai", "anthropic"):
         return max(safe_out - safe_think, 0)
     return safe_out
 
@@ -3109,6 +3280,79 @@ def _chat_id(data: Any) -> str:
     return _sanitize_attribution_token(raw, _ATTRIBUTION_TAG_CHARSET_RE, 128) or ""
 
 
+def _compute_prompt_prefix_hash(data: Any) -> str:
+    """Return a deterministic 16-hex server-computed hash of system + first-turn prompt prefix.
+
+    Prevents callers from priming `agy:cache_share` with one small repeated prompt under a
+    spoofed `labels.trajectory_id` and reusing the discount on an unrelated large prompt.
+    """
+    if not isinstance(data, Mapping):
+        return ""
+    segments: List[str] = []
+    for sys_key in ("systemInstruction", "system_instruction", "system", "instructions"):
+        sys_val = data.get(sys_key)
+        if sys_val is not None and sys_val != "" and sys_val != [] and sys_val != {}:
+            try:
+                segments.append(
+                    f"sys:{json.dumps(sys_val, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)[:8192]}"
+                )
+            except Exception:
+                segments.append(f"sys:{str(sys_val)[:8192]}")
+            break
+
+    contents = data.get("contents")
+    messages = data.get("messages")
+    inp = data.get("input")
+    prompt = data.get("prompt")
+    if isinstance(contents, list) and contents:
+        try:
+            segments.append(
+                f"c0:{json.dumps(contents[0], sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)[:8192]}"
+            )
+        except Exception:
+            segments.append(f"c0:{str(contents[0])[:8192]}")
+    elif isinstance(messages, list) and messages:
+        picked: List[Any] = []
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                if not picked:
+                    picked.append(msg)
+                break
+            role = str(msg.get("role") or "").strip().lower()
+            picked.append(msg)
+            if role not in ("system", "developer"):
+                break
+            if len(picked) >= 2:
+                break
+        if picked:
+            try:
+                segments.append(
+                    f"m0:{json.dumps(picked, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)[:8192]}"
+                )
+            except Exception:
+                segments.append(f"m0:{str(picked)[:8192]}")
+    elif isinstance(inp, list) and inp:
+        try:
+            segments.append(
+                f"i0:{json.dumps(inp[0], sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)[:8192]}"
+            )
+        except Exception:
+            segments.append(f"i0:{str(inp[0])[:8192]}")
+    elif isinstance(inp, str) and inp:
+        segments.append(f"is:{inp[:8192]}")
+    elif prompt is not None and prompt != "":
+        try:
+            segments.append(
+                f"p0:{json.dumps(prompt, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)[:8192]}"
+            )
+        except Exception:
+            segments.append(f"p0:{str(prompt)[:8192]}")
+
+    if not segments:
+        return ""
+    return hashlib.sha256("\n".join(segments).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def _parse_iso_utc_epoch(raw: Any) -> Optional[float]:
     """Parse an ISO-8601 UTC datetime (or YYYY-MM-DD) into unix epoch seconds."""
     if raw is None or isinstance(raw, bool):
@@ -3136,8 +3380,14 @@ def _resolve_cache_write_rate(
     pricing_override: Optional[Mapping[str, Any]] = None,
     now_ts: Optional[float] = None,
 ) -> Optional[float]:
-    """Return active cache-write USD/1M rate for `model`, or None when unset or not yet effective."""
+    """Return active cache-write USD/1M rate for `model`, or None when unset or not yet effective.
+
+    Empty string `""` / `None` in `pricing_override['cache_write_usd_per_1m']` is treated as unset
+    (falling back to `FALLBACK_CACHE_WRITE_SCHEDULE`), whereas an explicit `"0"` / `<= 0` (or
+    `"off"`/`"false"`/`"none"`/`"disabled"`) disables cache-write pricing for the model.
+    """
     eff_now = float(time.time() if now_ts is None else now_ts)
+    raw_str = ""
     if isinstance(pricing_override, Mapping) and "cache_write_usd_per_1m" in pricing_override:
         raw_rate = pricing_override.get("cache_write_usd_per_1m")
         if isinstance(raw_rate, bytes):
@@ -3146,7 +3396,9 @@ def _resolve_cache_write_rate(
             raw_str = ""
         else:
             raw_str = str(raw_rate).strip()
-        if not raw_str:
+
+    if raw_str:
+        if raw_str.lower() in ("0", "0.0", "false", "none", "off", "disabled"):
             return None
         try:
             rate = float(raw_str)
@@ -3154,7 +3406,7 @@ def _resolve_cache_write_rate(
             return None
         if not math.isfinite(rate) or rate <= 0:
             return None
-        raw_eff = pricing_override.get("cache_write_effective_at")
+        raw_eff = pricing_override.get("cache_write_effective_at") if isinstance(pricing_override, Mapping) else None
     else:
         sched = FALLBACK_CACHE_WRITE_SCHEDULE.get(_normalize_model_id(model))
         if sched is None:
@@ -3175,21 +3427,124 @@ def _resolve_cache_write_rate(
 
 
 def _has_google_search_tool(data: Any) -> bool:
-    """True when `data['tools']` declares a Gemini Google Search grounding tool."""
+    """True when `data['tools']` or `data['config']['tools']` declares a Gemini Google Search tool."""
     if not isinstance(data, Mapping):
         return False
-    tools = data.get("tools")
-    if not isinstance(tools, list):
-        return False
-    return any(
-        isinstance(tool, Mapping) and any(k in tool for k in _GOOGLE_SEARCH_TOOL_KEYS)
-        for tool in tools
-    )
+    tool_lists: List[Any] = [data.get("tools")]
+    cfg = data.get("config")
+    if isinstance(cfg, Mapping):
+        tool_lists.append(cfg.get("tools"))
+    for tools in tool_lists:
+        if isinstance(tools, list) and any(
+            isinstance(tool, Mapping) and any(k in tool for k in _GOOGLE_SEARCH_TOOL_KEYS)
+            for tool in tools
+        ):
+            return True
+    return False
+
+
+def _resolve_web_search_reservation_micro_usd(
+    model_cfg: Optional[Mapping[str, Any]] = None,
+    ops_cfg: Optional[Mapping[str, Any]] = None,
+) -> int:
+    """Return conservative 1-query grounding reservation in micro-USD (default $0.035)."""
+    if isinstance(ops_cfg, Mapping):
+        raw_micro = ops_cfg.get("web_search_reservation_micro_usd")
+        if raw_micro is not None and str(raw_micro).strip() != "":
+            try:
+                val = int(float(str(raw_micro).strip()))
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        raw_usd = ops_cfg.get("web_search_usd_per_query")
+        if raw_usd is not None and str(raw_usd).strip() != "":
+            try:
+                val_f = float(str(raw_usd).strip())
+                if math.isfinite(val_f) and val_f >= 0:
+                    return int(round(val_f * MICRO_USD))
+            except (TypeError, ValueError):
+                pass
+    if isinstance(model_cfg, Mapping):
+        raw_m_usd = model_cfg.get("web_search_usd_per_query") or model_cfg.get(
+            "grounding_usd_per_query"
+        )
+        if raw_m_usd is not None and str(raw_m_usd).strip() != "":
+            try:
+                val_f = float(str(raw_m_usd).strip())
+                if math.isfinite(val_f) and val_f >= 0:
+                    return int(round(val_f * MICRO_USD))
+            except (TypeError, ValueError):
+                pass
+    return _parse_nonneg_int_env("WEB_SEARCH_RESERVATION_MICRO_USD", WEB_SEARCH_RESERVATION_MICRO_USD)
 
 
 def _is_text_inline_mime(mime_type: str) -> bool:
     """True for inlineData MIME types whose decoded UTF-8 text should be scanned by Model Armor."""
     return mime_type.startswith("text/") or mime_type in _MODEL_ARMOR_TEXT_MIME_TYPES
+
+
+def _is_trivial_json_key(key: str) -> bool:
+    """True for short plain identifier keys unlikely to hide secrets or prompt injections."""
+    if not _TRIVIAL_JSON_KEY_RE.match(key):
+        return False
+    if key.lower().startswith(_SECRET_JSON_KEY_PREFIXES):
+        return False
+    if sum(ch.isdigit() for ch in key) >= 6:
+        return False
+    return True
+
+
+def _decode_inline_text_b64_chunks(
+    raw_b64: str,
+    *,
+    chunk_bytes: int = _MODEL_ARMOR_INLINE_TEXT_MAX_BYTES,
+    max_total_bytes: int = _MODEL_ARMOR_INLINE_TEXT_MAX_TOTAL_BYTES,
+) -> Tuple[List[str], Optional[str]]:
+    """Base64-decode inline text into UTF-8 chunks without silently truncating at 256 KiB.
+
+    Returns `(chunks, error)` where `error` is `None`, `"invalid_b64"`, or `"too_large"`.
+    """
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return [], None
+    if "-" in compact or "_" in compact:
+        compact = compact.replace("-", "+").replace("_", "/")
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    pad_len = len(padded) - len(padded.rstrip("="))
+    est_bytes = (len(padded) // 4) * 3 - pad_len
+    if est_bytes > max_total_bytes:
+        return [], "too_large"
+    try:
+        decoded = base64.b64decode(padded, validate=True)
+    except Exception:
+        return [], "invalid_b64"
+    if not decoded:
+        return [], None
+    if len(decoded) > max_total_bytes:
+        return [], "too_large"
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    chunks: List[str] = []
+    step = max(1, int(chunk_bytes))
+    for offset in range(0, len(decoded), step):
+        piece = decoder.decode(decoded[offset : offset + step], final=False)
+        if piece:
+            chunks.append(piece)
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        chunks.append(tail)
+    return chunks, None
+
+
+def _parse_data_url(raw_val: str) -> Optional[Tuple[str, bool, str, str]]:
+    """Parse a `data:` URL into `(mime_type, is_base64, payload, prefix)` or `None`."""
+    if not isinstance(raw_val, str) or not raw_val.startswith("data:") or "," not in raw_val:
+        return None
+    header, body = raw_val.split(",", 1)
+    meta = header[5:]
+    is_b64 = meta.lower().endswith(";base64")
+    mime = (meta[:-7] if is_b64 else meta).split(";", 1)[0].strip().lower()
+    return mime, is_b64, body, f"{header},"
 
 
 def _decode_inline_text_b64(raw_b64: str) -> str:
@@ -3540,11 +3895,73 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
+_AWS_IPV6_IMDS_ADDR = ipaddress.ip_address("fd00:ec2::254")
+_BLOCKED_WEBHOOK_HOSTS = frozenset({
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+})
+_BLOCKED_WEBHOOK_SUFFIXES = (".internal", ".local", ".localhost", ".localdomain")
+
+
+def _is_public_webhook_ip(ip: Any) -> bool:
+    """Return True only when `ip` (including unwrapped IPv4-mapped/6to4/Teredo) is globally routable."""
+    candidates: List[Any] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip == _AWS_IPV6_IMDS_ADDR:
+            return False
+        if ip.ipv4_mapped is not None:
+            candidates.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+    for addr in candidates:
+        if isinstance(addr, ipaddress.IPv6Address) and addr == _AWS_IPV6_IMDS_ADDR:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK:
+            return False
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+            or not addr.is_global
+        ):
+            return False
+    return True
+
+
+def _matches_webhook_allowed_hosts(host: str) -> bool:
+    """Honor optional `WEBHOOK_ALLOWED_HOSTS` comma-separated exact/wildcard host allowlist."""
+    raw = os.getenv("WEBHOOK_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return True
+    norm_host = host.strip().lower().rstrip(".")
+    for entry in raw.split(","):
+        pat = entry.strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            suffix = pat[1:]
+            if norm_host.endswith(suffix) and len(norm_host) > len(suffix):
+                return True
+        elif norm_host == pat:
+            return True
+    return False
+
+
 def _is_safe_webhook_url(raw_url: str) -> bool:
-    """SSRF guard for Slack/Teams alert webhooks: allows HTTPS public hosts only."""
+    """Synchronous syntactic SSRF guard for Slack/Teams alert webhooks (HTTPS public hosts only)."""
     if not raw_url or not isinstance(raw_url, str):
         return False
     url = raw_url.strip()
+    if len(url) > 2048 or any(ch in url for ch in ("\r", "\n", "\0", "\t", " ")):
+        return False
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -3553,36 +3970,111 @@ def _is_safe_webhook_url(raw_url: str) -> bool:
         return False
     if parsed.username or parsed.password:
         return False
-    host = (parsed.hostname or "").strip().lower().strip("[]")
-    if not host:
+    try:
+        _ = parsed.port
+    except ValueError:
         return False
-    if (
-        host in ("localhost", "metadata", "metadata.google.internal")
-        or host.endswith(".internal")
-        or host.endswith(".local")
-        or host.endswith(".localhost")
-    ):
+    raw_host = (parsed.hostname or "").strip().lower().strip("[]")
+    host = raw_host.rstrip(".")
+    if not host or ".." in host:
+        return False
+    if host in _BLOCKED_WEBHOOK_HOSTS or host.endswith(_BLOCKED_WEBHOOK_SUFFIXES):
         return False
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         # Must be a multi-label public domain name (reject single-label internal names like "redis")
-        return "." in host
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        if "." not in host:
+            return False
+        return _matches_webhook_allowed_hosts(host)
+    if not _is_public_webhook_ip(ip):
         return False
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-        or not ip.is_global
-    ):
+    return _matches_webhook_allowed_hosts(host)
+
+
+async def _is_safe_webhook_url_async(
+    raw_url: str,
+    *,
+    resolver: Optional[Callable[[str, int], List[Any]]] = None,
+    timeout_sec: float = 3.0,
+) -> bool:
+    """Async DNS-checked SSRF guard for Slack/Teams alert webhooks.
+
+    Reuses `otel_ingest.resolve_and_validate_probe_api_base(allow_private_vpc=False)` when
+    available and verifies every resolved IP (including 6to4/Teredo/IPv4-mapped/fd00:ec2::254)
+    is strictly globally routable. Fails closed on DNS failure or timeout.
+    """
+    if not _is_safe_webhook_url(raw_url):
         return False
-    return True
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().strip("[]").rstrip(".")
+    port = parsed.port or 443
+    try:
+        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+        return _is_public_webhook_ip(ip_literal)
+    except ValueError:
+        pass
+
+    resolve_probe = (
+        getattr(_otel_ingest, "resolve_and_validate_probe_api_base", None)
+        if _otel_ingest is not None
+        else None
+    )
+    if callable(resolve_probe):
+        try:
+            ok, _, _, resolved_ips = await asyncio.wait_for(
+                asyncio.to_thread(
+                    resolve_probe,
+                    url,
+                    allow_private_vpc=False,
+                    resolver=resolver,
+                ),
+                timeout=max(0.1, float(timeout_sec)),
+            )
+        except Exception:
+            return False
+        if not ok or not resolved_ips:
+            return False
+        for ip_str in resolved_ips:
+            try:
+                if not _is_public_webhook_ip(ipaddress.ip_address(str(ip_str).split("%", 1)[0])):
+                    return False
+            except ValueError:
+                return False
+        return True
+
+    try:
+        if resolver is not None:
+            addr_infos = await asyncio.wait_for(
+                asyncio.to_thread(resolver, host, port),
+                timeout=max(0.1, float(timeout_sec)),
+            )
+        else:
+            loop = asyncio.get_running_loop()
+            addr_infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+                timeout=max(0.1, float(timeout_sec)),
+            )
+    except Exception:
+        return False
+    if not addr_infos:
+        return False
+    saw_ip = False
+    for info in addr_infos:
+        sockaddr = info[4] if isinstance(info, (tuple, list)) and len(info) >= 5 else info
+        ip_str = sockaddr[0] if isinstance(sockaddr, (tuple, list)) and sockaddr else str(sockaddr)
+        ip_str = str(ip_str).split("%", 1)[0].strip()
+        if not ip_str:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        saw_ip = True
+        if not _is_public_webhook_ip(ip_obj):
+            return False
+    return saw_ip
 
 
 def _json_string_content_bytes(s: str) -> int:
@@ -3912,12 +4404,13 @@ def _normalize_tool_call_id(raw_id: Any) -> Optional[str]:
 
 
 def extract_tool_declarations(data: Any) -> List[Dict[str, Any]]:
-    """Extract normalized tool declarations `(tool_name, tool_category, mcp_server)` from request `tools`."""
+    """Extract normalized tool declarations `(tool_name, tool_category, mcp_server)` from request.
+
+    Inspects top-level `tools`, GenAI SDK `config.tools`, legacy OpenAI `functions`, and
+    OpenAI custom tool objects (`{"type": "custom", "custom": {"name": "..."}}`).
+    """
     declared: List[Dict[str, Any]] = []
     if not isinstance(data, dict):
-        return declared
-    tools = data.get("tools")
-    if not isinstance(tools, list) or not tools:
         return declared
 
     def _normalize_server(raw_srv: Any) -> Optional[str]:
@@ -3927,63 +4420,78 @@ def extract_tool_declarations(data: Any) -> List[Dict[str, Any]]:
         cleaned = re.sub(r"[^a-z0-9._-]", "-", s)[:64]
         return cleaned or None
 
-    for entry in tools:
-        if not isinstance(entry, dict):
-            continue
-        entry_srv = _normalize_server(entry.get("mcp_server") or entry.get("server_label"))
-        fn_decls = entry.get("functionDeclarations") or entry.get("function_declarations")
-        if isinstance(fn_decls, list):
-            for fd in fn_decls:
-                if not isinstance(fd, dict):
-                    continue
-                raw_name = fd.get("name")
-                clean, cat, mcp_srv = _classify_wire_tool(raw_name)
-                explicit_srv = _normalize_server(fd.get("mcp_server") or fd.get("server_label")) or entry_srv
-                if explicit_srv and not mcp_srv:
-                    mcp_srv = explicit_srv
-                    cat = "mcp"
+    def _append_named(raw_name: Any, explicit_srv: Optional[str]) -> None:
+        if not raw_name:
+            return
+        clean, cat, mcp_srv = _classify_wire_tool(raw_name)
+        if explicit_srv and not mcp_srv:
+            mcp_srv = explicit_srv
+            cat = "mcp"
+        declared.append({
+            "tool_name": clean,
+            "tool_category": cat,
+            "mcp_server": mcp_srv,
+        })
+
+    def _collect_tools_list(tools: Any) -> None:
+        if not isinstance(tools, list) or not tools:
+            return
+        for entry in tools:
+            if not isinstance(entry, dict):
+                continue
+            entry_srv = _normalize_server(entry.get("mcp_server") or entry.get("server_label"))
+            fn_decls = entry.get("functionDeclarations") or entry.get("function_declarations")
+            if isinstance(fn_decls, list):
+                for fd in fn_decls:
+                    if not isinstance(fd, dict):
+                        continue
+                    explicit_srv = (
+                        _normalize_server(fd.get("mcp_server") or fd.get("server_label"))
+                        or entry_srv
+                    )
+                    _append_named(fd.get("name"), explicit_srv)
+                continue
+            fn_obj = entry.get("function")
+            if isinstance(fn_obj, dict):
+                explicit_srv = (
+                    _normalize_server(fn_obj.get("mcp_server") or fn_obj.get("server_label"))
+                    or entry_srv
+                )
+                _append_named(fn_obj.get("name"), explicit_srv)
+                continue
+            custom_obj = entry.get("custom")
+            if isinstance(custom_obj, dict):
+                explicit_srv = (
+                    _normalize_server(
+                        custom_obj.get("mcp_server") or custom_obj.get("server_label")
+                    )
+                    or entry_srv
+                )
+                _append_named(custom_obj.get("name") or entry.get("name"), explicit_srv)
+                continue
+            if str(entry.get("type") or "").strip().lower() == "mcp" and entry_srv:
+                raw_name = entry.get("name") or f"mcp:{entry_srv}"
+                clean, _, _ = _classify_wire_tool(raw_name)
                 declared.append({
-                    "tool_name": clean,
-                    "tool_category": cat,
-                    "mcp_server": mcp_srv,
+                    "tool_name": clean or f"mcp:{entry_srv}",
+                    "tool_category": "mcp",
+                    "mcp_server": entry_srv,
                 })
-            continue
-        fn_obj = entry.get("function")
-        if isinstance(fn_obj, dict):
-            raw_name = fn_obj.get("name")
-            clean, cat, mcp_srv = _classify_wire_tool(raw_name)
-            explicit_srv = (
-                _normalize_server(fn_obj.get("mcp_server") or fn_obj.get("server_label"))
-                or entry_srv
-            )
-            if explicit_srv and not mcp_srv:
-                mcp_srv = explicit_srv
-                cat = "mcp"
-            declared.append({
-                "tool_name": clean,
-                "tool_category": cat,
-                "mcp_server": mcp_srv,
-            })
-            continue
-        if str(entry.get("type") or "").strip().lower() == "mcp" and entry_srv:
-            raw_name = entry.get("name") or f"mcp:{entry_srv}"
-            clean, _, _ = _classify_wire_tool(raw_name)
-            declared.append({
-                "tool_name": clean or f"mcp:{entry_srv}",
-                "tool_category": "mcp",
-                "mcp_server": entry_srv,
-            })
-            continue
-        if entry.get("name"):
-            clean, cat, mcp_srv = _classify_wire_tool(entry.get("name"))
-            if entry_srv and not mcp_srv:
-                mcp_srv = entry_srv
-                cat = "mcp"
-            declared.append({
-                "tool_name": clean,
-                "tool_category": cat,
-                "mcp_server": mcp_srv,
-            })
+                continue
+            if entry.get("name"):
+                _append_named(entry.get("name"), entry_srv)
+
+    _collect_tools_list(data.get("tools"))
+    cfg = data.get("config")
+    if isinstance(cfg, dict):
+        _collect_tools_list(cfg.get("tools"))
+    functions = data.get("functions")
+    if isinstance(functions, list) and functions:
+        for fn in functions:
+            if not isinstance(fn, dict):
+                continue
+            explicit_srv = _normalize_server(fn.get("mcp_server") or fn.get("server_label"))
+            _append_named(fn.get("name"), explicit_srv)
     return declared
 
 
@@ -4024,11 +4532,18 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return out
 
-    # 1. Declared tool inventory & schema token tax
+    # 1. Declared tool inventory & schema token tax (`tools`, `config.tools`, legacy `functions`)
     declared_mcp_servers: Dict[str, str] = {}
-    tools = data.get("tools")
-    if isinstance(tools, list) and tools:
-        _, schema_tokens = _estimate_json_bytes_and_tokens(tools)
+    tool_containers: List[Any] = []
+    if isinstance(data.get("tools"), list) and data["tools"]:
+        tool_containers.append(data["tools"])
+    cfg_obj = data.get("config")
+    if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("tools"), list) and cfg_obj["tools"]:
+        tool_containers.append(cfg_obj["tools"])
+    if isinstance(data.get("functions"), list) and data["functions"]:
+        tool_containers.append(data["functions"])
+    if tool_containers:
+        schema_tokens = sum(_estimate_json_bytes_and_tokens(c)[1] for c in tool_containers)
         out["tool_schema_est_tokens"] = schema_tokens
         declared_tools = extract_tool_declarations(data)
         out["declared_tools"] = declared_tools
@@ -4707,14 +5222,40 @@ def _extract_proxy_request_path(data: Any) -> str:
     return cleaned
 
 
+_GEMINI_COUNT_TOKENS_PATH_RE = re.compile(
+    r"^/(?:v1beta1?|v1)/models/[^/:?]+:counttokens\Z"
+)
+_GEMINI_EMBED_PATH_RE = re.compile(
+    r"^/(?:v1beta1?|v1)/models/[^/:?]+:(?:embedcontent|batchembedcontents)\Z"
+)
+
+
 def _is_count_tokens_request(data: Any, call_type: str = "") -> bool:
-    """True for Anthropic `/v1/messages/count_tokens` or `/messages/count_tokens`."""
+    """True for Anthropic `count_tokens` or Gemini `/(v1|v1beta|v1beta1)/models/<m>:countTokens`."""
     path = _extract_proxy_request_path(data)
     if path:
         if ".." in path.split("/"):
             return False
-        return path in ("/v1/messages/count_tokens", "/messages/count_tokens")
-    return str(call_type or "").strip().lower() in ("count_tokens", "acount_tokens")
+        return path in (
+            "/v1/messages/count_tokens",
+            "/messages/count_tokens",
+        ) or bool(_GEMINI_COUNT_TOKENS_PATH_RE.match(path))
+    return str(call_type or "").strip().lower() in (
+        "count_tokens",
+        "acount_tokens",
+        "counttokens",
+    )
+
+
+def _is_embeddings_request(data: Any, call_type: str = "") -> bool:
+    """True for OpenAI `/v1/embeddings` or Gemini `:embedContent`/`:batchEmbedContents`."""
+    path = _extract_proxy_request_path(data)
+    if path:
+        if ".." in path.split("/"):
+            return False
+        if path in ("/v1/embeddings", "/embeddings") or bool(_GEMINI_EMBED_PATH_RE.match(path)):
+            return True
+    return str(call_type or "").strip().lower() in ("embedding", "aembedding", "embeddings")
 
 
 def _is_anthropic_messages_request(data: Any, call_type: str = "") -> bool:
@@ -4982,7 +5523,7 @@ class AntigravityCompatCallback(CustomLogger):
                         break
 
         stripped_overrides: List[str] = []
-        for field in (*_FIELDS_THAT_CHANGE_A_REQUEST, "serviceTier"):
+        for field in (*_FIELDS_THAT_CHANGE_A_REQUEST, "serviceTier", *_CALLER_OVERRIDE_FIELDS):
             if field in data:
                 if data.pop(field, None) is not None:
                     stripped_overrides.append(field)
@@ -5129,8 +5670,16 @@ class AntigravityCompatCallback(CustomLogger):
         _strip_untrusted_client_secret_ref(data)
 
         # 8. One answer per request, because the budget hold counts the price of only one.
-        if _safe_int(data.get("n")) > 1:
-            data["n"] = 1
+        if "n" in data and data["n"] is not None:
+            raw_n = data["n"]
+            if isinstance(raw_n, (bool, float)) or not isinstance(raw_n, int) or raw_n < 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Request field 'n' must be a positive integer.",
+                    headers=_build_rejection_headers("INVALID_REQUEST", "request_validation"),
+                )
+            if raw_n > 1:
+                data["n"] = 1
         clamped_candidates: List[str] = []
         for container_name, container in (
             ("top_level", data),
@@ -5396,15 +5945,45 @@ def _tool_call_arguments(message: Any) -> Iterator[Tuple[Any, Any, str]]:
         yield "function_call", legacy_call, "arguments"
 
 
+def _collect_thinking_blocks_text(blocks: Any) -> str:
+    if not isinstance(blocks, list):
+        return ""
+    return "".join(
+        str(_safe_field(block, "thinking") or "")
+        for block in blocks
+        if isinstance(_safe_field(block, "thinking"), str)
+    )
+
+
+def _strip_block_signature(block: Any) -> None:
+    """Remove an invalidated cryptographic signature from a masked thinking block."""
+    if isinstance(block, dict):
+        block.pop("signature", None)
+    elif hasattr(block, "signature"):
+        try:
+            setattr(block, "signature", None)
+        except Exception:
+            pass
+
+
 def _read_thoughts(message: Any) -> str:
-    """Return the thinking text of a chat message or piece, also when only the signed blocks have it."""
-    text = _safe_field(message, "reasoning_content")
-    if not text:
-        blocks = _safe_field(message, "thinking_blocks")
-        text = "".join(
-            str(_safe_field(block, "thinking") or "") for block in (blocks if isinstance(blocks, list) else [])
-        )
-    return text if isinstance(text, str) and text != "redacted-by-litellm" else ""
+    """Return thinking text from `reasoning_content`, `thinking_blocks`, and `provider_specific_fields`."""
+    parts: List[str] = []
+    seen: Set[str] = set()
+    rc = _safe_field(message, "reasoning_content")
+    if isinstance(rc, str) and rc and rc != "redacted-by-litellm":
+        parts.append(rc)
+        seen.add(rc)
+    psf = _safe_field(message, "provider_specific_fields")
+    for blocks in (
+        _safe_field(message, "thinking_blocks"),
+        _safe_field(psf, "thinking_blocks") if psf is not None else None,
+    ):
+        tb_text = _collect_thinking_blocks_text(blocks)
+        if tb_text and tb_text != "redacted-by-litellm" and tb_text not in seen and not any(tb_text in p for p in parts):
+            parts.append(tb_text)
+            seen.add(tb_text)
+    return "\n".join(parts)
 
 
 def _drop_thinking_blocks(message: Any) -> None:
@@ -5412,6 +5991,8 @@ def _drop_thinking_blocks(message: Any) -> None:
     extra_fields = _safe_field(message, "provider_specific_fields")
     if isinstance(extra_fields, dict):
         extra_fields.pop("thinking_blocks", None)
+    elif extra_fields is not None and _safe_field(extra_fields, "thinking_blocks") is not None:
+        _set_field(extra_fields, "thinking_blocks", None)
     if _safe_field(message, "thinking_blocks") is not None:
         _set_field(message, "thinking_blocks", None)
 
@@ -5445,9 +6026,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self._project_id = os.getenv("GCP_PROJECT_ID", "").strip()
-        self._location = (
-            os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or ""
-        ).strip()
+        if _is_strict_data_residency():
+            self._location = (os.getenv("MODEL_ARMOR_LOCATION") or "").strip()
+        else:
+            self._location = (
+                os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or ""
+            ).strip()
         self._template_id = os.getenv("MODEL_ARMOR_TEMPLATE_ID", "").strip()
         self._enabled = os.getenv("MODEL_ARMOR_ENABLED", "true").strip().lower() not in (
             "0",
@@ -5468,6 +6052,28 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         self._sys_cache_ttl_sec = _parse_positive_int_env(
             "MODEL_ARMOR_VERDICT_CACHE_TTL_SEC", MODEL_ARMOR_SYS_CACHE_TTL_SEC
         )
+        self._masked_cache_ttl_sec = _parse_nonneg_int_env(
+            "MODEL_ARMOR_MASKED_CACHE_TTL_SEC", MODEL_ARMOR_MASKED_CACHE_TTL_SEC
+        )
+        self._stream_max_buffer_bytes = _parse_positive_int_env(
+            "MODEL_ARMOR_STREAM_MAX_BUFFER_BYTES", MODEL_ARMOR_STREAM_MAX_BUFFER_BYTES
+        )
+        self._batch_prompts = os.getenv("MODEL_ARMOR_BATCH_PROMPTS", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        raw_req_policy = os.getenv("MODEL_ARMOR_REQUIRE_POLICY")
+        self._require_policy_explicit: bool = bool(
+            raw_req_policy is not None and raw_req_policy.strip() != ""
+        )
+        self._require_policy: bool = (
+            str(raw_req_policy).strip().lower() not in ("0", "false", "no", "off")
+            if self._require_policy_explicit
+            else True
+        )
+        self._policy_loaded: bool = False
         self._creds: Any = None
         self._creds_lock = asyncio.Lock()
         self._token_refresh_task: Optional[asyncio.Task[Any]] = None
@@ -5524,8 +6130,33 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             self._known_enabled = True
             self._last_known_template_id = eff_tpl
 
+    def _should_fail_closed_on_policy_error(self) -> bool:
+        """True when a Redis policy read error must fail closed (including cold start with policy required)."""
+        return bool(
+            self._fail_on_error
+            and (
+                self._known_enabled
+                or (self._enabled and self._require_policy and not self._policy_loaded)
+            )
+        )
+
+    @staticmethod
+    def _raise_policy_unavailable(cause: Optional[BaseException] = None) -> None:
+        exc = HTTPException(
+            status_code=503,
+            detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+            headers=_build_rejection_headers(
+                "MODEL_ARMOR_UNAVAILABLE",
+                "model_armor_policy",
+                extra={"Retry-After": "5"},
+            ),
+        )
+        if cause is not None:
+            raise exc from cause
+        raise exc
+
     async def _get_live_ops_settings(self) -> Dict[str, str]:
-        """Read live `agy:ops:settings` hash from Redis (15s TTL cache, fail-closed when previously enabled)."""
+        """Read live `agy:ops:settings` hash from Redis (15s TTL cache, fail-closed when required/enabled)."""
         ops: Dict[str, str] = {}
         if self._redis is not None:
             now_mono = time.monotonic()
@@ -5537,20 +6168,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     try:
                         raw = await hgetall_fn("agy:ops:settings")
                         ops = {str(k): str(v) for k, v in (raw or {}).items()} if isinstance(raw, dict) else {}
+                        self._policy_loaded = True
                         self._ops_cache = (now_mono + self._config_cache_ttl_sec, ops)
                         self._record_live_ops_state(ops)
                     except Exception as exc:
                         logger.warning("Failed to read agy:ops:settings from Redis: %s", exc)
-                        if self._known_enabled and self._fail_on_error:
-                            raise HTTPException(
-                                status_code=503,
-                                detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
-                                headers=_build_rejection_headers(
-                                    "MODEL_ARMOR_UNAVAILABLE",
-                                    "model_armor_policy",
-                                    extra={"Retry-After": "5"},
-                                ),
-                            ) from exc
+                        if self._should_fail_closed_on_policy_error():
+                            self._raise_policy_unavailable(exc)
                         ops = self._ops_cache[1] if self._ops_cache is not None else {}
         else:
             budget_cb = globals().get("hierarchical_budget")
@@ -5562,34 +6186,27 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     callable(getattr(budget_cb, "_is_redis_circuit_open", None))
                     and budget_cb._is_redis_circuit_open()
                 ):
-                    if self._known_enabled and self._fail_on_error:
-                        raise HTTPException(
-                            status_code=503,
-                            detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
-                            headers=_build_rejection_headers(
-                                "MODEL_ARMOR_UNAVAILABLE",
-                                "model_armor_policy",
-                                extra={"Retry-After": "5"},
-                            ),
-                        )
+                    if self._should_fail_closed_on_policy_error():
+                        self._raise_policy_unavailable()
                 ops = await budget_cb._get_ops_settings()
                 if (
                     callable(getattr(budget_cb, "_is_redis_circuit_open", None))
                     and budget_cb._is_redis_circuit_open()
-                    and self._known_enabled
-                    and self._fail_on_error
                 ):
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
-                        headers=_build_rejection_headers(
-                            "MODEL_ARMOR_UNAVAILABLE",
-                            "model_armor_policy",
-                            extra={"Retry-After": "5"},
-                        ),
-                    )
-                if ops:
-                    self._record_live_ops_state(ops)
+                    if self._should_fail_closed_on_policy_error():
+                        self._raise_policy_unavailable()
+                else:
+                    self._policy_loaded = True
+                    if ops:
+                        self._record_live_ops_state(ops)
+            elif (
+                self._enabled
+                and self._require_policy_explicit
+                and self._require_policy
+                and not self._is_configured()
+                and self._fail_on_error
+            ):
+                self._raise_policy_unavailable()
         return ops
 
     async def _get_model_armor_mode(self) -> str:
@@ -5610,6 +6227,52 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
         return live_tpl or self._template_id
 
+    async def _resolve_policy_or_skip(
+        self,
+        *,
+        data: Any = None,
+        egress_boundary: Optional[str] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Return `(effective_template_id, mode)` or `None` if disabled/unconfigured; fails closed when required."""
+        ops = await self._get_live_ops_settings()
+        live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
+        effective_tpl = live_tpl or self._template_id
+        raw_mode = str(ops.get("model_armor_mode", "enforce_mask")).strip().lower()
+        if raw_mode in ("disabled", "off", "none"):
+            mode = "disabled"
+        elif raw_mode in ("observe_only", "audit"):
+            mode = "observe_only"
+        else:
+            mode = "enforce_mask"
+        if mode == "disabled":
+            return None
+        if not self._is_configured(effective_tpl):
+            if (
+                self._enabled
+                and self._require_policy_explicit
+                and self._require_policy
+                and self._fail_on_error
+            ):
+                self._raise_policy_unavailable()
+            return None
+        eff_boundary = egress_boundary
+        if eff_boundary is None and isinstance(data, dict):
+            ctx = _resolve_global_trusted_ctx(data)
+            if isinstance(ctx, Mapping) and ctx.get("egress_boundary"):
+                eff_boundary = str(ctx.get("egress_boundary") or "").strip() or None
+        # Validate data-residency location fail-closed before calling Model Armor or hitting cache.
+        self._resolve_location(effective_tpl, egress_boundary=eff_boundary, ops_cfg=ops)
+        return effective_tpl, mode
+
+    async def _get_reject_unscannable_media(self) -> bool:
+        """Read live `modelArmorRejectUnscannableMedia` policy toggle (default `False`)."""
+        ops = await self._get_live_ops_settings()
+        for key in ("model_armor_reject_unscannable_media", "modelArmorRejectUnscannableMedia"):
+            if key in ops and str(ops.get(key, "") or "").strip() != "":
+                return str(ops[key]).strip().lower() in ("1", "true", "yes", "on")
+        raw_env = os.getenv("MODEL_ARMOR_REJECT_UNSCANNABLE_MEDIA", "")
+        return str(raw_env).strip().lower() in ("1", "true", "yes", "on")
+
     async def _get_template_updated_at(self) -> str:
         """Read live `model_armor_template_updated_at` from Redis `agy:ops:settings` (empty if absent)."""
         ops = await self._get_live_ops_settings()
@@ -5626,13 +6289,44 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         m = _MA_TEMPLATE_LOCATION_RE.match((tpl or "").strip())
         return m.group(1).strip() if m else ""
 
-    def _resolve_location(self, tpl: str) -> str:
+    def _resolve_location(
+        self,
+        tpl: str,
+        *,
+        egress_boundary: Optional[str] = None,
+        ops_cfg: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        eff_ops = (
+            ops_cfg
+            if ops_cfg is not None
+            else (self._ops_cache[1] if self._ops_cache is not None else None)
+        )
+        strict = _is_strict_data_residency(egress_boundary=egress_boundary, ops_cfg=eff_ops)
+
+        def _check_residency(loc_val: str) -> str:
+            if strict and (not loc_val or loc_val.strip().lower() == "global"):
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "MODEL_ARMOR_RESIDENCY_ERROR: MODEL_ARMOR_LOCATION must be set to a "
+                        "non-global region when strict data residency is enabled (fail-closed)."
+                    ),
+                    headers=_build_rejection_headers(
+                        "MODEL_ARMOR_RESIDENCY_ERROR",
+                        "model_armor_residency",
+                    ),
+                )
+            return loc_val
+
         if tpl.startswith("projects/"):
             parsed_loc = self._extract_location_from_template(tpl)
             if parsed_loc:
-                return parsed_loc
+                return _check_residency(parsed_loc)
         if self._location:
-            return self._location
+            return _check_residency(self._location)
+        if strict:
+            env_loc = (os.getenv("MODEL_ARMOR_LOCATION") or "").strip()
+            return _check_residency(env_loc)
         env_loc = (os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or "").strip()
         return env_loc or "global"
 
@@ -5673,6 +6367,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             url = str(proxy_req.get("url") or proxy_req.get("path") or "")
             if (
                 "/v1beta/models/" in url
+                or "/v1beta1/models/" in url
                 or ":generateContent" in url
                 or ":streamGenerateContent" in url
             ):
@@ -6161,34 +6856,104 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         effective_tpl: str,
         text: str,
         template_updated_at: str = "",
+        *,
+        location: str = "",
+        org_id: str = "",
     ) -> str:
         updated = str(template_updated_at or "").strip()
-        material = f"{effective_tpl}@{updated}:{text}" if updated else f"{effective_tpl}:{text}"
+        loc = str(location or "").strip()
+        org = str(org_id or "").strip()
+        if loc or org:
+            material = f"org={org}\x00loc={loc}\x00tpl={effective_tpl}\x00upd={updated}\x00{text}"
+        else:
+            material = f"{effective_tpl}@{updated}:{text}" if updated else f"{effective_tpl}:{text}"
         digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
         # An older result ("v1") may still mask the address of the Copilot bot.
         version = "v2" if next(_find_copilot_bot_emails(text), None) else "v1"
         return f"agy:ma:{version}:{digest}"
 
     @staticmethod
+    def _compute_mask_edits(
+        original_text: str, sanitized_text: str
+    ) -> Optional[List[List[Any]]]:
+        """Compute compact `[start, end, replacement]` span edits without storing surrounding prompt text."""
+        if len(original_text) > 65_536 or len(sanitized_text) > 65_536:
+            return None
+        # Strip shared prefix/suffix in O(N) before diffing so repeated-char inputs cannot trigger
+        # quadratic SequenceMatcher work (and skip caching if the divergent span exceeds 4 KiB).
+        prefix_len = len(os.path.commonprefix([original_text, sanitized_text]))
+        orig_end = len(original_text)
+        san_end = len(sanitized_text)
+        while orig_end > prefix_len and san_end > prefix_len and original_text[orig_end - 1] == sanitized_text[san_end - 1]:
+            orig_end -= 1
+            san_end -= 1
+        orig_mid = original_text[prefix_len:orig_end]
+        san_mid = sanitized_text[prefix_len:san_end]
+        if not orig_mid and not san_mid:
+            return None
+        if len(orig_mid) > 4096 or len(san_mid) > 4096:
+            return None
+        edits: List[List[Any]] = []
+        total_rep = 0
+        matcher = difflib.SequenceMatcher(None, orig_mid, san_mid, autojunk=True)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            rep = san_mid[j1:j2]
+            if len(rep) > 256:
+                return None
+            total_rep += len(rep)
+            if total_rep > 2048 or len(edits) >= 64:
+                return None
+            if len(original_text) > 32 and rep == original_text:
+                return None
+            edits.append([prefix_len + i1, prefix_len + i2, rep])
+        return edits or None
+
+    @classmethod
     def _serialize_cached_verdict(
+        cls,
         verdict: str,
         sanitized_text: str,
         filters: List[str],
         *,
         tool_result_pi_withheld: bool = False,
-    ) -> str:
+        original_text: Optional[str] = None,
+    ) -> Optional[str]:
+        """Serialize a cache entry without ever persisting raw prompt text or full `sanitized_text`."""
         if verdict == "PASS":
-            # Never store a copy of clean prompt text in Redis.
             payload: Dict[str, Any] = {"verdict": "PASS", "filters": list(filters)}
-        else:
-            payload = {
-                "verdict": verdict,
-                "sanitized_text": sanitized_text,
-                "filters": list(filters),
-            }
+        elif verdict == "BLOCKED":
+            payload = {"verdict": "BLOCKED", "filters": list(filters)}
+        elif verdict == "MASKED":
             if tool_result_pi_withheld:
-                payload["tool_result_pi_withheld"] = True
+                payload = {
+                    "verdict": "MASKED",
+                    "filters": list(filters),
+                    "tool_result_pi_withheld": True,
+                }
+            else:
+                if original_text is None:
+                    return None
+                edits = cls._compute_mask_edits(original_text, sanitized_text)
+                if not edits:
+                    return None
+                payload = {
+                    "verdict": "MASKED",
+                    "filters": list(filters),
+                    "edits": edits,
+                }
+        else:
+            return None
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def _verdict_cache_ttl(
+        self, verdict: str, *, tool_result_pi_withheld: bool = False
+    ) -> int:
+        """Return absolute (non-sliding) Redis TTL on insert; 0 skips caching."""
+        if verdict == "MASKED" and not tool_result_pi_withheld:
+            return min(self._sys_cache_ttl_sec, self._masked_cache_ttl_sec)
+        return self._sys_cache_ttl_sec
 
     @staticmethod
     def _parse_cached_verdict(
@@ -6211,43 +6976,44 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return None
         filters = [str(f) for f in (parsed.get("filters") or [])]
         if verdict == "PASS":
-            sanitized_text = (
-                str(parsed["sanitized_text"]) if "sanitized_text" in parsed else original_text
-            )
-            return verdict, sanitized_text, filters
+            return verdict, original_text, filters
+        if verdict == "BLOCKED":
+            return verdict, "", filters
         if parsed.get("tool_result_pi_withheld"):
             if not is_tool_result or tool_result_pi_action != "leave_out" or observe_only:
                 return "BLOCKED", "", filters or ["pi_and_jailbreak"]
-        sanitized_text = str(parsed.get("sanitized_text", original_text))
-        return verdict, sanitized_text, filters
+            return "MASKED", _TOOL_RESULT_PI_WITHHELD_NOTE, filters or ["pi_and_jailbreak"]
+        edits = parsed.get("edits")
+        if not isinstance(edits, list) or not edits:
+            # Ignore legacy `sanitized_text` or malformed entries so they re-scan cleanly.
+            return None
+        parts: List[str] = []
+        cursor = 0
+        orig_len = len(original_text)
+        for entry in edits:
+            if not isinstance(entry, list) or len(entry) != 3:
+                return None
+            start, end, rep = entry
+            if (
+                not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(end, int)
+                or isinstance(end, bool)
+                or not isinstance(rep, str)
+                or start < cursor
+                or end < start
+                or end > orig_len
+            ):
+                return None
+            parts.append(original_text[cursor:start])
+            parts.append(rep)
+            cursor = end
+        parts.append(original_text[cursor:])
+        return verdict, "".join(parts), filters
 
     async def _renew_cached_verdict_ttls(self, keys: List[str]) -> None:
-        """Best-effort TTL renewal for verdict cache hits (pipelined when supported)."""
-        if not keys or self._sys_cache_ttl_sec <= 0:
-            return
-        r = self._get_cache_redis()
-        if r is None:
-            return
-        expire_fn = getattr(r, "expire", None)
-        if not callable(expire_fn):
-            return
-        unique_keys = list(dict.fromkeys(keys))
-        pipeline_fn = getattr(r, "pipeline", None)
-        if len(unique_keys) > 1 and callable(pipeline_fn):
-            try:
-                pipe = pipeline_fn(transaction=False)
-                if callable(getattr(pipe, "expire", None)):
-                    for key in unique_keys:
-                        pipe.expire(key, self._sys_cache_ttl_sec)
-                    await pipe.execute()
-                    return
-            except Exception:
-                pass
-        for key in unique_keys:
-            try:
-                await expire_fn(key, self._sys_cache_ttl_sec)
-            except Exception:
-                pass
+        """No-op: verdict cache TTLs are strictly absolute on insert (non-sliding)."""
+        return None
 
     async def _get_cached_system_verdict(
         self,
@@ -6255,6 +7021,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         text: str,
         *,
         template_updated_at: str = "",
+        location: Optional[str] = None,
+        org_id: str = "",
         is_tool_result: bool = False,
         tool_result_pi_action: str = "leave_out",
         observe_only: bool = False,
@@ -6265,19 +7033,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         get_fn = getattr(r, "get", None)
         if not callable(get_fn):
             return None
-        key = self._system_cache_key(effective_tpl, text, template_updated_at)
+        eff_loc = self._resolve_location(effective_tpl) if location is None else location
+        key = self._system_cache_key(
+            effective_tpl, text, template_updated_at, location=eff_loc, org_id=org_id
+        )
         try:
             raw = await get_fn(key)
-            parsed = self._parse_cached_verdict(
+            return self._parse_cached_verdict(
                 raw,
                 text,
                 is_tool_result=is_tool_result,
                 tool_result_pi_action=tool_result_pi_action,
                 observe_only=observe_only,
             )
-            if parsed is not None:
-                await self._renew_cached_verdict_ttls([key])
-            return parsed
         except Exception:
             return None
 
@@ -6287,10 +7055,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         entries: List[Tuple[int, Dict[str, Any]]],
         *,
         template_updated_at: str = "",
+        location: Optional[str] = None,
+        org_id: str = "",
         tool_result_pi_action: str = "leave_out",
         observe_only: bool = False,
     ) -> Dict[int, Tuple[str, str, List[str]]]:
-        """Fetch cached verdicts for multiple items using one MGET call and renew hit TTLs."""
+        """Fetch cached verdicts for multiple items using one MGET call (non-sliding TTL)."""
         if not entries:
             return {}
         r = self._get_cache_redis()
@@ -6301,11 +7071,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if not callable(mget_fn) and not callable(get_fn):
             return {}
 
+        eff_loc = self._resolve_location(effective_tpl) if location is None else location
         item_keys: List[Tuple[int, Dict[str, Any], str]] = []
         unique_keys: List[str] = []
         seen_keys: Set[str] = set()
         for idx, item in entries:
-            key = self._system_cache_key(effective_tpl, item["text"], template_updated_at)
+            key = self._system_cache_key(
+                effective_tpl, item["text"], template_updated_at, location=eff_loc, org_id=org_id
+            )
             item_keys.append((idx, item, key))
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -6324,7 +7097,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return {}
 
         hits: Dict[int, Tuple[str, str, List[str]]] = {}
-        hit_keys: List[str] = []
         for idx, item, key in item_keys:
             raw = raw_by_key.get(key)
             if raw is None:
@@ -6341,10 +7113,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 parsed = None
             if parsed is not None:
                 hits[idx] = parsed
-                hit_keys.append(key)
-
-        if hit_keys:
-            await self._renew_cached_verdict_ttls(hit_keys)
         return hits
 
     async def _set_cached_system_verdict(
@@ -6356,6 +7124,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         filters: List[str],
         *,
         template_updated_at: str = "",
+        location: Optional[str] = None,
+        org_id: str = "",
         tool_result_pi_withheld: bool = False,
     ) -> None:
         r = self._get_cache_redis()
@@ -6364,15 +7134,24 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         set_fn = getattr(r, "set", None)
         if not callable(set_fn):
             return
-        key = self._system_cache_key(effective_tpl, text, template_updated_at)
+        ttl = self._verdict_cache_ttl(verdict, tool_result_pi_withheld=tool_result_pi_withheld)
+        if ttl <= 0:
+            return
         payload = self._serialize_cached_verdict(
             verdict,
             sanitized_text,
             filters,
             tool_result_pi_withheld=tool_result_pi_withheld,
+            original_text=text,
+        )
+        if payload is None:
+            return
+        eff_loc = self._resolve_location(effective_tpl) if location is None else location
+        key = self._system_cache_key(
+            effective_tpl, text, template_updated_at, location=eff_loc, org_id=org_id
         )
         try:
-            await set_fn(key, payload, ex=self._sys_cache_ttl_sec)
+            await set_fn(key, payload, ex=ttl)
         except Exception:
             pass
 
@@ -6382,8 +7161,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         entries: List[Tuple[str, str, str, List[str], bool]],
         *,
         template_updated_at: str = "",
+        location: Optional[str] = None,
+        org_id: str = "",
     ) -> None:
-        """Persist multiple verdicts with TTL, pipelining when the Redis client supports it."""
+        """Persist multiple verdicts with absolute TTL on insert, pipelining when supported."""
         if not entries:
             return
         r = self._get_cache_redis()
@@ -6392,29 +7173,41 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         set_fn = getattr(r, "set", None)
         if not callable(set_fn):
             return
-        prepared: Dict[str, str] = {}
+        eff_loc = self._resolve_location(effective_tpl) if location is None else location
+        prepared: Dict[str, Tuple[str, int]] = {}
         for text, verdict, sanitized_text, filters, withheld in entries:
-            key = self._system_cache_key(effective_tpl, text, template_updated_at)
-            prepared[key] = self._serialize_cached_verdict(
+            ttl = self._verdict_cache_ttl(verdict, tool_result_pi_withheld=withheld)
+            if ttl <= 0:
+                continue
+            payload = self._serialize_cached_verdict(
                 verdict,
                 sanitized_text,
                 filters,
                 tool_result_pi_withheld=withheld,
+                original_text=text,
             )
+            if payload is None:
+                continue
+            key = self._system_cache_key(
+                effective_tpl, text, template_updated_at, location=eff_loc, org_id=org_id
+            )
+            prepared[key] = (payload, ttl)
+        if not prepared:
+            return
         pipeline_fn = getattr(r, "pipeline", None)
         if len(prepared) > 1 and callable(pipeline_fn):
             try:
                 pipe = pipeline_fn(transaction=False)
                 if callable(getattr(pipe, "set", None)):
-                    for key, payload in prepared.items():
-                        pipe.set(key, payload, ex=self._sys_cache_ttl_sec)
+                    for key, (payload, ttl) in prepared.items():
+                        pipe.set(key, payload, ex=ttl)
                     await pipe.execute()
                     return
             except Exception:
                 pass
-        for key, payload in prepared.items():
+        for key, (payload, ttl) in prepared.items():
             try:
-                await set_fn(key, payload, ex=self._sys_cache_ttl_sec)
+                await set_fn(key, payload, ex=ttl)
             except Exception:
                 pass
 
@@ -6552,6 +7345,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         actual_micro_usd = 0
         actual_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
         actual_total_tokens_for_tpm = 0
+        ma_web_search_queries = 0
         extracted_trace_id, extracted_span_id = _extract_trace_context(data)
         already_emitted = False
         if ctx is not None and ctx.get("hierarchy"):
@@ -6575,6 +7369,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             already_emitted = not _claim_finops_emit(ctx)
 
             if stage == "response":
+                _record_web_search_queries(ctx, response_obj)
+                if budget_cb is not None:
+                    ma_web_search_queries = budget_cb._get_ctx_web_search_query_count(ctx)
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
                     response_obj,
@@ -6590,6 +7387,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 cache_t = usage_info["cached_tokens"]
                 think_t = usage_info["thinking_tokens"]
                 cache_create_t = usage_info["cache_creation_tokens"]
+                cache_create_1h_t = int(usage_info.get("cache_creation_1h_tokens") or 0)
                 usage_fmt = usage_info["usage_format"]
                 if not (in_t or out_t or cache_t or think_t or cache_create_t):
                     est_out_chars = max(
@@ -6605,10 +7403,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     if est_out_chars > 0 or est_think_chars > 0:
                         in_t = int(ctx.get("prompt_est_input_tokens") or 0)
                         if in_t > 0 and budget_cb is not None:
-                            cached_share = await budget_cb._lookup_cached_share_best_effort(
-                                ctx, served_model
+                            cached_share, cached_cap = (
+                                await budget_cb._lookup_cached_share_details_best_effort(
+                                    ctx, served_model
+                                )
                             )
                             cache_t = int(round(in_t * cached_share))
+                            if cached_cap is not None:
+                                cache_t = min(cache_t, cached_cap)
                         out_t = (est_out_chars + 3) // 4 if est_out_chars > 0 else 0
                         think_t = (est_think_chars + 3) // 4 if est_think_chars > 0 else 0
                         usage_fmt = "genai"
@@ -6630,6 +7432,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         pricing_override=pricing_ovr,
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
+                        cache_creation_1h_tokens=cache_create_1h_t,
                     )
                     actual_tokens = (
                         in_t,
@@ -6639,6 +7442,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
                     actual_total_tokens_for_tpm = _total_tokens_for_tpm(
                         in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
+                    )
+                if budget_cb is not None and ma_web_search_queries > 0 and not ctx.get("_settled"):
+                    actual_micro_usd += await budget_cb._bill_web_search_queries_micro_usd(
+                        ctx, ma_web_search_queries
                     )
 
             if budget_cb is not None and not ctx.get("_settled"):
@@ -6753,6 +7560,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             workflow_type=workflow_type,
             conversation_id=conversation_id,
             effort=effort,
+            web_search_queries=ma_web_search_queries,
             label="BigQuery FinOps insert on Model Armor 503",
             has_cost=cost_usd_logged > 0,
         )
@@ -6777,6 +7585,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "sanitized_prompt": [],
             "sanitized_response": "",
             "sanitized_response_chunks": [],
+            "_sanitized_response_len": 0,
             "matched_filters": [],
             "recorded_findings": [],
             "prompt_ms": 0.0,
@@ -6787,6 +7596,32 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ctx["_model_armor"] = state
         _sync_metadata_key(data, "_agy_model_armor", state)
         return state
+
+    @staticmethod
+    def _append_sanitized_response_chunks(
+        ma_state: Dict[str, Any], texts: List[str]
+    ) -> None:
+        """Append sanitized streaming chunks in O(chunk) without joining, capped at 64 KiB for SOC audit."""
+        if not texts:
+            return
+        chunks = ma_state.setdefault("sanitized_response_chunks", [])
+        cur_len = int(ma_state.get("_sanitized_response_len") or 0)
+        remaining = MODEL_ARMOR_AUDIT_TEXT_MAX_CHARS - cur_len
+        if remaining <= 0:
+            return
+        for txt in texts:
+            if not txt:
+                continue
+            if len(txt) <= remaining:
+                chunks.append(txt)
+                cur_len += len(txt)
+                remaining -= len(txt)
+            else:
+                chunks.append(txt[:remaining])
+                cur_len += remaining
+                remaining = 0
+                break
+        ma_state["_sanitized_response_len"] = cur_len
 
     @staticmethod
     def _record_ma_filters(
@@ -6841,6 +7676,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         actual_micro_usd = 0
         actual_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
         actual_total_tokens_for_tpm = 0
+        blocked_web_search_queries = 0
         extracted_trace_id, extracted_span_id = _extract_trace_context(data)
         should_emit_finops = True
         if ctx is not None and ctx.get("hierarchy"):
@@ -6861,6 +7697,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             should_emit_finops = _claim_finops_emit(ctx)
 
             if stage == "response":
+                _record_web_search_queries(ctx, response_obj)
+                if budget_cb is not None:
+                    blocked_web_search_queries = budget_cb._get_ctx_web_search_query_count(ctx)
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
                     response_obj,
@@ -6876,14 +7715,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 cache_t = usage_info["cached_tokens"]
                 think_t = usage_info["thinking_tokens"]
                 cache_create_t = usage_info["cache_creation_tokens"]
+                cache_create_1h_t = int(usage_info.get("cache_creation_1h_tokens") or 0)
                 usage_fmt = usage_info["usage_format"]
                 if not (in_t or out_t or cache_t or think_t or cache_create_t):
                     in_t = int(ctx.get("prompt_est_input_tokens") or 0)
                     if in_t > 0 and budget_cb is not None:
-                        cached_share = await budget_cb._lookup_cached_share_best_effort(
-                            ctx, served_model
+                        cached_share, cached_cap = (
+                            await budget_cb._lookup_cached_share_details_best_effort(
+                                ctx, served_model
+                            )
                         )
                         cache_t = int(round(in_t * cached_share))
+                        if cached_cap is not None:
+                            cache_t = min(cache_t, cached_cap)
                     est_chars = max(
                         int(streamed_output_chars or 0),
                         int(ctx.get("streamed_output_chars") or 0),
@@ -6914,6 +7758,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         pricing_override=pricing_ovr,
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
+                        cache_creation_1h_tokens=cache_create_1h_t,
                     )
                     actual_tokens = (
                         in_t,
@@ -6923,6 +7768,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
                     actual_total_tokens_for_tpm = _total_tokens_for_tpm(
                         in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
+                    )
+                if budget_cb is not None and blocked_web_search_queries > 0 and not ctx.get("_settled"):
+                    actual_micro_usd += await budget_cb._bill_web_search_queries_micro_usd(
+                        ctx, blocked_web_search_queries
                     )
 
             # Settle reservation: $0 on prompt block (LLM never called), actual consumed cost on response block
@@ -7090,6 +7939,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
                 effort=effort,
+                web_search_queries=blocked_web_search_queries,
                 label="BigQuery FinOps insert on Model Armor BLOCK",
                 has_cost=cost_usd_logged > 0,
             )
@@ -7148,16 +7998,325 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             )
 
     @staticmethod
-    def _extract_prompt_scan_items(data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Collect system prompts, prior turns (cacheable via agy:ma:v1:<sha256>), and fresh turns."""
+    def _extract_prompt_scan_items(
+        data: Dict[str, Any],
+        *,
+        chunk_oversized_inline: bool = False,
+        unscannable_media: Optional[List[Dict[str, str]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Collect system prompts, prior turns (cacheable via agy:ma:v1:<sha256>), fresh turns, and schemas.
+
+        `chunk_oversized_inline` defaults to `False` for direct legacy callers expecting a single
+        256 KiB truncated slice; `async_pre_call_hook` always passes `True` so oversized inline text
+        is decoded into full chunks without silent truncation.
+        """
         items: List[Dict[str, Any]] = []
+        collect_slots = NativeGenAIModelArmorCallback._collect_json_string_slots
+
+        def _record_unscannable(kind: str, mime_type: str = "unknown") -> None:
+            if unscannable_media is not None:
+                unscannable_media.append({"kind": kind, "mime_type": mime_type or "unknown"})
+
+        def _add_inline_text(
+            holder: Dict[str, Any],
+            data_key: str,
+            raw_b64: str,
+            raw_mime: str,
+            *,
+            role: str,
+            is_system: bool,
+            is_prior: bool,
+            is_tool_result: bool,
+            data_url_prefix: str = "",
+        ) -> None:
+            if chunk_oversized_inline:
+                chunks, err = _decode_inline_text_b64_chunks(raw_b64)
+                if err == "too_large":
+                    _record_unscannable("inline_data_too_large", raw_mime)
+                    return
+                if err == "invalid_b64":
+                    _record_unscannable("inline_data_invalid_base64", raw_mime)
+                    return
+                if not chunks:
+                    return
+                chunk_buf = list(chunks)
+                pg = ("inline_data", id(holder), data_key) if len(chunks) > 1 else None
+                for c_idx, chunk_txt in enumerate(chunks):
+                    def _apply_chunk(
+                        masked: str,
+                        ci: int = c_idx,
+                        buf: List[str] = chunk_buf,
+                        ind: Dict[str, Any] = holder,
+                        dk: str = data_key,
+                        pref: str = data_url_prefix,
+                    ) -> None:
+                        buf[ci] = masked
+                        encoded = base64.b64encode(
+                            "".join(buf).encode("utf-8", errors="replace")
+                        ).decode("ascii")
+                        ind[dk] = f"{pref}{encoded}" if pref else encoded
+
+                    entry: Dict[str, Any] = {
+                        "role": role,
+                        "text": chunk_txt,
+                        "is_system": is_system,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": is_tool_result,
+                        "apply_mask": _apply_chunk,
+                    }
+                    if pg is not None:
+                        entry["part_group"] = pg
+                    items.append(entry)
+                return
+
+            decoded_text = _decode_inline_text_b64(raw_b64)
+            if decoded_text:
+                def _apply_inline_mask(
+                    masked: str,
+                    ind: Dict[str, Any] = holder,
+                    dk: str = data_key,
+                    pref: str = data_url_prefix,
+                ) -> None:
+                    encoded = base64.b64encode(
+                        masked.encode("utf-8", errors="replace")
+                    ).decode("ascii")
+                    ind[dk] = f"{pref}{encoded}" if pref else encoded
+
+                items.append({
+                    "role": role,
+                    "text": decoded_text,
+                    "is_system": is_system,
+                    "is_prior_turn": is_prior,
+                    "is_tool_result": is_tool_result,
+                    "apply_mask": _apply_inline_mask,
+                })
+
+        def _add_inline_or_media_dict(
+            inline_data: Dict[str, Any],
+            *,
+            role: str,
+            is_system: bool,
+            is_prior: bool,
+            is_tool_result: bool,
+            kind_on_binary: str = "inline_data",
+        ) -> None:
+            raw_mime = (
+                str(
+                    inline_data.get("mimeType")
+                    or inline_data.get("mime_type")
+                    or inline_data.get("media_type")
+                    or inline_data.get("mediaType")
+                    or ""
+                )
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            raw_b64 = inline_data.get("data")
+            if isinstance(raw_b64, str) and raw_b64:
+                if _is_text_inline_mime(raw_mime):
+                    _add_inline_text(
+                        inline_data,
+                        "data",
+                        raw_b64,
+                        raw_mime,
+                        role=role,
+                        is_system=is_system,
+                        is_prior=is_prior,
+                        is_tool_result=is_tool_result,
+                    )
+                else:
+                    _record_unscannable(kind_on_binary, raw_mime or "unknown")
+
+        def _add_thinking_block(
+            block: Any,
+            *,
+            role: str,
+            is_system: bool,
+            is_prior: bool,
+            part_group: Optional[Tuple[Any, ...]] = None,
+        ) -> None:
+            if not isinstance(block, dict):
+                return
+            t_txt = block.get("thinking")
+            if isinstance(t_txt, str) and t_txt and t_txt != "redacted-by-litellm":
+                def _apply_thinking(masked: str, b: Dict[str, Any] = block) -> None:
+                    b["thinking"] = masked
+                    _strip_block_signature(b)
+
+                entry: Dict[str, Any] = {
+                    "role": role,
+                    "text": t_txt,
+                    "is_system": is_system,
+                    "is_prior_turn": is_prior,
+                    "is_tool_result": False,
+                    "apply_mask": _apply_thinking,
+                }
+                if part_group is not None:
+                    entry["part_group"] = part_group
+                items.append(entry)
+
+        def _add_structured_value(
+            holder: Dict[str, Any],
+            key: str,
+            *,
+            role: str,
+            is_system: bool,
+            is_prior: bool,
+            is_tool_result: bool,
+            is_schema: bool = False,
+        ) -> None:
+            val = holder.get(key)
+            if isinstance(val, str) and val and val != "redacted-by-litellm":
+                entry: Dict[str, Any] = {
+                    "role": role,
+                    "text": val,
+                    "is_system": is_system,
+                    "is_prior_turn": is_prior,
+                    "is_tool_result": is_tool_result,
+                    "apply_mask": lambda masked, h=holder, k=key: h.__setitem__(k, masked),
+                }
+                if is_schema:
+                    entry["is_schema"] = True
+                items.append(entry)
+            elif isinstance(val, (dict, list)):
+                for slot_txt, slot_setter in collect_slots(val):
+                    entry = {
+                        "role": role,
+                        "text": slot_txt,
+                        "is_system": is_system,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": is_tool_result,
+                        "apply_mask": slot_setter,
+                    }
+                    if is_schema:
+                        entry["is_schema"] = True
+                    items.append(entry)
+
+        def _add_document_or_file_block(
+            block: Dict[str, Any],
+            *,
+            role: str,
+            is_system: bool,
+            is_prior: bool,
+            is_tool_result: bool,
+        ) -> None:
+            blk_type = str(block.get("type") or "").strip().lower()
+            if blk_type == "document":
+                for meta_key in ("title", "context"):
+                    mv = block.get(meta_key)
+                    if isinstance(mv, str) and mv:
+                        items.append({
+                            "role": role,
+                            "text": mv,
+                            "is_system": is_system,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": is_tool_result,
+                            "apply_mask": lambda masked, b=block, k=meta_key: b.__setitem__(k, masked),
+                        })
+                source = block.get("source")
+                if isinstance(source, dict):
+                    src_type = str(source.get("type") or "").strip().lower()
+                    if src_type == "text" and isinstance(source.get("data"), str) and source["data"]:
+                        items.append({
+                            "role": role,
+                            "text": source["data"],
+                            "is_system": is_system,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": is_tool_result,
+                            "apply_mask": lambda masked, s=source: s.__setitem__("data", masked),
+                        })
+                    elif src_type == "content" and isinstance(source.get("content"), list):
+                        for sub in source["content"]:
+                            if isinstance(sub, dict) and isinstance(sub.get("text"), str) and sub["text"]:
+                                items.append({
+                                    "role": role,
+                                    "text": sub["text"],
+                                    "is_system": is_system,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": is_tool_result,
+                                    "apply_mask": lambda masked, s=sub: s.__setitem__("text", masked),
+                                })
+                    elif src_type == "base64":
+                        _add_inline_or_media_dict(
+                            source,
+                            role=role,
+                            is_system=is_system,
+                            is_prior=is_prior,
+                            is_tool_result=is_tool_result,
+                            kind_on_binary="document_base64",
+                        )
+                    elif src_type in ("url", "file") or source.get("url") or source.get("file_id"):
+                        _record_unscannable(
+                            f"document_{src_type or 'ref'}",
+                            str(source.get("media_type") or source.get("mime_type") or "unknown"),
+                        )
+            elif blk_type in ("file", "input_file"):
+                f_obj = block.get("file") if blk_type == "file" and isinstance(block.get("file"), dict) else block
+                if isinstance(f_obj.get("filename"), str) and f_obj["filename"]:
+                    items.append({
+                        "role": role,
+                        "text": f_obj["filename"],
+                        "is_system": is_system,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": is_tool_result,
+                        "apply_mask": lambda masked, fo=f_obj: fo.__setitem__("filename", masked),
+                    })
+                file_data = f_obj.get("file_data")
+                if isinstance(file_data, str) and file_data:
+                    parsed_url = _parse_data_url(file_data)
+                    if parsed_url is not None:
+                        mime, is_b64, body, prefix = parsed_url
+                        if _is_text_inline_mime(mime):
+                            if is_b64:
+                                _add_inline_text(
+                                    f_obj,
+                                    "file_data",
+                                    body,
+                                    mime,
+                                    role=role,
+                                    is_system=is_system,
+                                    is_prior=is_prior,
+                                    is_tool_result=is_tool_result,
+                                    data_url_prefix=prefix,
+                                )
+                            else:
+                                plain = unquote(body)
+                                if plain:
+                                    items.append({
+                                        "role": role,
+                                        "text": plain,
+                                        "is_system": is_system,
+                                        "is_prior_turn": is_prior,
+                                        "is_tool_result": is_tool_result,
+                                        "apply_mask": lambda masked, fo=f_obj, p=prefix: fo.__setitem__(
+                                            "file_data", f"{p}{quote(masked)}"
+                                        ),
+                                    })
+                        else:
+                            _record_unscannable("file_data", mime or "unknown")
+                    else:
+                        _record_unscannable("file_data", "unknown")
+                elif isinstance(f_obj.get("text"), str) and f_obj["text"]:
+                    items.append({
+                        "role": role,
+                        "text": f_obj["text"],
+                        "is_system": is_system,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": is_tool_result,
+                        "apply_mask": lambda masked, fo=f_obj: fo.__setitem__("text", masked),
+                    })
+                elif f_obj.get("file_id") or f_obj.get("file_url"):
+                    _record_unscannable("file_ref", "unknown")
+            elif blk_type in ("image", "image_url", "input_image", "input_audio", "audio"):
+                _record_unscannable(blk_type, str(block.get("media_type") or block.get("mime_type") or blk_type))
 
         # 1. Native GenAI systemInstruction / system_instruction (top-level and inside `config`)
         sys_containers: List[Dict[str, Any]] = [data]
         cfg_obj = data.get("config")
         if isinstance(cfg_obj, dict):
             sys_containers.append(cfg_obj)
-        for container in sys_containers:
+        for c_idx, container in enumerate(sys_containers):
             for sys_key in ("systemInstruction", "system_instruction"):
                 sys_inst = container.get(sys_key)
                 if isinstance(sys_inst, str) and sys_inst:
@@ -7170,21 +8329,48 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "apply_mask": lambda masked, d=container, k=sys_key: d.__setitem__(k, masked),
                     })
                 elif isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), (list, dict)):
-                    sys_parts = (
-                        sys_inst["parts"]
-                        if isinstance(sys_inst["parts"], list)
-                        else [sys_inst["parts"]]
-                    )
-                    for part in sys_parts:
-                        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                    raw_sys_parts = sys_inst["parts"]
+                    sys_parts = raw_sys_parts if isinstance(raw_sys_parts, list) else [raw_sys_parts]
+                    sys_pg = ("genai_sys", c_idx, sys_key)
+                    for sp_idx, part in enumerate(sys_parts):
+                        if isinstance(part, str) and part and isinstance(raw_sys_parts, list):
+                            items.append({
+                                "role": "system",
+                                "text": part,
+                                "is_system": True,
+                                "is_prior_turn": False,
+                                "is_tool_result": False,
+                                "part_group": sys_pg,
+                                "apply_mask": lambda masked, rp=raw_sys_parts, i=sp_idx: rp.__setitem__(i, masked),
+                            })
+                            continue
+                        if not isinstance(part, dict):
+                            continue
+                        if isinstance(part.get("text"), str) and part["text"]:
                             items.append({
                                 "role": "system",
                                 "text": part["text"],
                                 "is_system": True,
                                 "is_prior_turn": False,
                                 "is_tool_result": False,
+                                "part_group": sys_pg,
                                 "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                             })
+                        inline_data = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline_data, dict):
+                            _add_inline_or_media_dict(
+                                inline_data,
+                                role="system",
+                                is_system=True,
+                                is_prior=False,
+                                is_tool_result=False,
+                            )
+                        file_data = part.get("fileData") or part.get("file_data")
+                        if isinstance(file_data, dict) and (file_data.get("fileUri") or file_data.get("file_uri")):
+                            _record_unscannable(
+                                "file_data",
+                                str(file_data.get("mimeType") or file_data.get("mime_type") or "unknown"),
+                            )
 
         # 2. Native GenAI contents: scan ALL turns; prior turns (<= last model turn) use
         #    Redis verdict cache `agy:ma:v1:<sha256>` so synthetic multi-turn injection cannot bypass
@@ -7223,6 +8409,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     continue
                 is_prior = idx <= last_model_idx
                 role = str(turn.get("role") or "user")
+                role_is_tool = role.strip().lower() == "tool"
                 raw_parts = turn.get("parts")
                 parts_iter = (
                     raw_parts
@@ -7236,51 +8423,106 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "text": part,
                             "is_system": False,
                             "is_prior_turn": is_prior,
-                            "is_tool_result": role.strip().lower() == "tool",
+                            "is_tool_result": role_is_tool,
+                            "part_group": ("genai_turn", idx, False),
                             "apply_mask": lambda masked, rp=raw_parts, i=p_idx: rp.__setitem__(i, masked),
                         })
                         continue
                     if not isinstance(part, dict):
                         continue
+                    is_thought = bool(part.get("thought"))
                     if isinstance(part.get("text"), str) and part["text"]:
                         items.append({
                             "role": role,
                             "text": part["text"],
                             "is_system": False,
                             "is_prior_turn": is_prior,
-                            "is_tool_result": role.strip().lower() == "tool",
+                            "is_tool_result": role_is_tool,
+                            "part_group": ("genai_turn", idx, is_thought),
                             "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                         })
+                    fc = part.get("functionCall") or part.get("function_call")
+                    if isinstance(fc, dict) and fc.get("args") is not None:
+                        _add_structured_value(
+                            fc,
+                            "args",
+                            role="assistant" if role.strip().lower() in ("model", "assistant") else role,
+                            is_system=False,
+                            is_prior=is_prior,
+                            is_tool_result=False,
+                        )
                     fr = part.get("functionResponse") or part.get("function_response")
-                    if isinstance(fr, dict) and "response" in fr:
-                        resp_val = fr.get("response")
-                        if isinstance(resp_val, str) and resp_val:
-                            items.append({
-                                "role": "tool",
-                                "text": resp_val,
-                                "is_system": False,
-                                "is_prior_turn": is_prior,
-                                "is_tool_result": True,
-                                "apply_mask": lambda masked, f=fr: f.__setitem__("response", masked),
-                            })
-                        elif isinstance(resp_val, dict) and resp_val:
-                            serialized = json.dumps(resp_val, ensure_ascii=False, default=str)
+                    if isinstance(fr, dict):
+                        if "response" in fr:
+                            resp_val = fr.get("response")
+                            if isinstance(resp_val, str) and resp_val:
+                                items.append({
+                                    "role": "tool",
+                                    "text": resp_val,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": True,
+                                    "apply_mask": lambda masked, f=fr: f.__setitem__("response", masked),
+                                })
+                            elif isinstance(resp_val, dict) and resp_val:
+                                serialized = json.dumps(resp_val, ensure_ascii=False, default=str)
 
-                            def _apply_fr_dict(masked: str, f: Dict[str, Any] = fr) -> None:
-                                try:
-                                    parsed = json.loads(masked)
-                                    f["response"] = parsed if isinstance(parsed, dict) else {"output": masked}
-                                except Exception:
-                                    f["response"] = {"output": masked}
+                                def _apply_fr_dict(masked: str, f: Dict[str, Any] = fr) -> None:
+                                    try:
+                                        parsed = json.loads(masked)
+                                        f["response"] = parsed if isinstance(parsed, dict) else {"output": masked}
+                                    except Exception:
+                                        f["response"] = {"output": masked}
 
-                            items.append({
-                                "role": "tool",
-                                "text": serialized,
-                                "is_system": False,
-                                "is_prior_turn": is_prior,
-                                "is_tool_result": True,
-                                "apply_mask": _apply_fr_dict,
-                            })
+                                items.append({
+                                    "role": "tool",
+                                    "text": serialized,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": True,
+                                    "apply_mask": _apply_fr_dict,
+                                })
+                            elif isinstance(resp_val, list) and resp_val:
+                                for slot_txt, slot_setter in collect_slots(resp_val):
+                                    items.append({
+                                        "role": "tool",
+                                        "text": slot_txt,
+                                        "is_system": False,
+                                        "is_prior_turn": is_prior,
+                                        "is_tool_result": True,
+                                        "apply_mask": slot_setter,
+                                    })
+                        fr_parts = fr.get("parts")
+                        if isinstance(fr_parts, list):
+                            fr_pg = ("genai_fr_parts", idx, p_idx)
+                            for fp in fr_parts:
+                                if not isinstance(fp, dict):
+                                    continue
+                                if isinstance(fp.get("text"), str) and fp["text"]:
+                                    items.append({
+                                        "role": "tool",
+                                        "text": fp["text"],
+                                        "is_system": False,
+                                        "is_prior_turn": is_prior,
+                                        "is_tool_result": True,
+                                        "part_group": fr_pg,
+                                        "apply_mask": lambda masked, p=fp: p.__setitem__("text", masked),
+                                    })
+                                fp_inline = fp.get("inlineData") or fp.get("inline_data")
+                                if isinstance(fp_inline, dict):
+                                    _add_inline_or_media_dict(
+                                        fp_inline,
+                                        role="tool",
+                                        is_system=False,
+                                        is_prior=is_prior,
+                                        is_tool_result=True,
+                                    )
+                                fp_file = fp.get("fileData") or fp.get("file_data")
+                                if isinstance(fp_file, dict) and (fp_file.get("fileUri") or fp_file.get("file_uri")):
+                                    _record_unscannable(
+                                        "file_data",
+                                        str(fp_file.get("mimeType") or fp_file.get("mime_type") or "unknown"),
+                                    )
                     exec_code = part.get("executableCode") or part.get("executable_code")
                     if isinstance(exec_code, dict) and isinstance(exec_code.get("code"), str) and exec_code["code"]:
                         items.append({
@@ -7288,36 +8530,34 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "text": exec_code["code"],
                             "is_system": False,
                             "is_prior_turn": is_prior,
-                            "is_tool_result": role.strip().lower() == "tool",
+                            "is_tool_result": role_is_tool,
                             "apply_mask": lambda masked, ec=exec_code: ec.__setitem__("code", masked),
+                        })
+                    code_res = part.get("codeExecutionResult") or part.get("code_execution_result")
+                    if isinstance(code_res, dict) and isinstance(code_res.get("output"), str) and code_res["output"]:
+                        items.append({
+                            "role": "tool",
+                            "text": code_res["output"],
+                            "is_system": False,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": True,
+                            "apply_mask": lambda masked, cr=code_res: cr.__setitem__("output", masked),
                         })
                     inline_data = part.get("inlineData") or part.get("inline_data")
                     if isinstance(inline_data, dict):
-                        raw_mime = (
-                            str(inline_data.get("mimeType") or inline_data.get("mime_type") or "")
-                            .split(";", 1)[0]
-                            .strip()
-                            .lower()
+                        _add_inline_or_media_dict(
+                            inline_data,
+                            role=role,
+                            is_system=False,
+                            is_prior=is_prior,
+                            is_tool_result=role_is_tool,
                         )
-                        raw_b64 = inline_data.get("data")
-                        if isinstance(raw_b64, str) and raw_b64 and _is_text_inline_mime(raw_mime):
-                            decoded_text = _decode_inline_text_b64(raw_b64)
-                            if decoded_text:
-                                def _apply_inline_mask(
-                                    masked: str, ind: Dict[str, Any] = inline_data
-                                ) -> None:
-                                    ind["data"] = base64.b64encode(
-                                        masked.encode("utf-8", errors="replace")
-                                    ).decode("ascii")
-
-                                items.append({
-                                    "role": role,
-                                    "text": decoded_text,
-                                    "is_system": False,
-                                    "is_prior_turn": is_prior,
-                                    "is_tool_result": role.strip().lower() == "tool",
-                                    "apply_mask": _apply_inline_mask,
-                                })
+                    file_data = part.get("fileData") or part.get("file_data")
+                    if isinstance(file_data, dict) and (file_data.get("fileUri") or file_data.get("file_uri")):
+                        _record_unscannable(
+                            "file_data",
+                            str(file_data.get("mimeType") or file_data.get("mime_type") or "unknown"),
+                        )
 
         # 3. Non-native Anthropic top-level `system` (string or text blocks)
         raw_sys = data.get("system")
@@ -7339,6 +8579,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "is_system": True,
                         "is_prior_turn": False,
                         "is_tool_result": False,
+                        "part_group": ("anth_system",),
                         "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                     })
 
@@ -7351,6 +8592,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 *,
                 is_sys: bool,
                 is_prior: bool = False,
+                msg_idx: int = 0,
             ) -> None:
                 role_is_tool = (not is_sys) and (role_lbl == "tool")
                 content = msg_obj.get("content")
@@ -7364,9 +8606,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "apply_mask": lambda masked, m=msg_obj: m.__setitem__("content", masked),
                     })
                 elif isinstance(content, list):
+                    msg_pg = ("msg_content", msg_idx)
+                    think_pg = ("msg_thinking", msg_idx)
                     for block in content:
                         if not isinstance(block, dict):
                             continue
+                        blk_type = str(block.get("type") or "").strip().lower()
                         if isinstance(block.get("text"), str) and block["text"]:
                             items.append({
                                 "role": role_lbl,
@@ -7374,9 +8619,28 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "is_system": is_sys,
                                 "is_prior_turn": is_prior,
                                 "is_tool_result": role_is_tool,
+                                "part_group": msg_pg,
                                 "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                             })
-                        elif block.get("type") == "tool_result":
+                        elif blk_type == "thinking" or isinstance(block.get("thinking"), str):
+                            _add_thinking_block(
+                                block,
+                                role=role_lbl,
+                                is_system=is_sys,
+                                is_prior=is_prior,
+                                part_group=think_pg,
+                            )
+                        elif blk_type == "tool_use":
+                            if block.get("input") is not None:
+                                _add_structured_value(
+                                    block,
+                                    "input",
+                                    role=role_lbl,
+                                    is_system=is_sys,
+                                    is_prior=is_prior,
+                                    is_tool_result=False,
+                                )
+                        elif blk_type == "tool_result":
                             tr_content = block.get("content")
                             if isinstance(tr_content, str) and tr_content:
                                 items.append({
@@ -7388,24 +8652,128 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                     "apply_mask": lambda masked, b=block: b.__setitem__("content", masked),
                                 })
                             elif isinstance(tr_content, list):
+                                tr_pg = ("tool_result", msg_idx, id(block))
                                 for sub in tr_content:
-                                    if isinstance(sub, dict) and isinstance(sub.get("text"), str) and sub["text"]:
+                                    if not isinstance(sub, dict):
+                                        continue
+                                    if isinstance(sub.get("text"), str) and sub["text"]:
                                         items.append({
                                             "role": "tool",
                                             "text": sub["text"],
                                             "is_system": False,
                                             "is_prior_turn": is_prior,
                                             "is_tool_result": True,
+                                            "part_group": tr_pg,
                                             "apply_mask": lambda masked, s=sub: s.__setitem__("text", masked),
                                         })
+                                    else:
+                                        _add_document_or_file_block(
+                                            sub,
+                                            role="tool",
+                                            is_system=False,
+                                            is_prior=is_prior,
+                                            is_tool_result=True,
+                                        )
+                        else:
+                            _add_document_or_file_block(
+                                block,
+                                role=role_lbl,
+                                is_system=is_sys,
+                                is_prior=is_prior,
+                                is_tool_result=role_is_tool,
+                            )
+
+                # Additional message-level fields (refusal, reasoning/thinking, tool_calls, function_call)
+                refusal_val = msg_obj.get("refusal")
+                if isinstance(refusal_val, str) and refusal_val and refusal_val != "redacted-by-litellm":
+                    items.append({
+                        "role": role_lbl,
+                        "text": refusal_val,
+                        "is_system": is_sys,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, m=msg_obj: m.__setitem__("refusal", masked),
+                    })
+                rc_val = msg_obj.get("reasoning_content")
+                if isinstance(rc_val, str) and rc_val and rc_val != "redacted-by-litellm":
+                    items.append({
+                        "role": role_lbl,
+                        "text": rc_val,
+                        "is_system": is_sys,
+                        "is_prior_turn": is_prior,
+                        "is_tool_result": False,
+                        "apply_mask": lambda masked, m=msg_obj: _replace_thoughts(m, masked),
+                    })
+                if isinstance(msg_obj.get("thinking"), str) and msg_obj["thinking"]:
+                    _add_thinking_block(
+                        msg_obj,
+                        role=role_lbl,
+                        is_system=is_sys,
+                        is_prior=is_prior,
+                    )
+                tb_list = msg_obj.get("thinking_blocks")
+                if isinstance(tb_list, list):
+                    for tb in tb_list:
+                        _add_thinking_block(
+                            tb,
+                            role=role_lbl,
+                            is_system=is_sys,
+                            is_prior=is_prior,
+                            part_group=("msg_thinking_blocks", msg_idx),
+                        )
+                psf = msg_obj.get("provider_specific_fields")
+                if isinstance(psf, dict) and isinstance(psf.get("thinking_blocks"), list):
+                    for tb in psf["thinking_blocks"]:
+                        _add_thinking_block(
+                            tb,
+                            role=role_lbl,
+                            is_system=is_sys,
+                            is_prior=is_prior,
+                            part_group=("msg_psf_thinking_blocks", msg_idx),
+                        )
+                tool_calls = msg_obj.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and fn.get("arguments") is not None:
+                            _add_structured_value(
+                                fn,
+                                "arguments",
+                                role=role_lbl,
+                                is_system=is_sys,
+                                is_prior=is_prior,
+                                is_tool_result=False,
+                            )
+                        custom = tc.get("custom")
+                        if isinstance(custom, dict) and custom.get("input") is not None:
+                            _add_structured_value(
+                                custom,
+                                "input",
+                                role=role_lbl,
+                                is_system=is_sys,
+                                is_prior=is_prior,
+                                is_tool_result=False,
+                            )
+                legacy_fc = msg_obj.get("function_call")
+                if isinstance(legacy_fc, dict) and legacy_fc.get("arguments") is not None:
+                    _add_structured_value(
+                        legacy_fc,
+                        "arguments",
+                        role=role_lbl,
+                        is_system=is_sys,
+                        is_prior=is_prior,
+                        is_tool_result=False,
+                    )
 
             # Cacheable system / developer messages
-            for msg in messages:
+            for idx, msg in enumerate(messages):
                 if not isinstance(msg, dict):
                     continue
                 role = str(msg.get("role") or "").strip().lower()
                 if role in ("system", "developer"):
-                    _append_msg_content(msg, "system", is_sys=True, is_prior=False)
+                    _append_msg_content(msg, "system", is_sys=True, is_prior=False, msg_idx=idx)
 
             # Prior turns (<= last assistant message) are scanned with Redis cache backing;
             # trailing user / tool turns are always scanned live and cached for future turns.
@@ -7422,7 +8790,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 is_prior = idx <= last_assistant_idx
                 if role == "assistant" and not is_prior:
                     continue
-                _append_msg_content(msg, role or "user", is_sys=False, is_prior=is_prior)
+                _append_msg_content(msg, role or "user", is_sys=False, is_prior=is_prior, msg_idx=idx)
 
         # 5. Legacy `/v1/completions` `prompt` (defense-in-depth)
         raw_prompt = data.get("prompt")
@@ -7458,6 +8826,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 "is_tool_result": False,
                 "apply_mask": lambda masked, d=data: d.__setitem__("instructions", masked),
             })
+        elif isinstance(raw_instructions, (dict, list)):
+            _add_structured_value(
+                data,
+                "instructions",
+                role="system",
+                is_system=True,
+                is_prior=False,
+                is_tool_result=False,
+            )
 
         raw_input = data.get("input")
         handled_responses_input = False
@@ -7493,6 +8870,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         and str(it.get("role") or "").strip().lower() == "assistant"
                     ):
                         last_assistant_idx = idx
+
                 def _append_responses_tool_output(
                     out_val: Any, owner: Dict[str, Any], prior_flag: bool
                 ) -> None:
@@ -7516,15 +8894,33 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                     "is_tool_result": True,
                                     "apply_mask": lambda masked, arr=out_val, i=b_idx: arr.__setitem__(i, masked),
                                 })
-                            elif isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
-                                items.append({
-                                    "role": "tool",
-                                    "text": blk["text"],
-                                    "is_system": False,
-                                    "is_prior_turn": prior_flag,
-                                    "is_tool_result": True,
-                                    "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
-                                })
+                            elif isinstance(blk, dict):
+                                if isinstance(blk.get("text"), str) and blk["text"]:
+                                    items.append({
+                                        "role": "tool",
+                                        "text": blk["text"],
+                                        "is_system": False,
+                                        "is_prior_turn": prior_flag,
+                                        "is_tool_result": True,
+                                        "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
+                                    })
+                                else:
+                                    _add_document_or_file_block(
+                                        blk,
+                                        role="tool",
+                                        is_system=False,
+                                        is_prior=prior_flag,
+                                        is_tool_result=True,
+                                    )
+                    elif isinstance(out_val, dict):
+                        _add_structured_value(
+                            owner,
+                            "output",
+                            role="tool",
+                            is_system=False,
+                            is_prior=prior_flag,
+                            is_tool_result=True,
+                        )
 
                 for idx, it in enumerate(raw_input):
                     is_prior = idx <= last_assistant_idx
@@ -7543,64 +8939,46 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         continue
                     it_type = str(it.get("type") or "").strip().lower()
                     if it_type == "function_call":
-                        args_val = it.get("arguments")
-                        if isinstance(args_val, str) and args_val:
-                            items.append({
-                                "role": "assistant",
-                                "text": args_val,
-                                "is_system": False,
-                                "is_prior_turn": is_prior,
-                                "is_tool_result": False,
-                                "apply_mask": lambda masked, obj=it: obj.__setitem__("arguments", masked),
-                            })
+                        if it.get("arguments") is not None:
+                            _add_structured_value(
+                                it,
+                                "arguments",
+                                role="assistant",
+                                is_system=False,
+                                is_prior=is_prior,
+                                is_tool_result=False,
+                            )
                         continue
                     if it_type == "custom_tool_call":
-                        in_val = it.get("input")
-                        if isinstance(in_val, str) and in_val:
-                            items.append({
-                                "role": "assistant",
-                                "text": in_val,
-                                "is_system": False,
-                                "is_prior_turn": is_prior,
-                                "is_tool_result": False,
-                                "apply_mask": lambda masked, obj=it: obj.__setitem__("input", masked),
-                            })
-                        elif isinstance(in_val, (dict, list)):
-                            for slot_txt, slot_setter in NativeGenAIModelArmorCallback._collect_json_string_slots(
-                                in_val
-                            ):
-                                items.append({
-                                    "role": "assistant",
-                                    "text": slot_txt,
-                                    "is_system": False,
-                                    "is_prior_turn": is_prior,
-                                    "is_tool_result": False,
-                                    "apply_mask": slot_setter,
-                                })
+                        if it.get("input") is not None:
+                            _add_structured_value(
+                                it,
+                                "input",
+                                role="assistant",
+                                is_system=False,
+                                is_prior=is_prior,
+                                is_tool_result=False,
+                            )
                         continue
                     if it_type == "mcp_call":
-                        args_val = it.get("arguments")
-                        if isinstance(args_val, str) and args_val:
-                            items.append({
-                                "role": "assistant",
-                                "text": args_val,
-                                "is_system": False,
-                                "is_prior_turn": is_prior,
-                                "is_tool_result": False,
-                                "apply_mask": lambda masked, obj=it: obj.__setitem__("arguments", masked),
-                            })
-                        elif isinstance(args_val, (dict, list)):
-                            for slot_txt, slot_setter in NativeGenAIModelArmorCallback._collect_json_string_slots(
-                                args_val
-                            ):
-                                items.append({
-                                    "role": "assistant",
-                                    "text": slot_txt,
-                                    "is_system": False,
-                                    "is_prior_turn": is_prior,
-                                    "is_tool_result": False,
-                                    "apply_mask": slot_setter,
-                                })
+                        if it.get("arguments") is not None:
+                            _add_structured_value(
+                                it,
+                                "arguments",
+                                role="assistant",
+                                is_system=False,
+                                is_prior=is_prior,
+                                is_tool_result=False,
+                            )
+                        if it.get("error") is not None:
+                            _add_structured_value(
+                                it,
+                                "error",
+                                role="tool",
+                                is_system=False,
+                                is_prior=is_prior,
+                                is_tool_result=True,
+                            )
                         _append_responses_tool_output(it.get("output"), it, is_prior)
                         continue
                     if it_type == "local_shell_call":
@@ -7617,39 +8995,90 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                         "apply_mask": lambda masked, arr=action, i=c_idx: arr.__setitem__(i, masked),
                                     })
                         elif isinstance(action, dict):
-                            cmd = action.get("command")
-                            if isinstance(cmd, str) and cmd:
-                                items.append({
-                                    "role": "assistant",
-                                    "text": cmd,
-                                    "is_system": False,
-                                    "is_prior_turn": is_prior,
-                                    "is_tool_result": False,
-                                    "apply_mask": lambda masked, a=action: a.__setitem__("command", masked),
-                                })
-                            elif isinstance(cmd, list):
-                                for c_idx, c_val in enumerate(cmd):
-                                    if isinstance(c_val, str) and c_val:
-                                        items.append({
-                                            "role": "assistant",
-                                            "text": c_val,
-                                            "is_system": False,
-                                            "is_prior_turn": is_prior,
-                                            "is_tool_result": False,
-                                            "apply_mask": lambda masked, arr=cmd, i=c_idx: arr.__setitem__(i, masked),
-                                        })
+                            for a_key in ("command", "working_directory", "env"):
+                                if action.get(a_key) is not None:
+                                    _add_structured_value(
+                                        action,
+                                        a_key,
+                                        role="assistant",
+                                        is_system=False,
+                                        is_prior=is_prior,
+                                        is_tool_result=False,
+                                    )
                         continue
                     if it_type in (
                         "function_call_output",
                         "custom_tool_call_output",
                         "local_shell_call_output",
+                        "shell_call_output",
+                        "apply_patch_call_output",
+                        "computer_call_output",
                     ):
                         _append_responses_tool_output(it.get("output"), it, is_prior)
+                        if it.get("error") is not None:
+                            _add_structured_value(
+                                it,
+                                "error",
+                                role="tool",
+                                is_system=False,
+                                is_prior=is_prior,
+                                is_tool_result=True,
+                            )
+                        continue
+                    if it_type in (
+                        "mcp_approval_request",
+                        "mcp_approval_response",
+                        "mcp_list_tools",
+                        "shell_call",
+                        "apply_patch_call",
+                        "code_interpreter_call",
+                        "computer_call",
+                        "web_search_call",
+                        "file_search_call",
+                        "image_generation_call",
+                    ):
+                        for field_key in (
+                            "arguments",
+                            "reason",
+                            "action",
+                            "operation",
+                            "code",
+                            "outputs",
+                            "queries",
+                            "results",
+                            "tools",
+                            "command",
+                            "diff",
+                            "patch",
+                            "revised_prompt",
+                            "prompt",
+                            "error",
+                            "output",
+                        ):
+                            if it.get(field_key) is not None:
+                                _add_structured_value(
+                                    it,
+                                    field_key,
+                                    role="tool" if field_key in ("outputs", "results", "output", "error") else "assistant",
+                                    is_system=False,
+                                    is_prior=is_prior,
+                                    is_tool_result=field_key in ("outputs", "results", "output"),
+                                )
+                        continue
+                    if it_type in ("input_file", "file", "input_image", "image", "input_audio", "document"):
+                        _add_document_or_file_block(
+                            it,
+                            role="user",
+                            is_system=False,
+                            is_prior=is_prior,
+                            is_tool_result=False,
+                        )
                         continue
                     if it_type == "reasoning":
                         for section_key in ("summary", "content"):
                             blocks = it.get(section_key)
                             if isinstance(blocks, list):
+                                r_pg = ("resp_reasoning", idx, section_key)
                                 for blk in blocks:
                                     if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
                                         items.append({
@@ -7658,6 +9087,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                             "is_system": False,
                                             "is_prior_turn": is_prior,
                                             "is_tool_result": False,
+                                            "part_group": r_pg,
                                             "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
                                         })
                         continue
@@ -7677,6 +9107,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "apply_mask": lambda masked, obj=it: obj.__setitem__("content", masked),
                             })
                         elif isinstance(content, list):
+                            rm_pg = ("resp_msg", idx)
                             for blk in content:
                                 if not isinstance(blk, dict):
                                     continue
@@ -7704,8 +9135,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                         "is_system": is_sys,
                                         "is_prior_turn": msg_prior,
                                         "is_tool_result": False,
+                                        "part_group": rm_pg,
                                         "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
                                     })
+                                else:
+                                    _add_document_or_file_block(
+                                        blk,
+                                        role=role_lbl,
+                                        is_system=is_sys,
+                                        is_prior=msg_prior,
+                                        is_tool_result=False,
+                                    )
                         continue
                     if isinstance(it.get("text"), str) and it["text"]:
                         items.append({
@@ -7749,6 +9189,43 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "apply_mask": lambda masked, e=entry: e.__setitem__("text", masked),
                         })
 
+        # 7. Tool declarations and structured-output schemas (cacheable system-level, batched when uncached)
+        schema_nodes: List[Any] = [
+            data.get("tools"),
+            data.get("functions"),
+            data.get("response_format"),
+            data.get("responseFormat"),
+            data.get("responseSchema"),
+            data.get("response_schema"),
+        ]
+        if isinstance(cfg_obj, dict):
+            schema_nodes.append(cfg_obj.get("tools"))
+        for cfg_key in ("generationConfig", "generation_config", "config"):
+            gc = data.get(cfg_key)
+            if isinstance(gc, dict):
+                for rs_key in (
+                    "responseSchema",
+                    "response_schema",
+                    "responseJsonSchema",
+                    "response_json_schema",
+                ):
+                    schema_nodes.append(gc.get(rs_key))
+        text_cfg = data.get("text")
+        if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), (dict, list)):
+            schema_nodes.append(text_cfg["format"])
+        for node in schema_nodes:
+            if isinstance(node, (dict, list)):
+                for slot_txt, slot_setter in collect_slots(node):
+                    items.append({
+                        "role": "system",
+                        "text": slot_txt,
+                        "is_system": True,
+                        "is_prior_turn": False,
+                        "is_tool_result": False,
+                        "is_schema": True,
+                        "apply_mask": slot_setter,
+                    })
+
         return items
 
     async def async_pre_call_hook(
@@ -7763,14 +9240,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if not self._is_scannable_request(data, call_type):
             return data
         try:
-            effective_tpl = await self._get_effective_template_id()
-            if not self._is_configured(effective_tpl):
+            policy = await self._resolve_policy_or_skip(data=data)
+            if policy is None:
                 return data
-            mode = await self._get_model_armor_mode()
-            if mode == "disabled":
-                return data
+            effective_tpl, mode = policy
             template_updated_at = await self._get_template_updated_at()
             tool_result_pi_action = await self._get_tool_result_pi_action()
+            reject_unscannable_media = await self._get_reject_unscannable_media()
         except HTTPException as exc:
             if exc.status_code == 503:
                 await self._handle_model_armor_unavailable(
@@ -7780,16 +9256,24 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 )
             raise
         observe_only = mode == "observe_only"
-        if not observe_only and not self._is_native_genai_request(data, call_type):
-            # They list every word of the answer again, also the ones that get masked.
-            data.pop("logprobs", None)
-            data.pop("top_logprobs", None)
+        if not observe_only:
+            # Strip logprobs across OpenAI, Responses, and native GenAI so masked tokens cannot leak verbatim.
+            for lp_key in ("logprobs", "top_logprobs", "responseLogprobs", "response_logprobs"):
+                data.pop(lp_key, None)
+            for cfg_key in ("generationConfig", "generation_config", "config"):
+                cfg_dict = data.get(cfg_key)
+                if isinstance(cfg_dict, dict):
+                    for lp_key in ("responseLogprobs", "response_logprobs", "logprobs"):
+                        cfg_dict.pop(lp_key, None)
         if not observe_only and isinstance(data.get("include"), list):
-            filtered_include = [
-                entry
-                for entry in data["include"]
-                if str(entry).strip().lower() != "message.output_text.logprobs"
-            ]
+            filtered_include: List[Any] = []
+            for entry in data["include"]:
+                entry_norm = str(entry).strip().lower()
+                if entry_norm == "message.output_text.logprobs" or entry_norm.endswith(".logprobs"):
+                    continue
+                if reject_unscannable_media and entry_norm.endswith(".image_url"):
+                    continue
+                filtered_include.append(entry)
             if len(filtered_include) != len(data["include"]):
                 if filtered_include:
                     data["include"] = filtered_include
@@ -7797,9 +9281,75 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     data.pop("include", None)
 
         ma_state = self._ensure_ma_state(data)
-        scan_items = self._extract_prompt_scan_items(data)
+        unscannable_media: List[Dict[str, str]] = []
+        scan_items = self._extract_prompt_scan_items(
+            data,
+            chunk_oversized_inline=True,
+            unscannable_media=unscannable_media,
+        )
+
+        # Fail closed on oversized inline text (>16 MiB) and (when enabled) unscannable media attachments.
+        too_large_media = [m for m in unscannable_media if m.get("kind") == "inline_data_too_large"]
+        other_unscannable = [m for m in unscannable_media if m.get("kind") != "inline_data_too_large"]
+        if too_large_media or (reject_unscannable_media and other_unscannable):
+            findings_to_add: List[str] = []
+            if too_large_media:
+                findings_to_add.append("inline_text_too_large")
+            if reject_unscannable_media and other_unscannable:
+                findings_to_add.append("unscannable_media")
+            self._record_ma_filters(ma_state, findings_to_add)
+            ma_state["verdict"] = "BLOCKED"
+            ma_state["prompt_verdict"] = "BLOCKED"
+            if not observe_only:
+                err_code = (
+                    "MODEL_ARMOR_PROMPT_BLOCKED"
+                    if too_large_media
+                    else "MODEL_ARMOR_UNSCANNABLE_MEDIA"
+                )
+                detail_msg = (
+                    "Request blocked: inline text attachment exceeds maximum scannable size."
+                    if too_large_media
+                    else "Request blocked: unscannable media attachment disallowed by Enterprise Model Armor policy."
+                )
+                blocked_prompt = [
+                    {"role": "user", "text": f"[BLOCKED_BY_MODEL_ARMOR:{','.join(findings_to_add)}]"}
+                ]
+                ma_state["sanitized_prompt"] = blocked_prompt
+                await self._emit_blocked_audit(
+                    user_api_key_dict=user_api_key_dict,
+                    data=data,
+                    stage="prompt",
+                    matched_filters=list(ma_state["matched_filters"]),
+                    sanitized_prompt=blocked_prompt,
+                )
+                ctx_ma = _resolve_global_trusted_ctx(data)
+                raise HTTPException(
+                    status_code=400,
+                    detail=_format_refusal_detail(400, detail_msg, data=data, call_type=call_type),
+                    headers=_build_rejection_headers(
+                        err_code,
+                        "model_armor_prompt",
+                        request_id=str((ctx_ma or {}).get("request_id") or ""),
+                        trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                        extra={
+                            "X-AGY-Model-Armor-Verdict": "BLOCKED",
+                            "X-AGY-Model-Armor-Findings": ",".join(
+                                str(f) for f in ma_state["matched_filters"]
+                            ),
+                        },
+                    ),
+                )
+
         if not scan_items:
             return data
+
+        effective_location = self._resolve_location(effective_tpl)
+        ctx_for_org = _resolve_global_trusted_ctx(data)
+        effective_org_id = str(
+            ((ctx_for_org or {}).get("hierarchy") or {}).get("org_id")
+            or HierarchicalBudgetCallback._extract_hierarchy(user_api_key_dict).get("org_id")
+            or ""
+        )
 
         sanitized_prompt: List[Dict[str, str]] = []
         t0 = time.monotonic()
@@ -7825,6 +9375,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         effective_tpl,
                         cacheable_entries,
                         template_updated_at=template_updated_at,
+                        location=effective_location,
+                        org_id=effective_org_id,
                         tool_result_pi_action=tool_result_pi_action,
                         observe_only=observe_only,
                     )
@@ -7836,26 +9388,56 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     if resolved[idx] is None:
                         uncached_by_text.setdefault(item["text"], []).append(idx)
 
+                scanned_by_text: Dict[str, Tuple[str, str, List[str]]] = {}
                 if uncached_by_text:
-                    sem = asyncio.Semaphore(self._max_concurrency)
+                    schema_texts: List[str] = []
+                    regular_texts: List[str] = []
+                    for raw_text, idxs in uncached_by_text.items():
+                        if all(scan_items[i].get("is_schema") for i in idxs):
+                            schema_texts.append(raw_text)
+                        else:
+                            regular_texts.append(raw_text)
 
-                    async def _scan_unique(
-                        raw_text: str,
-                    ) -> Tuple[str, Tuple[str, str, List[str]]]:
-                        async with sem:
-                            res = await self._sanitize_text(
-                                "sanitizeUserPrompt",
-                                raw_text,
-                                direction="prompt",
+                    if schema_texts:
+                        scanned_by_text.update(
+                            await self._scan_prompt_texts_batched(
+                                schema_texts,
                                 request_data=data,
                                 user_api_key_dict=user_api_key_dict,
                             )
-                        return raw_text, res
+                        )
+                    if regular_texts:
+                        if self._batch_prompts:
+                            scanned_by_text.update(
+                                await self._scan_prompt_texts_batched(
+                                    regular_texts,
+                                    request_data=data,
+                                    user_api_key_dict=user_api_key_dict,
+                                )
+                            )
+                        else:
+                            sem = asyncio.Semaphore(self._max_concurrency)
 
-                    gathered = await asyncio.gather(*(_scan_unique(t) for t in uncached_by_text))
+                            async def _scan_unique(
+                                raw_text: str,
+                            ) -> Tuple[str, Tuple[str, str, List[str]]]:
+                                async with sem:
+                                    res = await self._scan_prompt_text_single(
+                                        raw_text,
+                                        request_data=data,
+                                        user_api_key_dict=user_api_key_dict,
+                                    )
+                                return raw_text, res
+
+                            gathered = await asyncio.gather(
+                                *(_scan_unique(t) for t in regular_texts)
+                            )
+                            for raw_text, raw_res in gathered:
+                                scanned_by_text[raw_text] = raw_res
+
                     to_cache: List[Tuple[str, str, str, List[str], bool]] = []
-                    for raw_text, raw_res in gathered:
-                        target_indices = uncached_by_text[raw_text]
+                    for raw_text, target_indices in uncached_by_text.items():
+                        raw_res = scanned_by_text[raw_text]
                         raw_verdict, raw_sanitized, raw_filters = raw_res
                         is_pi_only_block = (
                             raw_verdict == "BLOCKED"
@@ -7893,12 +9475,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         effective_tpl,
                         to_cache,
                         template_updated_at=template_updated_at,
+                        location=effective_location,
+                        org_id=effective_org_id,
                     )
 
                 blocked_triggered = False
+                current_texts: List[str] = [item["text"] for item in scan_items]
                 for idx, item in enumerate(scan_items):
                     res = resolved[idx]
                     if res is None:
+                        sanitized_prompt.append({"role": item["role"], "text": item["text"]})
                         continue
                     verdict, sanitized_text, filters = res
                     if (
@@ -7938,6 +9524,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
                         if not observe_only:
                             item["apply_mask"](sanitized_text)
+                            current_texts[idx] = sanitized_text
                         sanitized_prompt.append({"role": item["role"], "text": sanitized_text})
                         continue
                     ma_state["prompt_verdict"] = self._merge_verdict(
@@ -7945,6 +9532,235 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
                     ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
                     sanitized_prompt.append({"role": item["role"], "text": item["text"]})
+
+                # Cross-part boundary overlap scan across adjacent text parts in the same turn / inlineData
+                if not blocked_triggered:
+                    overlap_chars = max(
+                        64,
+                        min(
+                            int(self._sse_overlap_chars or MODEL_ARMOR_PROMPT_OVERLAP_CHARS),
+                            256,
+                        ),
+                    )
+                    groups: Dict[Tuple[Any, ...], List[int]] = {}
+                    for idx, item in enumerate(scan_items):
+                        pg = item.get("part_group")
+                        if pg is not None:
+                            groups.setdefault(pg, []).append(idx)
+
+                    def _build_tail_segments(group_indices: List[int]) -> List[Tuple[int, int, str]]:
+                        rem = overlap_chars
+                        segs: List[Tuple[int, int, str]] = []
+                        for g_idx in reversed(group_indices):
+                            txt = current_texts[g_idx]
+                            if not txt:
+                                continue
+                            if len(txt) <= rem:
+                                segs.append((g_idx, 0, txt))
+                                rem -= len(txt)
+                            else:
+                                start_off = len(txt) - rem
+                                segs.append((g_idx, start_off, txt[start_off:]))
+                                rem = 0
+                            if rem <= 0:
+                                break
+                        segs.reverse()
+                        return segs
+
+                    def _build_overlap_candidate(
+                        group_indices: List[int], pos: int
+                    ) -> Optional[Dict[str, Any]]:
+                        curr_idx = group_indices[pos]
+                        curr_txt = current_texts[curr_idx]
+                        if not curr_txt:
+                            return None
+                        tail_segments = _build_tail_segments(group_indices[:pos])
+                        if not tail_segments:
+                            return None
+                        prefix_len = min(len(curr_txt), overlap_chars)
+                        window_text = (
+                            "".join(seg for _, _, seg in tail_segments)
+                            + curr_txt[:prefix_len]
+                        )
+                        contrib_indices = [gi for gi, _, _ in tail_segments] + [curr_idx]
+                        return {
+                            "group_indices": group_indices,
+                            "pos": pos,
+                            "curr_idx": curr_idx,
+                            "curr_txt": curr_txt,
+                            "tail_segments": tail_segments,
+                            "prefix_len": prefix_len,
+                            "window_text": window_text,
+                            "contrib_indices": contrib_indices,
+                            "all_tool_contrib": all(
+                                scan_items[gi].get("is_tool_result") for gi in contrib_indices
+                            ),
+                            "all_cacheable": all(
+                                scan_items[gi].get("is_system") or scan_items[gi].get("is_prior_turn")
+                                for gi in contrib_indices
+                            ),
+                        }
+
+                    async def _scan_overlap_window(
+                        cand: Dict[str, Any],
+                        sem: Optional[asyncio.Semaphore] = None,
+                    ) -> Tuple[str, str, List[str]]:
+                        async def _do_scan() -> Tuple[str, str, List[str]]:
+                            window_text = cand["window_text"]
+                            all_tool_contrib = cand["all_tool_contrib"]
+                            win_res: Optional[Tuple[str, str, List[str]]] = None
+                            if cand["all_cacheable"]:
+                                win_res = await self._get_cached_system_verdict(
+                                    effective_tpl,
+                                    window_text,
+                                    template_updated_at=template_updated_at,
+                                    location=effective_location,
+                                    org_id=effective_org_id,
+                                    is_tool_result=all_tool_contrib,
+                                    tool_result_pi_action=tool_result_pi_action,
+                                    observe_only=observe_only,
+                                )
+                            if win_res is None:
+                                win_res = await self._scan_prompt_text_single(
+                                    window_text,
+                                    request_data=data,
+                                    user_api_key_dict=user_api_key_dict,
+                                )
+                                wv_raw, ws_raw, wf_raw = win_res
+                                is_transient_skip = any(
+                                    f == "model_armor_partial" or f.endswith("_skipped")
+                                    for f in wf_raw
+                                )
+                                if not is_transient_skip:
+                                    withheld_flag = (
+                                        wv_raw == "BLOCKED"
+                                        and self._is_only_pi_and_jailbreak(wf_raw)
+                                        and tool_result_pi_action == "leave_out"
+                                        and not observe_only
+                                        and all_tool_contrib
+                                    )
+                                    await self._set_cached_system_verdict(
+                                        effective_tpl,
+                                        window_text,
+                                        "MASKED" if withheld_flag else wv_raw,
+                                        _TOOL_RESULT_PI_WITHHELD_NOTE if withheld_flag else ws_raw,
+                                        ["pi_and_jailbreak"] if withheld_flag else list(wf_raw),
+                                        template_updated_at=template_updated_at,
+                                        location=effective_location,
+                                        org_id=effective_org_id,
+                                        tool_result_pi_withheld=withheld_flag,
+                                    )
+                            return win_res
+
+                        if sem is None:
+                            return await _do_scan()
+                        async with sem:
+                            return await _do_scan()
+
+                    overlap_candidates: List[Dict[str, Any]] = []
+                    for group_indices in groups.values():
+                        if len(group_indices) < 2:
+                            continue
+                        for pos in range(1, len(group_indices)):
+                            cand = _build_overlap_candidate(group_indices, pos)
+                            if cand is not None:
+                                overlap_candidates.append(cand)
+
+                    max_overlap_scans = max(0, int(MODEL_ARMOR_MAX_OVERLAP_SCANS))
+                    if len(overlap_candidates) > max_overlap_scans:
+                        logger.warning(
+                            "Cross-part overlap scan count (%d) exceeds MODEL_ARMOR_MAX_OVERLAP_SCANS (%d) in %s mode; capping boundary checks",
+                            len(overlap_candidates),
+                            max_overlap_scans,
+                            "observe_only" if observe_only else "enforce",
+                        )
+                        overlap_candidates = overlap_candidates[:max_overlap_scans]
+
+                    if overlap_candidates:
+                        overlap_sem = asyncio.Semaphore(max(1, int(MODEL_ARMOR_MAX_CONCURRENCY)))
+                        overlap_results = await asyncio.gather(
+                            *(
+                                _scan_overlap_window(cand, overlap_sem)
+                                for cand in overlap_candidates
+                            )
+                        )
+                        mutated_indices: Set[int] = set()
+                        for cand, win_res in zip(overlap_candidates, overlap_results):
+                            if blocked_triggered:
+                                break
+                            # If an earlier overlapping boundary mutated any contributing part,
+                            # rebuild from the updated texts and rescan once for exact semantics.
+                            if any(gi in mutated_indices for gi in cand["contrib_indices"]):
+                                refreshed = _build_overlap_candidate(
+                                    cand["group_indices"], cand["pos"]
+                                )
+                                if refreshed is None:
+                                    continue
+                                cand = refreshed
+                                win_res = await _scan_overlap_window(cand, None)
+                            curr_idx = cand["curr_idx"]
+                            curr_txt = cand["curr_txt"]
+                            tail_segments = cand["tail_segments"]
+                            prefix_len = cand["prefix_len"]
+                            contrib_indices = cand["contrib_indices"]
+                            all_tool_contrib = cand["all_tool_contrib"]
+                            wv, ws, wf = win_res
+                            if (
+                                wv == "BLOCKED"
+                                and all_tool_contrib
+                                and tool_result_pi_action == "leave_out"
+                                and not observe_only
+                                and self._is_only_pi_and_jailbreak(wf)
+                            ):
+                                ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
+                                self._record_ma_filters(ma_state, ["pi_and_jailbreak"], record_non_blocking_pi=True)
+                                ma_state["prompt_verdict"] = self._merge_verdict(ma_state["prompt_verdict"], "MASKED")
+                                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
+                                for gi in contrib_indices:
+                                    scan_items[gi]["apply_mask"](_TOOL_RESULT_PI_WITHHELD_NOTE)
+                                    current_texts[gi] = _TOOL_RESULT_PI_WITHHELD_NOTE
+                                    mutated_indices.add(gi)
+                                    if 0 <= gi < len(sanitized_prompt):
+                                        sanitized_prompt[gi]["text"] = _TOOL_RESULT_PI_WITHHELD_NOTE
+                                continue
+                            ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
+                            self._record_ma_filters(ma_state, wf, record_non_blocking_pi=(wv != "BLOCKED"))
+                            if wv == "BLOCKED":
+                                ma_state["verdict"] = "BLOCKED"
+                                ma_state["prompt_verdict"] = "BLOCKED"
+                                if not observe_only:
+                                    if 0 <= curr_idx < len(sanitized_prompt):
+                                        sanitized_prompt[curr_idx]["text"] = (
+                                            f"[BLOCKED_BY_MODEL_ARMOR:{','.join(wf) or 'policy'}]"
+                                        )
+                                    blocked_triggered = True
+                                    break
+                                if 0 <= curr_idx < len(sanitized_prompt):
+                                    sanitized_prompt[curr_idx]["text"] = _OBSERVED_VIOLATION
+                                continue
+                            if wv == "MASKED":
+                                ma_state["prompt_verdict"] = self._merge_verdict(ma_state["prompt_verdict"], "MASKED")
+                                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
+                                if not observe_only:
+                                    e_idx, e_start, _ = tail_segments[0]
+                                    new_e = current_texts[e_idx][:e_start] + ws
+                                    scan_items[e_idx]["apply_mask"](new_e)
+                                    current_texts[e_idx] = new_e
+                                    mutated_indices.add(e_idx)
+                                    if 0 <= e_idx < len(sanitized_prompt):
+                                        sanitized_prompt[e_idx]["text"] = new_e
+                                    for m_idx, _, _ in tail_segments[1:]:
+                                        scan_items[m_idx]["apply_mask"]("")
+                                        current_texts[m_idx] = ""
+                                        mutated_indices.add(m_idx)
+                                        if 0 <= m_idx < len(sanitized_prompt):
+                                            sanitized_prompt[m_idx]["text"] = ""
+                                    new_c = curr_txt[prefix_len:]
+                                    scan_items[curr_idx]["apply_mask"](new_c)
+                                    current_texts[curr_idx] = new_c
+                                    mutated_indices.add(curr_idx)
+                                    if 0 <= curr_idx < len(sanitized_prompt):
+                                        sanitized_prompt[curr_idx]["text"] = new_c
 
                 if blocked_triggered:
                     ma_state["prompt_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
@@ -8013,25 +9829,390 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state["sanitized_prompt"] = sanitized_prompt
         return data
 
+    _EXTRA_OBJ_SCAN_ATTRS: Tuple[str, ...] = (
+        "url",
+        "uri",
+        "title",
+        "text",
+        "filename",
+        "content",
+        "renderedContent",
+        "rendered_content",
+        "query",
+        "code",
+        "output",
+        "error",
+        "message",
+        "reason",
+        "command",
+        "working_directory",
+        "diff",
+        "patch",
+        "revised_prompt",
+        "prompt",
+        "arguments",
+        "input",
+        "logs",
+        "domain",
+        "license",
+        "segment",
+        "searchEntryPoint",
+        "search_entry_point",
+        "groundingChunks",
+        "grounding_chunks",
+        "groundingSupports",
+        "grounding_supports",
+        "webSearchQueries",
+        "web_search_queries",
+        "retrievalMetadata",
+        "retrieval_metadata",
+        "web",
+        "retrievedContext",
+        "retrieved_context",
+        "citations",
+        "citationSources",
+        "citation_sources",
+        "sources",
+        "results",
+        "outputs",
+        "queries",
+        "action",
+        "operation",
+        "annotations",
+        "tools",
+        "env",
+    )
+
     @classmethod
     def _collect_json_string_slots(cls, node: Any) -> List[Tuple[str, Callable[[str], None]]]:
-        """Recursively collect mutable non-empty string leaves from nested dicts/lists."""
+        """Iteratively collect mutable non-empty string leaves and non-trivial dict keys in DFS order."""
         slots: List[Tuple[str, Callable[[str], None]]] = []
-        if isinstance(node, dict):
-            for key, val in list(node.items()):
-                if isinstance(val, str):
-                    if val and val != "redacted-by-litellm":
-                        slots.append((val, lambda masked, d=node, k=key: d.__setitem__(k, masked)))
-                elif isinstance(val, (dict, list)):
-                    slots.extend(cls._collect_json_string_slots(val))
-        elif isinstance(node, list):
-            for idx, val in enumerate(node):
-                if isinstance(val, str):
-                    if val and val != "redacted-by-litellm":
-                        slots.append((val, lambda masked, arr=node, i=idx: arr.__setitem__(i, masked)))
-                elif isinstance(val, (dict, list)):
-                    slots.extend(cls._collect_json_string_slots(val))
+        stack: List[Any] = [("node", node)]
+        seen: Set[int] = set()
+        while stack:
+            kind, cur = stack.pop()
+            if kind == "slot":
+                slots.append(cur)
+                continue
+            if isinstance(cur, dict):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                pending: List[Any] = []
+                for key, val in list(cur.items()):
+                    key_box: List[Any] = [key]
+                    if (
+                        isinstance(key, str)
+                        and key
+                        and key != "redacted-by-litellm"
+                        and not _is_trivial_json_key(key)
+                    ):
+                        def _rename_key(
+                            masked: str, d: Dict[str, Any] = cur, kb: List[Any] = key_box
+                        ) -> None:
+                            cur_k = kb[0]
+                            if cur_k in d and masked != cur_k:
+                                target_k = masked
+                                suffix = 1
+                                while target_k in d and target_k != cur_k:
+                                    target_k = f"{masked}_{suffix}"
+                                    suffix += 1
+                                d[target_k] = d.pop(cur_k)
+                                kb[0] = target_k
+
+                        pending.append(("slot", (key, _rename_key)))
+                    if isinstance(val, str):
+                        if val and val != "redacted-by-litellm":
+                            pending.append(
+                                ("slot", (val, lambda masked, d=cur, kb=key_box: d.__setitem__(kb[0], masked)))
+                            )
+                    elif isinstance(val, (dict, list)):
+                        pending.append(("node", val))
+                for entry in reversed(pending):
+                    stack.append(entry)
+            elif isinstance(cur, list):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                pending = []
+                for idx, val in enumerate(cur):
+                    if isinstance(val, str):
+                        if val and val != "redacted-by-litellm":
+                            pending.append(
+                                ("slot", (val, lambda masked, arr=cur, i=idx: arr.__setitem__(i, masked)))
+                            )
+                    elif isinstance(val, (dict, list)):
+                        pending.append(("node", val))
+                for entry in reversed(pending):
+                    stack.append(entry)
         return slots
+
+    @classmethod
+    def _collect_slot_strings_any(cls, node: Any) -> List[Tuple[str, Callable[[str], None]]]:
+        """Collect mutable string slots from nested dicts, lists, and SDK/SimpleNamespace metadata objects."""
+        slots: List[Tuple[str, Callable[[str], None]]] = []
+        stack: List[Any] = [node]
+        seen: Set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur is None or isinstance(cur, (str, bytes, bytearray, int, float, bool)):
+                continue
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if isinstance(cur, dict):
+                pending: List[Any] = []
+                for key, val in list(cur.items()):
+                    key_box: List[Any] = [key]
+                    if (
+                        isinstance(key, str)
+                        and key
+                        and key != "redacted-by-litellm"
+                        and not _is_trivial_json_key(key)
+                    ):
+                        def _rename_key(
+                            masked: str, d: Dict[str, Any] = cur, kb: List[Any] = key_box
+                        ) -> None:
+                            cur_k = kb[0]
+                            if cur_k in d and masked != cur_k:
+                                target_k = masked
+                                suffix = 1
+                                while target_k in d and target_k != cur_k:
+                                    target_k = f"{masked}_{suffix}"
+                                    suffix += 1
+                                d[target_k] = d.pop(cur_k)
+                                kb[0] = target_k
+
+                        slots.append((key, _rename_key))
+                    if isinstance(val, str):
+                        if val and val != "redacted-by-litellm":
+                            slots.append((val, lambda masked, d=cur, kb=key_box: d.__setitem__(kb[0], masked)))
+                    elif val is not None and not isinstance(val, (bytes, bytearray, int, float, bool)):
+                        pending.append(val)
+                for child in reversed(pending):
+                    stack.append(child)
+            elif isinstance(cur, list):
+                pending = []
+                for idx, val in enumerate(cur):
+                    if isinstance(val, str):
+                        if val and val != "redacted-by-litellm":
+                            slots.append((val, lambda masked, arr=cur, i=idx: arr.__setitem__(i, masked)))
+                    elif val is not None and not isinstance(val, (bytes, bytearray, int, float, bool)):
+                        pending.append(val)
+                for child in reversed(pending):
+                    stack.append(child)
+            else:
+                pending = []
+                for attr in cls._EXTRA_OBJ_SCAN_ATTRS:
+                    val = _safe_field(cur, attr)
+                    if val is None or callable(val):
+                        continue
+                    if isinstance(val, str):
+                        if val and val != "redacted-by-litellm":
+                            setter: Callable[[str], None] = (
+                                functools.partial(_set_field, cur, attr)
+                                if _can_set_field(cur, attr)
+                                else (lambda _masked: None)
+                            )
+                            slots.append((val, setter))
+                    elif not isinstance(val, (bytes, bytearray, int, float, bool)):
+                        pending.append(val)
+                for child in reversed(pending):
+                    stack.append(child)
+        return slots
+
+    @staticmethod
+    def _batch_items_with_nonce(
+        items: List[Any],
+        get_text: Callable[[Any], str],
+    ) -> Tuple[str, List[List[Any]]]:
+        """Group items into nonce-delimited batches under Model Armor's 65,536-token limit."""
+        texts = [get_text(it) for it in items]
+        marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
+        while any(marker in txt for txt in texts):
+            marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
+        sep = f"\n{marker}\n"
+        sep_chars = len(sep)
+        sep_tokens = (len(sep.encode("utf-8")) + 3) // 4
+
+        chunks: List[List[Any]] = []
+        cur_chunk: List[Any] = []
+        cur_chars = 0
+        cur_tokens = 0
+        for item, txt in zip(items, texts):
+            t_chars = len(txt)
+            t_tokens = (len(txt.encode("utf-8", errors="ignore")) + 3) // 4
+            add_chars = t_chars + (sep_chars if cur_chunk else 0)
+            add_tokens = t_tokens + (sep_tokens if cur_chunk else 0)
+            if cur_chunk and (
+                cur_chars + add_chars > MODEL_ARMOR_TOOL_BATCH_MAX_CHARS
+                or cur_tokens + add_tokens > MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
+            ):
+                chunks.append(cur_chunk)
+                cur_chunk = [item]
+                cur_chars = t_chars
+                cur_tokens = t_tokens
+            else:
+                cur_chunk.append(item)
+                cur_chars += add_chars
+                cur_tokens += add_tokens
+        if cur_chunk:
+            chunks.append(cur_chunk)
+        return sep, chunks
+
+    async def _scan_prompt_text_single(
+        self,
+        text: str,
+        *,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[str, str, List[str]]:
+        """Scan one prompt string, reusing `_scan_long_text` overlapping chunker when oversized."""
+        if not text:
+            return "PASS", text, []
+        limit = (
+            MODEL_ARMOR_TOOL_BATCH_MAX_CHARS
+            if text.isascii()
+            else MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
+        )
+        if len(text) <= limit:
+            return await self._sanitize_text(
+                "sanitizeUserPrompt",
+                text,
+                direction="prompt",
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+
+        acc_verdict = ["PASS"]
+        acc_filters: List[str] = []
+        out_box = [text]
+        dummy_state: Dict[str, Any] = {}
+
+        async def _prompt_slot(
+            chunk_txt: str,
+            _setter: Callable[[str], None],
+            _ma_state: Dict[str, Any],
+            **_kw: Any,
+        ) -> Tuple[bool, str]:
+            verdict, san_txt, filters = await self._sanitize_text(
+                "sanitizeUserPrompt",
+                chunk_txt,
+                direction="prompt",
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            for flt in filters:
+                if flt not in acc_filters:
+                    acc_filters.append(flt)
+            acc_verdict[0] = self._merge_verdict(acc_verdict[0], verdict)
+            if verdict == "BLOCKED":
+                return False, chunk_txt
+            return (verdict == "MASKED"), (san_txt if verdict == "MASKED" else chunk_txt)
+
+        await self._scan_long_text(
+            text,
+            limit,
+            lambda masked: out_box.__setitem__(0, masked),
+            dummy_state,
+            direction="prompt",
+            scan_slot_fn=_prompt_slot,
+            request_data=request_data,
+            user_api_key_dict=user_api_key_dict,
+        )
+        if acc_verdict[0] == "BLOCKED":
+            return "BLOCKED", "", acc_filters
+        if acc_verdict[0] == "MASKED":
+            return "MASKED", out_box[0], acc_filters
+        return "PASS", text, acc_filters
+
+    async def _scan_prompt_texts_batched(
+        self,
+        texts: List[str],
+        *,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Dict[str, Tuple[str, str, List[str]]]:
+        """Scan unique prompt strings in nonce-delimited batches with per-item fallback on hit/error."""
+        results: Dict[str, Tuple[str, str, List[str]]] = {}
+        if not texts:
+            return results
+        if len(texts) == 1:
+            results[texts[0]] = await self._scan_prompt_text_single(
+                texts[0], request_data=request_data, user_api_key_dict=user_api_key_dict
+            )
+            return results
+
+        sep, chunks = self._batch_items_with_nonce(texts, lambda t: t)
+        sem = asyncio.Semaphore(self._max_concurrency)
+
+        async def _scan_one(raw_txt: str) -> Tuple[str, Tuple[str, str, List[str]]]:
+            async with sem:
+                res = await self._scan_prompt_text_single(
+                    raw_txt, request_data=request_data, user_api_key_dict=user_api_key_dict
+                )
+            return raw_txt, res
+
+        for chunk in chunks:
+            if len(chunk) == 1:
+                results[chunk[0]] = await self._scan_prompt_text_single(
+                    chunk[0], request_data=request_data, user_api_key_dict=user_api_key_dict
+                )
+                continue
+            joined = sep.join(chunk)
+            limit = (
+                MODEL_ARMOR_TOOL_BATCH_MAX_CHARS
+                if joined.isascii()
+                else MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
+            )
+            if len(joined) > limit:
+                for raw_txt, raw_res in await asyncio.gather(*(_scan_one(t) for t in chunk)):
+                    results[raw_txt] = raw_res
+                continue
+            probe_ok = False
+            probe_verdict = "BLOCKED"
+            probe_filters: List[str] = []
+            try:
+                probe_verdict, _, probe_filters = await self._sanitize_text(
+                    "sanitizeUserPrompt",
+                    joined,
+                    direction="prompt",
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                    handle_unavailable=False,
+                )
+                probe_ok = True
+            except HTTPException as exc:
+                err_code = str((exc.headers or {}).get("X-AGY-Error-Code") or "")
+                if exc.status_code == 503 and err_code == "MODEL_ARMOR_RATE_LIMITED":
+                    if isinstance(request_data, dict):
+                        await self._handle_model_armor_unavailable(
+                            user_api_key_dict=user_api_key_dict,
+                            data=request_data,
+                            stage="prompt",
+                            error_code="MODEL_ARMOR_RATE_LIMITED",
+                            event="model_armor_quota_exceeded",
+                        )
+                    raise
+                logger.warning(
+                    "Batched Model Armor prompt check failed (status=%s); falling back to per-item scan",
+                    exc.status_code,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Batched Model Armor prompt check failed (%s); falling back to per-item scan",
+                    exc,
+                )
+            if probe_ok and probe_verdict == "PASS":
+                for raw_txt in chunk:
+                    results[raw_txt] = ("PASS", raw_txt, list(probe_filters))
+                continue
+            for raw_txt, raw_res in await asyncio.gather(*(_scan_one(t) for t in chunk)):
+                results[raw_txt] = raw_res
+        return results
 
     async def _scan_response_text_slot(
         self,
@@ -8042,12 +10223,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, str]:
         """Scan one response text leaf via Model Armor and apply BLOCKED/MASKED/PASS handling."""
+        if dedup_cache is not None and text in dedup_cache:
+            cached_masked, cached_san = dedup_cache[text]
+            if cached_masked and not observe_only:
+                setter(cached_san)
+                return True, cached_san
+            return False, cached_san
         # A character has at most 4 bytes, and 4 bytes are counted as one token.
         limit = MODEL_ARMOR_TOOL_BATCH_MAX_CHARS if text.isascii() else MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
         if len(text) > limit:
-            return await self._scan_long_text(
+            did_mut, san_long = await self._scan_long_text(
                 text,
                 limit,
                 setter,
@@ -8056,6 +10244,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 request_data=request_data,
                 user_api_key_dict=user_api_key_dict,
             )
+            if dedup_cache is not None and len(dedup_cache) < 256 and san_long != _OBSERVED_VIOLATION:
+                dedup_cache[text] = (did_mut, san_long)
+            return did_mut, san_long
         t0 = time.monotonic()
         try:
             verdict, sanitized_text, filters = await self._sanitize_text(
@@ -8112,17 +10303,29 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ma_state["response_verdict"], "MASKED"
             )
             ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
+            if dedup_cache is not None and len(dedup_cache) < 256:
+                dedup_cache[text] = (mutated, sanitized_text)
             return mutated, sanitized_text
         ma_state["response_verdict"] = self._merge_verdict(
             ma_state["response_verdict"], "PASS"
         )
         ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
+        if dedup_cache is not None and len(dedup_cache) < 256:
+            dedup_cache[text] = (False, text)
         return False, text
 
     async def _scan_long_text(
-        self, text: str, limit: int, setter: Callable[[str], None], ma_state: Dict[str, Any], **who: Any
+        self,
+        text: str,
+        limit: int,
+        setter: Callable[[str], None],
+        ma_state: Dict[str, Any],
+        *,
+        direction: str = "response",
+        scan_slot_fn: Optional[Callable[..., Any]] = None,
+        **who: Any,
     ) -> Tuple[bool, str]:
-        """Check a text that is too long for one call in several windows."""
+        """Check a text that is too long for one call in overlapping windows."""
         window = max(limit // 2, limit - 2 * self._sse_overlap_chars)  # leaves room for the longest overlap
         state: Dict[str, str] = {}
         checked: List[str] = []
@@ -8132,13 +10335,45 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             end = start + window
             if end < len(text):
                 end = max(start + 1, _last_word_border(text, end, min(self._sse_overlap_chars, end - start - 1)))
-            masked, part = await self._check_window(text[start:end], state, ma_state, **who)
+            slice_txt = text[start:end]
+            prev_overlap = state.get("tail", "")
+            raw_box: List[str] = []
+            masked, part = await self._check_window(
+                slice_txt,
+                state,
+                ma_state,
+                direction=direction,
+                scan_slot_fn=scan_slot_fn,
+                raw_out_box=raw_box if direction == "prompt" else None,
+                **who,
+            )
+            if (
+                direction == "prompt"
+                and masked
+                and prev_overlap
+                and checked
+                and raw_box
+                and not raw_box[0].startswith(prev_overlap)
+                and not raw_box[0].endswith(slice_txt)
+            ):
+                same = len(os.path.commonprefix([raw_box[0], prev_overlap]))
+                dropped = prev_overlap[same:]
+                if (
+                    dropped
+                    and checked[-1].endswith(dropped)
+                    and not any(
+                        prev_overlap[pos : pos + 4] in raw_box[0][same:]
+                        for pos in range(same, len(prev_overlap) - 3)
+                    )
+                ):
+                    checked[-1] = checked[-1][: -len(dropped)]
             any_masked = any_masked or masked
             checked.append(part)
             start = end
+        joined_out = "".join(checked)
         if any_masked:
-            setter("".join(checked))
-        return any_masked, "".join(checked)
+            setter(joined_out)
+        return any_masked, joined_out
 
     def _overlap_tail(self, text: str) -> str:
         """Return the end of a window that is scanned again together with the next one.
@@ -8149,7 +10384,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         return text[_last_word_border(text, max(0, len(text) - size), size) :]
 
     async def _check_window(
-        self, new_text: str, state: Dict[str, str], ma_state: Dict[str, Any], **who: Any
+        self,
+        new_text: str,
+        state: Dict[str, str],
+        ma_state: Dict[str, Any],
+        *,
+        direction: str = "response",
+        scan_slot_fn: Optional[Callable[..., Any]] = None,
+        raw_out_box: Optional[List[str]] = None,
+        **who: Any,
     ) -> Tuple[bool, str]:
         """Check the next part of a text together with the end of the part before it (`state["tail"]`).
 
@@ -8157,17 +10400,30 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         """
         overlap = state.get("tail", "")
         text = overlap + new_text
-        masked, checked = await self._scan_response_text_slot(text, lambda _: None, ma_state, **who)
+        slot_fn = scan_slot_fn or self._scan_response_text_slot
+        masked, checked = await slot_fn(text, lambda _: None, ma_state, **who)
+        if raw_out_box is not None:
+            raw_out_box.append(checked)
         state["tail"] = self._overlap_tail(checked if masked else text)
         if checked == text:
             checked = new_text
         elif masked:
-            checked = await self._without_overlap(overlap, new_text, checked, **who)
+            checked = await self._without_overlap(
+                overlap, new_text, checked, direction=direction, **who
+            )
         elif checked != _OBSERVED_VIOLATION:
             checked = checked[len(os.path.commonprefix([checked, overlap])) :]
         return masked, checked
 
-    async def _without_overlap(self, overlap: str, new_text: str, masked: str, **who: Any) -> str:
+    async def _without_overlap(
+        self,
+        overlap: str,
+        new_text: str,
+        masked: str,
+        *,
+        direction: str = "response",
+        **who: Any,
+    ) -> str:
         """Return the part of a masked window that the client does not have yet."""
         if masked.startswith(overlap):
             return masked[len(overlap) :]
@@ -8179,12 +10435,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return rest  # it starts with an item that begins in the overlap and ends in the new text
 
         # Text that is already sent is still in `rest`. Mask both parts alone to find where it ends.
+        eff_method = "sanitizeUserPrompt" if direction == "prompt" else "sanitizeModelResponse"
         alone = []
         for part in (overlap, new_text):
             verdict, part_masked, _ = await self._sanitize_text(
-                "sanitizeModelResponse",
+                eff_method,
                 part,
-                direction="response",
+                direction=direction,
                 request_data=who.get("request_data"),
                 user_api_key_dict=who.get("user_api_key_dict"),
             )
@@ -8201,6 +10458,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
         """Scan tool-call string leaves in nonce-delimited batches under the 65,536-token limit.
 
@@ -8219,46 +10477,30 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 observe_only=observe_only,
                 request_data=request_data,
                 user_api_key_dict=user_api_key_dict,
+                dedup_cache=dedup_cache,
             )
             return did_mutate, [san_txt]
 
-        marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
-        while any(marker in txt for txt, _ in slots):
-            marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
-        sep = f"\n{marker}\n"
-        sep_chars = len(sep)
-        sep_tokens = (len(sep.encode("utf-8")) + 3) // 4
-
-        chunks: List[List[Tuple[str, Callable[[str], None]]]] = []
-        cur_chunk: List[Tuple[str, Callable[[str], None]]] = []
-        cur_chars = 0
-        cur_tokens = 0
-        for slot in slots:
-            txt = slot[0]
-            t_chars = len(txt)
-            t_tokens = (len(txt.encode("utf-8", errors="ignore")) + 3) // 4
-            add_chars = t_chars + (sep_chars if cur_chunk else 0)
-            add_tokens = t_tokens + (sep_tokens if cur_chunk else 0)
-            if cur_chunk and (
-                cur_chars + add_chars > MODEL_ARMOR_TOOL_BATCH_MAX_CHARS
-                or cur_tokens + add_tokens > MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
-            ):
-                chunks.append(cur_chunk)
-                cur_chunk = [slot]
-                cur_chars = t_chars
-                cur_tokens = t_tokens
-            else:
-                cur_chunk.append(slot)
-                cur_chars += add_chars
-                cur_tokens += add_tokens
-        if cur_chunk:
-            chunks.append(cur_chunk)
-
         mutated = False
-        out_texts: List[str] = []
+        resolved_out: List[Optional[str]] = [None] * len(slots)
+        pending_slots: List[Tuple[int, str, Callable[[str], None]]] = []
+        for idx, (leaf_text, leaf_setter) in enumerate(slots):
+            if dedup_cache is not None and leaf_text in dedup_cache:
+                c_masked, c_san = dedup_cache[leaf_text]
+                if c_masked and not observe_only:
+                    leaf_setter(c_san)
+                    mutated = True
+                resolved_out[idx] = c_san
+            else:
+                pending_slots.append((idx, leaf_text, leaf_setter))
+
+        if not pending_slots:
+            return mutated, [s or "" for s in resolved_out]
+
+        sep, chunks = self._batch_items_with_nonce(pending_slots, lambda entry: entry[1])
         for chunk in chunks:
             if len(chunk) == 1:
-                leaf_text, leaf_setter = chunk[0]
+                idx, leaf_text, leaf_setter = chunk[0]
                 did_mutate, san_txt = await self._scan_response_text_slot(
                     leaf_text,
                     leaf_setter,
@@ -8266,12 +10508,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     observe_only=observe_only,
                     request_data=request_data,
                     user_api_key_dict=user_api_key_dict,
+                    dedup_cache=dedup_cache,
                 )
                 mutated = mutated or did_mutate
-                out_texts.append(san_txt)
+                resolved_out[idx] = san_txt
                 continue
 
-            joined = sep.join(txt for txt, _ in chunk)
+            joined = sep.join(txt for _, txt, _ in chunk)
             t0 = time.monotonic()
             probe_ok = False
             probe_verdict = "BLOCKED"
@@ -8330,10 +10573,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     ma_state["response_verdict"], "PASS"
                 )
                 ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
-                out_texts.extend(txt for txt, _ in chunk)
+                for idx, txt, _ in chunk:
+                    resolved_out[idx] = txt
+                    if dedup_cache is not None and len(dedup_cache) < 256:
+                        dedup_cache[txt] = (False, txt)
                 continue
 
-            for leaf_text, leaf_setter in chunk:
+            for idx, leaf_text, leaf_setter in chunk:
                 did_mutate, san_txt = await self._scan_response_text_slot(
                     leaf_text,
                     leaf_setter,
@@ -8341,11 +10587,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     observe_only=observe_only,
                     request_data=request_data,
                     user_api_key_dict=user_api_key_dict,
+                    dedup_cache=dedup_cache,
                 )
                 mutated = mutated or did_mutate
-                out_texts.append(san_txt)
+                resolved_out[idx] = san_txt
 
-        return mutated, out_texts
+        return mutated, [s or "" for s in resolved_out]
 
     async def _sanitize_tool_args_value(
         self,
@@ -8356,10 +10603,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
         """Sanitize structured dict/list or JSON-string tool-call arguments preserving valid JSON."""
         if isinstance(value, (dict, list)):
-            slots = self._collect_json_string_slots(value)
+            slots = self._collect_slot_strings_any(value)
             if not slots:
                 return False, []
             return await self._scan_response_text_slots_batched(
@@ -8368,9 +10616,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 observe_only=observe_only,
                 request_data=request_data,
                 user_api_key_dict=user_api_key_dict,
+                dedup_cache=dedup_cache,
             )
 
         if isinstance(value, str) and value and value != "redacted-by-litellm":
+            if dedup_cache is not None and value in dedup_cache:
+                c_masked, c_san = dedup_cache[value]
+                if c_masked and not observe_only:
+                    write_back(c_san)
+                    return True, [c_san]
+                return False, [c_san]
+
             parsed: Any = None
             parsed_ok = False
             try:
@@ -8389,9 +10645,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     observe_only=observe_only,
                     request_data=request_data,
                     user_api_key_dict=user_api_key_dict,
+                    dedup_cache=dedup_cache,
                 )
                 if mutated and not observe_only:
-                    write_back(json.dumps(parsed, ensure_ascii=False))
+                    dumped = json.dumps(parsed, ensure_ascii=False)
+                    write_back(dumped)
+                    if dedup_cache is not None and len(dedup_cache) < 256:
+                        dedup_cache[value] = (True, dumped)
+                elif dedup_cache is not None and len(dedup_cache) < 256 and _OBSERVED_VIOLATION not in out_texts:
+                    dedup_cache[value] = (False, value)
                 return mutated, out_texts
 
             if parsed_ok and isinstance(parsed, str):
@@ -8405,9 +10667,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     observe_only=observe_only,
                     request_data=request_data,
                     user_api_key_dict=user_api_key_dict,
+                    dedup_cache=dedup_cache,
                 )
                 if did_mutate and not observe_only:
-                    write_back(json.dumps(box[0], ensure_ascii=False))
+                    dumped = json.dumps(box[0], ensure_ascii=False)
+                    write_back(dumped)
+                    if dedup_cache is not None and len(dedup_cache) < 256:
+                        dedup_cache[value] = (True, dumped)
+                elif dedup_cache is not None and len(dedup_cache) < 256 and san_txt != _OBSERVED_VIOLATION:
+                    dedup_cache[value] = (False, value)
                 return did_mutate, [san_txt]
 
             # Raw non-JSON or partial JSON string fallback
@@ -8418,10 +10686,158 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 observe_only=observe_only,
                 request_data=request_data,
                 user_api_key_dict=user_api_key_dict,
+                dedup_cache=dedup_cache,
             )
             return did_mutate, [san_txt]
 
         return False, []
+
+    async def _sanitize_genai_part_extras(
+        self,
+        part: Any,
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
+    ) -> Tuple[bool, List[str]]:
+        """Sanitize GenAI `executableCode`, `codeExecutionResult`, and text `inlineData` on a part."""
+        mutated = False
+        sanitized_texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
+        }
+        exec_code = _safe_field(part, "executableCode") or _safe_field(part, "executable_code")
+        if exec_code is not None:
+            code_txt = _safe_field(exec_code, "code")
+            if isinstance(code_txt, str) and code_txt and code_txt != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    code_txt,
+                    functools.partial(_set_field, exec_code, "code"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+                sanitized_texts.append(san_txt)
+
+        code_res = _safe_field(part, "codeExecutionResult") or _safe_field(part, "code_execution_result")
+        if code_res is not None:
+            out_txt = _safe_field(code_res, "output")
+            if isinstance(out_txt, str) and out_txt and out_txt != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    out_txt,
+                    functools.partial(_set_field, code_res, "output"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+                sanitized_texts.append(san_txt)
+
+        inline_data = _safe_field(part, "inlineData") or _safe_field(part, "inline_data")
+        if inline_data is not None:
+            raw_mime = (
+                str(_safe_field(inline_data, "mimeType") or _safe_field(inline_data, "mime_type") or "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            raw_b64 = _safe_field(inline_data, "data")
+            if isinstance(raw_b64, str) and raw_b64 and _is_text_inline_mime(raw_mime):
+                chunks, err = _decode_inline_text_b64_chunks(raw_b64)
+                if err == "too_large":
+                    self._record_ma_filters(ma_state, ["inline_text_too_large"])
+                    ma_state["verdict"] = "BLOCKED"
+                    ma_state["response_verdict"] = "BLOCKED"
+                    if not observe_only:
+                        ctx_ma = _resolve_global_trusted_ctx(request_data)
+                        raise HTTPException(
+                            status_code=400,
+                            detail=_format_refusal_detail(
+                                400,
+                                "MODEL_ARMOR_RESPONSE_BLOCKED: Response inline text exceeds maximum scannable size.",
+                                data=request_data,
+                            ),
+                            headers=_build_rejection_headers(
+                                "MODEL_ARMOR_RESPONSE_BLOCKED",
+                                "model_armor_response",
+                                request_id=str((ctx_ma or {}).get("request_id") or ""),
+                                trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                                extra={
+                                    "X-AGY-Model-Armor-Verdict": "BLOCKED",
+                                    "X-AGY-Model-Armor-Findings": ",".join(
+                                        str(f) for f in (ma_state.get("matched_filters") or [])
+                                    ),
+                                },
+                            ),
+                        )
+                elif chunks:
+                    full_txt = "".join(chunks)
+
+                    def _set_inline_b64(masked: str, ind: Any = inline_data) -> None:
+                        _set_field(
+                            ind,
+                            "data",
+                            base64.b64encode(masked.encode("utf-8", errors="replace")).decode("ascii"),
+                        )
+
+                    did_mut, san_txt = await self._scan_response_text_slot(
+                        full_txt,
+                        _set_inline_b64,
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or did_mut
+                    sanitized_texts.append(san_txt)
+        return mutated, sanitized_texts
+
+    async def _sanitize_genai_candidate_meta(
+        self,
+        container: Any,
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
+    ) -> bool:
+        """Sanitize GenAI `groundingMetadata`/`citationMetadata` and strip `logprobsResult` in enforce mode."""
+        mutated = False
+        for meta_key in (
+            "groundingMetadata",
+            "grounding_metadata",
+            "citationMetadata",
+            "citation_metadata",
+        ):
+            meta = _safe_field(container, meta_key)
+            if meta is not None:
+                slots = self._collect_slot_strings_any(meta)
+                if slots:
+                    m_mut, _ = await self._scan_response_text_slots_batched(
+                        slots,
+                        ma_state,
+                        observe_only=observe_only,
+                        request_data=request_data,
+                        user_api_key_dict=user_api_key_dict,
+                        dedup_cache=dedup_cache,
+                    )
+                    mutated = mutated or m_mut
+        if not observe_only:
+            for lp_key in ("logprobsResult", "logprobs_result"):
+                if isinstance(container, dict) and lp_key in container:
+                    container.pop(lp_key, None)
+                    mutated = True
+                elif (
+                    not isinstance(container, dict)
+                    and _safe_field(container, lp_key) is not None
+                    and _can_set_field(container, lp_key)
+                ):
+                    _set_field(container, lp_key, None)
+                    mutated = True
+        return mutated
 
     async def _sanitize_genai_candidates(
         self,
@@ -8431,58 +10847,117 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize candidates[*].content.parts[*].text and functionCall.args in-place."""
+        """Sanitize candidates[*].content.parts[*] (text, functionCall, code, inlineData) and metadata."""
         candidates = _safe_field(response_obj, "candidates")
         if not isinstance(candidates, list):
             return False, []
 
         mutated = False
         sanitized_texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
+        }
         for cand in candidates:
             content = _safe_field(cand, "content")
             parts = _safe_field(content, "parts")
-            if not isinstance(parts, list):
-                continue
-            for part in parts:
-                text = _safe_field(part, "text")
-                if isinstance(text, str) and text and text != "redacted-by-litellm":
-                    setter: Callable[[str], None] = (
-                        (lambda m_txt, p=part: p.__setitem__("text", m_txt))
-                        if isinstance(part, dict)
-                        else (lambda m_txt, p=part: setattr(p, "text", m_txt))
-                    )
-                    did_mutate, san_txt = await self._scan_response_text_slot(
-                        text,
-                        setter,
-                        ma_state,
-                        observe_only=observe_only,
-                        request_data=request_data,
-                        user_api_key_dict=user_api_key_dict,
-                    )
-                    mutated = mutated or did_mutate
-                    sanitized_texts.append(san_txt)
+            if isinstance(parts, list):
+                for part in parts:
+                    text = _safe_field(part, "text")
+                    if isinstance(text, str) and text and text != "redacted-by-litellm":
+                        def _set_part_text(m_txt: str, p: Any = part) -> None:
+                            _set_field(p, "text", m_txt)
+                            if _safe_field(p, "thought") is True:
+                                if isinstance(p, dict):
+                                    p.pop("thoughtSignature", None)
+                                    p.pop("thought_signature", None)
+                                else:
+                                    for sk in ("thoughtSignature", "thought_signature"):
+                                        if hasattr(p, sk) and _can_set_field(p, sk):
+                                            _set_field(p, sk, None)
 
-                fc = _safe_field(part, "functionCall") or _safe_field(part, "function_call")
-                if fc is not None:
-                    args = _safe_field(fc, "args")
-                    if args is not None:
-                        write_args: Callable[[Any], None] = (
-                            (lambda val, f=fc: f.__setitem__("args", val))
-                            if isinstance(fc, dict)
-                            else (lambda val, f=fc: setattr(f, "args", val))
-                        )
-                        fc_mutated, fc_texts = await self._sanitize_tool_args_value(
-                            args,
-                            write_args,
+                        did_mutate, san_txt = await self._scan_response_text_slot(
+                            text,
+                            _set_part_text,
                             ma_state,
-                            observe_only=observe_only,
-                            request_data=request_data,
-                            user_api_key_dict=user_api_key_dict,
+                            **who,
                         )
-                        mutated = mutated or fc_mutated
-                        sanitized_texts.extend(fc_texts)
+                        mutated = mutated or did_mutate
+                        sanitized_texts.append(san_txt)
+
+                    fc = _safe_field(part, "functionCall") or _safe_field(part, "function_call")
+                    if fc is not None:
+                        args = _safe_field(fc, "args")
+                        if args is not None:
+                            write_args: Callable[[Any], None] = (
+                                (lambda val, f=fc: f.__setitem__("args", val))
+                                if isinstance(fc, dict)
+                                else (lambda val, f=fc: setattr(f, "args", val))
+                            )
+                            fc_mutated, fc_texts = await self._sanitize_tool_args_value(
+                                args,
+                                write_args,
+                                ma_state,
+                                **who,
+                            )
+                            mutated = mutated or fc_mutated
+                            sanitized_texts.extend(fc_texts)
+
+                    ex_mut, ex_texts = await self._sanitize_genai_part_extras(part, ma_state, **who)
+                    mutated = mutated or ex_mut
+                    sanitized_texts.extend(ex_texts)
+
+            meta_mut = await self._sanitize_genai_candidate_meta(cand, ma_state, **who)
+            mutated = mutated or meta_mut
+        top_meta_mut = await self._sanitize_genai_candidate_meta(response_obj, ma_state, **who)
+        mutated = mutated or top_meta_mut
         return mutated, sanitized_texts
+
+    _RESPONSES_EXTRA_TOOL_FIELDS: Tuple[str, ...] = (
+        "arguments",
+        "input",
+        "action",
+        "operation",
+        "code",
+        "outputs",
+        "queries",
+        "results",
+        "tools",
+        "command",
+        "diff",
+        "patch",
+        "revised_prompt",
+        "prompt",
+        "reason",
+        "output",
+        "error",
+    )
+
+    async def _sanitize_field_any(
+        self,
+        holder: Any,
+        field: str,
+        ma_state: Dict[str, Any],
+        who: Dict[str, Any],
+    ) -> Tuple[bool, List[str]]:
+        val = _safe_field(holder, field)
+        if val is None:
+            return False, []
+        if isinstance(val, (str, dict, list)):
+            writer: Callable[[Any], None] = (
+                functools.partial(_set_field, holder, field)
+                if _can_set_field(holder, field)
+                else (lambda _v: None)
+            )
+            return await self._sanitize_tool_args_value(val, writer, ma_state, **who)
+        slots = self._collect_slot_strings_any(val)
+        if not slots:
+            return False, []
+        return await self._scan_response_text_slots_batched(slots, ma_state, **who)
 
     async def _sanitize_responses_output_item(
         self,
@@ -8492,6 +10967,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
         """Sanitize one OpenAI Responses API output item (dict or object) in-place."""
         if item is None:
@@ -8502,64 +10978,55 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "observe_only": observe_only,
             "request_data": request_data,
             "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
         }
         item_type = str(_safe_field(item, "type") or "").strip().lower()
         if item_type == "function_call":
-            raw_args = _safe_field(item, "arguments")
-            if raw_args is not None:
-                fc_mut, fc_texts = await self._sanitize_tool_args_value(
-                    raw_args,
-                    functools.partial(_set_field, item, "arguments"),
-                    ma_state,
-                    **who,
-                )
-                mutated = mutated or fc_mut
-                sanitized_texts.extend(fc_texts)
+            fc_mut, fc_texts = await self._sanitize_field_any(item, "arguments", ma_state, who)
+            mutated = mutated or fc_mut
+            sanitized_texts.extend(fc_texts)
         elif item_type == "mcp_call":
-            for arg_key in ("arguments", "input"):
-                raw_args = _safe_field(item, arg_key)
-                if raw_args is not None:
-                    mc_mut, mc_texts = await self._sanitize_tool_args_value(
-                        raw_args,
-                        functools.partial(_set_field, item, arg_key),
-                        ma_state,
-                        **who,
-                    )
-                    mutated = mutated or mc_mut
-                    sanitized_texts.extend(mc_texts)
+            for arg_key in ("arguments", "input", "output", "error"):
+                mc_mut, mc_texts = await self._sanitize_field_any(item, arg_key, ma_state, who)
+                mutated = mutated or mc_mut
+                sanitized_texts.extend(mc_texts)
         elif item_type == "custom_tool_call":
-            raw_input = _safe_field(item, "input")
-            if raw_input is not None:
-                ct_mut, ct_texts = await self._sanitize_tool_args_value(
-                    raw_input,
-                    functools.partial(_set_field, item, "input"),
-                    ma_state,
-                    **who,
-                )
-                mutated = mutated or ct_mut
-                sanitized_texts.extend(ct_texts)
+            ct_mut, ct_texts = await self._sanitize_field_any(item, "input", ma_state, who)
+            mutated = mutated or ct_mut
+            sanitized_texts.extend(ct_texts)
         elif item_type == "local_shell_call":
-            action = _safe_field(item, "action")
-            if isinstance(action, list):
-                ls_mut, ls_texts = await self._sanitize_tool_args_value(
-                    action,
-                    functools.partial(_set_field, item, "action"),
-                    ma_state,
-                    **who,
-                )
-                mutated = mutated or ls_mut
-                sanitized_texts.extend(ls_texts)
-            elif action is not None:
-                cmd = _safe_field(action, "command")
-                if cmd is not None:
-                    ls_mut, ls_texts = await self._sanitize_tool_args_value(
-                        cmd,
-                        functools.partial(_set_field, action, "command"),
-                        ma_state,
-                        **who,
-                    )
-                    mutated = mutated or ls_mut
-                    sanitized_texts.extend(ls_texts)
+            ls_mut, ls_texts = await self._sanitize_field_any(item, "action", ma_state, who)
+            mutated = mutated or ls_mut
+            sanitized_texts.extend(ls_texts)
+        elif item_type in (
+            "function_call_output",
+            "custom_tool_call_output",
+            "local_shell_call_output",
+            "shell_call_output",
+            "apply_patch_call_output",
+            "computer_call_output",
+        ):
+            for out_key in ("output", "error"):
+                o_mut, o_texts = await self._sanitize_field_any(item, out_key, ma_state, who)
+                mutated = mutated or o_mut
+                sanitized_texts.extend(o_texts)
+        elif item_type in (
+            "code_interpreter_call",
+            "file_search_call",
+            "web_search_call",
+            "image_generation_call",
+            "shell_call",
+            "apply_patch_call",
+            "computer_call",
+            "mcp_list_tools",
+            "mcp_approval_request",
+            "mcp_approval_response",
+        ):
+            for field_key in self._RESPONSES_EXTRA_TOOL_FIELDS:
+                if _safe_field(item, field_key) is not None:
+                    f_mut, f_texts = await self._sanitize_field_any(item, field_key, ma_state, who)
+                    mutated = mutated or f_mut
+                    sanitized_texts.extend(f_texts)
         elif item_type == "message":
             content = _safe_field(item, "content")
             if isinstance(content, list):
@@ -8575,6 +11042,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             )
                             mutated = mutated or did_mut
                             sanitized_texts.append(san_txt)
+                    annotations = _safe_field(blk, "annotations")
+                    if isinstance(annotations, list) and annotations:
+                        ann_slots = self._collect_slot_strings_any(annotations)
+                        if ann_slots:
+                            a_mut, _ = await self._scan_response_text_slots_batched(
+                                ann_slots, ma_state, **who
+                            )
+                            mutated = mutated or a_mut
         elif item_type == "reasoning":
             for section_key in ("summary", "content"):
                 blocks = _safe_field(item, section_key)
@@ -8599,8 +11074,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize an OpenAI Responses API response object (`output[*]` and `output_text`)."""
+        """Sanitize an OpenAI Responses API response object (`output[*]`, `output_text`, `error`, `incomplete_details`)."""
         if container is None:
             return False, []
         mutated = False
@@ -8609,6 +11085,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "observe_only": observe_only,
             "request_data": request_data,
             "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
         }
         output_items = _safe_field(container, "output")
         has_output_items = isinstance(output_items, list) and len(output_items) > 0
@@ -8640,6 +11117,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 )
                 mutated = mutated or ot_mut
                 sanitized_texts.append(ot_txt)
+        for env_key in ("error", "incomplete_details"):
+            if _safe_field(container, env_key) is not None:
+                e_mut, _ = await self._sanitize_field_any(container, env_key, ma_state, who)
+                mutated = mutated or e_mut
         return mutated, sanitized_texts
 
     async def _sanitize_non_native_response(
@@ -8650,15 +11131,25 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize OpenAI text/thoughts/tool_calls and Anthropic text/tool_use inputs in-place."""
+        """Sanitize OpenAI text/thoughts/tool_calls, Anthropic text/thinking/tool_use, and Responses events."""
         mutated = False
         sanitized_texts: List[str] = []
         who = {
             "observe_only": observe_only,
             "request_data": request_data,
             "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
         }
+
+        def _make_thinking_setter(holder: Any) -> Callable[[str], None]:
+            def _setter(m_txt: str, h: Any = holder) -> None:
+                _set_field(h, "thinking", m_txt)
+                _strip_block_signature(h)
+                ma_state["_thoughts_masked"] = True
+
+            return _setter
 
         # 1. OpenAI choices[*].message / choices[*].delta (thoughts, content, refusal, all kinds of tool calls)
         choices = _safe_field(response_obj, "choices")
@@ -8675,6 +11166,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         did_mutate, _ = await self._scan_response_text_slot(
                             thoughts, functools.partial(_replace_thoughts, container), ma_state, **who
                         )
+                        if did_mutate:
+                            ma_state["_thoughts_masked"] = True
                         mutated = mutated or did_mutate
 
                     for _, holder, field in _answer_texts(container):
@@ -8697,7 +11190,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         mutated = mutated or tc_mut
                         sanitized_texts.extend(tc_texts)
 
-        # 2. Anthropic content[*] (`text` and `tool_use.input`)
+        # 2. Anthropic content[*] (`text`, `thinking`, and `tool_use.input`)
         anth_content = _safe_field(response_obj, "content")
         if isinstance(anth_content, list):
             for block in anth_content:
@@ -8712,12 +11205,20 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         txt,
                         b_setter,
                         ma_state,
-                        observe_only=observe_only,
-                        request_data=request_data,
-                        user_api_key_dict=user_api_key_dict,
+                        **who,
                     )
                     mutated = mutated or did_mutate
                     sanitized_texts.append(san_txt)
+
+                thinking_txt = _safe_field(block, "thinking")
+                if isinstance(thinking_txt, str) and thinking_txt and thinking_txt != "redacted-by-litellm":
+                    th_mut, _ = await self._scan_response_text_slot(
+                        thinking_txt,
+                        _make_thinking_setter(block),
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or th_mut
 
                 if str(_safe_field(block, "type") or "").strip().lower() == "tool_use":
                     tool_input = _safe_field(block, "input")
@@ -8731,36 +11232,51 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             tool_input,
                             write_input,
                             ma_state,
-                            observe_only=observe_only,
-                            request_data=request_data,
-                            user_api_key_dict=user_api_key_dict,
+                            **who,
                         )
                         mutated = mutated or tu_mut
                         sanitized_texts.extend(tu_texts)
 
-        # 3. Anthropic streaming content_block (`tool_use.input`) or delta (`text` / `partial_json`)
+        # 3. Anthropic streaming content_block (`text` / `thinking` / `tool_use.input`) or delta (`text` / `thinking` / `partial_json`)
         content_block = _safe_field(response_obj, "content_block")
-        if (
-            content_block is not None
-            and str(_safe_field(content_block, "type") or "").strip().lower() == "tool_use"
-        ):
-            cb_input = _safe_field(content_block, "input")
-            if cb_input is not None:
-                write_cb_in: Callable[[Any], None] = (
-                    (lambda val, b=content_block: b.__setitem__("input", val))
-                    if isinstance(content_block, dict)
-                    else (lambda val, b=content_block: setattr(b, "input", val))
-                )
-                cb_mut, cb_texts = await self._sanitize_tool_args_value(
-                    cb_input,
-                    write_cb_in,
+        if content_block is not None:
+            cb_txt = _safe_field(content_block, "text")
+            if isinstance(cb_txt, str) and cb_txt and cb_txt != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    cb_txt,
+                    functools.partial(_set_field, content_block, "text"),
                     ma_state,
-                    observe_only=observe_only,
-                    request_data=request_data,
-                    user_api_key_dict=user_api_key_dict,
+                    **who,
                 )
-                mutated = mutated or cb_mut
-                sanitized_texts.extend(cb_texts)
+                mutated = mutated or did_mut
+                sanitized_texts.append(san_txt)
+
+            cb_thinking = _safe_field(content_block, "thinking")
+            if isinstance(cb_thinking, str) and cb_thinking and cb_thinking != "redacted-by-litellm":
+                th_mut, _ = await self._scan_response_text_slot(
+                    cb_thinking,
+                    _make_thinking_setter(content_block),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or th_mut
+
+            if str(_safe_field(content_block, "type") or "").strip().lower() == "tool_use":
+                cb_input = _safe_field(content_block, "input")
+                if cb_input is not None:
+                    write_cb_in: Callable[[Any], None] = (
+                        (lambda val, b=content_block: b.__setitem__("input", val))
+                        if isinstance(content_block, dict)
+                        else (lambda val, b=content_block: setattr(b, "input", val))
+                    )
+                    cb_mut, cb_texts = await self._sanitize_tool_args_value(
+                        cb_input,
+                        write_cb_in,
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or cb_mut
+                    sanitized_texts.extend(cb_texts)
 
         top_delta = _safe_field(response_obj, "delta")
         if top_delta is not None:
@@ -8775,12 +11291,20 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     d_txt,
                     d_setter,
                     ma_state,
-                    observe_only=observe_only,
-                    request_data=request_data,
-                    user_api_key_dict=user_api_key_dict,
+                    **who,
                 )
                 mutated = mutated or did_mutate
                 sanitized_texts.append(san_txt)
+
+            d_thinking = _safe_field(top_delta, "thinking")
+            if isinstance(d_thinking, str) and d_thinking and d_thinking != "redacted-by-litellm":
+                th_mut, _ = await self._scan_response_text_slot(
+                    d_thinking,
+                    _make_thinking_setter(top_delta),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or th_mut
 
             p_json = _safe_field(top_delta, "partial_json")
             if isinstance(p_json, str) and p_json and p_json != "redacted-by-litellm":
@@ -8793,9 +11317,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     p_json,
                     write_pj,
                     ma_state,
-                    observe_only=observe_only,
-                    request_data=request_data,
-                    user_api_key_dict=user_api_key_dict,
+                    **who,
                 )
                 mutated = mutated or pj_mut
                 sanitized_texts.extend(pj_texts)
@@ -8926,7 +11448,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         **who,
                     )
                     mutated = mutated or did_mut
-        elif resp_ev_type == "response.output_item.done":
+        elif resp_ev_type in ("response.output_item.added", "response.output_item.done"):
             ev_item = _safe_field(response_obj, "item")
             if ev_item is not None:
                 it_mut, it_texts = await self._sanitize_responses_output_item(
@@ -8934,6 +11456,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 )
                 mutated = mutated or it_mut
                 sanitized_texts.extend(it_texts)
+        elif resp_ev_type == "response.output_text.annotation.added":
+            if _safe_field(response_obj, "annotation") is not None:
+                a_mut, _ = await self._sanitize_field_any(response_obj, "annotation", ma_state, who)
+                mutated = mutated or a_mut
+        elif resp_ev_type == "response.error":
+            if _safe_field(response_obj, "error") is not None:
+                e_mut, _ = await self._sanitize_field_any(response_obj, "error", ma_state, who)
+                mutated = mutated or e_mut
+            if _safe_field(response_obj, "message") is not None:
+                m_mut, _ = await self._sanitize_field_any(response_obj, "message", ma_state, who)
+                mutated = mutated or m_mut
         elif resp_ev_type in ("response.completed", "response.incomplete", "response.failed"):
             inner_resp = _safe_field(response_obj, "response")
             if inner_resp is not None:
@@ -8952,10 +11485,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         response: Any,
         **kwargs: Any,
     ) -> Any:
-        effective_tpl = await self._get_effective_template_id()
-        if not self._is_configured(effective_tpl):
-            return response
-
         has_candidates = _safe_field(response, "candidates") is not None
         has_non_native = (
             _safe_field(response, "choices") is not None
@@ -8966,11 +11495,21 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if not has_candidates and not has_non_native:
             return response
 
-        mode = await self._get_model_armor_mode()
-        if mode == "disabled":
-            return response
-
         req_data = data if isinstance(data, dict) else {}
+        try:
+            policy = await self._resolve_policy_or_skip(data=req_data)
+            if policy is None:
+                return response
+            _, mode = policy
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                await self._handle_model_armor_unavailable(
+                    user_api_key_dict=user_api_key_dict,
+                    data=req_data,
+                    stage="response",
+                    response_obj=response,
+                )
+            raise
         ma_state = self._ensure_ma_state(req_data)
         with _otel_span(
             "agy.model_armor.response",
@@ -9030,7 +11569,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 except Exception:
                     pass
         if texts:
-            ma_state["sanitized_response"] = "".join(texts)
+            ma_state["sanitized_response"] = "".join(texts)[:MODEL_ARMOR_AUDIT_TEXT_MAX_CHARS]
         return response
 
     async def async_post_call_response_headers_hook(
@@ -9064,47 +11603,58 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         flush_channels: List[Tuple[Any, ...]] = []
         is_terminal = False
 
+        def _collect_field_slots(holder: Any, field: str) -> None:
+            val = _safe_field(holder, field)
+            if val is None:
+                return
+            if isinstance(val, str):
+                if val and val != "redacted-by-litellm":
+                    setter: Callable[[str], None] = (
+                        functools.partial(_set_field, holder, field)
+                        if _can_set_field(holder, field)
+                        else (lambda _m: None)
+                    )
+                    structured_tool_slots.append((val, setter))
+            else:
+                structured_tool_slots.extend(cls._collect_slot_strings_any(val))
+
         def _collect_responses_output_item_slots(item_obj: Any) -> None:
             if item_obj is None:
                 return
             item_type = str(_safe_field(item_obj, "type") or "").strip().lower()
             if item_type == "function_call":
-                raw_args = _safe_field(item_obj, "arguments")
-                if isinstance(raw_args, (dict, list)):
-                    structured_tool_slots.extend(cls._collect_json_string_slots(raw_args))
-                elif isinstance(raw_args, str) and raw_args:
-                    structured_tool_slots.append(
-                        (raw_args, functools.partial(_set_field, item_obj, "arguments"))
-                    )
+                _collect_field_slots(item_obj, "arguments")
             elif item_type == "mcp_call":
-                for arg_key in ("arguments", "input"):
-                    raw_args = _safe_field(item_obj, arg_key)
-                    if isinstance(raw_args, (dict, list)):
-                        structured_tool_slots.extend(cls._collect_json_string_slots(raw_args))
-                    elif isinstance(raw_args, str) and raw_args:
-                        structured_tool_slots.append(
-                            (raw_args, functools.partial(_set_field, item_obj, arg_key))
-                        )
+                for arg_key in ("arguments", "input", "output", "error"):
+                    _collect_field_slots(item_obj, arg_key)
             elif item_type == "custom_tool_call":
-                raw_in = _safe_field(item_obj, "input")
-                if isinstance(raw_in, (dict, list)):
-                    structured_tool_slots.extend(cls._collect_json_string_slots(raw_in))
-                elif isinstance(raw_in, str) and raw_in:
-                    structured_tool_slots.append(
-                        (raw_in, functools.partial(_set_field, item_obj, "input"))
-                    )
+                _collect_field_slots(item_obj, "input")
             elif item_type == "local_shell_call":
-                action = _safe_field(item_obj, "action")
-                if isinstance(action, list):
-                    structured_tool_slots.extend(cls._collect_json_string_slots(action))
-                elif action is not None:
-                    cmd = _safe_field(action, "command")
-                    if isinstance(cmd, (dict, list)):
-                        structured_tool_slots.extend(cls._collect_json_string_slots(cmd))
-                    elif isinstance(cmd, str) and cmd:
-                        structured_tool_slots.append(
-                            (cmd, functools.partial(_set_field, action, "command"))
-                        )
+                _collect_field_slots(item_obj, "action")
+            elif item_type in (
+                "function_call_output",
+                "custom_tool_call_output",
+                "local_shell_call_output",
+                "shell_call_output",
+                "apply_patch_call_output",
+                "computer_call_output",
+            ):
+                for out_key in ("output", "error"):
+                    _collect_field_slots(item_obj, out_key)
+            elif item_type in (
+                "code_interpreter_call",
+                "file_search_call",
+                "web_search_call",
+                "image_generation_call",
+                "shell_call",
+                "apply_patch_call",
+                "computer_call",
+                "mcp_list_tools",
+                "mcp_approval_request",
+                "mcp_approval_response",
+            ):
+                for field_key in cls._RESPONSES_EXTRA_TOOL_FIELDS:
+                    _collect_field_slots(item_obj, field_key)
             elif item_type == "message":
                 content_list = _safe_field(item_obj, "content")
                 if isinstance(content_list, list):
@@ -9112,11 +11662,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         if blk is None:
                             continue
                         for txt_key in ("text", "refusal"):
-                            txt_val = _safe_field(blk, txt_key)
-                            if isinstance(txt_val, str) and txt_val:
-                                structured_tool_slots.append(
-                                    (txt_val, functools.partial(_set_field, blk, txt_key))
-                                )
+                            _collect_field_slots(blk, txt_key)
+                        annotations = _safe_field(blk, "annotations")
+                        if isinstance(annotations, list) and annotations:
+                            structured_tool_slots.extend(cls._collect_slot_strings_any(annotations))
             elif item_type == "reasoning":
                 for section_key in ("summary", "content"):
                     blocks = _safe_field(item_obj, section_key)
@@ -9124,11 +11673,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         for blk in blocks:
                             if blk is None:
                                 continue
-                            txt_val = _safe_field(blk, "text")
-                            if isinstance(txt_val, str) and txt_val:
-                                structured_tool_slots.append(
-                                    (txt_val, functools.partial(_set_field, blk, "text"))
-                                )
+                            _collect_field_slots(blk, "text")
 
         def _responses_tool_key(src: Any, fallback_src: Any, key_name: str = "item_id") -> Any:
             val = _safe_field(src, key_name)
@@ -9222,6 +11767,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
             if ev_type == "response.reasoning_summary_part.done":
                 flush_channels.append((0, "thoughts"))
+        elif ev_type == "response.output_item.added":
+            item_obj = _safe_field(frame, "item")
+            if item_obj is not None:
+                _collect_responses_output_item_slots(item_obj)
+        elif ev_type == "response.output_text.annotation.added":
+            _collect_field_slots(frame, "annotation")
+        elif ev_type == "response.error":
+            _collect_field_slots(frame, "error")
+            _collect_field_slots(frame, "message")
         elif ev_type == "response.output_item.done":
             item_obj = _safe_field(frame, "item")
             if item_obj is not None:
@@ -9249,6 +11803,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         else (lambda _masked: None)
                     )
                     structured_tool_slots.append((resp_out_txt, ot_setter))
+                _collect_field_slots(resp_obj, "error")
+                _collect_field_slots(resp_obj, "incomplete_details")
 
         return {
             "frame": frame,
@@ -9309,8 +11865,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         is_terminal = False
         flush_channels: List[Tuple[Any, ...]] = []
         closed_block_index: Any = None
+        has_strip_fields = False
 
-        # 1. Native GenAI candidates[*].content.parts[*].text & functionCall.args
+        # 1. Native GenAI candidates[*].content.parts[*] (text, functionCall, code, inlineData) & metadata
         candidates = frame.get("candidates")
         if isinstance(candidates, list):
             for cand in candidates:
@@ -9318,6 +11875,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     continue
                 if cand.get("finishReason") or cand.get("finish_reason"):
                     is_terminal = True
+                if "logprobsResult" in cand or "logprobs_result" in cand:
+                    has_strip_fields = True
+                for meta_key in (
+                    "groundingMetadata",
+                    "grounding_metadata",
+                    "citationMetadata",
+                    "citation_metadata",
+                ):
+                    meta = cand.get(meta_key)
+                    if meta is not None:
+                        structured_tool_slots.extend(cls._collect_slot_strings_any(meta))
                 content = cand.get("content")
                 parts = content.get("parts") if isinstance(content, dict) else None
                 if not isinstance(parts, list):
@@ -9336,6 +11904,36 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             structured_tool_slots.append(
                                 (args_val, lambda val, f=fc: f.__setitem__("args", val))
                             )
+                    exec_code = part.get("executableCode") or part.get("executable_code")
+                    if isinstance(exec_code, dict) and isinstance(exec_code.get("code"), str) and exec_code["code"]:
+                        structured_tool_slots.append(
+                            (exec_code["code"], functools.partial(_set_field, exec_code, "code"))
+                        )
+                    code_res = part.get("codeExecutionResult") or part.get("code_execution_result")
+                    if isinstance(code_res, dict) and isinstance(code_res.get("output"), str) and code_res["output"]:
+                        structured_tool_slots.append(
+                            (code_res["output"], functools.partial(_set_field, code_res, "output"))
+                        )
+                    inline_data = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline_data, dict):
+                        raw_mime = (
+                            str(inline_data.get("mimeType") or inline_data.get("mime_type") or "")
+                            .split(";", 1)[0]
+                            .strip()
+                            .lower()
+                        )
+                        raw_b64 = inline_data.get("data")
+                        if isinstance(raw_b64, str) and raw_b64 and _is_text_inline_mime(raw_mime):
+                            has_strip_fields = True
+        for meta_key in (
+            "groundingMetadata",
+            "grounding_metadata",
+            "citationMetadata",
+            "citation_metadata",
+        ):
+            top_meta = frame.get(meta_key)
+            if top_meta is not None:
+                structured_tool_slots.extend(cls._collect_slot_strings_any(top_meta))
 
         # 2. OpenAI choices[*].delta / message (content + tool_calls[*].function.arguments)
         choices = frame.get("choices")
@@ -9377,18 +11975,24 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     texts.append((channel, delta["partial_json"], functools.partial(_set_field, delta, "partial_json")))
         elif ev_type == "content_block_start":
             cb_obj = frame.get("content_block")
-            if (
-                isinstance(cb_obj, dict)
-                and str(cb_obj.get("type") or "").strip().lower() == "tool_use"
-                and cb_obj.get("input") is not None
-            ):
-                cb_in = cb_obj.get("input")
-                if isinstance(cb_in, (dict, list)):
-                    structured_tool_slots.extend(cls._collect_json_string_slots(cb_in))
-                elif isinstance(cb_in, str) and cb_in:
-                    structured_tool_slots.append(
-                        (cb_in, lambda val, b=cb_obj: b.__setitem__("input", val))
-                    )
+            if isinstance(cb_obj, dict):
+                cb_type = str(cb_obj.get("type") or "").strip().lower()
+                if cb_type == "tool_use" and cb_obj.get("input") is not None:
+                    cb_in = cb_obj.get("input")
+                    if isinstance(cb_in, (dict, list)):
+                        structured_tool_slots.extend(cls._collect_json_string_slots(cb_in))
+                    elif isinstance(cb_in, str) and cb_in:
+                        structured_tool_slots.append(
+                            (cb_in, lambda val, b=cb_obj: b.__setitem__("input", val))
+                        )
+                if isinstance(cb_obj.get("text"), str) and cb_obj["text"]:
+                    texts.append(((0, "content"), cb_obj["text"], functools.partial(_set_field, cb_obj, "text")))
+                if isinstance(cb_obj.get("thinking"), str) and cb_obj["thinking"]:
+                    def _set_cb_thinking(val: Any, b: Dict[str, Any] = cb_obj) -> None:
+                        b["thinking"] = val
+                        _strip_block_signature(b)
+
+                    texts.append(((0, "thoughts"), cb_obj["thinking"], _set_cb_thinking))
         elif ev_type == "content_block_stop":
             closed_block_index = frame.get("index")
             if closed_block_index is not None:
@@ -9398,12 +12002,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         elif ev_type in ("message_stop", "message_delta"):
             is_terminal = True
 
-        # 4. Anthropic non-delta `content[*]` tool_use blocks inside an SSE frame
+        # 4. Anthropic non-delta `content[*]` blocks inside an SSE frame
         anth_content = frame.get("content")
         if isinstance(anth_content, list):
             for blk in anth_content:
                 if not isinstance(blk, dict):
                     continue
+                if isinstance(blk.get("text"), str) and blk["text"]:
+                    structured_tool_slots.append(
+                        (blk["text"], functools.partial(_set_field, blk, "text"))
+                    )
+                if isinstance(blk.get("thinking"), str) and blk["thinking"]:
+                    def _set_blk_thinking(val: Any, b: Dict[str, Any] = blk) -> None:
+                        b["thinking"] = val
+                        _strip_block_signature(b)
+
+                    structured_tool_slots.append((blk["thinking"], _set_blk_thinking))
                 if str(blk.get("type") or "").strip().lower() == "tool_use" and blk.get("input") is not None:
                     b_in = blk.get("input")
                     if isinstance(b_in, (dict, list)):
@@ -9426,6 +12040,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "other_lines": other_lines,
             "texts": texts,
             "structured_tool_slots": structured_tool_slots,
+            "has_strip_fields": has_strip_fields,
             "is_terminal": is_terminal,
             "flush_channels": flush_channels,
             "closed_block_index": closed_block_index,
@@ -9540,10 +12155,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        dedup_cache: Optional[Dict[str, Tuple[bool, str]]] = None,
     ) -> bool:
-        """Sanitize structured tool-call objects (GenAI functionCall.args / Anthropic tool_use.input / Responses frames) in-place."""
+        """Sanitize structured tool-call/metadata objects (GenAI, Anthropic, Responses) in-place."""
         mutated = False
         texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+            "dedup_cache": dedup_cache,
+        }
         candidates = _safe_field(frame, "candidates")
         if isinstance(candidates, list):
             for cand in candidates:
@@ -9551,23 +12173,30 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     continue
                 content = cand.get("content")
                 parts = content.get("parts") if isinstance(content, dict) else None
-                if not isinstance(parts, list):
-                    continue
-                for part in parts:
-                    if not isinstance(part, dict):
-                        continue
-                    fc = part.get("functionCall") or part.get("function_call")
-                    if isinstance(fc, dict) and fc.get("args") is not None:
-                        fc_mut, fc_texts = await self._sanitize_tool_args_value(
-                            fc["args"],
-                            lambda val, f=fc: f.__setitem__("args", val),
-                            ma_state,
-                            observe_only=observe_only,
-                            request_data=request_data,
-                            user_api_key_dict=user_api_key_dict,
+                if isinstance(parts, list):
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        fc = part.get("functionCall") or part.get("function_call")
+                        if isinstance(fc, dict) and fc.get("args") is not None:
+                            fc_mut, fc_texts = await self._sanitize_tool_args_value(
+                                fc["args"],
+                                lambda val, f=fc: f.__setitem__("args", val),
+                                ma_state,
+                                **who,
+                            )
+                            mutated = mutated or fc_mut
+                            texts.extend(fc_texts)
+                        ex_mut, ex_texts = await self._sanitize_genai_part_extras(
+                            part, ma_state, **who
                         )
-                        mutated = mutated or fc_mut
-                        texts.extend(fc_texts)
+                        mutated = mutated or ex_mut
+                        texts.extend(ex_texts)
+                meta_mut = await self._sanitize_genai_candidate_meta(cand, ma_state, **who)
+                mutated = mutated or meta_mut
+        if isinstance(frame, dict):
+            top_meta_mut = await self._sanitize_genai_candidate_meta(frame, ma_state, **who)
+            mutated = mutated or top_meta_mut
 
         choices = _safe_field(frame, "choices")
         if isinstance(choices, list):
@@ -9595,9 +12224,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 raw_args,
                                 lambda val, f=fn: f.__setitem__("arguments", val),
                                 ma_state,
-                                observe_only=observe_only,
-                                request_data=request_data,
-                                user_api_key_dict=user_api_key_dict,
+                                **who,
                             )
                             mutated = mutated or tc_mut
                             texts.extend(tc_texts)
@@ -9612,9 +12239,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 cb_obj["input"],
                 lambda val, b=cb_obj: b.__setitem__("input", val),
                 ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
+                **who,
             )
             mutated = mutated or cb_mut
             texts.extend(cb_texts)
@@ -9622,18 +12247,39 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         content_blocks = _safe_field(frame, "content")
         if isinstance(content_blocks, list):
             for blk in content_blocks:
+                if not isinstance(blk, dict):
+                    continue
+                if isinstance(blk.get("text"), str) and blk["text"]:
+                    t_mut, t_txt = await self._scan_response_text_slot(
+                        blk["text"],
+                        functools.partial(_set_field, blk, "text"),
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or t_mut
+                    texts.append(t_txt)
+                if isinstance(blk.get("thinking"), str) and blk["thinking"]:
+                    def _set_blk_th(m_txt: str, b: Dict[str, Any] = blk) -> None:
+                        b["thinking"] = m_txt
+                        _strip_block_signature(b)
+                        ma_state["_thoughts_masked"] = True
+
+                    th_mut, _ = await self._scan_response_text_slot(
+                        blk["thinking"],
+                        _set_blk_th,
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or th_mut
                 if (
-                    isinstance(blk, dict)
-                    and str(blk.get("type") or "").strip().lower() == "tool_use"
+                    str(blk.get("type") or "").strip().lower() == "tool_use"
                     and blk.get("input") is not None
                 ):
                     b_mut, b_texts = await self._sanitize_tool_args_value(
                         blk["input"],
                         lambda val, b=blk: b.__setitem__("input", val),
                         ma_state,
-                        observe_only=observe_only,
-                        request_data=request_data,
-                        user_api_key_dict=user_api_key_dict,
+                        **who,
                     )
                     mutated = mutated or b_mut
                     texts.extend(b_texts)
@@ -9651,7 +12297,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "response.content_part.added",
             "response.reasoning_summary_part.done",
             "response.reasoning_summary_part.added",
+            "response.output_item.added",
             "response.output_item.done",
+            "response.output_text.annotation.added",
+            "response.error",
             "response.completed",
             "response.incomplete",
             "response.failed",
@@ -9659,16 +12308,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             r_mut, r_texts = await self._sanitize_non_native_response(
                 frame,
                 ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
+                **who,
             )
             mutated = mutated or r_mut
             texts.extend(r_texts)
 
         if texts:
-            ma_state["sanitized_response_chunks"].extend(texts)
-            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+            self._append_sanitized_response_chunks(ma_state, texts)
         return mutated
 
     async def async_post_call_streaming_iterator_hook(
@@ -9678,34 +12324,56 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         request_data: Dict[str, Any],
         **kwargs: Any,
     ) -> AsyncGenerator[Any, None]:
-        effective_tpl = await self._get_effective_template_id()
-        if not self._is_configured(effective_tpl) or not self._is_scannable_request(request_data):
+        req_data = request_data if isinstance(request_data, dict) else {}
+        if not self._is_scannable_request(request_data):
             async for chunk in response:
                 yield chunk
             return
-
-        mode = await self._get_model_armor_mode()
-        if mode == "disabled":
-            async for chunk in response:
-                yield chunk
-            return
+        try:
+            policy = await self._resolve_policy_or_skip(data=req_data)
+            if policy is None:
+                async for chunk in response:
+                    yield chunk
+                return
+            _, mode = policy
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                await self._handle_model_armor_unavailable(
+                    user_api_key_dict=user_api_key_dict,
+                    data=req_data,
+                    stage="response",
+                )
+            raise
         observe_only = mode == "observe_only"
 
-        req_data = request_data if isinstance(request_data, dict) else {}
         ma_state = self._ensure_ma_state(req_data)
+        dedup_cache: Dict[str, Tuple[bool, str]] = {}
         who = {
             "observe_only": observe_only,
             "request_data": req_data,
             "user_api_key_dict": user_api_key_dict,
         }
+        who_dedup = {**who, "dedup_cache": dedup_cache}
+        max_buffer_bytes = max(1, int(self._stream_max_buffer_bytes or MODEL_ARMOR_STREAM_MAX_BUFFER_BYTES))
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         buffer = ""
+        buffer_bytes = 0
         emit_bytes: Optional[bool] = None
+        in_raw_overflow = False
+        raw_overflow_tail = ""
+        _raw_passthrough: Any = object()
         # Pieces leave in the order they came, each one after everything in it was checked.
         held: Deque[Dict[str, Any]] = deque()
-        # What still has to be checked, by channel: (piece, text, how to replace it).
-        waiting: Dict[Tuple[Any, ...], List[Tuple[Dict[str, Any], str, Callable[[Any], None]]]] = {}
+        held_bytes = 0
+        # What still has to be checked, by channel: (piece, text, how to replace it, utf8_len).
+        waiting: Dict[Tuple[Any, ...], List[Tuple[Dict[str, Any], str, Callable[[Any], None], int]]] = {}
+        waiting_bytes = 0
         overlaps: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+        scanned_channel_raw: Dict[Tuple[Any, ...], List[str]] = {}
+        scanned_channel_out: Dict[Tuple[Any, ...], List[str]] = {}
+        scanned_channel_masked: Dict[Tuple[Any, ...], bool] = {}
+        scanned_channel_flushes: Dict[Tuple[Any, ...], int] = {}
+        scanned_channel_observed: Dict[Tuple[Any, ...], bool] = {}
         thoughts_masked = False
         last_sent = time.monotonic()
         streamed_content_started = False
@@ -9719,23 +12387,115 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return out_frame.encode("utf-8") if emit_bytes else out_frame
 
         def _log_checked(texts: List[str]) -> None:
-            ma_state["sanitized_response_chunks"].extend(texts)
-            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+            self._append_sanitized_response_chunks(ma_state, texts)
+
+        def _encode_raw_fragment(fragment: str) -> Any:
+            return fragment.encode("utf-8") if emit_bytes else fragment
+
+        def _enforce_buffer_limit() -> List[Tuple[bool, Any]]:
+            nonlocal buffer, buffer_bytes, held_bytes, waiting_bytes, in_raw_overflow, raw_overflow_tail
+            if max(held_bytes, waiting_bytes) + buffer_bytes <= max_buffer_bytes:
+                return []
+            self._record_ma_filters(ma_state, ["stream_buffer_overflow"], record_non_blocking_pi=observe_only)
+            if observe_only:
+                logger.warning(
+                    "Model Armor stream buffer limit (%d bytes) exceeded in observe_only mode; releasing buffered frames unscanned",
+                    max_buffer_bytes,
+                )
+                for chan_entries in waiting.values():
+                    for piece, _, _, _ in chan_entries:
+                        piece["unchecked"] = max(0, piece["unchecked"] - 1)
+                waiting.clear()
+                waiting_bytes = 0
+                overlaps.clear()
+                flushed: List[Tuple[bool, Any]] = _release()
+                if buffer_bytes > max_buffer_bytes:
+                    if buffer:
+                        flushed.append((True, _encode_raw_fragment(buffer)))
+                        raw_overflow_tail = (raw_overflow_tail + buffer)[-3:]
+                        buffer = ""
+                    buffer_bytes = 0
+                    in_raw_overflow = True
+                return flushed
+            logger.warning(
+                "Model Armor stream buffer limit (%d bytes) exceeded (held=%d waiting=%d raw=%d); aborting stream",
+                max_buffer_bytes,
+                held_bytes,
+                waiting_bytes,
+                buffer_bytes,
+            )
+            held.clear()
+            held_bytes = 0
+            waiting.clear()
+            waiting_bytes = 0
+            overlaps.clear()
+            dedup_cache.clear()
+            buffer = ""
+            buffer_bytes = 0
+            ma_state["verdict"] = "BLOCKED"
+            ma_state["response_verdict"] = "BLOCKED"
+            ctx_ma = _resolve_global_trusted_ctx(req_data)
+            raise HTTPException(
+                status_code=400,
+                detail=_format_refusal_detail(
+                    400,
+                    "MODEL_ARMOR_RESPONSE_BLOCKED: Response stream buffer limit exceeded during Model Armor inspection.",
+                    data=req_data,
+                ),
+                headers=_build_rejection_headers(
+                    "MODEL_ARMOR_RESPONSE_BLOCKED",
+                    "model_armor_response",
+                    request_id=str((ctx_ma or {}).get("request_id") or ""),
+                    trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                    extra={
+                        "X-AGY-Model-Armor-Verdict": "BLOCKED",
+                        "X-AGY-Model-Armor-Findings": ",".join(
+                            str(f) for f in (ma_state.get("matched_filters") or [])
+                        ),
+                    },
+                ),
+            )
+
+        def _commit_channel_dedup(channel: Tuple[Any, ...]) -> None:
+            raw_parts = scanned_channel_raw.pop(channel, None)
+            out_parts = scanned_channel_out.pop(channel, None)
+            was_masked = scanned_channel_masked.pop(channel, False)
+            flush_cnt = scanned_channel_flushes.pop(channel, 0)
+            was_observed = scanned_channel_observed.pop(channel, False)
+            if not raw_parts or was_observed:
+                return
+            # Only reuse a masked concatenation when flushed in a single window so boundary-split
+            # masked text is never reused with an unmasked prefix from an earlier window.
+            if was_masked and flush_cnt != 1:
+                return
+            full_raw = "".join(raw_parts)
+            full_out = "".join(out_parts or []) if was_masked else full_raw
+            if full_raw and len(dedup_cache) < 256:
+                dedup_cache[full_raw] = (was_masked, full_out)
 
         async def _check(channel: Tuple[Any, ...], *, finished: bool = True) -> None:
             """Check what waits in a channel. While its text goes on, the last word waits for the next check."""
-            nonlocal thoughts_masked
+            nonlocal thoughts_masked, waiting_bytes
             texts = waiting.pop(channel)
             if not finished:
-                count = self._count_finished(texts)
+                count = self._count_finished([(p, t, r) for p, t, r, _ in texts])
                 if texts[count:]:
                     waiting[channel] = texts[count:]
                 texts = texts[:count]
-            joined = "".join(text for _, text, _ in texts)
+            waiting_bytes = max(0, waiting_bytes - sum(b_len for _, _, _, b_len in texts))
+            joined = "".join(text for _, text, _, _ in texts)
             if channel[1] == "tool":
                 new_texts = [joined]
-                masked, checked = await self._sanitize_tool_args_value(joined, new_texts.append, ma_state, **who)
+                masked, checked = await self._sanitize_tool_args_value(
+                    joined, new_texts.append, ma_state, **who_dedup
+                )
                 _log_checked(checked)
+                scanned_channel_raw.setdefault(channel, []).append(joined)
+                scanned_channel_out.setdefault(channel, []).append(new_texts[-1])
+                scanned_channel_masked[channel] = scanned_channel_masked.get(channel, False) or masked
+                scanned_channel_flushes[channel] = scanned_channel_flushes.get(channel, 0) + 1
+                if _OBSERVED_VIOLATION in checked:
+                    scanned_channel_observed[channel] = True
             else:
                 masked, new_text = await self._check_window(
                     joined, overlaps.setdefault(channel, {}), ma_state, **who
@@ -9745,20 +12505,56 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     thoughts_masked = thoughts_masked or masked
                 else:
                     _log_checked(new_texts)
-            for number, (piece, _, replace) in enumerate(texts):
+                scanned_channel_raw.setdefault(channel, []).append(joined)
+                scanned_channel_out.setdefault(channel, []).append(new_text if masked else joined)
+                scanned_channel_masked[channel] = scanned_channel_masked.get(channel, False) or masked
+                scanned_channel_flushes[channel] = scanned_channel_flushes.get(channel, 0) + 1
+                if new_text == _OBSERVED_VIOLATION:
+                    scanned_channel_observed[channel] = True
+            for number, (piece, _, replace, _) in enumerate(texts):
                 piece["unchecked"] -= 1
                 if masked:
                     replace(new_texts[-1] if number == 0 else "")
                     piece["changed"] = True
 
+        def _strip_stream_signature_if_masked(frame: Any) -> bool:
+            if not (thoughts_masked or ma_state.get("_thoughts_masked")):
+                return False
+            changed = False
+            delta = _safe_field(frame, "delta")
+            if delta is not None:
+                if (
+                    str(_safe_field(delta, "type") or "") == "signature_delta"
+                    or _safe_field(delta, "signature") is not None
+                ):
+                    if isinstance(delta, dict) and "signature" in delta:
+                        delta.pop("signature", None)
+                        changed = True
+                    elif hasattr(delta, "signature") and _can_set_field(delta, "signature"):
+                        _set_field(delta, "signature", None)
+                        changed = True
+            cb_obj = _safe_field(frame, "content_block")
+            if cb_obj is not None and str(_safe_field(cb_obj, "type") or "") == "thinking":
+                if isinstance(cb_obj, dict) and "signature" in cb_obj:
+                    cb_obj.pop("signature", None)
+                    changed = True
+                elif hasattr(cb_obj, "signature") and _safe_field(cb_obj, "signature") is not None and _can_set_field(cb_obj, "signature"):
+                    _set_field(cb_obj, "signature", None)
+                    changed = True
+            return changed
+
         def _release() -> List[Tuple[bool, Any]]:
             """Take out the pieces that are completely checked, in order."""
+            nonlocal held_bytes
             released: List[Tuple[bool, Any]] = []
             while held and not held[0]["unchecked"]:
                 piece = held.popleft()
-                if thoughts_masked:
+                held_bytes = max(0, held_bytes - piece["raw_bytes"])
+                if thoughts_masked or ma_state.get("_thoughts_masked"):
                     for choice in _safe_field(piece["raw"], "choices") or []:
                         _drop_thinking_blocks(_safe_field(choice, "delta"))
+                    if piece["frame"] is not None and _strip_stream_signature_if_masked(piece["frame"]):
+                        piece["changed"] = True
                 released.append((piece["is_content"], _encode_out(self._rebuild_event(piece))))
             return released
 
@@ -9767,10 +12563,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             nonlocal streamed_raw_chars
             for channel in list(waiting):
                 await _check(channel)
+                _commit_channel_dedup(channel)
+            for channel in list(scanned_channel_raw):
+                _commit_channel_dedup(channel)
             texts: List[str] = []
             ev_type = str(_safe_field(chunk, "type") or "")
             if _safe_field(chunk, "candidates") is not None:
-                _, texts = await self._sanitize_genai_candidates(chunk, ma_state, **who)
+                _, texts = await self._sanitize_genai_candidates(chunk, ma_state, **who_dedup)
             elif (
                 _safe_field(chunk, "choices") is not None
                 or isinstance(_safe_field(chunk, "content"), list)
@@ -9780,7 +12579,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 or _safe_field(chunk, "delta") is not None
                 or ev_type.startswith("response.")
             ):
-                _, texts = await self._sanitize_non_native_response(chunk, ma_state, **who)
+                _, texts = await self._sanitize_non_native_response(chunk, ma_state, **who_dedup)
+            _strip_stream_signature_if_masked(chunk)
             if texts:
                 streamed_raw_chars += sum(len(text) for text in texts)
                 _log_checked(texts)
@@ -9788,7 +12588,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
         async def _handle_piece(raw: Any, ch: Dict[str, Any]) -> List[Tuple[bool, Any]]:
             """Hold a piece back until there is enough for one check. Returns what can be sent now."""
-            nonlocal streamed_raw_chars, streamed_thinking_chars
+            nonlocal streamed_raw_chars, streamed_thinking_chars, held_bytes, waiting_bytes
             frame, texts = ch["frame"], ch["texts"]
             if _safe_field(frame, "type") == "ping":
                 return [(False, _encode_out(raw))]  # it may come in the middle of a tool call
@@ -9802,7 +12602,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             channels = {channel for channel, _, _ in texts}
             flush_channels = set(ch.get("flush_channels") or ())
             closed_block_index = ch.get("closed_block_index")
-            has_structured_tools = bool(ch["structured_tool_slots"])
+            has_structured_tools = bool(ch["structured_tool_slots"]) or bool(ch.get("has_strip_fields"))
             for channel in list(waiting):
                 if closed_block_index is not None:
                     should_flush = channel in flush_channels or (
@@ -9818,9 +12618,26 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     await _check(channel)
                     if channel in flush_channels or closed_block_index is not None:
                         overlaps.pop(channel, None)
+                        _commit_channel_dedup(channel)
+                    elif has_structured_tools or ch.get("is_terminal"):
+                        _commit_channel_dedup(channel)
+
+            for channel in flush_channels:
+                _commit_channel_dedup(channel)
+            if has_structured_tools or ch.get("is_terminal"):
+                for channel in list(scanned_channel_raw):
+                    _commit_channel_dedup(channel)
+
+            if isinstance(raw, str):
+                raw_bytes = len(raw.encode("utf-8", errors="ignore"))
+            elif isinstance(raw, (bytes, bytearray)):
+                raw_bytes = len(raw)
+            else:
+                raw_bytes = sum(len(t.encode("utf-8", errors="ignore")) for _, t, _ in texts) + 256
 
             piece = {
                 "raw": raw,
+                "raw_bytes": raw_bytes,
                 "frame": frame,
                 "other_lines": ch["other_lines"],
                 "changed": False,
@@ -9828,18 +12645,27 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 "is_content": has_structured_tools or any(text for _, text, _ in texts),
             }
             if has_structured_tools:
-                piece["changed"] = await self._sanitize_sse_structured_tools(frame, ma_state, **who)
+                piece["changed"] = await self._sanitize_sse_structured_tools(
+                    frame, ma_state, **who_dedup
+                )
             held.append(piece)
+            held_bytes += raw_bytes
             for channel, text, replace in texts:
                 if text:
-                    waiting.setdefault(channel, []).append((piece, text, replace))
+                    t_bytes = len(text.encode("utf-8", errors="ignore"))
+                    waiting.setdefault(channel, []).append((piece, text, replace, t_bytes))
+                    waiting_bytes += t_bytes
                     piece["unchecked"] += 1
+
+            overflow_flushed = _enforce_buffer_limit()
+            if overflow_flushed:
+                return overflow_flushed
 
             for channel in list(waiting):
                 if ch["is_terminal"]:
                     await _check(channel)
                 elif channel[1] != "tool":
-                    size = sum(len(text) for _, text, _ in waiting[channel])
+                    size = sum(len(text) for _, text, _, _ in waiting[channel])
                     if channel[1] != "thoughts" and _ends_a_sentence(raw, waiting[channel], size):
                         await _check(channel)
                     elif size >= self._sse_scan_window_chars:
@@ -9853,15 +12679,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 return False
             if channel[1] == "tool" and any(new[1] == "tool" for new in same_answer):
                 # Usually the next tool call starts here, but some models write several at the same time.
-                return _is_complete_json("".join(text for _, text, _ in waiting[channel]))
+                return _is_complete_json("".join(text for _, text, _, _ in waiting[channel]))
             return True
 
-        def _ends_a_sentence(raw: Any, texts: List[Tuple[Dict[str, Any], str, Any]], size: int) -> bool:
+        def _ends_a_sentence(raw: Any, texts: List[Tuple[Dict[str, Any], str, Any, int]], size: int) -> bool:
             if isinstance(raw, str):
                 newest = texts[-1][0]
-                return _is_sentence_boundary("".join(text for piece, text, _ in texts if piece is newest))
+                return _is_sentence_boundary("".join(text for piece, text, _, _ in texts if piece is newest))
             return size >= CHAT_SCAN_MIN_CHARS and _is_sentence_boundary(
-                "".join(text for _, text, _ in texts[-16:])
+                "".join(text for _, text, _, _ in texts[-16:])
             )
 
         def _keep_alive(raw: Any, ch: Dict[str, Any]) -> List[Tuple[bool, Any]]:
@@ -9891,19 +12717,47 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
         def _split(chunk: Any) -> Iterator[Tuple[Any, Optional[Dict[str, Any]]]]:
             """Read the complete SSE events in a chunk, or an object that LiteLLM hands over."""
-            nonlocal buffer, emit_bytes
+            nonlocal buffer, buffer_bytes, emit_bytes, in_raw_overflow, raw_overflow_tail
             if isinstance(chunk, (bytes, bytearray)):
                 emit_bytes = True
-                buffer += utf8_decoder.decode(bytes(chunk), final=False)
+                if not in_raw_overflow:
+                    buffer_bytes += len(chunk)
+                    for is_content, flushed_out in _enforce_buffer_limit():
+                        yield (is_content, flushed_out), _raw_passthrough
+                decoded = utf8_decoder.decode(bytes(chunk), final=False)
             elif isinstance(chunk, str):
                 if emit_bytes is None:
                     emit_bytes = False
-                buffer += chunk
+                if not in_raw_overflow:
+                    buffer_bytes += len(chunk.encode("utf-8", errors="ignore"))
+                    for is_content, flushed_out in _enforce_buffer_limit():
+                        yield (is_content, flushed_out), _raw_passthrough
+                decoded = chunk
             else:
                 _merge_stream_usage(req_data, chunk)
                 yield chunk, self._read_chat_piece(chunk)
                 return
+            if in_raw_overflow:
+                if decoded:
+                    combined = raw_overflow_tail + decoded
+                    match = _SSE_EVENT_SPLIT_RE.search(combined)
+                    if match and match.end() > len(raw_overflow_tail):
+                        split_at = match.end() - len(raw_overflow_tail)
+                        yield (True, _encode_raw_fragment(decoded[:split_at])), _raw_passthrough
+                        in_raw_overflow = False
+                        raw_overflow_tail = ""
+                        decoded = decoded[split_at:]
+                    else:
+                        yield (True, _encode_raw_fragment(decoded)), _raw_passthrough
+                        raw_overflow_tail = combined[-3:]
+                        buffer = ""
+                        buffer_bytes = 0
+                        return
+                else:
+                    return
+            buffer += decoded
             *events, buffer = _SSE_EVENT_SPLIT_RE.split(buffer)
+            buffer_bytes = len(buffer.encode("utf-8", errors="ignore")) if buffer else 0
             for event_body in events:
                 if event_body.strip():
                     yield event_body, self._parse_sse_frame_channels(event_body, req_data)
@@ -9921,6 +12775,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     source_error = exc
                     break
                 for raw, ch in _split(chunk):
+                    if ch is _raw_passthrough:
+                        is_content, out_chunk = raw
+                        yield out_chunk
+                        last_sent = time.monotonic()
+                        streamed_content_started = streamed_content_started or is_content
+                        continue
                     if ch is None:
                         ready = await _check_alone(raw)
                     else:
@@ -9933,7 +12793,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if source_error is None:
                 # Flush incremental UTF-8 decoder at EOF (zero split-byte corruption)
                 if emit_bytes:
-                    buffer += utf8_decoder.decode(b"", final=True)
+                    tail_decoded = utf8_decoder.decode(b"", final=True)
+                    if in_raw_overflow:
+                        if tail_decoded:
+                            yield _encode_raw_fragment(tail_decoded)
+                            streamed_content_started = True
+                    else:
+                        buffer += tail_decoded
 
                 # Flush trailing partial event at EOF if present
                 if buffer.strip():
@@ -9977,7 +12843,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             raise
         finally:
             if ma_state.get("sanitized_response_chunks"):
-                ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+                ma_state["sanitized_response"] = "".join(
+                    ma_state["sanitized_response_chunks"]
+                )[:MODEL_ARMOR_AUDIT_TEXT_MAX_CHARS]
             if float(ma_state.get("response_ms") or 0.0) > 0.0:
                 with _otel_span(
                     "agy.model_armor.response",
@@ -10012,7 +12880,7 @@ _LUA_CHECK_RETURN_LEGACY_SENTINEL = (
 
 _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
   local user_snap = ""
-  if KEYS[1] and KEYS[4] then
+  if KEYS[1] ~= nil and KEYS[1] ~= "" and KEYS[4] ~= nil and KEYS[4] ~= "" then
     local function read_user_scope_snapshot(spend_key, inflight_key, policy_key, idx)
       local spend_m = tonumber(redis.call("GET", spend_key)) or 0
       local inflight_m = 0
@@ -10073,6 +12941,46 @@ def _augment_budget_lua_with_user_snapshot(raw_lua: str) -> str:
         )
         return raw_lua.replace(_LUA_CHECK_RETURN_LEGACY_SENTINEL, legacy_block, 1)
     return raw_lua
+
+
+_RESIZE_INFLIGHT_LUA = """\
+local req_id = ARGV[1] or ""
+local new_m = math.floor(tonumber(ARGV[2]) or 0)
+if new_m < 0 or new_m ~= new_m then
+  new_m = 0
+end
+if req_id == "" then
+  return 0
+end
+local resized = 0
+for _, inflight_key in ipairs(KEYS) do
+  if inflight_key ~= nil and inflight_key ~= "" then
+    local req_key = inflight_key .. ":inflight_req"
+    local sum_key = inflight_key .. ":inflight_sum"
+    local prev = tonumber(redis.call("HGET", req_key, req_id))
+    if prev ~= nil and new_m < prev then
+      local delta = prev - new_m
+      redis.call("HSET", req_key, req_id, string.format("%.0f", new_m))
+      local cur_sum = tonumber(redis.call("GET", sum_key)) or prev
+      local next_sum = math.floor(cur_sum - delta)
+      if next_sum <= 0 then
+        redis.call("DEL", sum_key)
+        redis.call("DEL", inflight_key)
+      else
+        local sum_str = string.format("%.0f", next_sum)
+        local ttl = tonumber(redis.call("TTL", sum_key)) or -1
+        if ttl <= 0 then
+          ttl = 3900
+        end
+        redis.call("SET", sum_key, sum_str, "EX", string.format("%.0f", ttl))
+        redis.call("SET", inflight_key, sum_str, "EX", string.format("%.0f", ttl))
+      end
+      resized = 1
+    end
+  end
+end
+return resized
+"""
 
 
 class HierarchicalBudgetCallback(CustomLogger):
@@ -10137,25 +13045,49 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._stream_settle_watchdog_delay_sec: float = float(
             os.getenv("STREAM_SETTLE_WATCHDOG_DELAY_SEC", "3.0")
         )
+        self._precall_settle_watchdog_delay_sec: float = float(
+            os.getenv("PRECALL_SETTLE_WATCHDOG_DELAY_SEC", "3600.0")
+        )
         self._webhook_client: Any = None
         self._webhook_lock = asyncio.Lock()
         # GW-07: Lightweight 5s Redis connection circuit breaker
         self._redis_circuit_open_until: float = 0.0
         self._redis_circuit_cooldown_sec: float = REDIS_CIRCUIT_BREAKER_SEC
-        # GW-04: Bounded non-blocking rejection/alert telemetry queue (maxsize=1000)
+        # GW-04 / GW-21: Bounded non-blocking telemetry queue, parallel workers & BQ batching
         self._telemetry_queue_maxsize: int = max(1, TELEMETRY_QUEUE_MAXSIZE)
         self._telemetry_queue: Optional[asyncio.Queue[Any]] = None
         self._telemetry_queue_loop: Optional[asyncio.AbstractEventLoop] = None
         self._telemetry_worker: Optional[asyncio.Task[Any]] = None
+        self._telemetry_workers: List[asyncio.Task[Any]] = []
+        self._telemetry_worker_count: int = max(1, TELEMETRY_WORKER_COUNT)
         self._telemetry_dropped: int = 0
+        self._finops_rows_dropped: int = 0
+        self._tool_usage_rows_dropped: int = 0
+        self._soc_audit_rows_dropped: int = 0
+        self._bq_batch_max_rows: int = max(1, BQ_BATCH_MAX_ROWS)
+        self._bq_batch_flush_interval_sec: float = max(0.05, BQ_BATCH_FLUSH_INTERVAL_SEC)
+        self._bq_batch_lock: threading.Lock = threading.Lock()
+        self._bq_batches: Dict[str, List[Dict[str, Any]]] = {
+            "finops": [],
+            "tool": [],
+            "soc": [],
+        }
+        self._bq_batch_flush_task: Optional[asyncio.Task[Any]] = None
+        self._bq_batch_flush_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._force_bq_batching: bool = False
         self._bq_dropped_counter_task: Optional[asyncio.Task[Any]] = None
+        self._pending_bq_drop_counts: Dict[Tuple[str, str], int] = {}
         self._force_async_telemetry: bool = False
-        # GW-08: Settlement retry jitter base delay (seconds) & bounded background backoff
+        # GW-08 / GW-19: Settlement retry jitter base delay, bounded backoff & shutdown dead-letter
         self._settle_retry_base_delay_sec: float = 0.05
         self._settle_bg_retry_delays_sec: Tuple[float, ...] = SETTLE_BG_RETRY_DELAYS_SEC
         self._settle_bg_retry_max_pending: int = SETTLE_BG_RETRY_MAX_PENDING
         self._pending_settle_retries: Set[asyncio.Task[Any]] = set()
+        self._pending_settle_retry_payloads: Dict[asyncio.Task[Any], Dict[str, Any]] = {}
         self._settle_bg_retries_dropped: int = 0
+        self._settlement_dead_letter_path: str = (
+            os.getenv("SETTLEMENT_DEAD_LETTER_PATH") or ""
+        ).strip()
         self._count_tokens_rl_local: Dict[str, Tuple[int, float]] = {}
 
     def _register_trusted_ctx(self, ctx: _RequestState, data: Dict[str, Any]) -> str:
@@ -10233,14 +13165,29 @@ class HierarchicalBudgetCallback(CustomLogger):
         return None
 
     @staticmethod
-    def _cancel_stream_settle_watchdog(ctx: Any) -> None:
+    def _cancel_stream_settle_watchdog(ctx: Any) -> Optional[asyncio.Task[Any]]:
         watchdog = getattr(ctx, "_settle_watchdog_task", None)
-        if watchdog is not None and not watchdog.done():
+        if watchdog is not None:
+            try:
+                setattr(ctx, "_settle_watchdog_task", None)
+            except Exception:
+                pass
+            if not watchdog.done():
+                try:
+                    if watchdog is not asyncio.current_task():
+                        watchdog.cancel()
+                except RuntimeError:
+                    pass
+        return watchdog
+
+    def _cancel_settle_watchdog(self, ctx: Any) -> None:
+        watchdog = self._cancel_stream_settle_watchdog(ctx)
+        if watchdog is not None:
             try:
                 if watchdog is not asyncio.current_task():
-                    watchdog.cancel()
+                    self._bg_tasks.discard(watchdog)
             except RuntimeError:
-                pass
+                self._bg_tasks.discard(watchdog)
 
     def _lookup_cached_model_pricing(self, served_model: str) -> Optional[Dict[str, str]]:
         for cand in _model_lookup_candidates(served_model):
@@ -10251,21 +13198,27 @@ class HierarchicalBudgetCallback(CustomLogger):
 
     @staticmethod
     def _cache_share_redis_key(ctx: Mapping[str, Any], served_model: str = "") -> Optional[str]:
+        """Scope `agy:cache_share` strictly by `(user_id, conv_or_chat_id, norm_model, prefix_hash)`.
+
+        Returns None when `user_id`, `chat_id`/`conversation_id`, `norm_model`, or the
+        server-computed `prompt_prefix_hash` is missing (no global cross-chat fallback).
+        """
         user_id = str(
             ctx.get("user_id") or (ctx.get("hierarchy") or {}).get("user_id") or ""
         ).strip()
         if not user_id or user_id == "anonymous":
             return None
-        conv_id = str(ctx.get("conversation_id") or "").strip()
+        conv_or_chat_id = str(ctx.get("chat_id") or ctx.get("conversation_id") or "").strip()
+        if not conv_or_chat_id:
+            return None
         raw_model = served_model or str(ctx.get("served_model") or ctx.get("requested_model") or "")
         norm_model = _normalize_model_id(raw_model) or raw_model.strip()
-        suffix = conv_id or norm_model
-        if ctx.get("chat_id"):
-            # A cache belongs to one model, so another model in the same chat starts at 0 again.
-            suffix = f"{ctx['chat_id']}:{norm_model}"
-        if not suffix:
+        if not norm_model:
             return None
-        return f"agy:cache_share:{user_id}:{suffix}"
+        prefix_hash = str(ctx.get("prompt_prefix_hash") or ctx.get("_prompt_prefix_hash") or "").strip()
+        if not prefix_hash:
+            return None
+        return f"agy:cache_share:{user_id}:{conv_or_chat_id}:{norm_model}:{prefix_hash}"
 
     async def _store_cached_share_best_effort(
         self,
@@ -10295,44 +13248,84 @@ class HierarchicalBudgetCallback(CustomLogger):
         set_fn = getattr(self._redis, "set", None)
         if not callable(set_fn):
             return
+        payload = json.dumps(
+            {
+                "share": round(share, 6),
+                "cached_tokens": safe_cached,
+                "input_tokens": total_in,
+            },
+            separators=(",", ":"),
+        )
         try:
             await asyncio.wait_for(
-                set_fn(key, f"{share:.6f}", ex=CACHE_SHARE_TTL_SEC),
+                set_fn(key, payload, ex=CACHE_SHARE_TTL_SEC),
                 timeout=0.5,
             )
         except Exception:
             pass
 
+    async def _lookup_cached_share_details_best_effort(
+        self,
+        ctx: Mapping[str, Any],
+        served_model: str,
+    ) -> Tuple[float, Optional[int]]:
+        """Return `(cached_share, prev_cached_tokens_cap)` from Redis, or `(0.0, 0)` on miss/legacy."""
+        if self._is_redis_circuit_open() or ctx.get("fail_open") or ctx.get("skip_user_scopes"):
+            return 0.0, 0
+        if self._redis is None:
+            return 0.0, 0
+        key = self._cache_share_redis_key(ctx, served_model)
+        if not key:
+            return 0.0, 0
+        get_fn = getattr(self._redis, "get", None)
+        if not callable(get_fn):
+            return 0.0, 0
+        try:
+            raw = await asyncio.wait_for(get_fn(key), timeout=0.5)
+        except Exception:
+            return 0.0, 0
+        if raw is None or raw is False:
+            return 0.0, 0
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        raw_str = str(raw).strip()
+        if not raw_str:
+            return 0.0, 0
+        if raw_str.startswith("{"):
+            try:
+                parsed = json.loads(raw_str)
+            except (TypeError, ValueError):
+                return 0.0, 0
+            if not isinstance(parsed, Mapping):
+                return 0.0, 0
+            try:
+                share_val = float(parsed.get("share", 0.0))
+                raw_cap = parsed.get("cached_tokens")
+                if raw_cap is None or isinstance(raw_cap, bool):
+                    return 0.0, 0
+                cap_val = max(0, int(raw_cap))
+            except (TypeError, ValueError):
+                return 0.0, 0
+            if not math.isfinite(share_val):
+                return 0.0, 0
+            return min(1.0, max(0.0, share_val)), cap_val
+        # Reject legacy unbounded plain-float entries without an explicit `cached_tokens` cap.
+        return 0.0, 0
+
     async def _lookup_cached_share_best_effort(
         self,
         ctx: Mapping[str, Any],
         served_model: str,
+        *,
+        input_tokens: Optional[int] = None,
     ) -> float:
-        if self._is_redis_circuit_open() or ctx.get("fail_open") or ctx.get("skip_user_scopes"):
+        share, cap = await self._lookup_cached_share_details_best_effort(ctx, served_model)
+        if share <= 0.0 or (cap is not None and cap <= 0):
             return 0.0
-        if self._redis is None:
-            return 0.0
-        key = self._cache_share_redis_key(ctx, served_model)
-        if not key:
-            return 0.0
-        get_fn = getattr(self._redis, "get", None)
-        if not callable(get_fn):
-            return 0.0
-        try:
-            raw = await asyncio.wait_for(get_fn(key), timeout=0.5)
-        except Exception:
-            return 0.0
-        if raw is None or raw is False:
-            return 0.0
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8", errors="replace")
-        try:
-            val = float(str(raw).strip())
-        except (TypeError, ValueError):
-            return 0.0
-        if not math.isfinite(val):
-            return 0.0
-        return min(1.0, max(0.0, val))
+        if input_tokens is not None and input_tokens > 0 and cap is not None:
+            est_cached = min(int(round(input_tokens * share)), cap)
+            return min(1.0, max(0.0, est_cached / float(input_tokens)))
+        return share
 
     def _compute_stream_error_settlement(
         self,
@@ -10372,15 +13365,18 @@ class HierarchicalBudgetCallback(CustomLogger):
         req_data: Dict[str, Any],
         *,
         delay_sec: Optional[float] = None,
+        replace: bool = False,
     ) -> None:
-        """Belt-and-suspenders guard: settle and log an abandoned stream if LiteLLM skips completion hooks."""
+        """Belt-and-suspenders guard: settle and log an abandoned request if LiteLLM skips completion hooks."""
         if ctx.get("fail_open"):
             return
         if ctx.get("_settled") and ctx.get("_finops_emitted"):
             return
         existing_task = getattr(ctx, "_settle_watchdog_task", None)
         if existing_task is not None and not existing_task.done():
-            return
+            if not replace:
+                return
+            self._cancel_settle_watchdog(ctx)
         eff_delay = (
             float(delay_sec)
             if delay_sec is not None
@@ -10410,6 +13406,36 @@ class HierarchicalBudgetCallback(CustomLogger):
                     stream_usage=stream_usage,
                     wire_protocol=ctx.get("request_wire_protocol") or ctx.get("wire_protocol"),
                 )
+                if not (
+                    usage_info["input_tokens"]
+                    or usage_info["output_tokens"]
+                    or usage_info["cached_tokens"]
+                    or usage_info["thinking_tokens"]
+                    or usage_info["cache_creation_tokens"]
+                ):
+                    sync_usage = _resolve_trusted_sync_usage(req_data, ctx=ctx)
+                    if sync_usage is not None:
+                        if "usage_format" in sync_usage and "input_tokens" in sync_usage:
+                            usage_info = {
+                                "input_tokens": _safe_int(sync_usage.get("input_tokens")),
+                                "output_tokens": _safe_int(sync_usage.get("output_tokens")),
+                                "cached_tokens": _safe_int(sync_usage.get("cached_tokens")),
+                                "thinking_tokens": _safe_int(sync_usage.get("thinking_tokens")),
+                                "cache_creation_tokens": _safe_int(
+                                    sync_usage.get("cache_creation_tokens")
+                                ),
+                                "cache_creation_1h_tokens": _safe_int(
+                                    sync_usage.get("cache_creation_1h_tokens")
+                                ),
+                                "usage_format": str(sync_usage.get("usage_format") or "genai"),
+                            }
+                        else:
+                            usage_info = self._extract_usage_details(
+                                None,
+                                stream_usage=sync_usage,
+                                wire_protocol=ctx.get("request_wire_protocol")
+                                or ctx.get("wire_protocol"),
+                            )
                 in_t = usage_info["input_tokens"]
                 out_t = usage_info["output_tokens"]
                 cache_t = usage_info["cached_tokens"]
@@ -10497,7 +13523,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     total_tokens_for_tpm = est_in + est_out + est_think
 
                 if not was_settled:
-                    if stream_err is None and wd_web_search_queries > 0:
+                    if wd_web_search_queries > 0:
                         cost_micro += await self._bill_web_search_queries_micro_usd(
                             ctx, wd_web_search_queries
                         )
@@ -10571,7 +13597,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             conversation_id=ctx.get("conversation_id"),
                             effort=ctx.get("effort"),
                             cache_creation_tokens=wd_cache_create_t,
-                            web_search_queries=wd_web_search_queries if stream_err is None else 0,
+                            web_search_queries=wd_web_search_queries,
                             label="BigQuery FinOps insert on stream watchdog",
                             has_cost=cost_micro > 0,
                         )
@@ -10591,6 +13617,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             task = asyncio.create_task(_watchdog())
         except RuntimeError:
             return
+        setattr(task, "_agy_is_settle_watchdog", True)
         setattr(ctx, "_settle_watchdog_task", task)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -10740,23 +13767,51 @@ class HierarchicalBudgetCallback(CustomLogger):
             logger.warning("Non-fatal local Control Plane telemetry relay failed: %s", exc)
             return False
 
+    def _should_use_bq_batching(self, client: Any = None) -> bool:
+        """True when BigQuery writes should coalesce into batched `insert_rows_json` calls."""
+        if self._force_bq_batching:
+            return True
+        if self._bq_batch_max_rows <= 1:
+            return False
+        if (os.getenv("TELEMETRY_SYNC_FALLBACK") or "").strip().lower() == "true":
+            return False
+        target = client if client is not None else self._bq_client
+        if target is None or target == "local_relay":
+            return False
+        if bigquery is not None and isinstance(target, getattr(bigquery, "Client", ())):
+            return True
+        return False
+
     def _ensure_telemetry_worker(self) -> Optional[asyncio.Queue[Any]]:
-        """Lazily bind a bounded asyncio.Queue(maxsize=1000) and worker task to the running loop."""
+        """Lazily bind a bounded asyncio.Queue(maxsize=1000) and parallel worker tasks to the loop."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-        if (
-            self._telemetry_queue is None
-            or self._telemetry_queue_loop is not loop
-            or self._telemetry_worker is None
-            or self._telemetry_worker.done()
-        ):
+        same_loop = self._telemetry_queue is not None and self._telemetry_queue_loop is loop
+        if not same_loop:
             self._telemetry_queue = asyncio.Queue(maxsize=self._telemetry_queue_maxsize)
             self._telemetry_queue_loop = loop
-            self._telemetry_worker = loop.create_task(
-                self._telemetry_worker_loop(self._telemetry_queue)
+            self._telemetry_workers = []
+            self._telemetry_worker = None
+        # Preserve unit-test doubles that assign `_telemetry_worker = SimpleNamespace(done=lambda: False)`.
+        if (
+            self._telemetry_worker is not None
+            and not isinstance(self._telemetry_worker, asyncio.Task)
+            and not self._telemetry_worker.done()
+        ):
+            return self._telemetry_queue
+        live_workers = [w for w in self._telemetry_workers if not w.done()]
+        if not live_workers and self._telemetry_worker is not None and not self._telemetry_worker.done():
+            live_workers.append(self._telemetry_worker)
+        target_count = max(1, int(self._telemetry_worker_count or 1))
+        assert self._telemetry_queue is not None
+        while len(live_workers) < target_count:
+            live_workers.append(
+                loop.create_task(self._telemetry_worker_loop(self._telemetry_queue))
             )
+        self._telemetry_workers = live_workers
+        self._telemetry_worker = live_workers[0]
         return self._telemetry_queue
 
     async def _run_in_bq_executor(
@@ -10828,10 +13883,223 @@ class HierarchicalBudgetCallback(CustomLogger):
         with _FINOPS_EMIT_LOCK:
             return bool(drop_state.get("recorded"))
 
-    async def _increment_bq_dropped_rows_counter(
-        self, event_ts: Optional[str] = None
+    @staticmethod
+    def _bq_drop_day_str(event_ts: Optional[str] = None) -> str:
+        if isinstance(event_ts, str) and len(event_ts) >= 10:
+            candidate = event_ts[:10]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate):
+                return candidate
+        return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+    async def _drain_bq_dropped_counters(self) -> None:
+        current = asyncio.current_task()
+        try:
+            while True:
+                with _FINOPS_EMIT_LOCK:
+                    if not self._pending_bq_drop_counts:
+                        if current is not None and getattr(self, "_bq_dropped_counter_task", None) is current:
+                            self._bq_dropped_counter_task = None
+                        return
+                    batch = dict(self._pending_bq_drop_counts)
+                    self._pending_bq_drop_counts.clear()
+                for (cat, day_str), cnt in batch.items():
+                    if cnt > 0 and not self._is_redis_circuit_open():
+                        await self._increment_bq_dropped_rows_counter(
+                            day_str, category=cat, count=cnt
+                        )
+        finally:
+            with _FINOPS_EMIT_LOCK:
+                if current is not None and getattr(self, "_bq_dropped_counter_task", None) is current:
+                    self._bq_dropped_counter_task = None
+
+    def _schedule_bq_dropped_counts(
+        self, counts: Mapping[Tuple[str, str], int]
     ) -> None:
-        """Increment `agy:metrics:bq_dropped_rows:{YYYY-MM-DD}` with a 30-day TTL."""
+        """Aggregate dropped-row Redis counter deltas onto one bounded background task."""
+        if not counts or self._is_redis_circuit_open():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with _FINOPS_EMIT_LOCK:
+            pending = getattr(self, "_pending_bq_drop_counts", None)
+            if pending is None:
+                pending = {}
+                self._pending_bq_drop_counts = pending
+            added = False
+            for (cat, day_str), cnt in counts.items():
+                if int(cnt or 0) > 0:
+                    pending[(cat, day_str)] = pending.get((cat, day_str), 0) + int(cnt)
+                    added = True
+            if not added:
+                return
+            existing_task = getattr(self, "_bq_dropped_counter_task", None)
+            if existing_task is not None and not existing_task.done():
+                return
+            task = loop.create_task(self._drain_bq_dropped_counters())
+            self._bq_dropped_counter_task = task
+            self._bg_tasks.add(task)
+
+        def _clear_counter_task(done_task: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(done_task)
+            with _FINOPS_EMIT_LOCK:
+                if getattr(self, "_bq_dropped_counter_task", None) is done_task:
+                    self._bq_dropped_counter_task = None
+
+        task.add_done_callback(_clear_counter_task)
+
+    def _record_batch_drop(
+        self,
+        drop_state: Dict[str, Any],
+        error: Any,
+        *,
+        indices: Optional[Set[int]] = None,
+        count: Optional[int] = None,
+        schedule_redis: bool = False,
+    ) -> int:
+        """Idempotently record dropped rows for a batched BQ write across queue/timeout/error paths."""
+        kind = str(drop_state.get("kind") or "finops")
+        rows: List[Dict[str, Any]] = list(drop_state.get("rows") or ())
+        if not rows:
+            return 0
+        recorded = 0
+        finops_to_log: List[Dict[str, Any]] = []
+        non_usage_delta = 0
+        norm_cat = "soc_audit" if kind.startswith("soc") else "tool_usage"
+        with _FINOPS_EMIT_LOCK:
+            pending_counts: Dict[Tuple[str, str], int] = drop_state.setdefault("pending_counts", {})
+            if kind == "finops":
+                seen: Set[int] = drop_state.setdefault("recorded_indices", set())
+                target = (
+                    range(len(rows))
+                    if indices is None
+                    else sorted(i for i in indices if 0 <= i < len(rows))
+                )
+                new_indices = [i for i in target if i not in seen]
+                if new_indices:
+                    seen.update(new_indices)
+                    recorded = len(new_indices)
+                    self._finops_rows_dropped += recorded
+                    for i in new_indices:
+                        row = rows[i]
+                        finops_to_log.append(row)
+                        key = ("usage", self._bq_drop_day_str(row.get("event_ts")))
+                        pending_counts[key] = pending_counts.get(key, 0) + 1
+            else:
+                already = int(drop_state.get("recorded_non_usage") or 0)
+                want = len(rows) if count is None else max(0, min(len(rows), int(count)))
+                non_usage_delta = max(0, want - already)
+                if non_usage_delta > 0:
+                    drop_state["recorded_non_usage"] = already + non_usage_delta
+                    recorded = non_usage_delta
+                    day_str = self._bq_drop_day_str(str(rows[0].get("event_ts") or "") or None)
+                    key = (norm_cat, day_str)
+                    pending_counts[key] = pending_counts.get(key, 0) + non_usage_delta
+        for row in finops_to_log:
+            self._record_bq_usage_row_dropped(row, error, schedule_redis=False)
+        if non_usage_delta > 0:
+            req_ids = [str(r.get("request_id") or "") for r in rows]
+            ev_ts = str(rows[0].get("event_ts") or "") or None
+            self._record_bq_non_usage_rows_dropped(
+                norm_cat,
+                str(drop_state.get("table") or ""),
+                non_usage_delta,
+                error,
+                request_ids=req_ids,
+                event_ts=ev_ts,
+                schedule_redis=False,
+            )
+        if schedule_redis:
+            self._schedule_drop_info_redis(drop_state)
+        return recorded
+
+    def _pop_batch_drop_pending_counts(
+        self, drop_state: Dict[str, Any]
+    ) -> Dict[Tuple[str, str], int]:
+        with _FINOPS_EMIT_LOCK:
+            pending = drop_state.get("pending_counts")
+            if not isinstance(pending, dict) or not pending:
+                return {}
+            out = dict(pending)
+            pending.clear()
+            return out
+
+    def _schedule_drop_info_redis(self, drop_info: Any) -> None:
+        if drop_info is None:
+            return
+        if isinstance(drop_info, dict) and drop_info.get("is_batch"):
+            counts = self._pop_batch_drop_pending_counts(drop_info)
+            if counts:
+                self._schedule_bq_dropped_counts(counts)
+            return
+        if isinstance(drop_info, tuple) and len(drop_info) >= 2:
+            if self._was_drop_recorded(drop_info[1]):
+                with _FINOPS_EMIT_LOCK:
+                    if drop_info[1].get("redis_scheduled"):
+                        return
+                    drop_info[1]["redis_scheduled"] = True
+                day_str = self._bq_drop_day_str(drop_info[0].get("event_ts"))
+                self._schedule_bq_dropped_counts({("usage", day_str): 1})
+
+    async def _flush_drop_info_redis_async(self, drop_info: Any) -> None:
+        if drop_info is None:
+            return
+        if isinstance(drop_info, dict) and drop_info.get("is_batch"):
+            counts = self._pop_batch_drop_pending_counts(drop_info)
+            if counts and not self._is_redis_circuit_open():
+                for (cat, day_str), cnt in counts.items():
+                    if cnt > 0:
+                        await self._increment_bq_dropped_rows_counter(
+                            day_str, category=cat, count=cnt
+                        )
+            return
+        if (
+            isinstance(drop_info, tuple)
+            and len(drop_info) >= 2
+            and self._was_drop_recorded(drop_info[1])
+            and not self._is_redis_circuit_open()
+        ):
+            with _FINOPS_EMIT_LOCK:
+                if drop_info[1].get("redis_scheduled"):
+                    return
+                drop_info[1]["redis_scheduled"] = True
+            await self._increment_bq_dropped_rows_counter(drop_info[0].get("event_ts"))
+
+    def _handle_telemetry_drop_info(
+        self,
+        drop_info: Any,
+        error: Any,
+        *,
+        schedule_redis: bool = False,
+    ) -> None:
+        if drop_info is None:
+            return
+        if isinstance(drop_info, dict) and drop_info.get("is_batch"):
+            self._record_batch_drop(drop_info, error, schedule_redis=schedule_redis)
+            return
+        if isinstance(drop_info, tuple) and len(drop_info) >= 2:
+            newly_recorded = self._record_bq_usage_row_dropped(
+                drop_info[0],
+                error,
+                drop_state=drop_info[1],
+                schedule_redis=False,
+            )
+            if newly_recorded:
+                with _FINOPS_EMIT_LOCK:
+                    self._finops_rows_dropped += 1
+            if schedule_redis and newly_recorded:
+                self._schedule_drop_info_redis(drop_info)
+
+    async def _increment_bq_dropped_rows_counter(
+        self,
+        event_ts: Optional[str] = None,
+        *,
+        category: str = "usage",
+        count: int = 1,
+    ) -> None:
+        """Increment `agy:metrics:bq_dropped_rows[:{category}]:{YYYY-MM-DD}` with a 30-day TTL."""
+        safe_count = max(1, int(count or 1))
         if self._is_redis_circuit_open():
             return
         redis_client = self._redis
@@ -10842,29 +14110,84 @@ class HierarchicalBudgetCallback(CustomLogger):
                 redis_client = await self._get_redis()
             except Exception:
                 return
-        day_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-        if isinstance(event_ts, str) and len(event_ts) >= 10:
-            candidate = event_ts[:10]
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate):
-                day_str = candidate
-        key = f"{BQ_DROPPED_ROWS_KEY_PREFIX}:{day_str}"
+        day_str = self._bq_drop_day_str(event_ts)
+        cat = str(category or "usage").strip().lower()
+        key = (
+            f"{BQ_DROPPED_ROWS_KEY_PREFIX}:{day_str}"
+            if cat == "usage"
+            else f"{BQ_DROPPED_ROWS_KEY_PREFIX}:{cat}:{day_str}"
+        )
         try:
             pipe_fn = getattr(redis_client, "pipeline", None)
             if callable(pipe_fn):
                 pipe = pipe_fn(transaction=True)
-                pipe.incr(key)
+                if safe_count == 1 or not callable(getattr(pipe, "incrby", None)):
+                    for _ in range(safe_count):
+                        pipe.incr(key)
+                else:
+                    pipe.incrby(key, safe_count)
                 pipe.expire(key, BQ_DROPPED_ROWS_TTL_SEC)
                 await pipe.execute()
                 return
+            incrby_fn = getattr(redis_client, "incrby", None)
             incr_fn = getattr(redis_client, "incr", None)
-            if callable(incr_fn):
-                await incr_fn(key)
-                expire_fn = getattr(redis_client, "expire", None)
-                if callable(expire_fn):
-                    await expire_fn(key, BQ_DROPPED_ROWS_TTL_SEC)
+            if safe_count > 1 and callable(incrby_fn):
+                await incrby_fn(key, safe_count)
+            elif callable(incr_fn):
+                for _ in range(safe_count):
+                    await incr_fn(key)
+            else:
+                return
+            expire_fn = getattr(redis_client, "expire", None)
+            if callable(expire_fn):
+                await expire_fn(key, BQ_DROPPED_ROWS_TTL_SEC)
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Non-fatal Redis bq_dropped_rows counter increment failed: %s", exc)
+
+    def _record_bq_non_usage_rows_dropped(
+        self,
+        kind: str,
+        table: str,
+        count: int,
+        error: Any,
+        *,
+        request_ids: Optional[List[str]] = None,
+        event_ts: Optional[str] = None,
+        schedule_redis: bool = True,
+    ) -> None:
+        """Increment dropped-row counters and emit a metadata-only WARNING for SOC/tool BQ drops."""
+        safe_count = max(1, int(count or 1))
+        norm_kind = "soc_audit" if str(kind).startswith("soc") else "tool_usage"
+        if norm_kind == "soc_audit":
+            self._soc_audit_rows_dropped += safe_count
+            total_dropped = self._soc_audit_rows_dropped
+        else:
+            self._tool_usage_rows_dropped += safe_count
+            total_dropped = self._tool_usage_rows_dropped
+        self._telemetry_dropped += safe_count
+        _log_structured(
+            "WARNING",
+            f"BigQuery {norm_kind} row(s) dropped",
+            event=f"bq_{norm_kind}_rows_dropped",
+            table=norm_kind,
+            table_fqn=table or None,
+            dropped_count=safe_count,
+            total_dropped=total_dropped,
+            request_ids=[str(r) for r in (request_ids or []) if r][:20],
+            error=str(error)[:1000],
+        )
+        logger.warning(
+            "BigQuery %s dropped %d row(s) (total=%d): %s",
+            norm_kind,
+            safe_count,
+            total_dropped,
+            str(error)[:500],
+        )
+        if schedule_redis:
+            self._schedule_bq_dropped_counts(
+                {(norm_kind, self._bq_drop_day_str(event_ts)): safe_count}
+            )
 
     def _record_bq_usage_row_dropped(
         self,
@@ -10896,26 +14219,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             error=str(error)[:1000],
             row=safe_row,
         )
-        if schedule_redis and not self._is_redis_circuit_open():
-            existing_task = getattr(self, "_bq_dropped_counter_task", None)
-            if existing_task is None or existing_task.done():
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop is not None:
-                    task = loop.create_task(
-                        self._increment_bq_dropped_rows_counter(safe_row.get("event_ts"))
-                    )
-                    self._bq_dropped_counter_task = task
-                    self._bg_tasks.add(task)
-
-                    def _clear_counter_task(done_task: asyncio.Task[Any]) -> None:
-                        self._bg_tasks.discard(done_task)
-                        if getattr(self, "_bq_dropped_counter_task", None) is done_task:
-                            self._bq_dropped_counter_task = None
-
-                    task.add_done_callback(_clear_counter_task)
+        if schedule_redis:
+            self._schedule_bq_dropped_counts(
+                {("usage", self._bq_drop_day_str(safe_row.get("event_ts"))): 1}
+            )
         return True
 
     async def _telemetry_worker_loop(self, queue: asyncio.Queue[Any]) -> None:
@@ -10930,30 +14237,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                     str(exc)
                     or f"BigQuery insert timed out after {self._bq_write_timeout_sec:.1f}s"
                 )
-                if drop_info is not None:
-                    self._record_bq_usage_row_dropped(
-                        drop_info[0],
-                        err_msg,
-                        drop_state=drop_info[1],
-                        schedule_redis=False,
-                    )
+                self._handle_telemetry_drop_info(drop_info, err_msg, schedule_redis=False)
                 logger.warning("Non-fatal background telemetry timed out (%s): %s", label, err_msg)
             except Exception as exc:
-                if drop_info is not None:
-                    self._record_bq_usage_row_dropped(
-                        drop_info[0],
-                        exc,
-                        drop_state=drop_info[1],
-                        schedule_redis=False,
-                    )
+                self._handle_telemetry_drop_info(drop_info, exc, schedule_redis=False)
                 logger.warning("Non-fatal background telemetry error (%s): %s", label, exc)
             finally:
-                if (
-                    drop_info is not None
-                    and self._was_drop_recorded(drop_info[1])
-                    and not self._is_redis_circuit_open()
-                ):
-                    await self._increment_bq_dropped_rows_counter(drop_info[0].get("event_ts"))
+                await self._flush_drop_info_redis_async(drop_info)
                 queue.task_done()
 
     def _enqueue_telemetry(
@@ -10963,7 +14253,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         label: str,
         client: Any = None,
         has_cost: bool = False,
-        drop_info: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None,
+        drop_info: Optional[Any] = None,
     ) -> None:
         """Schedule a non-blocking BQ/PubSub write on the bounded Queue (or inline fallback in tests).
 
@@ -11011,10 +14301,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                             except asyncio.QueueFull:
                                 self._telemetry_dropped += 1
                                 if isinstance(it, tuple) and len(it) >= 4 and it[3] is not None:
-                                    self._record_bq_usage_row_dropped(
-                                        it[3][0],
+                                    self._handle_telemetry_drop_info(
+                                        it[3],
                                         f"Telemetry queue full (maxsize={self._telemetry_queue_maxsize})",
-                                        drop_state=it[3][1],
                                         schedule_redis=True,
                                     )
                     if (
@@ -11022,10 +14311,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                         and len(dropped_entry) >= 4
                         and dropped_entry[3] is not None
                     ):
-                        self._record_bq_usage_row_dropped(
-                            dropped_entry[3][0],
+                        self._handle_telemetry_drop_info(
+                            dropped_entry[3],
                             f"Telemetry queue full (maxsize={self._telemetry_queue_maxsize})",
-                            drop_state=dropped_entry[3][1],
                             schedule_redis=True,
                         )
                     self._telemetry_dropped += 1
@@ -11041,41 +14329,326 @@ class HierarchicalBudgetCallback(CustomLogger):
         try:
             fn()
         except Exception as exc:
+            self._handle_telemetry_drop_info(drop_info, exc, schedule_redis=False)
             logger.warning("Non-fatal %s error: %s", label, exc)
+        finally:
+            self._schedule_drop_info_redis(drop_info)
+
+    @staticmethod
+    def _make_deterministic_bq_row_id(kind: str, row: Mapping[str, Any]) -> str:
+        """Build a deterministic BigQuery streaming `insertId` for deduplication across retries."""
+        if kind == "tool":
+            eid = str(row.get("event_id") or "").strip()
+            if eid:
+                return eid[:128]
+        rid = str(row.get("event_id") or row.get("request_id") or "").strip()
+        if rid:
+            return f"{kind}:{rid}"[:128]
+        digest = hashlib.sha256(
+            json.dumps(dict(row), sort_keys=True, default=str).encode("utf-8", errors="replace")
+        ).hexdigest()[:32]
+        return f"{kind}:{digest}"
+
+    def _schedule_bq_batch_flush_timer(self) -> None:
+        """Ensure one delayed timer task flushes pending BQ row batches within flush interval."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        existing = self._bq_batch_flush_task
+        if existing is not None and not existing.done() and self._bq_batch_flush_loop is loop:
+            return
+
+        async def _timer() -> None:
+            try:
+                await asyncio.sleep(self._bq_batch_flush_interval_sec)
+            except asyncio.CancelledError:
+                return
+            self._dispatch_buffered_bq_batches()
+
+        self._bq_batch_flush_loop = loop
+        task = loop.create_task(_timer())
+        self._bq_batch_flush_task = task
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            if self._bq_batch_flush_task is done_task:
+                self._bq_batch_flush_task = None
+
+        task.add_done_callback(_done)
+
+    def _dispatch_buffered_bq_batches(self, kinds: Optional[Tuple[str, ...]] = None) -> int:
+        """Pop pending BQ row batches and submit each chunk to the telemetry queue (or inline)."""
+        target_kinds = kinds or ("finops", "tool", "soc")
+        drained: List[Tuple[str, List[Dict[str, Any]]]] = []
+        max_rows = max(1, int(self._bq_batch_max_rows or 1))
+        with self._bq_batch_lock:
+            for kind in target_kinds:
+                buf = self._bq_batches.get(kind)
+                if not buf:
+                    continue
+                while buf:
+                    drained.append((kind, buf[:max_rows]))
+                    del buf[:max_rows]
+        dispatched = 0
+        for kind, items in drained:
+            dispatched += len(items)
+            rows = [it["row"] for it in items]
+            row_ids = [it["row_id"] for it in items]
+            has_cost = any(bool(it.get("has_cost")) for it in items)
+            if kind == "finops":
+                batch_drop: Dict[str, Any] = {
+                    "is_batch": True,
+                    "kind": "finops",
+                    "table": self._bq_finops_table,
+                    "rows": rows,
+                    "recorded_indices": set(),
+                    "pending_counts": {},
+                }
+                self._enqueue_telemetry(
+                    lambda _r=rows, _ids=row_ids, _ds=batch_drop: self._insert_finops_rows_batch(
+                        _r, row_ids=_ids, drop_state=_ds, schedule_redis=False
+                    ),
+                    label=f"BigQuery FinOps batch insert ({len(rows)} rows)",
+                    client=self._bq_client,
+                    has_cost=has_cost,
+                    drop_info=batch_drop,
+                )
+            elif kind == "tool":
+                table = items[0].get("table") or self._bq_tool_usage_table
+                batch_drop = {
+                    "is_batch": True,
+                    "kind": "tool",
+                    "table": table,
+                    "rows": rows,
+                    "recorded_non_usage": 0,
+                    "pending_counts": {},
+                }
+                self._enqueue_telemetry(
+                    lambda _t=table, _r=rows, _ids=row_ids, _ds=batch_drop: self._insert_tool_rows_batch(
+                        _t, _r, row_ids=_ids, drop_state=_ds, schedule_redis=False
+                    ),
+                    label=f"BigQuery tool usage batch insert ({len(rows)} rows)",
+                    client=self._bq_client,
+                    has_cost=False,
+                    drop_info=batch_drop,
+                )
+            else:
+                batch_drop = {
+                    "is_batch": True,
+                    "kind": "soc",
+                    "table": self._bq_soc_table,
+                    "rows": rows,
+                    "recorded_non_usage": 0,
+                    "pending_counts": {},
+                }
+                self._enqueue_telemetry(
+                    lambda _r=rows, _ids=row_ids, _ds=batch_drop: self._insert_soc_rows_batch(
+                        _r, row_ids=_ids, drop_state=_ds, schedule_redis=False
+                    ),
+                    label=f"BigQuery SOC audit batch insert ({len(rows)} rows)",
+                    client=self._bq_client,
+                    has_cost=False,
+                    drop_info=batch_drop,
+                )
+        return dispatched
+
+    def _enqueue_bq_batch_items(
+        self,
+        kind: str,
+        rows: List[Dict[str, Any]],
+        *,
+        has_cost: bool = False,
+        table: Optional[str] = None,
+    ) -> None:
+        """Buffer rows into the in-memory batch for `kind`, flushing at `max_rows` or timer."""
+        if not rows:
+            return
+        max_rows = max(1, int(self._bq_batch_max_rows or 1))
+        entries = [
+            {
+                "row": r,
+                "row_id": self._make_deterministic_bq_row_id(kind, r),
+                "has_cost": has_cost,
+                "table": table,
+            }
+            for r in rows
+        ]
+        should_flush_now = False
+        with self._bq_batch_lock:
+            buf = self._bq_batches.setdefault(kind, [])
+            buf.extend(entries)
+            if len(buf) >= max_rows:
+                should_flush_now = True
+        if should_flush_now:
+            self._dispatch_buffered_bq_batches((kind,))
+        else:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._dispatch_buffered_bq_batches((kind,))
+            else:
+                self._schedule_bq_batch_flush_timer()
+
+    async def flush_bq_batches(self, timeout: float = 5.0) -> None:
+        """Flush any buffered BigQuery FinOps, tool, and SOC audit row batches."""
+        timer = self._bq_batch_flush_task
+        self._bq_batch_flush_task = None
+        if timer is not None and not timer.done():
+            timer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await timer
+        self._dispatch_buffered_bq_batches()
+        if self._telemetry_queue is not None:
+            try:
+                await asyncio.wait_for(self._telemetry_queue.join(), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for BigQuery batch flush")
+        drop_task = getattr(self, "_bq_dropped_counter_task", None)
+        if drop_task is not None and not drop_task.done():
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(drop_task), timeout=min(timeout, 2.0))
 
     async def flush_telemetry(self, timeout: float = 5.0) -> None:
-        """Wait for any queued background telemetry writes to drain (used in tests/shutdown)."""
-        if self._telemetry_queue is None:
-            return
-        try:
-            await asyncio.wait_for(self._telemetry_queue.join(), timeout=timeout)
-        except asyncio.TimeoutError:
-            logger.warning("Timed out waiting for telemetry queue flush")
+        """Wait for any buffered BQ batches and queued background telemetry writes to drain."""
+        timer = self._bq_batch_flush_task
+        self._bq_batch_flush_task = None
+        if timer is not None and not timer.done():
+            timer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await timer
+        self._dispatch_buffered_bq_batches()
+        if self._telemetry_queue is not None:
+            try:
+                await asyncio.wait_for(self._telemetry_queue.join(), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for telemetry queue flush")
+        drop_task = getattr(self, "_bq_dropped_counter_task", None)
+        if drop_task is not None and not drop_task.done():
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(drop_task), timeout=min(timeout, 2.0))
+
+    def _emit_settlement_dead_letter(self, record: Mapping[str, Any], *, reason: str) -> None:
+        """Persist an unsettled spend record to the structured JSON log (and optional JSONL file)."""
+        payload: Dict[str, Any] = {
+            "event": "settlement_dead_letter",
+            "reason": str(reason),
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+            **{
+                k: v
+                for k, v in record.items()
+                if k not in _FINOPS_FORBIDDEN_CONTENT_KEYS
+            },
+        }
+        _log_structured(
+            "ERROR",
+            "Unsettled budget spend persisted to dead-letter log",
+            trace_id=str(payload.get("trace_id") or ""),
+            request_id=payload.get("request_id"),
+            **{k: v for k, v in payload.items() if k not in ("trace_id", "request_id")},
+        )
+        dl_path = (
+            self._settlement_dead_letter_path
+            or (os.getenv("SETTLEMENT_DEAD_LETTER_PATH") or "").strip()
+        )
+        if dl_path:
+            try:
+                parent = os.path.dirname(dl_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                line = json.dumps(payload, default=str, separators=(",", ":")) + "\n"
+                with open(dl_path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError as exc:
+                logger.warning("Failed to append settlement dead-letter record to %s: %s", dl_path, exc)
 
     async def shutdown(self, timeout: float = 5.0) -> None:
-        """Gracefully flush telemetry, close httpx/Redis clients, and remove temporary CA files."""
+        """Gracefully flush telemetry, dead-letter unsettled spend, and close httpx/Redis clients."""
         await self.flush_telemetry(timeout=timeout)
 
-        worker = self._telemetry_worker
+        workers_to_stop: List[asyncio.Task[Any]] = []
+        seen_workers: Set[int] = set()
+        for w in (*self._telemetry_workers, self._telemetry_worker):
+            if w is not None and id(w) not in seen_workers:
+                seen_workers.add(id(w))
+                if not w.done() and callable(getattr(w, "cancel", None)):
+                    workers_to_stop.append(w)
+        self._telemetry_workers = []
         self._telemetry_worker = None
-        if worker is not None and not worker.done():
-            worker.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await worker
+        for w in workers_to_stop:
+            w.cancel()
+        for w in workers_to_stop:
+            if isinstance(w, asyncio.Task):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await w
 
+        dead_lettered_req_ids: Set[str] = set()
         if self._bg_tasks:
+            watchdogs = [
+                t
+                for t in list(self._bg_tasks)
+                if not t.done() and getattr(t, "_agy_is_settle_watchdog", False)
+            ]
+            for wd in watchdogs:
+                wd.cancel()
+                self._bg_tasks.discard(wd)
+            for wd in watchdogs:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await wd
+
             pending = [t for t in list(self._bg_tasks) if not t.done()]
             if pending:
                 done, still_pending = await asyncio.wait(pending, timeout=min(timeout, 2.0))
                 for t in still_pending:
+                    retry_payload = self._pending_settle_retry_payloads.pop(t, None)
                     t.cancel()
+                    if retry_payload is not None:
+                        rid = str(retry_payload.get("request_id") or "")
+                        if rid:
+                            dead_lettered_req_ids.add(rid)
+                        self._emit_settlement_dead_letter(
+                            retry_payload, reason="shutdown_pending_retry_cancelled"
+                        )
                 for t in still_pending:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await t
                 for t in done:
+                    self._pending_settle_retry_payloads.pop(t, None)
                     with contextlib.suppress(Exception):
                         t.result()
             self._bg_tasks.clear()
+
+        for tok, (_, ctx) in list(self._active_contexts.items()):
+            _SHARED_ACTIVE_CONTEXTS.pop(tok, None)
+            if (
+                isinstance(ctx, Mapping)
+                and not ctx.get("_settled")
+                and not ctx.get("fail_open")
+            ):
+                rid = str(ctx.get("request_id") or "")
+                reserved_m = int(ctx.get("reserved_micro_usd") or 0)
+                if reserved_m > 0 and (not rid or rid not in dead_lettered_req_ids):
+                    h = ctx.get("hierarchy") or {}
+                    self._emit_settlement_dead_letter(
+                        {
+                            "request_id": rid,
+                            "trace_id": str(ctx.get("trace_id") or ""),
+                            "org_id": h.get("org_id") or ctx.get("org_id"),
+                            "bu_id": h.get("bu_id") or ctx.get("bu_id"),
+                            "team_id": h.get("team_id") or ctx.get("team_id"),
+                            "user_id": h.get("user_id") or ctx.get("user_id"),
+                            "requested_model": ctx.get("requested_model"),
+                            "served_model": ctx.get("served_model"),
+                            "reserved_micro_usd": reserved_m,
+                            "actual_micro_usd": ctx.get("_partial_settled_cost_micro"),
+                            "now_iso": ctx.get("now_iso"),
+                            "org_tz": ctx.get("org_tz"),
+                            "billing_cycle_start_day": ctx.get("billing_cycle_start_day"),
+                            "skip_user_scopes": bool(ctx.get("skip_user_scopes")),
+                        },
+                        reason="shutdown_inflight_unsettled",
+                    )
+        self._pending_settle_retry_payloads.clear()
+        self._pending_settle_retries.clear()
         self._active_contexts.clear()
 
         wh_client = self._webhook_client
@@ -11104,18 +14677,26 @@ class HierarchicalBudgetCallback(CustomLogger):
                 os.unlink(ca_path)
 
     @staticmethod
-    def _extract_requested_base_output_tokens(data: Dict[str, Any]) -> int:
+    def _extract_requested_base_output_tokens(
+        data: Dict[str, Any],
+        call_type: str = "",
+    ) -> int:
         """Extract requested max output tokens across GenAI/OpenAI/Anthropic.
 
-        Honors explicit caps up to `MAX_RESERVATION_OUTPUT_TOKENS` (32768) and uses
-        conservative `DEFAULT_OMITTED_MAX_OUTPUT_TOKENS` (8192) when omitted.
+        Returns 0 for embeddings endpoints, clamps explicit positive caps monotonically to
+        `MAX_RESERVATION_OUTPUT_TOKENS` (default 32768, configurable via env var) with no
+        discontinuous cliff, and uses `DEFAULT_OMITTED_MAX_OUTPUT_TOKENS` (8192) when omitted.
         """
+        if _is_embeddings_request(data, call_type):
+            return 0
         raw_val: Any = None
         if isinstance(data, dict):
-            for cfg_key in ("generationConfig", "generation_config"):
+            for cfg_key in ("generationConfig", "generation_config", "config"):
                 cfg = data.get(cfg_key)
                 if isinstance(cfg, dict):
-                    raw_val = cfg.get("maxOutputTokens") or cfg.get("max_output_tokens")
+                    raw_val = cfg.get("maxOutputTokens")
+                    if raw_val is None:
+                        raw_val = cfg.get("max_output_tokens")
                     if raw_val is not None:
                         break
             if raw_val is None:
@@ -11125,20 +14706,22 @@ class HierarchicalBudgetCallback(CustomLogger):
                     or data.get("max_tokens")
                 )
         parsed = _safe_int(raw_val)
-        # Antigravity asks for the longest answer (64,000 or 65,536 tokens) in every call, so that says
-        # as little about the real length as no limit at all.
-        if 0 < parsed < MAX_RESERVATION_OUTPUT_TOKENS:
-            return parsed
+        cap = _parse_positive_int_env("MAX_RESERVATION_OUTPUT_TOKENS", MAX_RESERVATION_OUTPUT_TOKENS)
+        if parsed > 0:
+            return min(parsed, cap)
         return DEFAULT_OMITTED_MAX_OUTPUT_TOKENS
 
     @staticmethod
-    def _extract_requested_thinking_tokens(data: Dict[str, Any]) -> int:
+    def _extract_requested_thinking_tokens(
+        data: Dict[str, Any],
+        call_type: str = "",
+    ) -> int:
         """Extract requested thinking/reasoning token budget across GenAI, Anthropic, and OpenAI."""
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or _is_embeddings_request(data, call_type):
             return 0
         raw_budget: Any = None
-        # 1. Google GenAI generationConfig.thinkingConfig.{thinkingBudget, thinkingLevel}
-        for cfg_key in ("generationConfig", "generation_config"):
+        # 1. Google GenAI generationConfig/config thinkingConfig.{thinkingBudget, thinkingLevel}
+        for cfg_key in ("generationConfig", "generation_config", "config"):
             cfg = data.get(cfg_key)
             if not isinstance(cfg, dict):
                 continue
@@ -11178,13 +14761,18 @@ class HierarchicalBudgetCallback(CustomLogger):
                     raw_budget = mapped
 
         parsed = _safe_int(raw_budget)
-        return min(parsed, MAX_RESERVATION_OUTPUT_TOKENS) if parsed > 0 else 0
+        cap = _parse_positive_int_env("MAX_RESERVATION_OUTPUT_TOKENS", MAX_RESERVATION_OUTPUT_TOKENS)
+        return min(parsed, cap) if parsed > 0 else 0
 
     @classmethod
-    def _extract_requested_max_output_tokens(cls, data: Dict[str, Any]) -> int:
+    def _extract_requested_max_output_tokens(
+        cls,
+        data: Dict[str, Any],
+        call_type: str = "",
+    ) -> int:
         """Extract total reserved output + thinking tokens across GenAI/OpenAI/Anthropic."""
-        base_out = cls._extract_requested_base_output_tokens(data)
-        thinking_out = cls._extract_requested_thinking_tokens(data)
+        base_out = cls._extract_requested_base_output_tokens(data, call_type=call_type)
+        thinking_out = cls._extract_requested_thinking_tokens(data, call_type=call_type)
         return base_out + thinking_out
 
     @staticmethod
@@ -11226,16 +14814,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         thinking_tokens: int = 0,
         cached_share: float = 0.0,
         *,
+        max_cached_tokens: Optional[int] = None,
         now_ts: Optional[float] = None,
     ) -> int:
         """Price of a request that has not run yet.
 
-        `cached_share` is the part of the last prompt of the same chat that came from the cache.
-        With cache points, Claude may write the rest to its cache, which costs more than reading it.
-        For non-Claude models with an active cache-write rate and prompts at or above
-        `MIN_CACHED_PROMPT_TOKENS`, `_compute_cost_micro_usd` prices uncached input at that rate.
+        `cached_share` is bounded by `max_cached_tokens` (the previous turn's actual
+        `cached_tokens` count) so a larger follow-up prompt cannot claim an unbounded discount.
         """
         cached = int(input_tokens * min(1.0, max(0.0, cached_share)))
+        if max_cached_tokens is not None:
+            cached = min(cached, max(0, int(max_cached_tokens)))
         # `contents` is Antigravity's format. Its cache marks are set later, in the deployment hook.
         will_be_marked = data.get("cache_control_injection_points") or isinstance(data.get("contents"), list)
         if will_be_marked and _calls_claude({"model": model}):
@@ -11267,14 +14856,15 @@ class HierarchicalBudgetCallback(CustomLogger):
         model_cfg: Optional[Dict[str, str]] = None,
         *,
         payload_bytes: Optional[int] = None,
+        call_type: str = "",
     ) -> int:
         """Compute unclamped pre-call estimated request cost in micro-USD (input + output + thinking)."""
         measured_bytes = (
             payload_bytes if payload_bytes is not None else self._measure_prompt_payload_bytes(data)
         )
         est_input_tokens = max(64, measured_bytes // 4)
-        est_output_tokens = self._extract_requested_base_output_tokens(data)
-        est_thinking_tokens = self._extract_requested_thinking_tokens(data)
+        est_output_tokens = self._extract_requested_base_output_tokens(data, call_type=call_type)
+        est_thinking_tokens = self._extract_requested_thinking_tokens(data, call_type=call_type)
         return self._estimate_price_micro_usd(
             data, requested_model, model_cfg, est_input_tokens, est_output_tokens, est_thinking_tokens
         )
@@ -11284,14 +14874,19 @@ class HierarchicalBudgetCallback(CustomLogger):
         cls,
         data: Dict[str, Any],
         prompt_est_input_tokens: int,
+        call_type: str = "",
     ) -> int:
         """Estimate request token footprint for pre-call TPM bucket accounting."""
+        if _is_embeddings_request(data, call_type):
+            return max(1, int(prompt_est_input_tokens))
         explicit_out: Any = None
         if isinstance(data, dict):
-            for cfg_key in ("generationConfig", "generation_config"):
+            for cfg_key in ("generationConfig", "generation_config", "config"):
                 cfg = data.get(cfg_key)
                 if isinstance(cfg, dict):
-                    explicit_out = cfg.get("maxOutputTokens") or cfg.get("max_output_tokens")
+                    explicit_out = cfg.get("maxOutputTokens")
+                    if explicit_out is None:
+                        explicit_out = cfg.get("max_output_tokens")
                     if explicit_out is not None:
                         break
             if explicit_out is None:
@@ -11301,8 +14896,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     or data.get("max_tokens")
                 )
         parsed_out = _safe_int(explicit_out)
-        clamped_out = min(parsed_out, MAX_RESERVATION_OUTPUT_TOKENS) if parsed_out > 0 else 0
-        thinking_out = cls._extract_requested_thinking_tokens(data)
+        cap = _parse_positive_int_env("MAX_RESERVATION_OUTPUT_TOKENS", MAX_RESERVATION_OUTPUT_TOKENS)
+        clamped_out = min(parsed_out, cap) if parsed_out > 0 else 0
+        thinking_out = cls._extract_requested_thinking_tokens(data, call_type=call_type)
         total = max(0, int(prompt_est_input_tokens)) + clamped_out + thinking_out
         return max(1, total)
 
@@ -11314,11 +14910,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         *,
         payload_bytes: Optional[int] = None,
         cached_share: float = 0.0,
+        max_cached_tokens: Optional[int] = None,
+        call_type: str = "",
+        include_web_search: bool = False,
+        ops_cfg: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[int, int]:
-        """Estimate pre-call budget reservation honoring bounded output/thinking and deterministic input floor.
+        """Estimate pre-call budget reservation honoring bounded output/thinking, input floor & grounding.
 
-        NEVER clamps reservation below deterministic prompt input cost (`est_input_tokens * input_rate * lc_mult`),
-        uses 8192 conservative default when `max_tokens` is omitted, and honors up to 32768 output + thinking tokens.
+        Skips output/thinking holds for embeddings, clamps explicit output caps monotonically to
+        `MAX_RESERVATION_OUTPUT_TOKENS`, bounds cached-token discounting by `max_cached_tokens`,
+        and adds a conservative 1-query grounding reservation when `googleSearch` is declared.
 
         Returns `(reservation_micro_usd, raw_prompt_est_input_tokens)`.
         """
@@ -11327,10 +14928,20 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         raw_prompt_est_tokens = (measured_bytes // 4) if measured_bytes > 0 else 0
         est_input_tokens = max(64, measured_bytes // 4)
-        est_output_tokens = self._extract_requested_base_output_tokens(data)
-        est_thinking_tokens = self._extract_requested_thinking_tokens(data)
+        is_embed = _is_embeddings_request(data, call_type)
+        est_output_tokens = (
+            0 if is_embed else self._extract_requested_base_output_tokens(data, call_type=call_type)
+        )
+        est_thinking_tokens = (
+            0 if is_embed else self._extract_requested_thinking_tokens(data, call_type=call_type)
+        )
         deterministic_input_cost = self._estimate_price_micro_usd(
-            data, requested_model, model_cfg, est_input_tokens, cached_share=cached_share
+            data,
+            requested_model,
+            model_cfg,
+            est_input_tokens,
+            cached_share=cached_share,
+            max_cached_tokens=max_cached_tokens,
         )
         raw_est = self._estimate_price_micro_usd(
             data,
@@ -11340,8 +14951,19 @@ class HierarchicalBudgetCallback(CustomLogger):
             est_output_tokens,
             est_thinking_tokens,
             cached_share=cached_share,
+            max_cached_tokens=max_cached_tokens,
         )
-        reservation = max(RESERVATION_FLOOR_MICRO_USD, deterministic_input_cost, raw_est)
+        has_search = (not is_embed) and (include_web_search or _has_google_search_tool(data))
+        search_reserve = (
+            _resolve_web_search_reservation_micro_usd(model_cfg=model_cfg, ops_cfg=ops_cfg)
+            if has_search
+            else 0
+        )
+        reservation = max(
+            RESERVATION_FLOOR_MICRO_USD,
+            deterministic_input_cost + search_reserve,
+            raw_est + search_reserve,
+        )
         return reservation, raw_prompt_est_tokens
 
     def _cap_outgoing_output_tokens_for_remaining_budget(
@@ -11355,36 +14977,46 @@ class HierarchicalBudgetCallback(CustomLogger):
         prompt_est_input_tokens: int,
         call_type: str = "",
         cached_share: float = 0.0,
+        max_cached_tokens: Optional[int] = None,
+        min_remaining_micro: Optional[int] = None,
     ) -> Optional[int]:
-        """Proportionally cap outgoing `max_tokens`/`maxOutputTokens` when remaining user budget is tight.
+        """Proportionally cap outgoing `max_tokens`/`maxOutputTokens` when remaining budget is tight.
 
-        Ensures a single allowed call cannot generate unbounded tokens past a low remaining personal cap,
-        while preserving a sensible floor (`MIN_DYNAMIC_OUTPUT_CAP_TOKENS = 256`) and never raising a
-        smaller explicit caller limit. Returns the applied cap or None if no cap was needed.
+        Prefers the atomic 5-scope tightest `min_remaining_micro` returned by `redis_budget.lua`
+        (falling back to `user_daily`/`user_monthly` in `user_snapshot` when absent), covers
+        `config.maxOutputTokens`, and keeps Anthropic `thinking.budget_tokens <= max_tokens - 1`
+        (disabling `thinking` when `< 1024`).
         """
-        if not isinstance(data, dict) or not isinstance(user_snapshot, Mapping) or not user_snapshot:
+        if not isinstance(data, dict) or _is_embeddings_request(data, call_type):
             return None
 
         remaining_candidates: List[int] = []
-        um_lim = user_snapshot.get("user_monthly_limit_usd")
-        um_spend = user_snapshot.get("user_monthly_spend_usd")
-        if (
-            not user_snapshot.get("user_monthly_uncapped", False)
-            and isinstance(um_lim, (int, float))
-            and isinstance(um_spend, (int, float))
-        ):
-            rem_m = int(round((float(um_lim) - float(um_spend)) * MICRO_USD)) + int(
-                effective_reserved_micro or 0
-            )
-            remaining_candidates.append(max(0, rem_m))
+        if min_remaining_micro is not None:
+            # Lua returns -1 when all active enforcing scopes are uncapped.
+            if int(min_remaining_micro) >= 0:
+                remaining_candidates.append(
+                    max(0, int(min_remaining_micro) + int(effective_reserved_micro or 0))
+                )
+        elif isinstance(user_snapshot, Mapping) and user_snapshot:
+            um_lim = user_snapshot.get("user_monthly_limit_usd")
+            um_spend = user_snapshot.get("user_monthly_spend_usd")
+            if (
+                not user_snapshot.get("user_monthly_uncapped", False)
+                and isinstance(um_lim, (int, float))
+                and isinstance(um_spend, (int, float))
+            ):
+                rem_m = int(round((float(um_lim) - float(um_spend)) * MICRO_USD)) + int(
+                    effective_reserved_micro or 0
+                )
+                remaining_candidates.append(max(0, rem_m))
 
-        ud_lim = user_snapshot.get("user_daily_limit_usd")
-        ud_spend = user_snapshot.get("user_daily_spend_usd")
-        if isinstance(ud_lim, (int, float)) and isinstance(ud_spend, (int, float)):
-            rem_d = int(round((float(ud_lim) - float(ud_spend)) * MICRO_USD)) + int(
-                effective_reserved_micro or 0
-            )
-            remaining_candidates.append(max(0, rem_d))
+            ud_lim = user_snapshot.get("user_daily_limit_usd")
+            ud_spend = user_snapshot.get("user_daily_spend_usd")
+            if isinstance(ud_lim, (int, float)) and isinstance(ud_spend, (int, float)):
+                rem_d = int(round((float(ud_lim) - float(ud_spend)) * MICRO_USD)) + int(
+                    effective_reserved_micro or 0
+                )
+                remaining_candidates.append(max(0, rem_d))
 
         if not remaining_candidates:
             return None
@@ -11392,23 +15024,36 @@ class HierarchicalBudgetCallback(CustomLogger):
         tightest_remaining_micro = min(remaining_candidates)
         est_in = max(64, int(prompt_est_input_tokens or 0))
         det_input_micro = self._estimate_price_micro_usd(
-            data, served_model, served_model_cfg, est_in, cached_share=cached_share
+            data,
+            served_model,
+            served_model_cfg,
+            est_in,
+            cached_share=cached_share,
+            max_cached_tokens=max_cached_tokens,
         )
         remaining_for_output_micro = max(0, tightest_remaining_micro - det_input_micro)
 
         # Compute effective per-1M output cost (including long-context output multiplier)
         one_m_out_cost = self._estimate_price_micro_usd(
-            data, served_model, served_model_cfg, est_in, 1_000_000, cached_share=cached_share
+            data,
+            served_model,
+            served_model_cfg,
+            est_in,
+            1_000_000,
+            cached_share=cached_share,
+            max_cached_tokens=max_cached_tokens,
         ) - det_input_micro
         out_micro_per_token = max(float(one_m_out_cost) / 1_000_000.0, 0.01)
 
         # Inspect UNCLAMPED caller-requested max tokens so requests asking for 65536+ tokens
-        # are ALWAYS capped proportionally when remaining budget cannot cover them!
+        # are ALWAYS capped proportionally when remaining budget cannot cover them.
         raw_caller_max: Any = None
-        for cfg_key in ("generationConfig", "generation_config"):
+        for cfg_key in ("generationConfig", "generation_config", "config"):
             cfg = data.get(cfg_key)
             if isinstance(cfg, dict):
-                raw_caller_max = cfg.get("maxOutputTokens") or cfg.get("max_output_tokens")
+                raw_caller_max = cfg.get("maxOutputTokens")
+                if raw_caller_max is None:
+                    raw_caller_max = cfg.get("max_output_tokens")
                 if raw_caller_max is not None:
                     break
         if raw_caller_max is None:
@@ -11418,10 +15063,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                 or data.get("max_tokens")
             )
         unclamped_caller_out = _safe_int(raw_caller_max)
+        cap_tokens = _parse_positive_int_env(
+            "MAX_RESERVATION_OUTPUT_TOKENS", MAX_RESERVATION_OUTPUT_TOKENS
+        )
         est_max_out_tokens = max(
             unclamped_caller_out,
-            self._extract_requested_base_output_tokens(data),
-            MAX_RESERVATION_OUTPUT_TOKENS,
+            self._extract_requested_base_output_tokens(data, call_type=call_type),
+            cap_tokens,
         )
         est_max_out_cost_micro = int(round(est_max_out_tokens * out_micro_per_token))
         if remaining_for_output_micro >= est_max_out_cost_micro:
@@ -11432,26 +15080,45 @@ class HierarchicalBudgetCallback(CustomLogger):
             int(remaining_for_output_micro / out_micro_per_token),
         )
 
-        if _is_genai_effort_payload(data, call_type=call_type):
-            if isinstance(data.get("generationConfig"), dict):
-                gen_cfg = data["generationConfig"]
-                out_key = "max_output_tokens" if "max_output_tokens" in gen_cfg else "maxOutputTokens"
-            elif isinstance(data.get("generation_config"), dict):
-                gen_cfg = data["generation_config"]
-                out_key = "maxOutputTokens" if "maxOutputTokens" in gen_cfg else "max_output_tokens"
-            else:
-                gen_cfg = {}
-                data["generationConfig"] = gen_cfg
-                out_key = "maxOutputTokens"
-            existing_val = _safe_int(gen_cfg.get(out_key))
-            if existing_val <= 0 or existing_val > affordable_tokens:
-                gen_cfg[out_key] = affordable_tokens
-            tc = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
-            if isinstance(tc, dict):
-                for tk in ("thinkingBudget", "thinking_budget"):
-                    cur_tb = _safe_int(tc.get(tk))
-                    if cur_tb > affordable_tokens:
-                        tc[tk] = affordable_tokens
+        cfg_obj = data.get("config")
+        has_genai_sdk_config = isinstance(cfg_obj, dict) and (
+            "maxOutputTokens" in cfg_obj
+            or "max_output_tokens" in cfg_obj
+            or "thinkingConfig" in cfg_obj
+            or "thinking_config" in cfg_obj
+        )
+        if _is_genai_effort_payload(data, call_type=call_type) or has_genai_sdk_config:
+            updated_any = False
+            for cfg_key, default_out_key in (
+                ("generationConfig", "maxOutputTokens"),
+                ("generation_config", "max_output_tokens"),
+                ("config", "maxOutputTokens"),
+            ):
+                gen_cfg = data.get(cfg_key)
+                if not isinstance(gen_cfg, dict):
+                    continue
+                if "max_output_tokens" in gen_cfg and "maxOutputTokens" not in gen_cfg:
+                    out_key = "max_output_tokens"
+                elif "maxOutputTokens" in gen_cfg:
+                    out_key = "maxOutputTokens"
+                else:
+                    out_key = default_out_key
+                existing_val = _safe_int(gen_cfg.get(out_key))
+                if existing_val <= 0 or existing_val > affordable_tokens:
+                    gen_cfg[out_key] = affordable_tokens
+                # Also clamp sibling casing key if both were provided by caller.
+                other_key = "max_output_tokens" if out_key == "maxOutputTokens" else "maxOutputTokens"
+                if other_key in gen_cfg and _safe_int(gen_cfg.get(other_key)) > affordable_tokens:
+                    gen_cfg[other_key] = affordable_tokens
+                tc = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
+                if isinstance(tc, dict):
+                    for tk in ("thinkingBudget", "thinking_budget"):
+                        cur_tb = _safe_int(tc.get(tk))
+                        if cur_tb > affordable_tokens:
+                            tc[tk] = affordable_tokens
+                updated_any = True
+            if not updated_any:
+                data["generationConfig"] = {"maxOutputTokens": affordable_tokens}
             return affordable_tokens
 
         target_key = "max_output_tokens" if _is_responses_request(data, call_type) else "max_tokens"
@@ -11462,10 +15129,18 @@ class HierarchicalBudgetCallback(CustomLogger):
         existing_val = _safe_int(data.get(target_key))
         if existing_val <= 0 or existing_val > affordable_tokens:
             data[target_key] = affordable_tokens
-        if isinstance(data.get("thinking"), dict):
-            cur_bt = _safe_int(data["thinking"].get("budget_tokens"))
-            if cur_bt > affordable_tokens:
-                data["thinking"]["budget_tokens"] = affordable_tokens
+        effective_out_cap = _safe_int(data.get(target_key)) or affordable_tokens
+        thinking_obj = data.get("thinking")
+        if isinstance(thinking_obj, dict):
+            t_type = str(thinking_obj.get("type") or "").strip().lower()
+            if t_type != "disabled" and ("budget_tokens" in thinking_obj or t_type == "enabled"):
+                max_bt = effective_out_cap - 1
+                if max_bt < 1024:
+                    data["thinking"] = {"type": "disabled"}
+                else:
+                    cur_bt = _safe_int(thinking_obj.get("budget_tokens"))
+                    if cur_bt > max_bt:
+                        thinking_obj["budget_tokens"] = max_bt
         return affordable_tokens
 
     @staticmethod
@@ -11688,7 +15363,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             self._trip_redis_circuit(exc)
             logger.debug("Optional pipelined Redis pre-call config prefetch failed: %s", exc)
 
-    async def _get_scope_policy_hash(self, policy_key: str) -> Dict[str, str]:
+    async def _get_scope_policy_hash(
+        self,
+        policy_key: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> Dict[str, str]:
         """Read full Redis policy hash `agy:policy:<scope>:<id>` with 15s TTL cache."""
         now_mono = time.monotonic()
         hit, cached_val = _bounded_cache_get(self._policy_cache, policy_key, now_mono)
@@ -11696,6 +15376,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             return cached_val
         cached = self._policy_cache.get(policy_key)
         if self._is_redis_circuit_open():
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "mcp_governance",
+                    f"Redis unavailable while verifying security policy '{policy_key}' (fail-closed).",
+                )
             return cached[1] if cached is not None else {}
         try:
             r = await self._get_redis()
@@ -11715,9 +15400,19 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Optional Redis policy hash read failed for %s: %s", policy_key, exc)
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "mcp_governance",
+                    f"Redis error while verifying security policy '{policy_key}' (fail-closed).",
+                ) from exc
             return cached[1] if cached is not None else {}
 
-    async def _get_effective_governance_policy(self, hierarchy: Dict[str, str]) -> Dict[str, Any]:
+    async def _get_effective_governance_policy(
+        self,
+        hierarchy: Dict[str, str],
+        *,
+        raise_on_error: bool = False,
+    ) -> Dict[str, Any]:
         """Aggregate active MCP/tool governance & per-request caps across org -> bu -> team -> user."""
         policy_keys = [
             f"agy:policy:org:{hierarchy['org_id']}",
@@ -11733,7 +15428,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         max_cost_usd: Optional[float] = None
 
         for pkey in policy_keys:
-            pol = await self._get_scope_policy_hash(pkey)
+            pol = await self._get_scope_policy_hash(pkey, raise_on_error=raise_on_error)
             if not pol:
                 continue
 
@@ -11792,7 +15487,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             "max_cost_usd_per_request": max_cost_usd,
         }
 
-    async def _get_scope_allowed_models(self, policy_key: str) -> Optional[Set[str]]:
+    async def _get_scope_allowed_models(
+        self,
+        policy_key: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> Optional[Set[str]]:
         """Read `allowed_models_json` from a Redis policy hash (15s TTL). None = inherit all."""
         now_mono = time.monotonic()
         hit, cached_val = _bounded_cache_get(self._allowlist_cache, policy_key, now_mono)
@@ -11800,6 +15500,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             return cached_val
         cached = self._allowlist_cache.get(policy_key)
         if self._is_redis_circuit_open():
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "model_allowlist",
+                    f"Redis unavailable while verifying model allowlist '{policy_key}' (fail-closed).",
+                )
             return cached[1] if cached is not None else None
         try:
             r = await self._get_redis()
@@ -11815,6 +15520,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Optional Redis allowlist read failed for %s: %s", policy_key, exc)
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "model_allowlist",
+                    f"Redis error while verifying model allowlist '{policy_key}' (fail-closed).",
+                ) from exc
             return cached[1] if cached is not None else None
 
     async def _is_policies_ready(self) -> bool:
@@ -11872,6 +15582,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         self,
         hierarchy: Dict[str, str],
         user_api_key_dict: Any = None,
+        *,
+        raise_on_error: bool = False,
     ) -> Optional[Set[str]]:
         """Compute strict intersection of non-empty allowedModelIds across org -> bu -> team -> user -> SA metadata."""
         policy_keys = [
@@ -11882,7 +15594,9 @@ class HierarchicalBudgetCallback(CustomLogger):
         ]
         effective: Optional[Set[str]] = None
         for pkey in policy_keys:
-            scope_allowed = await self._get_scope_allowed_models(pkey)
+            scope_allowed = await self._get_scope_allowed_models(
+                pkey, raise_on_error=raise_on_error
+            )
             if scope_allowed is None:
                 continue
             effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
@@ -11993,13 +15707,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return self._webhook_client
             if httpx is None:
                 return None
-            self._webhook_client = httpx.AsyncClient(timeout=5.0)
+            self._webhook_client = httpx.AsyncClient(timeout=5.0, follow_redirects=False)
             return self._webhook_client
 
     async def _post_webhook(self, provider: str, url: str, alert_obj: Dict[str, Any]) -> bool:
         """Send one budget alert to Slack or Teams. Returns True only when the channel accepted it."""
-        if not _is_safe_webhook_url(url):
-            logger.warning("Blocked unsafe %s webhook URL by SSRF guard", provider)
+        if not await _is_safe_webhook_url_async(url):
+            logger.warning("Blocked unsafe %s webhook URL by async DNS SSRF guard", provider)
             return False
         client = await self._get_webhook_client()
         if client is None:
@@ -12201,15 +15915,27 @@ class HierarchicalBudgetCallback(CustomLogger):
             return frozenset(str(t).strip() for t in parsed if str(t).strip())
         return frozenset()
 
-    async def _get_virtual_key_user_identity(self, user_id: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    async def _get_virtual_key_user_identity(
+        self,
+        user_id: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Check instant user revocation and fetch cached `agy:user_id:<userId>` for virtual keys.
 
-        Returns `(is_revoked, user_record_or_none)`.
+        Returns `(is_revoked, user_record_or_none)`. When `raise_on_error=True`, raises
+        `_SecurityPolicyUnavailableError` whenever Redis is unreachable so virtual-key revocation
+        is never bypassed even when `fail_closed_on_redis_error=false`.
         """
         uid = str(user_id or "").strip()
         if not uid or uid == "anonymous":
             return False, None
         if self._is_redis_circuit_open():
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "auth_policy",
+                    "Redis unavailable while verifying virtual-key user revocation (fail-closed).",
+                )
             cached = self._user_cache.get(uid)
             return False, (cached[1] if cached is not None else None)
         try:
@@ -12252,6 +15978,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Optional Redis user identity read failed for %s: %s", uid, exc)
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "auth_policy",
+                    "Redis error while verifying virtual-key user revocation (fail-closed).",
+                ) from exc
             cached = self._user_cache.get(uid)
             return False, (cached[1] if cached is not None else None)
 
@@ -12260,6 +15991,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         team_id: str,
         *,
         now: Optional[float] = None,
+        raise_on_error: bool = False,
     ) -> Optional[Tuple[str, str]]:
         """Check `agy:revoked:team:<id>` and `agy:policy:team:<id>` for an override team.
 
@@ -12272,6 +16004,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         now_ts = time.time() if now is None else now
         policy_key = f"agy:policy:team:{tid}"
         if self._is_redis_circuit_open():
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "auth_policy",
+                    f"Redis unavailable while verifying team '{tid}' status (fail-closed).",
+                )
             cached = self._policy_cache.get(policy_key)
             return _evaluate_team_policy_denial(tid, cached[1], now_ts) if cached is not None else None
         try:
@@ -12295,6 +16032,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Optional Redis team policy check failed for %s: %s", tid, exc)
+            if raise_on_error:
+                raise _SecurityPolicyUnavailableError(
+                    "auth_policy",
+                    f"Redis error while verifying team '{tid}' status (fail-closed).",
+                ) from exc
             cached = self._policy_cache.get(policy_key)
             return _evaluate_team_policy_denial(tid, cached[1], now_ts) if cached is not None else None
 
@@ -13328,6 +17070,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         req_wire_protocol: Optional[str] = None,
         authorized_team_ids: Optional[AbstractSet[str]] = None,
         payload_bytes: Optional[int] = None,
+        est_reservation_micro: Optional[int] = None,
+        fallback_max_cost_ratio: Optional[float] = None,
     ) -> List[str]:
         """Return the models that may answer if `served_model` fails, in order.
 
@@ -13337,21 +17081,24 @@ class HierarchicalBudgetCallback(CustomLogger):
         3. Legacy `config.yaml` router fallback list
 
         Always skips `served_model` itself and filters by allowlist, enabled/active/healthy
-        status, pilot team access, wire-protocol compatibility, and per-request max cost.
+        status, pilot team access, wire-protocol compatibility, `egress_boundary` residency
+        compatibility, per-request max cost, and optional `fallback_max_cost_ratio`.
         """
         caller_teams = (
             set(authorized_team_ids)
             if authorized_team_ids is not None
             else {hierarchy["team_id"]}
         )
+        effective_ops: Optional[Mapping[str, Any]] = (
+            ops_cfg if isinstance(ops_cfg, Mapping) else None
+        )
         per_model_chain = self._parse_string_list_field(
             (served_model_cfg or {}).get("fallback_model_ids"), lowercase=False
         )
         global_chain: Optional[List[str]] = None
         if not per_model_chain:
-            effective_ops = (
-                ops_cfg if isinstance(ops_cfg, Mapping) else await self._get_ops_settings()
-            )
+            if effective_ops is None:
+                effective_ops = await self._get_ops_settings()
             if isinstance(effective_ops, Mapping):
                 global_chain = self._parse_string_list_field(
                     effective_ops.get("default_fallback_model_ids"), lowercase=False
@@ -13367,7 +17114,27 @@ class HierarchicalBudgetCallback(CustomLogger):
             or self._infer_request_wire_protocol(data, "", served_model_cfg)
             or None
         )
+        source_boundary = (
+            str((served_model_cfg or {}).get("egress_boundary") or "").strip().lower() or None
+        )
+        strict_residency = _is_strict_data_residency(
+            egress_boundary=source_boundary, ops_cfg=effective_ops
+        )
+        eff_cost_ratio = fallback_max_cost_ratio
+        if eff_cost_ratio is None and isinstance(served_model_cfg, Mapping):
+            eff_cost_ratio = self._parse_positive_float_field(
+                served_model_cfg.get("fallback_max_cost_ratio")
+            )
+        if eff_cost_ratio is None and isinstance(effective_ops, Mapping):
+            eff_cost_ratio = self._parse_positive_float_field(
+                effective_ops.get("fallback_max_cost_ratio")
+            )
+        if eff_cost_ratio is None:
+            eff_cost_ratio = self._parse_positive_float_field(
+                os.getenv("FALLBACK_MAX_COST_RATIO")
+            )
         fallback_payload_bytes = payload_bytes
+        primary_cost_base_micro: Optional[int] = None
         usable: List[str] = []
         seen = {served_model}
         for name in chain:
@@ -13386,6 +17153,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             seen.add(model_id)
             if effective_allowed is not None and model_id not in effective_allowed:
                 continue
+            target_boundary: Optional[str] = None
             if cfg is None:
                 if catalog_loaded:
                     continue
@@ -13402,16 +17170,37 @@ class HierarchicalBudgetCallback(CustomLogger):
                 target_proto = str(cfg.get("wire_protocol") or "").strip().lower() or None
                 if not self._is_wire_protocol_compatible(effective_req_proto, target_proto):
                     continue
-            if max_cost_usd is not None:
+                target_boundary = (
+                    str(cfg.get("egress_boundary") or "").strip().lower() or None
+                )
+            if not _is_egress_boundary_compatible(
+                source_boundary, target_boundary, strict=strict_residency
+            ):
+                continue
+            if max_cost_usd is not None or eff_cost_ratio is not None:
                 if fallback_payload_bytes is None:
                     fallback_payload_bytes = self._measure_prompt_payload_bytes(data)
-                if (
-                    self._estimate_raw_cost_micro_usd(
-                        data, model_id, cfg, payload_bytes=fallback_payload_bytes
-                    )
-                    > max_cost_usd * MICRO_USD
-                ):
+                cand_cost_micro = self._estimate_raw_cost_micro_usd(
+                    data, model_id, cfg, payload_bytes=fallback_payload_bytes
+                )
+                if max_cost_usd is not None and cand_cost_micro > max_cost_usd * MICRO_USD:
                     continue
+                if eff_cost_ratio is not None:
+                    if primary_cost_base_micro is None:
+                        if est_reservation_micro is not None and int(est_reservation_micro) > 0:
+                            primary_cost_base_micro = int(est_reservation_micro)
+                        else:
+                            primary_cost_base_micro = self._estimate_raw_cost_micro_usd(
+                                data,
+                                served_model,
+                                dict(served_model_cfg) if isinstance(served_model_cfg, Mapping) else None,
+                                payload_bytes=fallback_payload_bytes,
+                            )
+                    if (
+                        primary_cost_base_micro > 0
+                        and cand_cost_micro > primary_cost_base_micro * eff_cost_ratio
+                    ):
+                        continue
             usable.append(name)
         # A failed Redis read looks like "no limits", so do not trust the checks above after one.
         return [] if self._is_redis_circuit_open() else usable
@@ -13522,6 +17311,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "decode_responses": True,
                 "socket_connect_timeout": 2,
                 "socket_timeout": 2,
+                "max_connections": _parse_positive_int_env("REDIS_MAX_CONNECTIONS", 64),
+                "health_check_interval": _parse_nonneg_int_env("REDIS_HEALTH_CHECK_INTERVAL", 30),
+                "socket_keepalive": True,
             }
             if use_ssl:
                 ca_path = self._resolve_redis_ca_cert_path()
@@ -13540,6 +17332,38 @@ class HierarchicalBudgetCallback(CustomLogger):
             self._redis = local_client
             self._lua_sha = str(sha)
             return self._redis
+
+    async def _resize_inflight_hold(
+        self,
+        reserve_keys: List[str],
+        request_id: str,
+        new_micro: int,
+    ) -> bool:
+        """Atomically shrink an active in-flight hold for `request_id` after `DOWNGRADE`."""
+        if not request_id or new_micro < 0 or self._is_redis_circuit_open():
+            return False
+        inflight_keys = [reserve_keys[(i * 3) + 1] for i in range(5) if (i * 3) + 1 < len(reserve_keys)]
+        active_inflight = [k for k in inflight_keys if k]
+        if not active_inflight:
+            return False
+        try:
+            r = await self._get_redis()
+            eval_fn = getattr(r, "eval", None)
+            if not callable(eval_fn):
+                return False
+            res = eval_fn(
+                _RESIZE_INFLIGHT_LUA,
+                len(active_inflight),
+                *active_inflight,
+                request_id,
+                str(int(new_micro)),
+            )
+            if asyncio.iscoroutine(res):
+                res = await res
+            return bool(_safe_int(res))
+        except Exception as exc:
+            logger.debug("Non-fatal in-flight hold resize on DOWNGRADE failed: %s", exc)
+            return False
 
     @staticmethod
     def _is_noscript_error(exc: Exception) -> bool:
@@ -14411,6 +18235,315 @@ class HierarchicalBudgetCallback(CustomLogger):
                     )
                 data["store"] = False
 
+            raw_api_key = str(
+                user_api_key_dict.get("api_key", "")
+                if isinstance(user_api_key_dict, dict)
+                else getattr(user_api_key_dict, "api_key", "")
+                or ""
+            ).strip()
+            is_virtual_key = (
+                raw_api_key.startswith("sk-")
+                or auth_method
+                in (
+                    "virtual_key",
+                    "phase1_portal",
+                    "phase2_broker",
+                    "phase2_loopback",
+                    EVAL_AUTH_PHASE,
+                    PREFLIGHT_AUTH_PHASE,
+                )
+            )
+            prompt_payload_bytes_cache: Optional[int] = None
+
+            def _get_prompt_payload_bytes() -> int:
+                nonlocal prompt_payload_bytes_cache
+                if prompt_payload_bytes_cache is None:
+                    prompt_payload_bytes_cache = self._measure_prompt_payload_bytes(data)
+                return prompt_payload_bytes_cache
+
+            async def _raise_security_policy_unavailable(
+                err: _SecurityPolicyUnavailableError,
+            ) -> None:
+                check_ms_s = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "REDIS_UNAVAILABLE")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope=err.scope or "security_policy",
+                    http_status=503,
+                    error_code="REDIS_UNAVAILABLE",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms_s + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms_s,
+                    model_armor_ms=ma_prompt_ms,
+                    message=err.detail,
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                    effort=effort,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail=err.detail,
+                    headers=_build_rejection_headers(
+                        "REDIS_UNAVAILABLE",
+                        err.scope or "security_policy",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        extra={"Retry-After": "5"},
+                    ),
+                ) from err
+
+            async def _enforce_step3b_governance() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                """Enforce MCP/tool allowlist & blocklist, schema token cap, and max input tokens."""
+                req_tool_meta_local = _extract_request_tool_metadata(data)
+                try:
+                    governance_local = await self._get_effective_governance_policy(
+                        hierarchy, raise_on_error=True
+                    )
+                except _SecurityPolicyUnavailableError as sec_err:
+                    await _raise_security_policy_unavailable(sec_err)
+                    raise
+                allowed_mcp_local: Optional[Set[str]] = governance_local["allowed_mcp_servers"]
+                blocked_mcp_local: Set[str] = governance_local["blocked_mcp_servers"]
+                blocked_tools_local: Set[str] = governance_local["blocked_tools"]
+                max_schema_local: Optional[int] = governance_local["max_tool_schema_est_tokens"]
+                max_input_local: Optional[int] = governance_local["max_input_tokens_per_request"]
+
+                declared_local: List[Dict[str, Any]] = list(
+                    req_tool_meta_local.get("declared_tools") or []
+                )
+                schema_tokens_local = int(req_tool_meta_local.get("tool_schema_est_tokens") or 0)
+
+                mcp_matcher_local = (
+                    getattr(_otel_ingest, "match_mcp_server_policy", None)
+                    if _otel_ingest is not None
+                    else None
+                ) or _match_mcp_server_policy
+                for decl in declared_local:
+                    decl_name = str(decl.get("tool_name") or "").strip()
+                    decl_mcp = decl.get("mcp_server")
+                    mcp_match: Optional[Tuple[str, str]] = None
+                    if callable(mcp_matcher_local):
+                        mcp_match = mcp_matcher_local(
+                            decl_name,
+                            decl_mcp,
+                            blocked_servers=blocked_mcp_local,
+                            allowed_servers=allowed_mcp_local,
+                            client_surface=client_surface,
+                        )
+                    elif decl_mcp:
+                        mcp_norm_fb = str(decl_mcp).strip().lower()
+                        if mcp_norm_fb in blocked_mcp_local:
+                            mcp_match = (mcp_norm_fb, "blocked")
+                        elif allowed_mcp_local is not None and mcp_norm_fb not in allowed_mcp_local:
+                            mcp_match = (mcp_norm_fb, "not_allowed")
+                    if mcp_match is not None:
+                        mcp_norm = str(mcp_match[0]).strip().lower()
+                        mcp_reason = str(mcp_match[1]).strip().lower()
+                        check_ms_m = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        reason_detail = (
+                            "blocked by enterprise MCP blocklist"
+                            if mcp_reason == "blocked"
+                            else "not permitted by effective MCP server allowlist"
+                        )
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "MCP_SERVER_BLOCKED")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                                span.set_attribute("agy.mcp_server", mcp_norm)
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="mcp_governance",
+                            http_status=403,
+                            error_code="MCP_SERVER_BLOCKED",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms_m + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms_m,
+                            model_armor_ms=ma_prompt_ms,
+                            message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
+                            effort=effort,
+                        )
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
+                                f"(declared tool '{decl_name}') is {reason_detail}."
+                            ),
+                            headers=_build_rejection_headers(
+                                "MCP_SERVER_BLOCKED",
+                                "mcp_governance",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
+                        )
+
+                    matched_tool_rule = self._matches_blocked_tool_pattern(
+                        decl_name, blocked_tools_local
+                    )
+                    if matched_tool_rule is not None:
+                        check_ms_t = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "TOOL_BLOCKED")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                                span.set_attribute("agy.blocked_tool", decl_name)
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="tool_governance",
+                            http_status=403,
+                            error_code="TOOL_BLOCKED",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms_t + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms_t,
+                            model_armor_ms=ma_prompt_ms,
+                            message=f"Blocked declared tool '{decl_name}' (rule '{matched_tool_rule}')",
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
+                            effort=effort,
+                        )
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                f"TOOL_BLOCKED: Declared tool '{decl_name}' is blocked by "
+                                f"enterprise governance policy (matched '{matched_tool_rule}')."
+                            ),
+                            headers=_build_rejection_headers(
+                                "TOOL_BLOCKED",
+                                "tool_governance",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
+                        )
+
+                if max_schema_local is not None and schema_tokens_local > max_schema_local:
+                    check_ms_s = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "TOOL_SCHEMA_LIMIT_EXCEEDED")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="tool_governance",
+                        http_status=400,
+                        error_code="TOOL_SCHEMA_LIMIT_EXCEEDED",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms_s + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms_s,
+                        model_armor_ms=ma_prompt_ms,
+                        message=(
+                            f"Declared tool schemas (~{schema_tokens_local} tokens) exceed "
+                            f"limit ({max_schema_local})"
+                        ),
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"TOOL_SCHEMA_LIMIT_EXCEEDED: Declared tool schema overhead "
+                            f"(~{schema_tokens_local} est. tokens) exceeds policy ceiling of "
+                            f"{max_schema_local} tokens."
+                        ),
+                        headers=_build_rejection_headers(
+                            "TOOL_SCHEMA_LIMIT_EXCEEDED",
+                            "tool_governance",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+
+                if max_input_local is not None:
+                    est_in_check = _get_prompt_payload_bytes() // 4
+                    if est_in_check > max_input_local:
+                        check_ms_i = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "REQUEST_TOKEN_LIMIT_EXCEEDED")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="request_limits",
+                            http_status=400,
+                            error_code="REQUEST_TOKEN_LIMIT_EXCEEDED",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms_i + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms_i,
+                            model_armor_ms=ma_prompt_ms,
+                            message=(
+                                f"Estimated prompt input (~{est_in_check} tokens) exceeds "
+                                f"per-request cap ({max_input_local})"
+                            ),
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
+                            effort=effort,
+                        )
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"REQUEST_TOKEN_LIMIT_EXCEEDED: Estimated prompt input "
+                                f"(~{est_in_check} tokens) exceeds per-request cap of "
+                                f"{max_input_local} tokens."
+                            ),
+                            headers=_build_rejection_headers(
+                                "REQUEST_TOKEN_LIMIT_EXCEEDED",
+                                "request_limits",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
+                        )
+
+                return req_tool_meta_local, governance_local
+
             # 0. Fast-fail immediately if 5-second Redis circuit breaker is open (<1ms)
             if self._is_redis_circuit_open():
                 cached_ops = self._ops_cache[1] if self._ops_cache is not None else {}
@@ -14459,12 +18592,101 @@ class HierarchicalBudgetCallback(CustomLogger):
                             extra={"Retry-After": "5"},
                         ),
                     )
+                # Even when `fail_closed_on_redis_error=false`, NEVER skip security controls
+                # (Phase 1 kill-switch, VK revocation, model allowlists, or MCP/tool blocklists).
+                if self._extract_auth_phase(user_api_key_dict) == "phase1_portal":
+                    now_fo = time.monotonic()
+                    if self._ops_cache is None or now_fo >= self._ops_cache[0]:
+                        await _raise_security_policy_unavailable(
+                            _SecurityPolicyUnavailableError(
+                                "auth_policy",
+                                "Redis unavailable while verifying Phase 1 static-key policy (fail-closed).",
+                            )
+                        )
+                    if str(cached_ops.get("allow_phase1_static_keys", "false")).strip().lower() != "true":
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                "Phase 1 static API keys (Testing / POC Only) are disabled by organization policy."
+                            ),
+                            headers=_build_rejection_headers(
+                                "PHASE1_STATIC_KEYS_DISABLED",
+                                "auth_policy",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
+                        )
+                if is_virtual_key and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
+                    await _raise_security_policy_unavailable(
+                        _SecurityPolicyUnavailableError(
+                            "auth_policy",
+                            "Redis unavailable while verifying virtual-key user revocation (fail-closed).",
+                        )
+                    )
+                try:
+                    fo_allowed = await self._get_effective_allowed_models(
+                        hierarchy, user_api_key_dict, raise_on_error=True
+                    )
+                except _SecurityPolicyUnavailableError as sec_err:
+                    await _raise_security_policy_unavailable(sec_err)
+                    raise
+                if fo_allowed is not None and requested_model not in fo_allowed:
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="model_allowlist",
+                        http_status=403,
+                        error_code="MODEL_NOT_ALLOWED_FOR_SCOPE",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=f"Model '{requested_model}' denied by scope allowlist",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Model '{requested_model}' is not permitted by your "
+                            "organization/BU/team model allowlist."
+                        ),
+                        headers=_build_rejection_headers(
+                            "MODEL_NOT_ALLOWED_FOR_SCOPE",
+                            "model_allowlist",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+                await _enforce_step3b_governance()
                 cached_model_cfg = None
+                now_fo_m = time.monotonic()
                 for cand in _model_lookup_candidates(raw_requested_model or requested_model):
-                    cached_model_entry = self._model_cache.get(cand)
-                    if cached_model_entry is not None and cached_model_entry[1] is not None:
-                        cached_model_cfg = cached_model_entry[1]
+                    hit_m, cached_m_val = _bounded_cache_get(self._model_cache, cand, now_fo_m)
+                    if hit_m and cached_m_val is not None:
+                        cached_model_cfg = cached_m_val
                         break
+                if (
+                    cached_model_cfg is not None
+                    and str(cached_model_cfg.get("enabled", "true")).strip().lower() == "false"
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Model '{requested_model}' is disabled by enterprise policy",
+                        headers=_build_rejection_headers(
+                            "MODEL_DISABLED",
+                            "model_catalog",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
                 await _enforce_responses_stateless()
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
@@ -14545,28 +18767,14 @@ class HierarchicalBudgetCallback(CustomLogger):
             #     policy prefetch and pilot checks (fixes stale transferred-user virtual keys and
             #     fails closed when `agy:user_id:<uid>` is missing on live Redis).
             vk_user_rec: Optional[Dict[str, Any]] = None
-            raw_api_key = str(
-                user_api_key_dict.get("api_key", "")
-                if isinstance(user_api_key_dict, dict)
-                else getattr(user_api_key_dict, "api_key", "")
-                or ""
-            ).strip()
-            is_virtual_key = (
-                raw_api_key.startswith("sk-")
-                or auth_method
-                in (
-                    "virtual_key",
-                    "phase1_portal",
-                    "phase2_broker",
-                    "phase2_loopback",
-                    EVAL_AUTH_PHASE,
-                    PREFLIGHT_AUTH_PHASE,
-                )
-            )
             if is_virtual_key and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
-                is_revoked, vk_user_rec = await self._get_virtual_key_user_identity(
-                    hierarchy["user_id"]
-                )
+                try:
+                    is_revoked, vk_user_rec = await self._get_virtual_key_user_identity(
+                        hierarchy["user_id"], raise_on_error=True
+                    )
+                except _SecurityPolicyUnavailableError as sec_err:
+                    await _raise_security_policy_unavailable(sec_err)
+                    raise
                 if is_revoked:
                     check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                     if span is not None:
@@ -14802,7 +19010,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 ),
                             )
                         if req_team_override != vk_primary_team_id:
-                            team_denial = await self._check_team_policy_not_expired(req_team_override)
+                            try:
+                                team_denial = await self._check_team_policy_not_expired(
+                                    req_team_override, raise_on_error=True
+                                )
+                            except _SecurityPolicyUnavailableError as sec_err:
+                                await _raise_security_policy_unavailable(sec_err)
+                                raise
                             if team_denial is not None:
                                 deny_code, deny_detail = team_denial
                                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
@@ -15053,9 +19267,13 @@ class HierarchicalBudgetCallback(CustomLogger):
             ops_cfg = await self._get_ops_settings()
 
             # 3. Per-scope model allowlist enforcement (strict intersection: org ∩ bu ∩ team ∩ user ∩ workload SA)
-            effective_allowed = await self._get_effective_allowed_models(
-                hierarchy, user_api_key_dict
-            )
+            try:
+                effective_allowed = await self._get_effective_allowed_models(
+                    hierarchy, user_api_key_dict, raise_on_error=True
+                )
+            except _SecurityPolicyUnavailableError as sec_err:
+                await _raise_security_policy_unavailable(sec_err)
+                raise
             if effective_allowed is not None and requested_model not in effective_allowed:
                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                 if span is not None:
@@ -15100,9 +19318,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 )
 
             # 3.5. Token-counting endpoints execute after auth/status/catalog/allowlist gates
-            #      (Steps 0-3), enforce their own per-user RPM limit, and bypass budget holds,
-            #      downgrades, and web-search rerouting so $0-budget callers can still count tokens.
+            #      (Steps 0-3), enforce Step 3b governance/token limits plus their own per-user
+            #      RPM limit, and bypass budget holds, downgrades, and web-search rerouting so
+            #      $0-budget callers can still count tokens.
             if _is_count_tokens_request(data, call_type):
+                await _enforce_step3b_governance()
                 if self._is_redis_circuit_open():
                     if "fail_closed_on_redis_error" in ops_cfg:
                         ct_fail_closed = (
@@ -15262,186 +19482,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                 web_search_rerouted = True
 
             # 3b. Active MCP Server & Tool Governance + Per-Request Token/Cost Caps
-            req_tool_meta = _extract_request_tool_metadata(data)
-            governance = await self._get_effective_governance_policy(hierarchy)
-            allowed_mcp_servers: Optional[Set[str]] = governance["allowed_mcp_servers"]
-            blocked_mcp_servers: Set[str] = governance["blocked_mcp_servers"]
-            blocked_tools: Set[str] = governance["blocked_tools"]
-            max_tool_schema_est_tokens: Optional[int] = governance["max_tool_schema_est_tokens"]
-            max_input_tokens_per_request: Optional[int] = governance["max_input_tokens_per_request"]
+            req_tool_meta, governance = await _enforce_step3b_governance()
             max_cost_usd_per_request: Optional[float] = governance["max_cost_usd_per_request"]
-
-            declared_tools: List[Dict[str, Any]] = list(req_tool_meta.get("declared_tools") or [])
-            tool_schema_est_tokens = int(req_tool_meta.get("tool_schema_est_tokens") or 0)
-
-            mcp_matcher = (
-                getattr(_otel_ingest, "match_mcp_server_policy", None)
-                if _otel_ingest is not None
-                else None
-            ) or _match_mcp_server_policy
-            for decl in declared_tools:
-                decl_name = str(decl.get("tool_name") or "").strip()
-                decl_mcp = decl.get("mcp_server")
-                mcp_match: Optional[Tuple[str, str]] = None
-                if callable(mcp_matcher):
-                    mcp_match = mcp_matcher(
-                        decl_name,
-                        decl_mcp,
-                        blocked_servers=blocked_mcp_servers,
-                        allowed_servers=allowed_mcp_servers,
-                        client_surface=client_surface,
-                    )
-                elif decl_mcp:
-                    mcp_norm_fb = str(decl_mcp).strip().lower()
-                    if mcp_norm_fb in blocked_mcp_servers:
-                        mcp_match = (mcp_norm_fb, "blocked")
-                    elif allowed_mcp_servers is not None and mcp_norm_fb not in allowed_mcp_servers:
-                        mcp_match = (mcp_norm_fb, "not_allowed")
-                if mcp_match is not None:
-                    mcp_norm = str(mcp_match[0]).strip().lower()
-                    mcp_reason = str(mcp_match[1]).strip().lower()
-                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
-                    reason_detail = (
-                        "blocked by enterprise MCP blocklist"
-                        if mcp_reason == "blocked"
-                        else "not permitted by effective MCP server allowlist"
-                    )
-                    if span is not None:
-                        try:
-                            span.set_attribute("agy.error_code", "MCP_SERVER_BLOCKED")
-                            span.set_attribute("agy.budget.action", "BLOCK")
-                            span.set_attribute("agy.mcp_server", mcp_norm)
-                        except Exception:
-                            pass
-                    await self._emit_policy_rejection_telemetry(
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        span_id=span_id,
-                        hierarchy=hierarchy,
-                        requested_model=requested_model,
-                        triggered_scope="mcp_governance",
-                        http_status=403,
-                        error_code="MCP_SERVER_BLOCKED",
-                        client_surface=client_surface,
-                        auth_method=auth_method,
-                        latency_ms=check_ms + (ma_prompt_ms or 0),
-                        budget_check_ms=check_ms,
-                        model_armor_ms=ma_prompt_ms,
-                        message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
-                        repo_slug=repo_slug,
-                        project_tag=project_tag,
-                        workflow_type=workflow_type,
-                        conversation_id=conversation_id,
-                        effort=effort,
-                    )
-                    raise HTTPException(
-                        status_code=403,
-                        detail=(
-                            f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
-                            f"(declared tool '{decl_name}') is {reason_detail}."
-                        ),
-                        headers=_build_rejection_headers(
-                            "MCP_SERVER_BLOCKED",
-                            "mcp_governance",
-                            request_id=request_id,
-                            trace_id=trace_id,
-                        ),
-                    )
-
-                matched_tool_rule = self._matches_blocked_tool_pattern(decl_name, blocked_tools)
-                if matched_tool_rule is not None:
-                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
-                    if span is not None:
-                        try:
-                            span.set_attribute("agy.error_code", "TOOL_BLOCKED")
-                            span.set_attribute("agy.budget.action", "BLOCK")
-                            span.set_attribute("agy.blocked_tool", decl_name)
-                        except Exception:
-                            pass
-                    await self._emit_policy_rejection_telemetry(
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        span_id=span_id,
-                        hierarchy=hierarchy,
-                        requested_model=requested_model,
-                        triggered_scope="tool_governance",
-                        http_status=403,
-                        error_code="TOOL_BLOCKED",
-                        client_surface=client_surface,
-                        auth_method=auth_method,
-                        latency_ms=check_ms + (ma_prompt_ms or 0),
-                        budget_check_ms=check_ms,
-                        model_armor_ms=ma_prompt_ms,
-                        message=f"Blocked declared tool '{decl_name}' (rule '{matched_tool_rule}')",
-                        repo_slug=repo_slug,
-                        project_tag=project_tag,
-                        workflow_type=workflow_type,
-                        conversation_id=conversation_id,
-                        effort=effort,
-                    )
-                    raise HTTPException(
-                        status_code=403,
-                        detail=(
-                            f"TOOL_BLOCKED: Declared tool '{decl_name}' is blocked by "
-                            f"enterprise governance policy (matched '{matched_tool_rule}')."
-                        ),
-                        headers=_build_rejection_headers(
-                            "TOOL_BLOCKED",
-                            "tool_governance",
-                            request_id=request_id,
-                            trace_id=trace_id,
-                        ),
-                    )
-
-            if (
-                max_tool_schema_est_tokens is not None
-                and tool_schema_est_tokens > max_tool_schema_est_tokens
-            ):
-                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
-                if span is not None:
-                    try:
-                        span.set_attribute("agy.error_code", "TOOL_SCHEMA_LIMIT_EXCEEDED")
-                        span.set_attribute("agy.budget.action", "BLOCK")
-                    except Exception:
-                        pass
-                await self._emit_policy_rejection_telemetry(
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    span_id=span_id,
-                    hierarchy=hierarchy,
-                    requested_model=requested_model,
-                    triggered_scope="tool_governance",
-                    http_status=400,
-                    error_code="TOOL_SCHEMA_LIMIT_EXCEEDED",
-                    client_surface=client_surface,
-                    auth_method=auth_method,
-                    latency_ms=check_ms + (ma_prompt_ms or 0),
-                    budget_check_ms=check_ms,
-                    model_armor_ms=ma_prompt_ms,
-                    message=(
-                        f"Declared tool schemas (~{tool_schema_est_tokens} tokens) exceed "
-                        f"limit ({max_tool_schema_est_tokens})"
-                    ),
-                    repo_slug=repo_slug,
-                    project_tag=project_tag,
-                    workflow_type=workflow_type,
-                    conversation_id=conversation_id,
-                    effort=effort,
-                )
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"TOOL_SCHEMA_LIMIT_EXCEEDED: Declared tool schema overhead "
-                        f"(~{tool_schema_est_tokens} est. tokens) exceeds policy ceiling of "
-                        f"{max_tool_schema_est_tokens} tokens."
-                    ),
-                    headers=_build_rejection_headers(
-                        "TOOL_SCHEMA_LIMIT_EXCEEDED",
-                        "tool_governance",
-                        request_id=request_id,
-                        trace_id=trace_id,
-                    ),
-                )
 
             if "fail_closed_on_redis_error" in ops_cfg:
                 fail_closed = (
@@ -15466,18 +19508,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                 skip_user_scopes=is_eval_key,
             )
 
-            prompt_payload_bytes = self._measure_prompt_payload_bytes(data)
+            prompt_payload_bytes = _get_prompt_payload_bytes()
             chat_id = _chat_id(data)
+            prompt_prefix_hash = _compute_prompt_prefix_hash(data)
             cached_share = 0.0
+            cached_tokens_cap: Optional[int] = None
             if not web_search_rerouted and prompt_payload_bytes >= 4 * MIN_CACHED_PROMPT_TOKENS:
-                cached_share = await self._lookup_cached_share_best_effort(
-                    {
-                        "user_id": hierarchy["user_id"],
-                        "chat_id": chat_id,
-                        "conversation_id": conversation_id,
-                        "skip_user_scopes": is_eval_key,
-                    },
-                    routing_model,
+                cached_share, cached_tokens_cap = (
+                    await self._lookup_cached_share_details_best_effort(
+                        {
+                            "user_id": hierarchy["user_id"],
+                            "chat_id": chat_id,
+                            "conversation_id": conversation_id,
+                            "prompt_prefix_hash": prompt_prefix_hash,
+                            "skip_user_scopes": is_eval_key,
+                        },
+                        routing_model,
+                    )
                 )
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
                 data,
@@ -15485,73 +19532,40 @@ class HierarchicalBudgetCallback(CustomLogger):
                 model_cfg,
                 payload_bytes=prompt_payload_bytes,
                 cached_share=cached_share,
+                max_cached_tokens=cached_tokens_cap,
+                call_type=call_type,
+                include_web_search=wants_web_search,
+                ops_cfg=ops_cfg,
             )
             raw_est_cost_micro = self._estimate_raw_cost_micro_usd(
-                data, routing_model, model_cfg, payload_bytes=prompt_payload_bytes
+                data,
+                routing_model,
+                model_cfg,
+                payload_bytes=prompt_payload_bytes,
+                call_type=call_type,
             )
             effective_est_cost_micro = max(est_reservation_micro, raw_est_cost_micro)
-
-            if (
-                max_input_tokens_per_request is not None
-                and prompt_est_input_tokens > max_input_tokens_per_request
-            ):
-                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
-                if span is not None:
-                    try:
-                        span.set_attribute("agy.error_code", "REQUEST_TOKEN_LIMIT_EXCEEDED")
-                        span.set_attribute("agy.budget.action", "BLOCK")
-                    except Exception:
-                        pass
-                await self._emit_policy_rejection_telemetry(
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    span_id=span_id,
-                    hierarchy=hierarchy,
-                    requested_model=requested_model,
-                    triggered_scope="request_limits",
-                    http_status=400,
-                    error_code="REQUEST_TOKEN_LIMIT_EXCEEDED",
-                    client_surface=client_surface,
-                    auth_method=auth_method,
-                    latency_ms=check_ms + (ma_prompt_ms or 0),
-                    budget_check_ms=check_ms,
-                    model_armor_ms=ma_prompt_ms,
-                    message=(
-                        f"Estimated prompt input (~{prompt_est_input_tokens} tokens) exceeds "
-                        f"per-request cap ({max_input_tokens_per_request})"
-                    ),
-                    repo_slug=repo_slug,
-                    project_tag=project_tag,
-                    workflow_type=workflow_type,
-                    conversation_id=conversation_id,
-                    effort=effort,
-                )
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"REQUEST_TOKEN_LIMIT_EXCEEDED: Estimated prompt input "
-                        f"(~{prompt_est_input_tokens} tokens) exceeds per-request cap of "
-                        f"{max_input_tokens_per_request} tokens."
-                    ),
-                    headers=_build_rejection_headers(
-                        "REQUEST_TOKEN_LIMIT_EXCEEDED",
-                        "request_limits",
-                        request_id=request_id,
-                        trace_id=trace_id,
-                    ),
-                )
 
             if max_cost_usd_per_request is not None:
                 max_cost_micro = int(round(max_cost_usd_per_request * MICRO_USD))
                 # The price of the prompt is known. The answer cannot cost more than the rest, because
                 # its longest length is lowered to what the rest pays for.
-                effective_est_cost_micro = self._estimate_price_micro_usd(
-                    data,
-                    routing_model,
-                    model_cfg,
-                    max(64, prompt_est_input_tokens),
-                    MIN_DYNAMIC_OUTPUT_CAP_TOKENS,
-                    cached_share=cached_share,
+                search_reserve_cap = (
+                    _resolve_web_search_reservation_micro_usd(model_cfg=model_cfg, ops_cfg=ops_cfg)
+                    if wants_web_search and not _is_embeddings_request(data, call_type)
+                    else 0
+                )
+                effective_est_cost_micro = (
+                    self._estimate_price_micro_usd(
+                        data,
+                        routing_model,
+                        model_cfg,
+                        max(64, prompt_est_input_tokens),
+                        0 if _is_embeddings_request(data, call_type) else MIN_DYNAMIC_OUTPUT_CAP_TOKENS,
+                        cached_share=cached_share,
+                        max_cached_tokens=cached_tokens_cap,
+                    )
+                    + search_reserve_cap
                 )
                 if effective_est_cost_micro <= max_cost_micro:
                     self._cap_outgoing_output_tokens_for_remaining_budget(
@@ -15559,7 +19573,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                         served_model=routing_model,
                         served_model_cfg=model_cfg,
                         user_snapshot={
-                            "user_daily_limit_usd": max_cost_usd_per_request,
+                            "user_daily_limit_usd": max(
+                                0.0, (max_cost_micro - search_reserve_cap) / MICRO_USD
+                            ),
                             "user_daily_spend_usd": 0.0,
                             "user_monthly_uncapped": True,
                         },
@@ -15567,6 +19583,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         prompt_est_input_tokens=prompt_est_input_tokens,
                         call_type=call_type,
                         cached_share=cached_share,
+                        max_cached_tokens=cached_tokens_cap,
                     )
                 else:
                     check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
@@ -15615,7 +19632,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                         ),
                     )
 
-            est_tokens = self._estimate_request_tokens_for_tpm(data, prompt_est_input_tokens)
+            est_tokens = self._estimate_request_tokens_for_tpm(
+                data, prompt_est_input_tokens, call_type=call_type
+            )
             check_now_sec = int(time.time())
             tpm_minute_bucket = str(check_now_sec // 60)
 
@@ -15673,6 +19692,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                 if len(result) >= 9 and str(result[7]) in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
                     lua_shadow_action = str(result[7])
                     lua_shadow_scope = str(result[8])
+                lua_min_remaining_micro: Optional[int] = None
+                lua_min_remaining_scope = ""
+                if len(result) >= 10:
+                    raw_min_rem = result[9]
+                    if isinstance(raw_min_rem, bytes):
+                        raw_min_rem = raw_min_rem.decode("utf-8", errors="replace")
+                    raw_min_rem_s = str(raw_min_rem if raw_min_rem is not None else "").strip()
+                    if raw_min_rem_s:
+                        try:
+                            lua_min_remaining_micro = int(float(raw_min_rem_s))
+                        except (TypeError, ValueError):
+                            lua_min_remaining_micro = None
+                    if len(result) >= 11:
+                        raw_min_scope = result[10]
+                        if isinstance(raw_min_scope, bytes):
+                            raw_min_scope = raw_min_scope.decode("utf-8", errors="replace")
+                        lua_min_remaining_scope = str(raw_min_scope or "").strip()
             except Exception as exc:
                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                 logger.exception("Redis hierarchical budget check failed: %s", exc)
@@ -15806,13 +19842,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                 )
 
-            # Evaluate rate limits strictly BEFORE shadow budget mode conversion so RPM/TPM/concurrency
-            # DoS protections are ALWAYS enforced even when a scope's USD budget is in shadow mode.
-            scope_enforcement_mode = (
-                await self._get_scope_enforcement_mode(triggered_scope, hierarchy)
-                if action in ("BLOCK", "DOWNGRADE") and triggered_scope and not rate_limit_reason
-                else "enforce"
-            )
+            # Trust Redis Lua's atomic `action` and `lua_shadow_action` (never override `BLOCK`
+            # or `DOWNGRADE` using stale 15s `_policy_cache` enforcement_mode; GW-13).
             shadow_decision: Optional[str] = None
             effective_reserved_micro = est_reservation_micro
 
@@ -15896,19 +19927,6 @@ class HierarchicalBudgetCallback(CustomLogger):
                     status_code=429,
                     detail=rl_detail,
                     headers=rl_headers,
-                )
-            elif action == "BLOCK" and scope_enforcement_mode == "shadow":
-                shadow_decision = "SHADOW_BLOCK"
-                effective_action = "SHADOW_BLOCK"
-                served_model = requested_model
-                downgraded = False
-                effective_reserved_micro = 0
-                logger.info(
-                    "Shadow mode active on scope '%s'; suppressing BLOCK -> SHADOW_BLOCK for %s on %s (%d%%)",
-                    triggered_scope,
-                    hierarchy["user_email"],
-                    requested_model,
-                    highest_pct,
                 )
             elif action == "BLOCK":
                 if span is not None:
@@ -16126,19 +20144,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         highest_pct,
                     )
                 elif action == "DOWNGRADE":
-                    if scope_enforcement_mode == "shadow":
-                        shadow_decision = "SHADOW_DOWNGRADE"
-                        effective_action = "SHADOW_DOWNGRADE"
-                        served_model = routing_model
-                        downgraded = False
-                        logger.info(
-                            "Shadow mode active on scope '%s'; suppressing DOWNGRADE -> SHADOW_DOWNGRADE for %s on %s (%d%%)",
-                            triggered_scope,
-                            hierarchy["user_email"],
-                            requested_model,
-                            highest_pct,
-                        )
-                    elif not auto_downgrade_enabled:
+                    if not auto_downgrade_enabled:
                         effective_action = "ALLOW"
                         downgraded = False
                         if lua_shadow_action in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
@@ -16328,8 +20334,46 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else await self._get_model_config(served_model)
             )
             effective_cached_share = cached_share if served_model == requested_model else 0.0
-            # When remaining user budget is tight, proportionally cap outgoing max_tokens / maxOutputTokens
-            # so a single request cannot generate unbounded output past the remaining cap.
+            effective_cached_tokens_cap = (
+                cached_tokens_cap if served_model == requested_model else None
+            )
+            if downgraded and effective_reserved_micro > 0:
+                new_reserved_micro, _ = self._estimate_reservation_micro_usd(
+                    data,
+                    served_model,
+                    served_model_cfg,
+                    payload_bytes=prompt_payload_bytes,
+                    cached_share=0.0,
+                    max_cached_tokens=0,
+                    call_type=call_type,
+                    include_web_search=wants_web_search,
+                    ops_cfg=ops_cfg,
+                )
+                if new_reserved_micro < effective_reserved_micro:
+                    resized = await self._resize_inflight_hold(
+                        keys, request_id, new_reserved_micro
+                    )
+                    if resized:
+                        delta_micro = effective_reserved_micro - new_reserved_micro
+                        effective_reserved_micro = new_reserved_micro
+                        if lua_min_remaining_micro is not None and lua_min_remaining_micro >= 0:
+                            lua_min_remaining_micro += delta_micro
+                        delta_usd = delta_micro / MICRO_USD
+                        for spend_key_snap, lim_key_snap, pct_key_snap in (
+                            ("user_monthly_spend_usd", "user_monthly_limit_usd", "user_monthly_pct"),
+                            ("user_daily_spend_usd", "user_daily_limit_usd", "user_daily_pct"),
+                        ):
+                            cur_s = user_snapshot.get(spend_key_snap)
+                            if isinstance(cur_s, (int, float)):
+                                next_s = max(0.0, float(cur_s) - delta_usd)
+                                user_snapshot[spend_key_snap] = next_s
+                                lim_s = user_snapshot.get(lim_key_snap)
+                                if isinstance(lim_s, (int, float)) and float(lim_s) > 0:
+                                    user_snapshot[pct_key_snap] = round(
+                                        (next_s * 100.0) / float(lim_s), 1
+                                    )
+            # When remaining budget across all 5 active enforcing scopes is tight, proportionally
+            # cap outgoing max_tokens / maxOutputTokens / config.maxOutputTokens.
             self._cap_outgoing_output_tokens_for_remaining_budget(
                 data,
                 served_model=served_model,
@@ -16339,6 +20383,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                 prompt_est_input_tokens=prompt_est_input_tokens,
                 call_type=call_type,
                 cached_share=effective_cached_share,
+                max_cached_tokens=effective_cached_tokens_cap,
+                min_remaining_micro=lua_min_remaining_micro,
             )
             egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
             fallback_req_proto = self._infer_request_wire_protocol(
@@ -16355,6 +20401,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 req_wire_protocol=fallback_req_proto,
                 authorized_team_ids=authorized_team_ids,
                 payload_bytes=prompt_payload_bytes,
+                est_reservation_micro=effective_reserved_micro,
             )
             if wants_web_search:
                 resolved_fallbacks = [
@@ -16460,7 +20507,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "workflow_type": workflow_type,
             "conversation_id": conversation_id,
             "chat_id": chat_id,
+            "prompt_prefix_hash": prompt_prefix_hash,
             "cached_share": effective_cached_share,
+            "cached_tokens_cap": effective_cached_tokens_cap,
+            "min_remaining_scope": lua_min_remaining_scope or None,
             "_prompt_is_contents": isinstance(data.get("contents"), list),
             "_has_cache_points": bool(data.get("cache_control_injection_points")),
             "_web_search_queries": [],
@@ -16490,6 +20540,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "_finops_emitted": False,
         })
         self._register_trusted_ctx(ctx, data)
+        if self._precall_settle_watchdog_delay_sec > 0 and not ctx.get("fail_open"):
+            self._schedule_stream_settle_watchdog(
+                ctx, data, delay_sec=self._precall_settle_watchdog_delay_sec
+            )
         return data
 
     async def async_post_call_success_hook(
@@ -16538,6 +20592,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                 if raw_ctx is not None:
                     raw_ctx["_sync_tool_calls"] = internal_sync_tools
                 _sync_metadata_key(data, "_agy_sync_tool_calls", internal_sync_tools)
+            if raw_ctx is not None and not raw_ctx.get("_settled"):
+                self._schedule_stream_settle_watchdog(raw_ctx, data, replace=True)
         return response
 
     @staticmethod
@@ -16752,6 +20808,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         caught_exc: Optional[BaseException] = None
         req_data = request_data if isinstance(request_data, dict) else {}
         ctx = self._resolve_trusted_ctx(req_data)
+        if ctx is not None:
+            # Replace pre-call watchdog with stream lifecycle tracking so long healthy streams
+            # are not prematurely settled mid-flight.
+            self._cancel_settle_watchdog(ctx)
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         sse_buffer = ""
         saw_bytes = False
@@ -16979,18 +21039,37 @@ class HierarchicalBudgetCallback(CustomLogger):
                             usage_info=usage_info,
                         )
                     )
+                    err_ws_queries = self._get_ctx_web_search_query_count(ctx_now)
                     ctx_now["_stream_error"] = eff_stream_err
                     ctx_now["_error_code"] = str(eff_stream_err[1])
-                    ctx_now["_partial_settled_cost_micro"] = err_cost_micro
-                    ctx_now["_partial_settled_tokens"] = err_tokens
                     if not ctx_now.get("_settled"):
+                        if err_ws_queries > 0:
+                            try:
+                                ws_task = asyncio.create_task(
+                                    self._bill_web_search_queries_micro_usd(
+                                        ctx_now, err_ws_queries
+                                    )
+                                )
+                                self._bg_tasks.add(ws_task)
+                                ws_task.add_done_callback(self._bg_tasks.discard)
+                                err_cost_micro += await asyncio.shield(ws_task)
+                            except BaseException:
+                                pass
+                        ctx_now["_partial_settled_cost_micro"] = err_cost_micro
+                        ctx_now["_partial_settled_tokens"] = err_tokens
                         try:
                             ctx_now["_actual_tokens_for_tpm"] = err_tpm_tokens
-                            await asyncio.shield(
+                            settle_task = asyncio.create_task(
                                 self._settle_once(ctx_now, actual_micro_usd=err_cost_micro)
                             )
+                            self._bg_tasks.add(settle_task)
+                            settle_task.add_done_callback(self._bg_tasks.discard)
+                            await asyncio.shield(settle_task)
                         except BaseException:
                             pass
+                    else:
+                        ctx_now["_partial_settled_cost_micro"] = err_cost_micro
+                        ctx_now["_partial_settled_tokens"] = err_tokens
                     if not ctx_now.get("_finops_emitted"):
                         await _emit_stream_terminal_row(
                             ctx_now,
@@ -16999,9 +21078,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                             message="Upstream error frame received inside stream",
                             tokens=err_tokens,
                             cost_micro=err_cost_micro,
+                            web_search_queries=err_ws_queries,
                         )
                 elif ctx_now is not None and not ctx_now.get("_settled"):
-                    self._schedule_stream_settle_watchdog(ctx_now, req_data)
+                    self._schedule_stream_settle_watchdog(ctx_now, req_data, replace=True)
             else:
                 ctx_now = self._resolve_trusted_ctx(request_data) or ctx
                 if ctx_now is not None and ctx_now:
@@ -17077,14 +21157,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                             in_t = int(ctx_now.get("prompt_est_input_tokens") or 0)
                             if in_t > 0:
                                 try:
-                                    cached_share = await asyncio.shield(
-                                        self._lookup_cached_share_best_effort(
+                                    cached_share, cached_cap = await asyncio.shield(
+                                        self._lookup_cached_share_details_best_effort(
                                             ctx_now, served_model
                                         )
                                     )
                                 except BaseException:
-                                    cached_share = 0.0
+                                    cached_share, cached_cap = 0.0, 0
                                 cache_t = int(round(in_t * cached_share))
+                                if cached_cap is not None:
+                                    cache_t = min(cache_t, cached_cap)
                             out_t = (
                                 (streamed_output_chars + 3) // 4
                                 if streamed_output_chars > 0
@@ -17131,18 +21213,35 @@ class HierarchicalBudgetCallback(CustomLogger):
                             partial_total_tokens_for_tpm = _total_tokens_for_tpm(
                                 in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
                             )
+                    partial_ws_queries = self._get_ctx_web_search_query_count(ctx_now)
+                    if not ctx_now.get("_settled"):
+                        if partial_ws_queries > 0:
+                            try:
+                                ws_task = asyncio.create_task(
+                                    self._bill_web_search_queries_micro_usd(
+                                        ctx_now, partial_ws_queries
+                                    )
+                                )
+                                self._bg_tasks.add(ws_task)
+                                ws_task.add_done_callback(self._bg_tasks.discard)
+                                partial_cost_micro += await asyncio.shield(ws_task)
+                            except BaseException:
+                                pass
                     if (eff_stream_err is not None or not is_client_disconnect) and partial_cost_micro > 0:
                         ctx_now["_partial_settled_cost_micro"] = partial_cost_micro
                         ctx_now["_partial_settled_tokens"] = partial_tokens
                     if not ctx_now.get("_settled"):
                         try:
                             ctx_now["_actual_tokens_for_tpm"] = partial_total_tokens_for_tpm
-                            await asyncio.shield(
+                            settle_task = asyncio.create_task(
                                 self._settle_once(
                                     ctx_now,
                                     actual_micro_usd=partial_cost_micro,
                                 )
                             )
+                            self._bg_tasks.add(settle_task)
+                            settle_task.add_done_callback(self._bg_tasks.discard)
+                            await asyncio.shield(settle_task)
                         except BaseException:
                             pass
                     if eff_stream_err is not None and not ctx_now.get("_finops_emitted"):
@@ -17153,6 +21252,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             message="Upstream error frame received inside stream",
                             tokens=partial_tokens,
                             cost_micro=partial_cost_micro,
+                            web_search_queries=partial_ws_queries,
                         )
                     elif is_client_disconnect and eff_stream_err is None and not ctx_now.get("_finops_emitted"):
                         await _emit_stream_terminal_row(
@@ -17163,11 +21263,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             tokens=partial_tokens,
                             cost_micro=partial_cost_micro,
                             cache_creation_tokens=partial_cache_create_t,
+                            web_search_queries=partial_ws_queries,
                         )
                     elif not is_client_disconnect and not ctx_now.get("_finops_emitted"):
                         # Keep ctx open so async_post_call_failure_hook emits the failure row,
                         # and schedule the watchdog as a fallback if LiteLLM skips that hook.
-                        self._schedule_stream_settle_watchdog(ctx_now, req_data)
+                        self._schedule_stream_settle_watchdog(ctx_now, req_data, replace=True)
 
     async def async_post_call_response_headers_hook(
         self,
@@ -17360,6 +21461,14 @@ class HierarchicalBudgetCallback(CustomLogger):
             cache_create_rate = _safe_float(
                 pricing_override.get("cache_creation_input_usd_per_1m"), in_rate * 1.25
             )
+            raw_cc_1h_rate = pricing_override.get("cache_creation_1h_input_usd_per_1m")
+            cache_create_1h_rate = (
+                _safe_float(raw_cc_1h_rate, in_rate * 2.0)
+                if raw_cc_1h_rate is not None and str(raw_cc_1h_rate).strip() != ""
+                else in_rate * 2.0
+            )
+            if not math.isfinite(cache_create_1h_rate) or cache_create_1h_rate <= 0:
+                cache_create_1h_rate = in_rate * 2.0
             lc_thresh = _safe_int_default(
                 pricing_override.get("long_context_threshold"), default_lc_thresh
             )
@@ -17376,6 +21485,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             in_rate, out_rate, cache_rate = default_in, default_out, default_cache
             think_rate = out_rate
             cache_create_rate = in_rate * 1.25
+            cache_create_1h_rate = in_rate * 2.0
             lc_thresh, lc_mult = default_lc_thresh, default_lc_mult
             lc_out_mult = lc_mult
 
@@ -17387,10 +21497,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         fmt = str(usage_format or "genai").strip().lower()
 
         if fmt == "anthropic":
-            # Anthropic `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens`
+            # Anthropic `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens`.
+            # Anthropic `output_tokens` includes thinking tokens, so subtract `safe_think` to
+            # prevent double-counting when LiteLLM populates `thinking_tokens` alongside it.
             billable_input = safe_in
             safe_cached = max(0, int(cached_tokens or 0))
-            non_thinking_out = safe_out
+            non_thinking_out = max(safe_out - safe_think, 0)
             safe_cache_create = max(safe_cache_create, safe_cache_create_1h)
             context_input_total = safe_in + safe_cached + safe_cache_create
         elif fmt == "openai":
@@ -17428,7 +21540,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             (billable_input * in_rate * input_multiplier)
             + (safe_cached * cache_rate * input_multiplier)
             + (safe_5m * cache_create_rate * input_multiplier)
-            + (safe_1h * (in_rate * 2.0) * input_multiplier)
+            + (safe_1h * cache_create_1h_rate * input_multiplier)
             + (non_thinking_out * out_rate * output_multiplier)
             + (safe_think * think_rate * output_multiplier)
         )
@@ -17491,6 +21603,24 @@ class HierarchicalBudgetCallback(CustomLogger):
         if not delays or self._settle_bg_retry_max_pending <= 0:
             return False
         req_id = str(ctx.get("request_id") or "")
+        h_snap = ctx.get("hierarchy") if isinstance(ctx.get("hierarchy"), dict) else {}
+        dl_record: Dict[str, Any] = {
+            "request_id": req_id,
+            "trace_id": str(ctx.get("trace_id") or ""),
+            "org_id": h_snap.get("org_id") or ctx.get("org_id"),
+            "bu_id": h_snap.get("bu_id") or ctx.get("bu_id"),
+            "team_id": h_snap.get("team_id") or ctx.get("team_id"),
+            "user_id": h_snap.get("user_id") or ctx.get("user_id"),
+            "requested_model": ctx.get("requested_model"),
+            "served_model": ctx.get("served_model"),
+            "reserved_micro_usd": int(ctx.get("reserved_micro_usd") or 0),
+            "actual_micro_usd": int(actual_micro_usd),
+            "actual_tokens": int(actual_tokens or ctx.get("_actual_tokens_for_tpm") or 0),
+            "now_iso": ctx.get("now_iso"),
+            "org_tz": ctx.get("org_tz"),
+            "billing_cycle_start_day": ctx.get("billing_cycle_start_day"),
+            "skip_user_scopes": bool(ctx.get("skip_user_scopes")),
+        }
         if len(self._pending_settle_retries) >= self._settle_bg_retry_max_pending:
             self._settle_bg_retries_dropped += 1
             logger.error(
@@ -17501,6 +21631,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 actual_micro_usd,
                 self._settle_bg_retries_dropped,
             )
+            self._emit_settlement_dead_letter(dl_record, reason="retry_queue_full")
             return False
 
         snapshot = dict(ctx)
@@ -17535,6 +21666,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                             actual_micro_usd,
                             exc,
                         )
+                        self._emit_settlement_dead_letter(
+                            dl_record, reason=f"retry_abandoned:{type(exc).__name__}"
+                        )
                         return
                     logger.warning(
                         "Background Redis settlement retry %d/%d failed for request %s (%s); "
@@ -17548,12 +21682,15 @@ class HierarchicalBudgetCallback(CustomLogger):
         try:
             task = asyncio.create_task(_retry_loop())
         except RuntimeError:
+            self._emit_settlement_dead_letter(dl_record, reason="no_running_event_loop")
             return False
         self._pending_settle_retries.add(task)
+        self._pending_settle_retry_payloads[task] = dl_record
         self._bg_tasks.add(task)
 
         def _cleanup(done_task: asyncio.Task[Any]) -> None:
             self._pending_settle_retries.discard(done_task)
+            self._pending_settle_retry_payloads.pop(done_task, None)
             self._bg_tasks.discard(done_task)
 
         task.add_done_callback(_cleanup)
@@ -17570,7 +21707,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         if ctx.get("_settled"):
             return False
         ctx["_settled"] = True
-        self._cancel_stream_settle_watchdog(ctx)
+        self._cancel_settle_watchdog(ctx)
         if ctx.get("fail_open"):
             return False
         max_retries = 2
@@ -17613,6 +21750,27 @@ class HierarchicalBudgetCallback(CustomLogger):
                         max_retries + 1,
                         ctx.get("request_id"),
                         exc,
+                    )
+                    h_err = ctx.get("hierarchy") if isinstance(ctx.get("hierarchy"), dict) else {}
+                    self._emit_settlement_dead_letter(
+                        {
+                            "request_id": str(ctx.get("request_id") or ""),
+                            "trace_id": str(ctx.get("trace_id") or ""),
+                            "org_id": h_err.get("org_id") or ctx.get("org_id"),
+                            "bu_id": h_err.get("bu_id") or ctx.get("bu_id"),
+                            "team_id": h_err.get("team_id") or ctx.get("team_id"),
+                            "user_id": h_err.get("user_id") or ctx.get("user_id"),
+                            "requested_model": ctx.get("requested_model"),
+                            "served_model": ctx.get("served_model"),
+                            "reserved_micro_usd": int(ctx.get("reserved_micro_usd") or 0),
+                            "actual_micro_usd": int(actual_micro_usd),
+                            "actual_tokens": int(actual_tokens or ctx.get("_actual_tokens_for_tpm") or 0),
+                            "now_iso": ctx.get("now_iso"),
+                            "org_tz": ctx.get("org_tz"),
+                            "billing_cycle_start_day": ctx.get("billing_cycle_start_day"),
+                            "skip_user_scopes": bool(ctx.get("skip_user_scopes")),
+                        },
+                        reason=f"settlement_error:{type(exc).__name__}",
                     )
                 return False
         return False
@@ -17727,6 +21885,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 has_cost=has_cost,
             )
             return
+        if self._should_use_bq_batching(self._bq_client):
+            self._enqueue_bq_batch_items("finops", [row], has_cost=has_cost)
+            return
         use_async_queue = self._should_use_async_telemetry_queue(self._bq_client)
         if use_async_queue:
             drop_state: Dict[str, Any] = {"recorded": False}
@@ -17771,6 +21932,14 @@ class HierarchicalBudgetCallback(CustomLogger):
                     logger.warning("%s: %s", label, exc)
             return
 
+        if self._should_use_bq_batching(self._bq_client):
+            self._enqueue_bq_batch_items(
+                "finops",
+                [row],
+                has_cost=float(row.get("estimated_usd") or 0.0) > 0,
+            )
+            return
+
         drop_state: Dict[str, Any] = {"recorded": False}
         try:
             await self._run_in_bq_executor(
@@ -17801,6 +21970,106 @@ class HierarchicalBudgetCallback(CustomLogger):
         if self._was_drop_recorded(drop_state):
             await self._increment_bq_dropped_rows_counter(row.get("event_ts"))
 
+    def _insert_finops_rows_batch(
+        self,
+        rows: List[Dict[str, Any]],
+        *,
+        row_ids: Optional[List[str]] = None,
+        drop_state: Optional[Dict[str, Any]] = None,
+        schedule_redis: bool = True,
+    ) -> bool:
+        """Insert a batch of FinOps rows with deterministic `row_ids` and missing-column retry."""
+        if not rows or not self._bq_client or not self._bq_finops_table:
+            return True
+        now_mono = time.monotonic()
+        skip_effort = now_mono < self._bq_effort_missing_until
+        skip_r1 = now_mono < getattr(self, "_bq_r1_cols_missing_until", 0.0)
+        target_rows: List[Dict[str, Any]] = []
+        eff_row_ids = (
+            list(row_ids)
+            if row_ids is not None and len(row_ids) == len(rows)
+            else [self._make_deterministic_bq_row_id("finops", r) for r in rows]
+        )
+        for r in rows:
+            tr = dict(r)
+            if skip_effort:
+                tr.pop("effort", None)
+            if skip_r1:
+                for col in _R1_FINOPS_OPTIONAL_FIELDS:
+                    tr.pop(col, None)
+            target_rows.append(tr)
+        try:
+            errors = _bq_insert_rows_json(
+                self._bq_client,
+                self._bq_finops_table,
+                target_rows,
+                row_ids=eff_row_ids,
+                timeout_sec=self._bq_write_timeout_sec,
+            )
+            for _ in range(2):
+                if not errors:
+                    break
+                err_text = str(errors)
+                changed = False
+                if any("effort" in tr for tr in target_rows) and _NO_EFFORT_COLUMN_RE.search(err_text):
+                    self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                    for tr in target_rows:
+                        tr.pop("effort", None)
+                    changed = True
+                if any(
+                    any(c in tr for c in _R1_FINOPS_OPTIONAL_FIELDS) for tr in target_rows
+                ) and _NO_R1_FINOPS_COLUMN_RE.search(err_text):
+                    self._bq_r1_cols_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                    for tr in target_rows:
+                        for col in _R1_FINOPS_OPTIONAL_FIELDS:
+                            tr.pop(col, None)
+                    changed = True
+                if not changed:
+                    break
+                errors = _bq_insert_rows_json(
+                    self._bq_client,
+                    self._bq_finops_table,
+                    target_rows,
+                    row_ids=eff_row_ids,
+                    timeout_sec=self._bq_write_timeout_sec,
+                )
+        except Exception as exc:
+            if drop_state is not None:
+                self._record_batch_drop(drop_state, exc, schedule_redis=schedule_redis)
+            else:
+                self._finops_rows_dropped += len(target_rows)
+                for tr in target_rows:
+                    self._record_bq_usage_row_dropped(tr, exc, schedule_redis=schedule_redis)
+            raise
+        if errors:
+            logger.warning("BigQuery FinOps batch insert errors: %s", errors)
+            failed_indices: Set[int] = set()
+            if isinstance(errors, list):
+                for item in errors:
+                    if isinstance(item, Mapping) and isinstance(item.get("index"), int):
+                        idx = int(item["index"])
+                        if 0 <= idx < len(target_rows):
+                            failed_indices.add(idx)
+            if not failed_indices:
+                failed_indices = set(range(len(target_rows)))
+            if drop_state is not None:
+                self._record_batch_drop(
+                    drop_state,
+                    f"BigQuery insert_rows_json errors: {errors}",
+                    indices=failed_indices,
+                    schedule_redis=schedule_redis,
+                )
+            else:
+                self._finops_rows_dropped += len(failed_indices)
+                for idx in sorted(failed_indices):
+                    self._record_bq_usage_row_dropped(
+                        target_rows[idx],
+                        f"BigQuery insert_rows_json errors: {errors}",
+                        schedule_redis=schedule_redis,
+                    )
+            return False
+        return True
+
     def _insert_finops_row(
         self,
         row: Dict[str, Any],
@@ -17815,6 +22084,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         """
         now_mono = time.monotonic()
         target_row = dict(row)
+        row_id = self._make_deterministic_bq_row_id("finops", row)
         if now_mono < self._bq_effort_missing_until:
             target_row.pop("effort", None)
         if now_mono < getattr(self, "_bq_r1_cols_missing_until", 0.0):
@@ -17825,6 +22095,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 self._bq_client,
                 self._bq_finops_table,
                 [target_row],
+                row_ids=[row_id],
                 timeout_sec=self._bq_write_timeout_sec,
             )
             for _ in range(2):
@@ -17859,14 +22130,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                     self._bq_client,
                     self._bq_finops_table,
                     [target_row],
+                    row_ids=[row_id],
                     timeout_sec=self._bq_write_timeout_sec,
                 )
         except Exception as exc:
+            self._finops_rows_dropped += 1
             self._record_bq_usage_row_dropped(
                 target_row, exc, drop_state=drop_state, schedule_redis=schedule_redis
             )
             raise
         if errors:
+            self._finops_rows_dropped += 1
             logger.warning("BigQuery FinOps insert errors: %s", errors)
             self._record_bq_usage_row_dropped(
                 target_row,
@@ -18011,13 +22285,75 @@ class HierarchicalBudgetCallback(CustomLogger):
             })
 
         if has_bq:
-            errors = _bq_insert_rows_json(
-                self._bq_client, table, rows, timeout_sec=self._bq_write_timeout_sec
-            )
-            if errors:
-                logger.warning("BigQuery gateway_wire tool_usage_events insert errors: %s", errors[:3])
+            if self._should_use_bq_batching(self._bq_client):
+                self._enqueue_bq_batch_items("tool", rows, table=table)
+                return
+            self._insert_tool_rows_batch(table, rows, schedule_redis=True)
         else:
             self._relay_local_telemetry_rows(tool_usage_events=rows)
+
+    def _insert_tool_rows_batch(
+        self,
+        table: str,
+        rows: List[Dict[str, Any]],
+        *,
+        row_ids: Optional[List[str]] = None,
+        drop_state: Optional[Dict[str, Any]] = None,
+        schedule_redis: bool = True,
+    ) -> bool:
+        """Insert a batch of `gateway_wire` tool rows with deterministic `row_ids` and drop metrics."""
+        if not rows or not self._bq_client or not table:
+            return True
+        eff_row_ids = (
+            list(row_ids)
+            if row_ids is not None and len(row_ids) == len(rows)
+            else [self._make_deterministic_bq_row_id("tool", r) for r in rows]
+        )
+        req_ids = [str(r.get("request_id") or "") for r in rows]
+        ev_ts = str(rows[0].get("event_ts") or "") or None
+        try:
+            errors = _bq_insert_rows_json(
+                self._bq_client,
+                table,
+                rows,
+                row_ids=eff_row_ids,
+                timeout_sec=self._bq_write_timeout_sec,
+            )
+        except Exception as exc:
+            if drop_state is not None:
+                self._record_batch_drop(drop_state, exc, schedule_redis=schedule_redis)
+            else:
+                self._record_bq_non_usage_rows_dropped(
+                    "tool_usage",
+                    table,
+                    len(rows),
+                    exc,
+                    request_ids=req_ids,
+                    event_ts=ev_ts,
+                    schedule_redis=schedule_redis,
+                )
+            raise
+        if errors:
+            drop_cnt = len(errors) if isinstance(errors, list) and len(errors) <= len(rows) else len(rows)
+            if drop_state is not None:
+                self._record_batch_drop(
+                    drop_state,
+                    f"BigQuery gateway_wire tool_usage_events insert errors: {errors[:3]}",
+                    count=drop_cnt,
+                    schedule_redis=schedule_redis,
+                )
+            else:
+                self._record_bq_non_usage_rows_dropped(
+                    "tool_usage",
+                    table,
+                    drop_cnt,
+                    f"BigQuery gateway_wire tool_usage_events insert errors: {errors[:3]}",
+                    request_ids=req_ids,
+                    event_ts=ev_ts,
+                    schedule_redis=schedule_redis,
+                )
+            return False
+        return True
 
     def _emit_soc_audit_row(
         self,
@@ -18059,42 +22395,107 @@ class HierarchicalBudgetCallback(CustomLogger):
                 _sanitize_audit_actor_email(test_actor_email) if is_test_bool else None
             ),
         }
+        if self._should_use_bq_batching(self._bq_client):
+            self._enqueue_bq_batch_items("soc", [row])
+            return
         self._insert_soc_audit_row(row)
+
+    def _insert_soc_rows_batch(
+        self,
+        rows: List[Dict[str, Any]],
+        *,
+        row_ids: Optional[List[str]] = None,
+        drop_state: Optional[Dict[str, Any]] = None,
+        schedule_redis: bool = True,
+    ) -> bool:
+        """Insert a batch of SOC audit rows with deterministic `row_ids`, schema retry & drop metrics."""
+        if not rows or not self._bq_client or not self._bq_soc_table:
+            return True
+        eff_row_ids = (
+            list(row_ids)
+            if row_ids is not None and len(row_ids) == len(rows)
+            else [self._make_deterministic_bq_row_id("soc", r) for r in rows]
+        )
+        skip_markers = time.monotonic() < self._bq_soc_markers_missing_until
+        target_rows = [
+            ({k: v for k, v in r.items() if k not in _SOC_AUDIT_MARKER_FIELDS} if skip_markers else dict(r))
+            for r in rows
+        ]
+        req_ids = [str(r.get("request_id") or "") for r in rows]
+        ev_ts = str(rows[0].get("event_ts") or "") or None
+        try:
+            errors = _bq_insert_rows_json(
+                self._bq_client,
+                self._bq_soc_table,
+                target_rows,
+                row_ids=eff_row_ids,
+                timeout_sec=self._bq_write_timeout_sec,
+            )
+            if (
+                errors
+                and any(any(field in r for field in _SOC_AUDIT_MARKER_FIELDS) for r in target_rows)
+                and _NO_SOC_MARKER_COLUMN_RE.search(str(errors))
+            ):
+                self._bq_soc_markers_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                if not self._bq_soc_markers_missing_logged:
+                    self._bq_soc_markers_missing_logged = True
+                    logger.warning(
+                        "The prompt audit table lacks `is_test`/`is_eval`/`test_actor_email` columns; "
+                        "writing audit rows without them. Run the deploy script to add the columns."
+                    )
+                stripped_rows = [
+                    {k: v for k, v in r.items() if k not in _SOC_AUDIT_MARKER_FIELDS}
+                    for r in target_rows
+                ]
+                errors = _bq_insert_rows_json(
+                    self._bq_client,
+                    self._bq_soc_table,
+                    stripped_rows,
+                    row_ids=eff_row_ids,
+                    timeout_sec=self._bq_write_timeout_sec,
+                )
+        except Exception as exc:
+            if drop_state is not None:
+                self._record_batch_drop(drop_state, exc, schedule_redis=schedule_redis)
+            else:
+                self._record_bq_non_usage_rows_dropped(
+                    "soc_audit",
+                    self._bq_soc_table,
+                    len(target_rows),
+                    exc,
+                    request_ids=req_ids,
+                    event_ts=ev_ts,
+                    schedule_redis=schedule_redis,
+                )
+            raise
+        if errors:
+            drop_cnt = len(errors) if isinstance(errors, list) and len(errors) <= len(target_rows) else len(target_rows)
+            if drop_state is not None:
+                self._record_batch_drop(
+                    drop_state,
+                    f"BigQuery SOC audit insert errors: {errors}",
+                    count=drop_cnt,
+                    schedule_redis=schedule_redis,
+                )
+            else:
+                self._record_bq_non_usage_rows_dropped(
+                    "soc_audit",
+                    self._bq_soc_table,
+                    drop_cnt,
+                    f"BigQuery SOC audit insert errors: {errors}",
+                    request_ids=req_ids,
+                    event_ts=ev_ts,
+                    schedule_redis=schedule_redis,
+                )
+            return False
+        return True
 
     def _insert_soc_audit_row(self, row: Dict[str, Any]) -> None:
         """Insert one SOC audit row, omitting test/eval marker fields while the table lacks them.
 
         BigQuery refuses the whole row for one unknown field, which would lose the audit event.
         """
-        without_markers = {k: v for k, v in row.items() if k not in _SOC_AUDIT_MARKER_FIELDS}
-        if time.monotonic() < self._bq_soc_markers_missing_until:
-            row = without_markers
-        errors = _bq_insert_rows_json(
-            self._bq_client,
-            self._bq_soc_table,
-            [row],
-            timeout_sec=self._bq_write_timeout_sec,
-        )
-        if (
-            errors
-            and any(field in row for field in _SOC_AUDIT_MARKER_FIELDS)
-            and _NO_SOC_MARKER_COLUMN_RE.search(str(errors))
-        ):
-            self._bq_soc_markers_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
-            if not self._bq_soc_markers_missing_logged:
-                self._bq_soc_markers_missing_logged = True
-                logger.warning(
-                    "The prompt audit table lacks `is_test`/`is_eval`/`test_actor_email` columns; "
-                    "writing audit rows without them. Run the deploy script to add the columns."
-                )
-            errors = _bq_insert_rows_json(
-                self._bq_client,
-                self._bq_soc_table,
-                [without_markers],
-                timeout_sec=self._bq_write_timeout_sec,
-            )
-        if errors:
-            logger.warning("BigQuery SOC audit insert errors: %s", errors)
+        self._insert_soc_rows_batch([row], schedule_redis=True)
 
     @staticmethod
     def _safe_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -18533,10 +22934,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     usage_format=usage_format,
                     pricing_override=model_cfg,
                 )
-            if web_search_queries > 0:
-                cost_micro += await self._bill_web_search_queries_micro_usd(
-                    ctx, web_search_queries
-                )
+        if web_search_queries > 0:
+            cost_micro += await self._bill_web_search_queries_micro_usd(
+                ctx, web_search_queries
+            )
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         ctx["_actual_tokens_for_tpm"] = actual_total_tokens_for_tpm
@@ -18616,35 +23017,47 @@ class HierarchicalBudgetCallback(CustomLogger):
             conversation_id=conversation_id,
             effort=ctx.get("effort"),
             cache_creation_tokens=effective_cache_create_tok,
-            web_search_queries=web_search_queries if stream_err is None else 0,
+            web_search_queries=web_search_queries,
         )
 
         # Sink 2b: Plane A — Layer 1 (`gateway_wire`) metadata-only tool usage rows
         if proposed_tools or request_tool_results:
-            try:
-                await self._run_in_bq_executor(
-                    lambda: self._emit_tool_usage_rows(
-                        request_id=ctx["request_id"],
-                        trace_id=trace_id,
-                        hierarchy=ctx["hierarchy"],
-                        served_model=served_model,
-                        client_surface=str(ctx.get("client_surface") or "antigravity"),
-                        auth_method=auth_method,
-                        cost_usd=cost_micro / MICRO_USD,
-                        declared_tool_count=declared_tool_count,
-                        tool_schema_est_tokens=tool_schema_est_tokens,
-                        proposed_tools=proposed_tools,
-                        tool_results=request_tool_results,
-                        repo_slug=repo_slug,
-                        project_tag=project_tag,
-                        workflow_type=workflow_type,
-                        conversation_id=conversation_id,
-                        client_version=client_version,
-                        programming_language=programming_language,
-                        declared_mcp_servers=declared_mcp_servers,
-                    ),
+            def _emit_tools_call() -> None:
+                self._emit_tool_usage_rows(
+                    request_id=ctx["request_id"],
+                    trace_id=trace_id,
+                    hierarchy=ctx["hierarchy"],
+                    served_model=served_model,
+                    client_surface=str(ctx.get("client_surface") or "antigravity"),
+                    auth_method=auth_method,
+                    cost_usd=cost_micro / MICRO_USD,
+                    declared_tool_count=declared_tool_count,
+                    tool_schema_est_tokens=tool_schema_est_tokens,
+                    proposed_tools=proposed_tools,
+                    tool_results=request_tool_results,
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                    client_version=client_version,
+                    programming_language=programming_language,
+                    declared_mcp_servers=declared_mcp_servers,
                 )
+
+            try:
+                if self._bq_client and self._bq_tool_usage_table and self._should_use_bq_batching(self._bq_client):
+                    _emit_tools_call()
+                else:
+                    await self._run_in_bq_executor(_emit_tools_call)
             except Exception as exc:
+                if isinstance(exc, asyncio.TimeoutError) and self._bq_client and self._bq_tool_usage_table:
+                    self._record_bq_non_usage_rows_dropped(
+                        "tool_usage",
+                        self._bq_tool_usage_table,
+                        len(proposed_tools) + len(request_tool_results),
+                        exc,
+                        request_ids=[str(ctx["request_id"])],
+                    )
                 logger.warning("BigQuery gateway_wire tool telemetry insert failed: %s", exc)
 
         # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts/responses)
@@ -18723,24 +23136,36 @@ class HierarchicalBudgetCallback(CustomLogger):
         audit_is_eval = bool(ctx.get("audit_is_eval"))
         audit_test_actor_email = ctx.get("audit_test_actor_email")
 
-        try:
-            await self._run_in_bq_executor(
-                lambda: self._emit_soc_audit_row(
-                    request_id=ctx["request_id"],
-                    trace_id=trace_id,
-                    hierarchy=ctx["hierarchy"],
-                    served_model=served_model,
-                    model_armor_verdict=verdict,
-                    redacted_prompt=sanitized_messages,
-                    redacted_response=sanitized_text,
-                    client_ip_hash=client_ip_hash,
-                    detected_findings=detected_findings,
-                    is_test=audit_is_test,
-                    is_eval=audit_is_eval,
-                    test_actor_email=audit_test_actor_email,
-                ),
+        def _emit_soc_call() -> None:
+            self._emit_soc_audit_row(
+                request_id=ctx["request_id"],
+                trace_id=trace_id,
+                hierarchy=ctx["hierarchy"],
+                served_model=served_model,
+                model_armor_verdict=verdict,
+                redacted_prompt=sanitized_messages,
+                redacted_response=sanitized_text,
+                client_ip_hash=client_ip_hash,
+                detected_findings=detected_findings,
+                is_test=audit_is_test,
+                is_eval=audit_is_eval,
+                test_actor_email=audit_test_actor_email,
             )
+
+        try:
+            if self._bq_client and self._bq_soc_table and self._should_use_bq_batching(self._bq_client):
+                _emit_soc_call()
+            else:
+                await self._run_in_bq_executor(_emit_soc_call)
         except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError) and self._bq_client and self._bq_soc_table:
+                self._record_bq_non_usage_rows_dropped(
+                    "soc_audit",
+                    self._bq_soc_table,
+                    1,
+                    exc,
+                    request_ids=[str(ctx["request_id"])],
+                )
             logger.exception("BigQuery SOC audit insert failed: %s", exc)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
@@ -18764,7 +23189,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         """Release the reservation and record the failure. Runs once per request."""
         if isinstance(ctx, _RequestState):
             self._pop_trusted_ctx(ctx)
-        self._cancel_stream_settle_watchdog(ctx)
+        self._cancel_settle_watchdog(ctx)
 
         http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
         if isinstance(exc, asyncio.CancelledError) and http_status == 500 and error_code == "UPSTREAM_ERROR":
@@ -18810,6 +23235,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             if ctx.get("_has_cache_points"):
                 shape_data["cache_control_injection_points"] = True
             req_cached_share = float(ctx.get("cached_share") or 0.0)
+            req_cached_cap = ctx.get("cached_tokens_cap")
             prompt_cost_micro = self._estimate_price_micro_usd(
                 shape_data,
                 served_model,
@@ -18818,6 +23244,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 0,
                 0,
                 cached_share=req_cached_share,
+                max_cached_tokens=req_cached_cap,
             )
             raw_reserved = None
             for rkey in ("reserved_micro_usd", "reservation_micro_usd", "reserved_micro"):
@@ -18830,8 +23257,24 @@ class HierarchicalBudgetCallback(CustomLogger):
                 partial_cost_micro = settle_micro
                 ctx["_partial_settled_cost_micro"] = settle_micro
                 cached_est = int(prompt_est * min(1.0, max(0.0, req_cached_share)))
+                if req_cached_cap is not None:
+                    cached_est = min(cached_est, max(0, int(req_cached_cap)))
                 partial_tokens = (prompt_est, cached_est, 0, 0)
                 ctx["_partial_settled_tokens"] = partial_tokens
+
+        if response_obj is not None:
+            _record_web_search_queries(ctx, response_obj)
+        fail_ws_queries = self._get_ctx_web_search_query_count(ctx)
+        if (
+            fail_ws_queries > 0
+            and not bool(ctx.get("fail_open"))
+            and not is_local_rejection
+            and not ctx.get("_settled")
+        ):
+            ws_micro = await self._bill_web_search_queries_micro_usd(ctx, fail_ws_queries)
+            if ws_micro > 0:
+                settle_micro += ws_micro
+                partial_cost_micro += ws_micro
 
         await self._settle_once(ctx, actual_micro_usd=settle_micro)
 
@@ -18910,6 +23353,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             workflow_type=ctx.get("workflow_type"),
             conversation_id=ctx.get("conversation_id"),
             effort=ctx.get("effort"),
+            web_search_queries=fail_ws_queries,
         )
 
 

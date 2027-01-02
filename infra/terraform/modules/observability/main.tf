@@ -215,7 +215,9 @@ resource "google_bigquery_table" "v_reconciliation_daily" {
           DATE(event_ts, 'UTC') AS usage_date,
           ROUND(SUM(COALESCE(estimated_usd, 0)), 4) AS gateway_estimated_usd
         FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
+        -- Include billed 400/503 (e.g. Model Armor response blocks) and 499 (client disconnects) alongside 2xx (GW-26).
         WHERE http_status BETWEEN 200 AND 299
+           OR COALESCE(estimated_usd, 0) > 0
         GROUP BY 1
       ),
       billing_daily AS (
@@ -263,7 +265,25 @@ resource "google_bigquery_table" "v_finops_focus_daily" {
         'Usage-Based' AS ChargeFrequency,
         org_id AS BillingAccountId,
         bu_id AS SubAccountId,
-        'Google Cloud' AS ProviderName,
+        -- Derive ProviderName from served_model prefix/family (mirrors Control Plane FOCUS 1.2 mapping, GW-26).
+        -- Note: Vertex AI MaaS partner slugs without a `vertex_ai/` prefix map to their model family provider.
+        -- Authoritative deployment-backend attribution lives in the Control Plane catalog export.
+        CASE
+          WHEN LOWER(served_model) LIKE 'vertex_ai/%' OR LOWER(served_model) LIKE 'google/%' OR LOWER(served_model) LIKE 'gemini%' THEN 'Google Cloud'
+          WHEN LOWER(served_model) LIKE 'azure/%' THEN 'Azure OpenAI'
+          WHEN LOWER(served_model) LIKE 'bedrock/%' OR LOWER(served_model) LIKE 'aws/%' THEN 'AWS'
+          WHEN LOWER(served_model) LIKE 'anthropic/%' OR LOWER(served_model) LIKE '%claude%' THEN 'Anthropic'
+          WHEN LOWER(served_model) LIKE 'openai/%' OR REGEXP_CONTAINS(LOWER(served_model), r'(^|[/-])(gpt|o[134]|codex)') THEN 'OpenAI'
+          WHEN LOWER(served_model) LIKE 'xai/%' OR LOWER(served_model) LIKE '%grok%' THEN 'xAI'
+          WHEN LOWER(served_model) LIKE 'deepseek/%' OR LOWER(served_model) LIKE '%deepseek%' THEN 'DeepSeek'
+          WHEN LOWER(served_model) LIKE 'mistral/%' OR LOWER(served_model) LIKE '%mistral%' THEN 'Mistral AI'
+          WHEN LOWER(served_model) LIKE 'groq/%' THEN 'Groq'
+          WHEN LOWER(served_model) LIKE 'together%' THEN 'Together AI'
+          WHEN LOWER(served_model) LIKE 'openrouter/%' THEN 'OpenRouter'
+          WHEN LOWER(served_model) LIKE '%qwen%' THEN 'Alibaba Cloud'
+          WHEN LOWER(served_model) LIKE '%llama%' THEN 'Meta'
+          ELSE 'Google Cloud'
+        END AS ProviderName,
         'AI and Machine Learning' AS ServiceCategory,
         'Vertex AI / Antigravity PAYG' AS ServiceName,
         served_model AS SkuId,
@@ -279,6 +299,8 @@ resource "google_bigquery_table" "v_finops_focus_daily" {
         SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
         SUM(COALESCE(output_tokens, 0)) AS output_tokens,
         SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+        SUM(COALESCE(cache_creation_tokens, 0)) AS cache_creation_tokens,
+        SUM(COALESCE(web_search_queries, 0)) AS web_search_queries,
         ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS EffectiveCost,
         'USD' AS BillingCurrency
       FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
@@ -352,12 +374,25 @@ resource "google_bigquery_table" "v_tool_usage_unified" {
           ANY_VALUE(mcp_server)
         ) AS mcp_server,
         IF(LOGICAL_OR(telemetry_source = 'client_otlp'), 'client_otlp', 'gateway_wire') AS primary_source,
-        COALESCE(
-          MAX(IF(telemetry_source = 'client_otlp', status, NULL)),
-          MAX(IF(status IN ('ERROR', 'DENIED', 'CANCELED'), status, NULL)),
-          MAX(IF(status = 'DONE', status, NULL)),
-          ANY_VALUE(status)
-        ) AS status,
+        -- Priority ordering instead of alphabetical status aggregation (so PROPOSED never masks ERROR/DONE, GW-26).
+        ARRAY_AGG(
+          status IGNORE NULLS
+          ORDER BY
+            CASE UPPER(status)
+              WHEN 'ERROR' THEN 1
+              WHEN 'BLOCKED' THEN 2
+              WHEN 'DENIED' THEN 3
+              WHEN 'CANCELED' THEN 4
+              WHEN 'DONE' THEN 5
+              WHEN 'OK' THEN 5
+              WHEN 'SUCCESS' THEN 5
+              WHEN 'PROPOSED' THEN 6
+              ELSE 7
+            END,
+            IF(telemetry_source = 'client_otlp', 0, 1),
+            event_ts DESC
+          LIMIT 1
+        )[SAFE_OFFSET(0)] AS status,
         MAX(IF(telemetry_source = 'client_otlp', duration_ms, NULL)) AS duration_ms,
         MAX(arg_bytes) AS arg_bytes,
         MAX(result_bytes) AS result_bytes,

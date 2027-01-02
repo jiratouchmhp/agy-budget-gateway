@@ -1489,10 +1489,11 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out_no_dg["metadata"]["_agy_ctx"]["served_model"], "gemini-4-carbon")
         self.assertEqual(out_no_dg["metadata"]["_agy_ctx"]["budget_action"], "ALLOW")
 
-        # Wait for scheduled non-blocking webhook task
-        if cb_ops._bg_tasks:
+        # Wait for scheduled non-blocking webhook tasks (excluding the delayed pre-call watchdog)
+        non_wd = [t for t in list(cb_ops._bg_tasks) if not getattr(t, "_agy_is_settle_watchdog", False)]
+        if non_wd:
             import asyncio as _asyncio
-            await _asyncio.gather(*list(cb_ops._bg_tasks))
+            await _asyncio.gather(*non_wd)
 
         # Only safe HTTPS Slack webhook fired; SSRF metadata Teams URL blocked!
         self.assertEqual(len(posted_webhooks), 1)
@@ -3321,9 +3322,11 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             check_keys.extend([sk, ik, pk])
             settle_keys.extend([sk, ik])
 
-        # Configure bootstrap sentinel + org/user monthly hashes + $1.00 user_daily cap
+        # Configure bootstrap sentinel + org/bu/team/user monthly hashes + $1.00 user_daily cap
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org_monthly"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu_monthly"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team_monthly"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_monthly"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily"] = {
             "limit_micro_usd": "1000000",

@@ -390,7 +390,7 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
     expect(FALLBACK_LUA_SCRIPT).toContain('shadow_action = "SHADOW_DOWNGRADE"');
     expect(FALLBACK_LUA_SCRIPT).toContain('local key_ttl = tonumber(ARGV[10]) or 3900');
     expect(FALLBACK_LUA_SCRIPT).toContain(
-      'return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }',
+      'return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap, "", 0, shadow_action, shadow_scope, min_rem_str, min_remaining_scope }',
     );
     expect(FALLBACK_LUA_SCRIPT).toContain('pending_alerts');
     expect(FALLBACK_LUA_SCRIPT).toContain(

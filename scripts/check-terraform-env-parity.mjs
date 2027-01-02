@@ -54,6 +54,7 @@ export const REQUIRED_ENV_VARS = [
     envVars: [
       'LITELLM_WORKERS',
       'MODEL_ARMOR_LOCATION',
+      'GATEWAY_PUBLIC_HOST',
     ],
   },
   {

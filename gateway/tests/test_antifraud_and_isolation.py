@@ -454,18 +454,38 @@ class TestFailClosedRedisAndVirtualKeyHardening(unittest.IsolatedAsyncioTestCase
         self.assertEqual(r_no_org[1], "org_monthly")
         self.assertEqual(r_no_org[5], "POLICIES_NOT_READY")
 
-        # 3. Org hash present, user hash missing -> BLOCK POLICIES_NOT_READY at user_monthly
+        # 3. Org hash present, BU/team/user hashes missing -> BLOCK POLICIES_NOT_READY in top-down order
         vm.hashes["agy:policy:org:o-1"] = {"limit_micro_usd": "100000000"}
-        r_no_user = vm.eval_script(
+        r_no_bu = vm.eval_script(
             lua_src,
             check_keys,
             ["CHECK_AND_RESERVE", "50000", str(now_ts), "agy:alerted", *scopes, *tags, "req-3", "3600", "500"],
+        )
+        self.assertEqual(r_no_bu[0], "BLOCK")
+        self.assertEqual(r_no_bu[1], "bu_monthly")
+        self.assertEqual(r_no_bu[5], "POLICIES_NOT_READY")
+
+        vm.hashes["agy:policy:bu:b-1"] = {"monthly_uncapped": "1"}
+        r_no_team = vm.eval_script(
+            lua_src,
+            check_keys,
+            ["CHECK_AND_RESERVE", "50000", str(now_ts), "agy:alerted", *scopes, *tags, "req-3b", "3600", "500"],
+        )
+        self.assertEqual(r_no_team[0], "BLOCK")
+        self.assertEqual(r_no_team[1], "team_monthly")
+        self.assertEqual(r_no_team[5], "POLICIES_NOT_READY")
+
+        vm.hashes["agy:policy:team:t-1"] = {"monthly_uncapped": "1"}
+        r_no_user = vm.eval_script(
+            lua_src,
+            check_keys,
+            ["CHECK_AND_RESERVE", "50000", str(now_ts), "agy:alerted", *scopes, *tags, "req-3c", "3600", "500"],
         )
         self.assertEqual(r_no_user[0], "BLOCK")
         self.assertEqual(r_no_user[1], "user_monthly")
         self.assertEqual(r_no_user[5], "POLICIES_NOT_READY")
 
-        # 4. Both org + user hashes present (user explicitly monthly_uncapped="1") -> ALLOW!
+        # 4. All monthly policy hashes present (bu/team/user explicitly monthly_uncapped="1") -> ALLOW!
         vm.hashes["agy:policy:user:u-1"] = {"monthly_uncapped": "1"}
         r_ok = vm.eval_script(
             lua_src,
@@ -727,6 +747,8 @@ class TestBurstOverrunAndTpmReconciliation(unittest.IsolatedAsyncioTestCase):
 
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o-1"] = {"limit_micro_usd": "500000000"}
+        vm.hashes["agy:policy:bu:b-1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t-1"] = {"monthly_uncapped": "1"}
         # NOTE: max_parallel_requests is UNSET -> must default to 12!
         vm.hashes["agy:policy:user:u-1"] = {
             "limit_micro_usd": "100000000",
@@ -843,9 +865,13 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
             ("POST", "/agy-broker/token"),
             ("POST", "/agy-internal/cache-invalidate"),
             ("POST", "/agy-otel/v1/logs"),
-            ("POST", "/agy-otlp/v1/traces"),
+            ("POST", "/agy-otel/v1/traces"),
         ]
-        for method, path in (("GET", "/health"), ("POST", "/v1/completions")):
+        for method, path in (
+            ("GET", "/health"),
+            ("POST", "/v1/completions"),
+            ("POST", "/agy-otlp/v1/traces"),
+        ):
             st, _, _ = await _run_asgi_http(app, method=method, path=path)
             self.assertEqual(st, 403, f"Expected 403 ENDPOINT_NOT_ALLOWED for {method} {path}")
         st_get_resp, hdrs_get_resp, _ = await _run_asgi_http(app, method="GET", path="/v1/responses")

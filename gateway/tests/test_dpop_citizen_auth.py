@@ -362,7 +362,10 @@ class DpopCitizenAuthTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         auth = await custom_auth.user_api_key_auth(req, token)
-        self.assertEqual(auth.api_key, f"dpop:{self.device_id[:16]}")
+        self.assertEqual(
+            auth.api_key,
+            f"dpop:{hashlib.sha256(self.device_id.encode('utf-8')).hexdigest()[:24]}",
+        )
         self.assertEqual(auth.user_id, "user-citizen-001")
         self.assertEqual(auth.team_id, "team-cohort-2026")
         self.assertEqual(getattr(auth, "tpm_limit", None), 180000)
@@ -566,10 +569,11 @@ class DpopCitizenAuthTests(unittest.IsolatedAsyncioTestCase):
         dpop = self._mint_dpop(token, jti=fixed_jti)
         req = _FakeRequest(headers={"DPoP": dpop})
 
-        # First call succeeds and records agy:dpop:jti:<sha256hex> with TTL 300 (> 2 * clock_skew)
+        # First call succeeds and records agy:dpop:jti:<did_sha256>:<jti_sha256> with TTL 300 (> 2 * clock_skew)
         auth = await custom_auth.user_api_key_auth(req, token)
         self.assertEqual(auth.user_id, "user-citizen-001")
-        expected_key = f"agy:dpop:jti:{hashlib.sha256(fixed_jti.encode('utf-8')).hexdigest()}"
+        did_sha = hashlib.sha256(self.device_id.encode("utf-8")).hexdigest()
+        expected_key = f"agy:dpop:jti:{did_sha}:{hashlib.sha256(fixed_jti.encode('utf-8')).hexdigest()}"
         self.assertEqual(self.fake_redis.kv.get(expected_key), "1")
         self.assertEqual(self.fake_redis.ttls.get(expected_key), 300)
 
@@ -1663,6 +1667,8 @@ class LiveUserBudgetHeaderTests(unittest.IsolatedAsyncioTestCase):
         now_ts = 1_797_571_200
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org_monthly"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu_monthly"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team_monthly"] = {"monthly_uncapped": "1"}
         # 1. Capped user: monthly $100 base + $100 active topup = $200; daily $25
         vm.hashes["agy:policy:user_monthly"] = {
             "limit_micro_usd": "100000000",
@@ -1692,7 +1698,7 @@ class LiveUserBudgetHeaderTests(unittest.IsolatedAsyncioTestCase):
             ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-1", "3600"],
         )
         self.assertEqual(res1[0], "ALLOW")
-        self.assertEqual(len(res1), 5)
+        self.assertEqual(len(res1), 11)
         snap1 = callbacks.HierarchicalBudgetCallback._parse_user_budget_snapshot(res1[4])
         self.assertAlmostEqual(snap1["user_monthly_spend_usd"], 2.27, places=4)
         self.assertAlmostEqual(snap1["user_monthly_limit_usd"], 200.0, places=2)

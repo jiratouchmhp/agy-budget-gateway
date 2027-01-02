@@ -56,6 +56,8 @@ class _LuaAsyncRedis:
             "status": "active",
         })
         self.vm.hashes["agy:policy:org:org-acme"] = {"monthly_uncapped": "1"}
+        self.vm.hashes["agy:policy:bu:bu-eng"] = {"monthly_uncapped": "1"}
+        self.vm.hashes["agy:policy:team:team-platform"] = {"monthly_uncapped": "1"}
         self.vm.hashes["agy:policy:user:u-alice"] = {"monthly_uncapped": "1"}
         self.lists: Dict[str, List[str]] = {}
         self.eval_calls: List[Dict[str, Any]] = []
@@ -384,6 +386,8 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         check_keys, _, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily:u1"] = {
             "limit_micro_usd": "25000000",  # $25.00
@@ -430,6 +434,8 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         check_keys, _, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily:u1"] = {"limit_micro_usd": "0"}
         res = vm.eval_script(
@@ -439,13 +445,15 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res[0], "BLOCK")
         self.assertEqual(res[1], "user_daily")
-        self.assertEqual(len(res), 4)
+        self.assertEqual(res[5] if len(res) >= 6 else "", "")
 
     def test_settled_downgrade_and_exhausted_still_fire_and_broader_exhausted_wins(self) -> None:
         vm = _new_lua_vm()
         check_keys, _, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"limit_micro_usd": "100000000"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily:u1"] = {"limit_micro_usd": "25000000"}
         now_ts = 1_798_600_000
@@ -478,7 +486,7 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res_org[0], "BLOCK")
         self.assertEqual(res_org[1], "org_monthly")
-        self.assertEqual(len(res_org), 4)
+        self.assertEqual(res_org[5] if len(res_org) >= 6 else "", "")
         self.assertIn("org_monthly:100:100", res_org[3])
 
     def test_zero_inflight_and_single_call_over_limit_return_budget_exceeded_not_inflight(self) -> None:
@@ -486,6 +494,8 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         check_keys, _, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily:u1"] = {
             "limit_micro_usd": "10000000",  # $10.00
@@ -504,7 +514,7 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_zero[0], "BLOCK")
         self.assertEqual(res_zero[1], "user_daily")
         self.assertEqual(res_zero[2], 99)
-        self.assertEqual(len(res_zero), 4)
+        self.assertEqual(res_zero[5] if len(res_zero) >= 6 else "", "")
         self.assertEqual(res_zero[3], "")
 
         # 2. inflight > 0 ($0.10), $9.95 / $10.00 spent, $0.20 request (spend+est > $10) -> BUDGET_EXCEEDED
@@ -524,7 +534,7 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
             ["CHECK_AND_RESERVE", "200000", str(now_ts), "agy:alerted", *scopes, *tags, "big-1", "3600"],
         )
         self.assertEqual(res_big[0], "BLOCK")
-        self.assertEqual(len(res_big), 4)
+        self.assertEqual(res_big[5] if len(res_big) >= 6 else "", "")
 
         # 3. inflight > 0 ($0.30 total), $9.50 / $10.00 spent, $0.40 request (spend+est=$9.90 <= $10 < $10.20)
         #    -> BUDGET_RESERVED_IN_FLIGHT
@@ -609,6 +619,8 @@ class SettledBudgetAndAlertDedupTests(unittest.IsolatedAsyncioTestCase):
         check_keys, _, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:team:t1"] = {"limit_micro_usd": "1000000000"}  # $1,000
         vm.kv["agy:spend:team_monthly:t1:2026-12"] = "720000000"  # $720 (72%)
@@ -887,16 +899,18 @@ class CachedShareOnAbortTests(unittest.IsolatedAsyncioTestCase):
         bq = _RecordingBQ()
         cb = _make_cb(redis_client, bq)
         headers = {"X-AGY-Conversation-Id": "conv-cache-1"}
+        shared_first_turn = {"role": "user", "parts": [{"text": "hello shared prefix"}]}
 
         # 1. Completed Gemini call with 90% cached prompt (180k / 200k)
+        req1_payload = {
+            "model": "gemini-4-neon",
+            "contents": [shared_first_turn],
+            "proxy_server_request": {"headers": headers},
+        }
         req1 = await cb.async_pre_call_hook(
             _make_user(),
             None,
-            {
-                "model": "gemini-4-neon",
-                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-                "proxy_server_request": {"headers": headers},
-            },
+            dict(req1_payload),
             "generate_content",
         )
         await cb.async_log_success_event(
@@ -911,18 +925,24 @@ class CachedShareOnAbortTests(unittest.IsolatedAsyncioTestCase):
             start_time=0.0,
             end_time=1.0,
         )
-        key = "agy:cache_share:u-alice:conv-cache-1"
+        prefix_hash = callbacks._compute_prompt_prefix_hash(req1_payload)
+        key = f"agy:cache_share:u-alice:conv-cache-1:gemini-4-neon:{prefix_hash}"
         self.assertIn(key, redis_client.vm.kv)
-        self.assertAlmostEqual(float(redis_client.vm.kv[key]), 0.9, places=4)
+        stored = json.loads(redis_client.vm.kv[key])
+        self.assertAlmostEqual(float(stored["share"]), 0.9, places=4)
+        self.assertEqual(int(stored["cached_tokens"]), 180_000)
         self.assertEqual(redis_client.vm.ttls[key], 7200)
 
-        # 2. Next call in same conversation stopped before usageMetadata (200k-token prompt)
+        # 2. Next call in same conversation & prefix stopped before usageMetadata (200k-token prompt)
         req2 = await cb.async_pre_call_hook(
             _make_user(),
             None,
             {
                 "model": "gemini-4-neon",
-                "contents": [{"role": "user", "parts": [{"text": "a" * 800_000}]}],
+                "contents": [
+                    shared_first_turn,
+                    {"role": "user", "parts": [{"text": "a" * 800_000}]},
+                ],
                 "proxy_server_request": {"headers": headers},
             },
             "agenerate_content_stream",
@@ -939,14 +959,15 @@ class CachedShareOnAbortTests(unittest.IsolatedAsyncioTestCase):
 
         settle2 = [c for c in redis_client.eval_calls if c["argv"][0] == "SETTLE"][-1]
         billed_micro = int(settle2["argv"][2])
-        # ~200k tokens at 90% cached on gemini-4-neon ($3/$0.15): ~$0.087 (NOT ~$0.60!)
+        # ~200k tokens with 180k capped cached on gemini-4-neon ($3/$0.15): ~$0.087 (NOT ~$0.60!)
         self.assertGreater(billed_micro, 80_000)
         self.assertLess(billed_micro, 95_000)
         row_499 = bq.rows[-1]
         self.assertEqual(row_499["http_status"], 499)
-        self.assertGreater(row_499["cached_input_tokens"], 175_000)
+        self.assertEqual(row_499["cached_input_tokens"], 180_000)
 
-        # 3. Without conversation_id, key falls back to normalized model name
+        # 3. Without conversation_id/chat_id, no global cross-chat fallback key is written (GW-12)
+        kv_before = set(redis_client.vm.kv.keys())
         req3 = await cb.async_pre_call_hook(
             _make_user(),
             None,
@@ -959,21 +980,28 @@ class CachedShareOnAbortTests(unittest.IsolatedAsyncioTestCase):
             start_time=0.0,
             end_time=1.0,
         )
-        self.assertAlmostEqual(float(redis_client.vm.kv["agy:cache_share:u-alice:gemini-4-neon"]), 0.5, places=4)
+        self.assertEqual(
+            [k for k in redis_client.vm.kv if k not in kv_before and k.startswith("agy:cache_share:")],
+            [],
+        )
 
     async def test_claude_message_start_usage_not_overridden_by_cached_share(self) -> None:
         redis_client = _LuaAsyncRedis()
+        claude_payload = {
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": "x" * 400_000}],
+            "proxy_server_request": {"headers": {"X-AGY-Conversation-Id": "conv-claude"}},
+        }
+        claude_hash = callbacks._compute_prompt_prefix_hash(claude_payload)
         # Plant misleading 0.0 share in Redis
-        redis_client.vm.kv["agy:cache_share:u-alice:conv-claude"] = "0.0"
+        redis_client.vm.kv[
+            f"agy:cache_share:u-alice:conv-claude:claude-sonnet-5-5:{claude_hash}"
+        ] = json.dumps({"share": 0.0, "cached_tokens": 0})
         cb = _make_cb(redis_client)
         req = await cb.async_pre_call_hook(
             _make_user(),
             None,
-            {
-                "model": "claude-sonnet-5-5",
-                "messages": [{"role": "user", "content": "x" * 400_000}],
-                "proxy_server_request": {"headers": {"X-AGY-Conversation-Id": "conv-claude"}},
-            },
+            claude_payload,
             "anthropic_messages",
         )
 
@@ -995,17 +1023,21 @@ class CachedShareOnAbortTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_model_armor_response_block_uses_cached_share_when_usage_missing(self) -> None:
         redis_client = _LuaAsyncRedis()
-        redis_client.vm.kv["agy:cache_share:u-alice:conv-ma"] = "0.9"
+        ma_payload = {
+            "model": "gemini-4-neon",
+            "contents": [{"role": "user", "parts": [{"text": "b" * 800_000}]}],
+            "proxy_server_request": {"headers": {"X-AGY-Conversation-Id": "conv-ma"}},
+        }
+        ma_hash = callbacks._compute_prompt_prefix_hash(ma_payload)
+        redis_client.vm.kv[
+            f"agy:cache_share:u-alice:conv-ma:gemini-4-neon:{ma_hash}"
+        ] = json.dumps({"share": 0.9, "cached_tokens": 180_000})
         bq = _RecordingBQ()
         cb = _make_cb(redis_client, bq)
         req = await cb.async_pre_call_hook(
             _make_user(),
             None,
-            {
-                "model": "gemini-4-neon",
-                "contents": [{"role": "user", "parts": [{"text": "b" * 800_000}]}],
-                "proxy_server_request": {"headers": {"X-AGY-Conversation-Id": "conv-ma"}},
-            },
+            ma_payload,
             "generate_content",
         )
         ma = callbacks.NativeGenAIModelArmorCallback()
@@ -1033,6 +1065,8 @@ class SettlementIdempotencyAndRetryTests(unittest.IsolatedAsyncioTestCase):
         check_keys, settle_keys, scopes, tags = _scope_keys()
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:bu:b1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:t1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily:u1"] = {"limit_micro_usd": "25000000"}
         now_ts = 1_798_600_000

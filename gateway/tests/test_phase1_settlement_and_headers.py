@@ -265,6 +265,8 @@ class TestP0RequestStateSettlementFix(unittest.IsolatedAsyncioTestCase):
 
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:org-acme"] = {"limit_micro_usd": "500000000"}
+        vm.hashes["agy:policy:bu:bu-eng"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:team:team-platform"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u-alice"] = {"limit_micro_usd": "200000000"}
 
         user = _af_tests._make_dpop_user()

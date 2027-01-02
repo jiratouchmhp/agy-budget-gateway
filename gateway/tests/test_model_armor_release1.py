@@ -344,21 +344,34 @@ class TestVerdictCacheAndPromptSizing(unittest.IsolatedAsyncioTestCase):
         # Single MGET for all cacheable items, zero individual GETs.
         self.assertEqual(len(redis.mget_calls), 1)
         self.assertEqual(len(redis.get_calls), 0)
-        # All 13 distinct cached keys had their TTL renewed to 86,400 in one pipeline call.
-        self.assertEqual(len(redis.expire_calls), 13)
-        self.assertEqual(redis.pipeline_exec_calls, 1)
+        # GW-18: verdict cache TTLs are strictly absolute (non-sliding); hits do NOT call EXPIRE.
+        self.assertEqual(redis.expire_calls, [])
         for key in redis.mget_calls[0]:
-            self.assertEqual(redis.ttls[key], 86_400)
+            self.assertEqual(redis.ttls[key], 120)
 
-        # Returned PASS verdict keeps the caller's original text.
-        single = await ma._get_cached_system_verdict("tpl-default", f"turn 0 {secret_like_clean}")
+        # Returned PASS verdict keeps the caller's original text (scoped by org_id + location).
+        single = await ma._get_cached_system_verdict(
+            "tpl-default", f"turn 0 {secret_like_clean}", org_id="org-acme"
+        )
         self.assertEqual(single, ("PASS", f"turn 0 {secret_like_clean}", []))
 
-        # MASKED verdict still stores sanitized_text and restores it on hit.
+        # GW-18: MASKED verdict stores compact offset edits (no `sanitized_text` or prompt text) and restores on hit.
         await ma._set_cached_system_verdict(
-            "tpl-default", "my email is a@b.example", "MASKED", "my email is [EMAIL_ADDRESS]", ["EMAIL_ADDRESS"]
+            "tpl-default",
+            "my email is a@b.example",
+            "MASKED",
+            "my email is [EMAIL_ADDRESS]",
+            ["EMAIL_ADDRESS"],
+            org_id="org-acme",
         )
-        masked_hit = await ma._get_cached_system_verdict("tpl-default", "my email is a@b.example")
+        masked_key = callbacks.NativeGenAIModelArmorCallback._system_cache_key(
+            "tpl-default", "my email is a@b.example", location="us-central1", org_id="org-acme"
+        )
+        self.assertNotIn("sanitized_text", redis.kv[masked_key])
+        self.assertNotIn("my email is", redis.kv[masked_key])
+        masked_hit = await ma._get_cached_system_verdict(
+            "tpl-default", "my email is a@b.example", org_id="org-acme"
+        )
         self.assertEqual(masked_hit, ("MASKED", "my email is [EMAIL_ADDRESS]", ["EMAIL_ADDRESS"]))
 
     async def test_template_updated_at_invalidates_cache_key_and_preserves_legacy_when_empty(self) -> None:
@@ -411,14 +424,17 @@ class TestVerdictCacheAndPromptSizing(unittest.IsolatedAsyncioTestCase):
             ],
         }
         await ma.async_pre_call_hook(_make_user(), None, req, "generate_content")
-        self.assertEqual(len(calls), 2)
+        # 2 unique items ("repeated" deduplicated across 3 turns, "unique") + 1 GW-01 cross-part overlap ("repeatedunique").
+        scanned_1 = [_text_from_payload(c["payload"]) for c in calls]
+        self.assertEqual(sorted(scanned_1), ["repeated", "repeatedunique", "unique"])
         self.assertEqual(len(redis.get_calls), 1)
 
         # Second call hits cache for prior "repeated" via GET fallback.
         calls.clear()
         await ma.async_pre_call_hook(_make_user(), None, req, "generate_content")
-        # Trailing user turn items ("repeated" and "unique") are scanned live, deduplicated to 2 calls.
-        self.assertEqual(len(calls), 2)
+        # Trailing user turn items ("repeated", "unique") plus cross-part overlap ("repeatedunique") are scanned live.
+        scanned_2 = [_text_from_payload(c["payload"]) for c in calls]
+        self.assertEqual(sorted(scanned_2), ["repeated", "repeatedunique", "unique"])
 
     async def test_prompt_payload_bytes_measured_once_in_budget_pre_call_and_fallbacks(self) -> None:
         fake_redis = _cb_tests.FakeAsyncRedis(

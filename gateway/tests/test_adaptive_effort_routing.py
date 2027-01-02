@@ -516,6 +516,18 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
         app = otel_ingest._AdminUiLockdownASGI(_downstream)
 
         with mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}):
+            auth_hdr = {"Authorization": "Bearer sk-test-effort"}
+
+            # 0. Unauthenticated effort-suffixed POST fails closed with HTTP 401 (GW-04)
+            st0, _, _ = await _run_asgi_with_body(
+                app,
+                method="POST",
+                path="/v1beta/models/gemini-5-nova-xhigh:streamGenerateContent",
+                body_chunks=[b'{"contents":[]}'],
+            )
+            self.assertEqual(st0, 401)
+            self.assertEqual(captured, [])
+
             # 1. Gemini future model on :streamGenerateContent (chunked input body) -> rewrites + thinkingLevel
             req_bytes = json.dumps({
                 "contents": [{"role": "user", "parts": [{"text": "Explain"}]}],
@@ -526,6 +538,7 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
                 path="/v1beta/models/gemini-5-nova-xhigh:streamGenerateContent",
                 raw_path=b"/v1beta/models/gemini-5-nova-xhigh:streamGenerateContent",
                 query_string=b"alt=sse",
+                headers=auth_hdr,
                 body_chunks=[req_bytes[:15], req_bytes[15:]],
             )
             self.assertEqual(st1, 200)
@@ -552,6 +565,7 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
                 app,
                 method="POST",
                 path="/v1beta/models/claude-opus-5-5-max:generateContent",
+                headers=auth_hdr,
                 body_chunks=[json.dumps({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}).encode("utf-8")],
             )
             self.assertEqual(st2, 200)
@@ -566,6 +580,7 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
                 app,
                 method="POST",
                 path="/v1beta/models/custom-vllm-medium:streamGenerateContent",
+                headers=auth_hdr,
                 body_chunks=[json.dumps({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}).encode("utf-8")],
             )
             self.assertEqual(st3, 200)
@@ -580,6 +595,7 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
                 app,
                 method="POST",
                 path="/v1beta/models/gemini-5-nova-xhigh:streamGenerateContent",
+                headers=auth_hdr,
                 body_chunks=[
                     json.dumps({
                         "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
@@ -599,6 +615,7 @@ class TestGenAiAsgiPathRewriteAndDpopCompatibility(unittest.IsolatedAsyncioTestC
                 app,
                 method="POST",
                 path="/v1beta/models/o3-mini-high:generateContent",
+                headers=auth_hdr,
                 body_chunks=[json.dumps({"contents": []}).encode("utf-8")],
             )
             self.assertEqual(st5, 200)
