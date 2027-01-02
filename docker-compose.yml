@@ -13,7 +13,7 @@
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     container_name: agy-postgres
     restart: unless-stopped
     environment:
@@ -34,7 +34,7 @@ services:
   # Idempotently create the dedicated LiteLLM database so LiteLLM Prisma tables stay
   # isolated from `agy_control_plane` on both fresh and existing `pg_data` volumes.
   postgres-init:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     container_name: agy-postgres-init
     restart: "no"
     environment:
