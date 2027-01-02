@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { EvalOverviewResponseSchema } from '@agy/shared';
 import { loadConfig } from '../config.js';
 import { getRequiredRolesForRoute } from '../server.js';
@@ -13,6 +13,21 @@ import {
   makeMinimalScratchSuitePayload,
 } from './fixtures/evalOrg.js';
 import { TYPESCRIPT_TASKS } from './fixtures/typescriptTasks.js';
+
+const savedAllowUnsafeEvalVm = { value: undefined as string | undefined };
+
+beforeEach(() => {
+  savedAllowUnsafeEvalVm.value = process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = 'true';
+});
+
+afterEach(() => {
+  if (savedAllowUnsafeEvalVm.value === undefined) {
+    delete process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  } else {
+    process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = savedAllowUnsafeEvalVm.value;
+  }
+});
 
 const RUNNER_JOB = 'projects/acme/locations/us-central1/jobs/eval-runner';
 

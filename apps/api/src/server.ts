@@ -595,7 +595,7 @@ function buildCorsOriginAllowlist(config: AppConfig): Set<string> | null {
 }
 
 export function getRequiredRolesForRoute(method: string, pathname: string): UserRole[] | null {
-  const m = method.toUpperCase();
+  const m = method.toUpperCase() === 'HEAD' ? 'GET' : method.toUpperCase();
   // First-Time Admin Onboarding Wizard is strictly org_admin (GET /status returns minimal { completed } for non-admins)
   if (pathname.startsWith('/api/v1/onboarding/')) {
     if (m === 'GET' && pathname === '/api/v1/onboarding/status') {
@@ -932,7 +932,22 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];
   }
-  return null;
+  // Authenticated self-service device enrollment, device revocation, portal key, and self-enrollment
+  // routes (handlers enforce self-ownership or admin/manager scoping).
+  if (
+    (m === 'POST' &&
+      (pathname === '/api/v1/broker/device/approve' ||
+        pathname === '/api/v1/broker/self-bootstrap' ||
+        pathname === '/api/v1/portal/keys/issue' ||
+        pathname === '/api/v1/portal/self-enroll')) ||
+    (m === 'DELETE' &&
+      (/^\/api\/v1\/broker\/devices\/[^/]+$/.test(pathname) ||
+        /^\/api\/v1\/portal\/keys\/[^/]+$/.test(pathname)))
+  ) {
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor', 'developer'];
+  }
+  // Default-deny for any unmatched mutating route.
+  return ['org_admin'];
 }
 
 const PAT_SCOPE_ALWAYS_ALLOWED_PATHS = new Set([

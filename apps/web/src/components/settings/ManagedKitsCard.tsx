@@ -209,7 +209,7 @@ export function ManagedKitsCard() {
             <div className="space-y-0.5">
               <p className="font-semibold text-ink">Replace older Mac and Windows rollout kits</p>
               <p className="text-caption text-mid">
-                Do not hand out any Mac or Windows rollout kit downloaded before 1 January 2027. Older copies can clear a developer's Antigravity or VS Code settings. Fresh kits downloaded here leave that file alone.
+                Do not hand out any Mac or Windows rollout kit downloaded before 1 January 2027. Older copies can clear a developer's Antigravity or VS Code settings. Fresh kits downloaded here leave that file alone. Per-user Windows Intune extension installation and enforced managed host-pinning require the upcoming 2.0.0 client release.
               </p>
             </div>
           </div>
@@ -347,7 +347,7 @@ export function ManagedKitsCard() {
               </div>
               {includesAgent ? (
                 <p data-testid="mdm-kit-agent-service-note" className="text-caption text-mid">
-                  On macOS, this kit runs <code className="font-code">agy-connect service install</code> for a signed-in console user when present (best effort). On Windows and Linux, each developer runs <code className="font-code">agy-connect login</code> once to register their user background service.
+                  This kit installs the <code className="font-code">agy-connect</code> binary. On macOS, Windows, and Linux, each developer runs <code className="font-code">agy-connect login</code> once to register their user background service.
                 </p>
               ) : null}
 

@@ -21,6 +21,7 @@ import {
   QuickActivateModelGardenInputSchema,
   RevokePhase1KeysInputSchema,
   RotateProviderCredentialInputSchema,
+  SAFE_VERTEX_LOCATION_REGEX,
   TestProviderCredentialInputSchema,
   TestTelemetrySourceInputSchema,
   TestWebhookInputSchema,
@@ -48,6 +49,7 @@ import {
   type IdpProvider,
   type IdpSourceConfig,
   type ModelArmorFilterState,
+  type ModelArmorMode,
   type ModelArmorRaiFilter,
   type ModelArmorSdpMode,
   type ModelArmorTemplateInspectionResponse,
@@ -209,9 +211,15 @@ const MALICIOUS_URI_SUPPORTED_REGIONS: ReadonlySet<string> = new Set([
   'global',
 ]);
 
-const SAFE_MODEL_ARMOR_SHORT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+// Kept identical to SAFE_MODEL_ARMOR_*_REGEX in @agy/shared so route checks stay aligned even before shared dist rebuilds.
+const SAFE_MODEL_ARMOR_SHORT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_MODEL_ARMOR_RESOURCE_RE =
-  /^projects\/([a-z0-9-]{4,64})\/locations\/([a-z0-9-]{2,64})\/templates\/([A-Za-z0-9._-]{1,128})$/;
+  /^projects\/([a-z][a-z0-9-]{3,63})\/locations\/([a-z][a-z0-9-]{1,63})\/templates\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+const isValidModelArmorTemplateId = (value: string): boolean => {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('..')) return false;
+  return SAFE_MODEL_ARMOR_SHORT_ID_RE.test(trimmed) || SAFE_MODEL_ARMOR_RESOURCE_RE.test(trimmed);
+};
 const SAFE_DLP_INSPECT_TEMPLATE_RE =
   /^projects\/[a-z0-9-]{4,64}\/(?:locations\/[a-z0-9-]{2,64}\/)?inspectTemplates\/[A-Za-z0-9._-]{1,128}$/;
 
@@ -5295,23 +5303,68 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
     }
 
-    const templateLocMatch = /^projects\/[^/]+\/locations\/([^/]+)\/templates\//.exec(cleanTpl);
-    const cleanLoc = (templateLocMatch?.[1] || location || resolveDefaultGcpRegion()).trim();
-    const host =
-      cleanLoc === 'global'
-        ? 'https://modelarmor.googleapis.com'
-        : `https://modelarmor.${cleanLoc}.rep.googleapis.com`;
+    if (!isValidModelArmorTemplateId(cleanTpl)) {
+      return {
+        status: 'degraded',
+        latencyMs: 0,
+        detail: 'Model Armor template ID format is invalid',
+      };
+    }
 
-    let templateUrl: string;
-    if (cleanTpl.startsWith('projects/')) {
-      templateUrl = `${host}/v1/${cleanTpl}`;
-    } else if (projectId) {
-      templateUrl = `${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(cleanLoc)}/templates/${encodeURIComponent(cleanTpl)}`;
-    } else {
+    const resMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(cleanTpl);
+    const cleanLoc = (resMatch?.[2] || location || resolveDefaultGcpRegion()).trim();
+    if (cleanLoc !== 'global' && !SAFE_VERTEX_LOCATION_REGEX.test(cleanLoc)) {
+      return {
+        status: 'degraded',
+        latencyMs: 0,
+        detail: 'Model Armor location format is invalid',
+      };
+    }
+
+    const pinnedProjectId = resolveDeploymentGcpProjectId(services);
+    if (resMatch && pinnedProjectId && resMatch[1] !== pinnedProjectId) {
+      return {
+        status: 'degraded',
+        latencyMs: 0,
+        detail: 'Model Armor template must belong to the deployment Google Cloud project',
+      };
+    }
+
+    const effectiveProjectId = resMatch?.[1] ?? pinnedProjectId ?? projectId;
+    const shortId = resMatch?.[3] ?? cleanTpl;
+    if (!effectiveProjectId) {
       return {
         status: 'degraded',
         latencyMs: 1,
         detail: `Model Armor template '${cleanTpl}' requires a Google Cloud project ID (or a full resource name)`,
+      };
+    }
+
+    const host =
+      cleanLoc === 'global'
+        ? 'https://modelarmor.googleapis.com'
+        : `https://modelarmor.${cleanLoc}.rep.googleapis.com`;
+    const templateUrl = `${host}/v1/projects/${encodeURIComponent(effectiveProjectId)}/locations/${encodeURIComponent(cleanLoc)}/templates/${encodeURIComponent(shortId)}`;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(templateUrl);
+    } catch {
+      return {
+        status: 'degraded',
+        latencyMs: 0,
+        detail: 'Model Armor template URL is invalid',
+      };
+    }
+    if (
+      parsedUrl.protocol !== 'https:' ||
+      !parsedUrl.hostname.endsWith('.googleapis.com') ||
+      parsedUrl.username ||
+      parsedUrl.password
+    ) {
+      return {
+        status: 'degraded',
+        latencyMs: 0,
+        detail: 'Model Armor template URL host is not allowed',
       };
     }
 
@@ -5344,9 +5397,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         headers.Authorization = `Bearer ${accessToken}`;
       }
 
-      const res = await fetch(templateUrl, {
+      const res = await fetch(parsedUrl.toString(), {
         method: 'GET',
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(MODEL_ARMOR_PROBE_TIMEOUT_MS),
       });
       const latencyMs = Math.max(1, Date.now() - started);
@@ -5446,7 +5500,27 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
   app.get<{ Querystring: { force?: string | boolean } }>(
     '/api/v1/ops/health-summary',
-    async (req) => {
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (!authUser && services.config.authMode !== 'dev_open') {
+        return reply.code(401).send({
+          error: 'Authentication is required to view system health summary',
+          code: 'UNAUTHORIZED',
+        });
+      }
+      if (
+        authUser &&
+        authUser.role !== 'org_admin' &&
+        authUser.role !== 'bu_admin' &&
+        authUser.role !== 'finops_viewer' &&
+        authUser.role !== 'security_auditor'
+      ) {
+        return reply.code(403).send({
+          error:
+            'Only org_admin, bu_admin, finops_viewer, or security_auditor can view system health summary',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
       const rawForce = req.query?.force;
       const force =
         rawForce === true ||
@@ -5910,6 +5984,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   );
 
   type ModelArmorTemplateInspectionWithVerification = ModelArmorTemplateInspectionResponse & {
+    modelArmorMode: ModelArmorMode;
     liveVerified: boolean;
     reason: string | null;
   };
@@ -5978,11 +6053,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       (typeof req.query?.force === 'string' &&
         (req.query.force.trim() === '1' || req.query.force.trim().toLowerCase() === 'true'));
 
-    if (
-      rawQueryTemplate &&
-      !SAFE_MODEL_ARMOR_SHORT_ID_RE.test(rawQueryTemplate) &&
-      !SAFE_MODEL_ARMOR_RESOURCE_RE.test(rawQueryTemplate)
-    ) {
+    if (rawQueryTemplate && !isValidModelArmorTemplateId(rawQueryTemplate)) {
       return reply.code(400).send({
         error: 'Invalid Model Armor templateId format',
         code: 'INVALID_TEMPLATE_ID',
@@ -5990,6 +6061,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     }
 
     const opsSettings = await services.repo.getOpsSettings();
+    const modelArmorMode: ModelArmorMode =
+      opsSettings.modelArmorMode === 'enforce_mask' ||
+      opsSettings.modelArmorMode === 'observe_only' ||
+      opsSettings.modelArmorMode === 'disabled'
+        ? opsSettings.modelArmorMode
+        : 'observe_only';
     const gcpProjectId = resolveDeploymentGcpProjectId(services);
     const opsTpl = (opsSettings.modelArmorTemplateId ?? '').trim();
     const envTpl = (process.env.MODEL_ARMOR_TEMPLATE_ID ?? '').trim();
@@ -6000,6 +6077,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const targetTpl = rawQueryTemplate || configuredTemplate;
     const resMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(targetTpl);
+    if (rawQueryTemplate && resMatch && gcpProjectId && resMatch[1] !== gcpProjectId) {
+      return reply.code(400).send({
+        error: 'Model Armor template must belong to the deployment Google Cloud project',
+        code: 'INVALID_TEMPLATE_ID',
+      });
+    }
     const resolvedProjectId = resMatch?.[1] || gcpProjectId;
     const resolvedLocation = (
       resMatch?.[2] ||
@@ -6008,12 +6091,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ).trim();
     const shortTemplateId = resMatch?.[3] || (targetTpl || null);
 
-    const cacheKey = `${resolvedProjectId ?? ''}|${resolvedLocation}|${targetTpl}|${includeList}|${opsSettings.modelArmorMode}`;
+    const cacheKey = `${resolvedProjectId ?? ''}|${resolvedLocation}|${targetTpl}|${includeList}|${modelArmorMode}`;
     const nowMs = Date.now();
     if (!force) {
       const cached = modelArmorInspectCache.get(cacheKey);
       if (cached && nowMs < cached.expiresAtMs) {
-        return cached.value;
+        return { ...cached.value, modelArmorMode };
       }
     }
 
@@ -6037,6 +6120,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         const listRes = await fetchFn(listUrl, {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          redirect: 'error',
           signal: AbortSignal.timeout(4_000),
         });
         if (!listRes.ok) {
@@ -6098,6 +6182,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         : result.note?.trim() || 'Model Armor template could not be verified.';
       const enriched: ModelArmorTemplateInspectionWithVerification = {
         ...result,
+        modelArmorMode,
         liveVerified,
         reason,
       };
@@ -6113,9 +6198,45 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       (opsSettings.modelArmorMode === 'disabled' ||
         (process.env.MODEL_ARMOR_ENABLED ?? 'true').trim().toLowerCase() === 'false');
 
+    if (targetTpl && !isValidModelArmorTemplateId(targetTpl)) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: 'unconfigured',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: null,
+        checkedAt,
+        note: 'Configured Model Armor template ID is invalid.',
+      });
+    }
+
+    if (resMatch && gcpProjectId && resMatch[1] !== gcpProjectId) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: 'unconfigured',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: null,
+        checkedAt,
+        note: 'Configured Model Armor template must belong to the deployment Google Cloud project.',
+      });
+    }
+
+    if (resolvedLocation !== 'global' && !SAFE_VERTEX_LOCATION_REGEX.test(resolvedLocation)) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: 'unconfigured',
+        templateId: shortTemplateId,
+        location: null,
+        latencyMs: null,
+        checkedAt,
+        note: 'Configured Model Armor location is invalid.',
+      });
+    }
+
     if (modelArmorDisabled || !targetTpl) {
       const accessToken = includeList ? await resolveModelArmorAccessToken(fetchFn) : '';
-      const availableTemplates = await fetchAvailableTemplates(accessToken, resolvedProjectId);
+      const availableTemplates = await fetchAvailableTemplates(accessToken, gcpProjectId ?? resolvedProjectId);
       return cacheAndReturn({
         ...emptyState,
         status: 'unconfigured',
@@ -6168,6 +6289,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         fetchFn(templateUrl, {
           method: 'GET',
           headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+          redirect: 'error',
           signal: AbortSignal.timeout(4_000),
         }),
         fetchAvailableTemplates(accessToken, resolvedProjectId),
@@ -6242,13 +6364,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       // Best-effort Cloud DLP inspectTemplate lookup for configured infoTypes
       let dlpResolved = false;
       const inspectTemplatePath = parsedFilters.sdp.inspectTemplate;
-      if (inspectTemplatePath && SAFE_DLP_INSPECT_TEMPLATE_RE.test(inspectTemplatePath)) {
+      if (
+        inspectTemplatePath &&
+        !inspectTemplatePath.includes('..') &&
+        SAFE_DLP_INSPECT_TEMPLATE_RE.test(inspectTemplatePath)
+      ) {
         try {
           const dlpRes = await fetchFn(
             `https://dlp.googleapis.com/v2/${inspectTemplatePath}`,
             {
               method: 'GET',
               headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+              redirect: 'error',
               signal: AbortSignal.timeout(3_000),
             },
           );
@@ -6322,11 +6449,34 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // -------------------------------------------------------------------------
 
   const OpsSettingsRouteUpdateSchema = UpdateOpsSettingsInputSchema.extend({
+    modelArmorTemplateId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(288)
+      .refine(isValidModelArmorTemplateId, {
+        message:
+          'Model Armor template ID must be a valid short ID or full projects/<project>/locations/<location>/templates/<id> resource name.',
+      })
+      .optional(),
     evalDefaultMaxBudgetUsd: z.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
     evalHardMaxBudgetUsd: z.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
   });
 
-  app.get('/api/v1/ops/settings', async (req) => {
+  app.get('/api/v1/ops/settings', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser && services.config.authMode !== 'dev_open') {
+      return reply.code(401).send({
+        error: 'Authentication is required to view operations settings',
+        code: 'UNAUTHORIZED',
+      });
+    }
+    if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+      return reply.code(403).send({
+        error: 'Only org_admin or bu_admin can view operations settings',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
     let settings = await services.repo.getOpsSettings();
     const now = new Date();
     if (resolveEffectiveBillingCycleStartDay(settings, now).shouldPromote) {
@@ -6350,6 +6500,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   const handleUpdateOpsSettings = async (req: FastifyRequest, reply: FastifyReply) => {
     const input = parseOrReply(OpsSettingsRouteUpdateSchema, req.body, reply);
     if (!input) return;
+    if (input.modelArmorTemplateId) {
+      const tplMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(input.modelArmorTemplateId);
+      const deploymentProject = resolveDeploymentGcpProjectId(services);
+      if (tplMatch && deploymentProject && tplMatch[1] !== deploymentProject) {
+        return reply.code(400).send({
+          code: 'INVALID_TEMPLATE_ID',
+          error: `Model Armor template must belong to deployment project '${deploymentProject}'.`,
+        });
+      }
+    }
     const before = await services.repo.getOpsSettings();
     if (
       input.expectedUpdatedAt &&

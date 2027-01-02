@@ -12,6 +12,7 @@ import {
   OnboardingTestBillingInputSchema,
   OnboardingTestIdpInputSchema,
   ROLE_PERMISSIONS_MATRIX,
+  SAFE_MODEL_ARMOR_RESOURCE_REGEX,
   TenantConfigImportInputSchema,
   hasModelRoutingChanges,
   type BudgetPolicy,
@@ -35,6 +36,7 @@ import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import {
   assertSafeModelApiBaseWithDns,
   classifyModelBoundaries,
+  resolveDeploymentGcpProjectId,
 } from '../services/modelOnboardingService.js';
 import { markExplicitRoleManagementMode } from '../services/multiIdpUserResolver.js';
 import {
@@ -1663,6 +1665,20 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         `Model(s) saved in 'draft' (enabled=false) pending pre-flight verification: ${modelsRequiringVerification.join(', ')}.`,
       );
     }
+
+      // Pin any imported full Model Armor template resource name to the deployment GCP project.
+      if (cfg.opsSettings?.modelArmorTemplateId) {
+        const tplMatch = SAFE_MODEL_ARMOR_RESOURCE_REGEX.exec(
+          cfg.opsSettings.modelArmorTemplateId.trim(),
+        );
+        const deploymentProject = resolveDeploymentGcpProjectId(services);
+        if (tplMatch && deploymentProject && tplMatch[1] !== deploymentProject) {
+          return reply.code(400).send({
+            code: 'INVALID_TEMPLATE_ID',
+            error: `Model Armor template must belong to deployment project '${deploymentProject}'.`,
+          });
+        }
+      }
 
       // DNS-validating SSRF guard on all external URLs carried inside import-config
       const currentOpsForImport = await services.repo.getOpsSettings();

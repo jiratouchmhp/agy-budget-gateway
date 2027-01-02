@@ -855,7 +855,7 @@ describe('ManagedKitsCard mode toggle', () => {
 
     await page.press('mdm-bundle-mode-extension_and_agent');
     expect(page.get('mdm-bundle-mode-extension_and_agent').props['aria-pressed']).toBe(true);
-    expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect service install');
+    expect(page.text('mdm-kit-agent-service-note')).not.toContain('agy-connect service install');
     expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect login');
     await page.check('mdm-include-tool-policies', true);
     await page.press('btn-preview-mdm-json');

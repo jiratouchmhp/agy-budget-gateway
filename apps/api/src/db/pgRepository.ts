@@ -9404,12 +9404,35 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const now = new Date().toISOString();
       const subject = input.idpSubject.trim();
       const normalizedEmail = input.externalEmail.trim().toLowerCase();
+      const allowRelink = input.allowRelink === true;
+      const incomingSourceId =
+        input.sourceId !== undefined ? (input.sourceId?.trim() || null) : undefined;
+      await this.query(
+        `SELECT user_id, source_id
+         FROM user_identities
+         WHERE idp_provider = $1 AND idp_subject = $2
+         FOR UPDATE`,
+        [input.idpProvider, subject],
+      );
       const existing = await this.getUserIdentityByProviderSubject(input.idpProvider, subject);
+      if (existing && !allowRelink) {
+        const userChanged = existing.userId !== input.userId;
+        const sourceChanged =
+          Boolean(existing.sourceId) &&
+          Boolean(incomingSourceId) &&
+          existing.sourceId !== incomingSourceId;
+        if (userChanged || sourceChanged) {
+          const conflictErr = new Error(
+            `Identity (${input.idpProvider}, ${subject}) is already linked to another user or identity source`,
+          ) as Error & { code: string; statusCode: number };
+          conflictErr.code = 'IDENTITY_LINK_CONFLICT';
+          conflictErr.statusCode = 409;
+          throw conflictErr;
+        }
+      }
       const identityId = existing?.identityId ?? crypto.randomUUID();
       const sourceId =
-        input.sourceId !== undefined
-          ? (input.sourceId?.trim() || null)
-          : (existing?.sourceId ?? null);
+        incomingSourceId !== undefined ? incomingSourceId : (existing?.sourceId ?? null);
       const emailVerified = input.emailVerified ?? existing?.emailVerified ?? true;
       const isAuthoritative = input.isAuthoritative ?? existing?.isAuthoritative ?? false;
       const status: UserIdentityLinkStatus = input.status ?? existing?.status ?? 'active';
@@ -9420,43 +9443,77 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const lastSeenAt = input.lastSeenAt ?? now;
       const createdAt = existing?.createdAt ?? now;
 
-      const upsertRes = await this.query(
-        `INSERT INTO user_identities (
-           identity_id, user_id, source_id, idp_provider, idp_subject,
-           external_email, email_verified, is_authoritative, status,
-           last_groups_json, last_seen_at, created_at, updated_at
-         ) VALUES (
-           $1, $2::uuid, $3, $4, $5,
-           $6, $7, $8, $9,
-           $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
-         )
-         ON CONFLICT (idp_provider, idp_subject) DO UPDATE SET
-           user_id = EXCLUDED.user_id,
-           source_id = EXCLUDED.source_id,
-           external_email = EXCLUDED.external_email,
-           email_verified = EXCLUDED.email_verified,
-           is_authoritative = EXCLUDED.is_authoritative,
-           status = EXCLUDED.status,
-           last_groups_json = EXCLUDED.last_groups_json,
-           last_seen_at = EXCLUDED.last_seen_at,
-           updated_at = EXCLUDED.updated_at
-         RETURNING identity_id`,
-        [
-          identityId,
-          input.userId,
-          sourceId,
-          input.idpProvider,
-          subject,
-          normalizedEmail,
-          emailVerified,
-          isAuthoritative,
-          status,
-          JSON.stringify(lastGroups),
-          lastSeenAt,
-          createdAt,
-          now,
-        ],
-      );
+      const upsertSql = allowRelink
+        ? `INSERT INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           ) VALUES (
+             $1, $2::uuid, $3, $4, $5,
+             $6, $7, $8, $9,
+             $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
+           )
+           ON CONFLICT (idp_provider, idp_subject) DO UPDATE SET
+             user_id = EXCLUDED.user_id,
+             source_id = EXCLUDED.source_id,
+             external_email = EXCLUDED.external_email,
+             email_verified = EXCLUDED.email_verified,
+             is_authoritative = EXCLUDED.is_authoritative,
+             status = EXCLUDED.status,
+             last_groups_json = EXCLUDED.last_groups_json,
+             last_seen_at = EXCLUDED.last_seen_at,
+             updated_at = EXCLUDED.updated_at
+           RETURNING identity_id`
+        : `INSERT INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           ) VALUES (
+             $1, $2::uuid, $3, $4, $5,
+             $6, $7, $8, $9,
+             $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
+           )
+           ON CONFLICT (idp_provider, idp_subject) DO UPDATE SET
+             source_id = COALESCE(user_identities.source_id, EXCLUDED.source_id),
+             external_email = EXCLUDED.external_email,
+             email_verified = EXCLUDED.email_verified,
+             is_authoritative = EXCLUDED.is_authoritative,
+             status = EXCLUDED.status,
+             last_groups_json = EXCLUDED.last_groups_json,
+             last_seen_at = EXCLUDED.last_seen_at,
+             updated_at = EXCLUDED.updated_at
+           WHERE user_identities.user_id = EXCLUDED.user_id
+             AND (
+               user_identities.source_id IS NULL
+               OR EXCLUDED.source_id IS NULL
+               OR user_identities.source_id = EXCLUDED.source_id
+             )
+           RETURNING identity_id`;
+
+      const upsertRes = await this.query(upsertSql, [
+        identityId,
+        input.userId,
+        sourceId,
+        input.idpProvider,
+        subject,
+        normalizedEmail,
+        emailVerified,
+        isAuthoritative,
+        status,
+        JSON.stringify(lastGroups),
+        lastSeenAt,
+        createdAt,
+        now,
+      ]);
+
+      if (!allowRelink && upsertRes.rows.length === 0) {
+        const conflictErr = new Error(
+          `Identity (${input.idpProvider}, ${subject}) is already linked to another user or identity source`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'IDENTITY_LINK_CONFLICT';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
 
       if (isAuthoritative) {
         const savedIdentityId = String(upsertRes.rows[0]?.identity_id ?? identityId);
@@ -14686,6 +14743,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const nonRetryableError =
         input.errorCode === 'blocked' ||
         input.errorCode === 'downgraded' ||
+        input.errorCode === 'EVAL_RUNNER_REQUIRED' ||
         input.wasDowngraded === true;
       if (
         input.status === 'error' &&

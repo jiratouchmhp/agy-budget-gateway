@@ -419,11 +419,12 @@ resource "google_bigquery_table" "v_tool_usage_unified" {
 
 # Plane B: CMEK-Encrypted, Model Armor SDP-Redacted Prompt Audit (Strict SOC IAM Only)
 resource "google_bigquery_dataset" "ag_audit_prompts" {
-  project                     = var.project_id
-  dataset_id                  = "ag_audit_prompts"
-  friendly_name               = "Antigravity Redacted Prompt & Response Audit (SOC Only)"
-  location                    = var.region
-  default_table_expiration_ms = var.prompt_audit_retention_days * 86400 * 1000
+  project       = var.project_id
+  dataset_id    = "ag_audit_prompts"
+  friendly_name = "Antigravity Redacted Prompt & Response Audit (SOC Only)"
+  location      = var.region
+  # Use partition-level expiration so BigQuery drops expired partitions rather than the entire table.
+  default_partition_expiration_ms = var.prompt_audit_retention_days * 86400 * 1000
 
   default_encryption_configuration {
     kms_key_name = var.soc_audit_cmek_key_id
@@ -1091,6 +1092,39 @@ resource "google_monitoring_alert_policy" "redis_memory_high" {
   documentation {
     mime_type = "text/markdown"
     content   = "Memorystore Redis instance (`${local.effective_redis_instance}`) exceeded 80% memory utilization for 5 minutes. Redis backs atomic 5-scope budget Lua reservations (`BUDGET_FAIL_OPEN=false`); scale `redis_memory_size_gb` or audit key TTLs before eviction/OOM occurs."
+  }
+}
+
+resource "google_monitoring_alert_policy" "redis_evicted_keys" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Memorystore Redis Evicted Keys > 0 (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Redis evicted keys rate > 0"
+    condition_threshold {
+      filter          = "resource.type = \"redis_instance\" AND resource.labels.instance_id = \"projects/${var.project_id}/locations/${var.region}/instances/${local.effective_redis_instance}\" AND metric.type = \"redis.googleapis.com/stats/evicted_keys\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_RATE"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Memorystore Redis instance (`${local.effective_redis_instance}`) evicted one or more keys. Because Redis holds active budget counters, device revocations, and replay-protection keys, `maxmemory-policy` is set to `noeviction`; any eviction indicates configuration drift or severe memory pressure. Inspect `redis_configs` (`maxmemory-policy`), scale `redis_memory_size_gb`, and review key TTLs immediately."
   }
 }
 

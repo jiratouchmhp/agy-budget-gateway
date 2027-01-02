@@ -1595,6 +1595,20 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
     const ADMIN_EMAIL = 'admin@corp.example';
     const PRIMARY_GOOGLE_SOURCE_ID = 'idp-primary';
     const SECONDARY_ENTRA_SOURCE_ID = 'idp-entra-secondary';
+    let savedEntraSecret: string | undefined;
+
+    beforeEach(() => {
+      savedEntraSecret = process.env.ENTRA_CLIENT_SECRET;
+      process.env.ENTRA_CLIENT_SECRET = 'dual-idp-entra-secret';
+    });
+
+    afterEach(() => {
+      if (savedEntraSecret === undefined) {
+        delete process.env.ENTRA_CLIENT_SECRET;
+      } else {
+        process.env.ENTRA_CLIENT_SECRET = savedEntraSecret;
+      }
+    });
 
     async function setupDualIdpApp(
       prefix: string,
@@ -1666,6 +1680,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
           entraClientId: '22222222-3333-4444-5555-666666666666',
           entraIssuerUrl:
             'https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0',
+          clientSecretRef: 'env:ENTRA_CLIENT_SECRET',
           autoOffboardEnabled: true,
           unmappedUserPolicy: 'deny',
         },

@@ -15,7 +15,11 @@ import {
 import { buildChecks, checkStop, failureCodeOf } from './evalChecks.js';
 import { finalFiles, isCutOff, lostChanges, parseDiff } from './evalDiff.js';
 import { hideAllKeys, hideSecrets, taskSecretValues } from './evalSecrets.js';
-import { runDeterministicVerification, verifySingleShotTextOutput } from './evalVerifiers.js';
+import {
+  EvalRunnerRequiredError,
+  runDeterministicVerification,
+  verifySingleShotTextOutput,
+} from './evalVerifiers.js';
 import { isTestPath } from './evalWorkspace.js';
 
 export { hideSecrets };
@@ -583,9 +587,24 @@ export async function scoreAttempt(
   }
 
   const isAnswer = evalCase.executionMode === 'single_shot' && evalCase.hiddenTests.length === 0;
-  const { solved, failedByInventedCode, failureReason, ...rawScore } = isAnswer
-    ? await scoreAnswer(evalCase, result)
-    : await scoreProject(evalCase, result);
+  let scoredOutcome;
+  try {
+    scoredOutcome = isAnswer
+      ? await scoreAnswer(evalCase, result)
+      : await scoreProject(evalCase, result);
+  } catch (err) {
+    if (err instanceof EvalRunnerRequiredError) {
+      return {
+        ...NOT_SCORED,
+        status: 'error',
+        errorCode: err.code,
+        failureReason: err.message,
+        wasDowngraded: false,
+      };
+    }
+    throw err;
+  }
+  const { solved, failedByInventedCode, failureReason, ...rawScore } = scoredOutcome;
 
   const secrets = taskSecretValues(evalCase);
   const hallucinations = rawScore.hallucinations.map((h) => ({

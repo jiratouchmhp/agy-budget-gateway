@@ -178,7 +178,12 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     let effectiveScopeId = query.scopeId;
     let clampedByRole = false;
 
-    if (authUser?.role === 'team_manager') {
+    if (authUser?.role === 'developer') {
+      return reply.code(403).send({
+        error: 'Insufficient role for organization overview',
+        code: 'FORBIDDEN_ROLE',
+      });
+    } else if (authUser?.role === 'team_manager') {
       if (effectiveScopeType !== 'team' || effectiveScopeId !== authUser.teamId) {
         clampedByRole = true;
       }
@@ -199,6 +204,10 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
           effectiveScopeType = 'bu';
           effectiveScopeId = authUser.buId;
         }
+      } else if (effectiveScopeType === 'team') {
+        clampedByRole = true;
+        effectiveScopeType = 'bu';
+        effectiveScopeId = authUser.buId;
       }
     }
 
@@ -342,8 +351,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       hourlySinceIso: currentStartIso,
       filter: scopeFilter,
       allowOrgWideLitellm:
-        effectiveScopeType === 'org' &&
-        (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager')),
+        effectiveScopeType === 'org' && (!authUser || authUser.role !== 'team_manager'),
       now,
     });
     const usageBuckets = unified.activeBuckets;

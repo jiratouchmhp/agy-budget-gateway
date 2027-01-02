@@ -932,6 +932,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         'x-agy-audit-is-test': 'true',
         ...(testActorEmail ? { 'x-agy-audit-test-actor': testActorEmail } : {}),
         'x-agy-relay-secret': configuredRelaySecret || internalInjectSecret,
+        'x-agy-internal-inject-secret': internalInjectSecret,
       },
       payload: {
         prompt: input.prompt,
@@ -1064,6 +1065,13 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
     Querystring: { alt?: string };
     Body: GenaiBody;
   }>('/gateway/v1beta/models/:modelAction', async (req, reply) => {
+    if (services.litellmClient.isRemote || services.config.nodeEnv === 'production') {
+      return reply.code(404).send({
+        error: 'Route not found',
+        code: 'NOT_FOUND',
+      });
+    }
+
     const startedMs = Date.now();
     const requestId = `req-${crypto.randomUUID().slice(0, 12)}`;
     const traceId = `tr-${crypto.randomBytes(8).toString('hex')}`;
@@ -1146,6 +1154,26 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         return reply.code(callerRes.denied.statusCode).send({
           error: callerRes.denied.error,
           code: callerRes.denied.code,
+        });
+      }
+      const rawInternalInjectHeader = req.headers['x-agy-internal-inject-secret'];
+      const presentedInternalInject = Array.isArray(rawInternalInjectHeader)
+        ? (rawInternalInjectHeader[0] ?? '').trim()
+        : typeof rawInternalInjectHeader === 'string'
+          ? rawInternalInjectHeader.trim()
+          : '';
+      const isInternalSimulateInject = timingSafeRelaySecretMatch(
+        presentedInternalInject,
+        internalInjectSecret,
+      );
+      if (
+        (services.config.authMode !== 'dev_open' || services.config.oidcEnforce) &&
+        !callerRes.user &&
+        !isInternalSimulateInject
+      ) {
+        return reply.code(401).send({
+          error: 'Authentication required',
+          code: 'UNAUTHORIZED',
         });
       }
       if (callerRes.user?.role === 'security_auditor' && targetUserId !== callerRes.user.userId) {

@@ -773,37 +773,75 @@ describe('evaluation runner protocol', () => {
   it(
     'scores older TypeScript tasks from the returned files and reports invented code',
     withSetup(async (t) => {
-      const old = TYPESCRIPT_TASKS[0];
-      const { caseId: _id, ...input } = old;
-      const run = await t.startRun({ attempts: 2 }, [input]);
+      const prevAllowUnsafeVm = process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+      process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = 'true';
+      try {
+        const old = TYPESCRIPT_TASKS[0];
+        const { caseId: _id, ...input } = old;
+        const run = await t.startRun({ attempts: 2 }, [input]);
 
-      const first = await t.claim(run.runId);
-      expect(first.trial.task.hiddenTests).toEqual([]);
-      expect(first.trial.task.testRunner).toBeNull();
-      expect(JSON.stringify(first.trial)).not.toContain(old.testCode!.slice(0, 80));
-      await t.runner(
-        'result',
-        t.result(run.runId, first.trial, {
-          files: TYPESCRIPT_TASK_SOLUTIONS[old.caseId],
-          tests: null,
-          finalText: 'All tests passed.',
-        }),
-      );
-      const second = await t.claim(run.runId);
-      const target = TYPESCRIPT_TASK_SOLUTIONS[old.caseId][0].path;
-      await t.runner(
-        'result',
-        t.result(run.runId, second.trial, {
-          files: [{ path: target, content: "import { x } from 'made-up-pages';\nexport const listTenantProjects = x;\n" }],
-          tests: { passed: 9, total: 9, failedNames: [] },
-        }),
-      );
-      const [solved, invented] = (await t.detail(run.runId)).trials;
-      expect(solved).toMatchObject({ status: 'passed', hallucinationCount: 0 });
-      expect(solved.testsTotal).toBeGreaterThan(3);
-      expect(invented.status).toBe('failed');
-      expect(invented.testsTotal).toBeLessThan(9);
-      expect(invented.hallucinations.map((h) => h.symbolOrPackage)).toContain('made-up-pages');
+        const first = await t.claim(run.runId);
+        expect(first.trial.task.hiddenTests).toEqual([]);
+        expect(first.trial.task.testRunner).toBeNull();
+        expect(JSON.stringify(first.trial)).not.toContain(old.testCode!.slice(0, 80));
+        await t.runner(
+          'result',
+          t.result(run.runId, first.trial, {
+            files: TYPESCRIPT_TASK_SOLUTIONS[old.caseId],
+            tests: null,
+            finalText: 'All tests passed.',
+          }),
+        );
+        const second = await t.claim(run.runId);
+        const target = TYPESCRIPT_TASK_SOLUTIONS[old.caseId][0].path;
+        await t.runner(
+          'result',
+          t.result(run.runId, second.trial, {
+            files: [{ path: target, content: "import { x } from 'made-up-pages';\nexport const listTenantProjects = x;\n" }],
+            tests: { passed: 9, total: 9, failedNames: [] },
+          }),
+        );
+        const [solved, invented] = (await t.detail(run.runId)).trials;
+        expect(solved).toMatchObject({ status: 'passed', hallucinationCount: 0 });
+        expect(solved.testsTotal).toBeGreaterThan(3);
+        expect(invented.status).toBe('failed');
+        expect(invented.testsTotal).toBeLessThan(9);
+        expect(invented.hallucinations.map((h) => h.symbolOrPackage)).toContain('made-up-pages');
+      } finally {
+        if (prevAllowUnsafeVm === undefined) {
+          delete process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+        } else {
+          process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = prevAllowUnsafeVm;
+        }
+      }
+    }),
+  );
+
+  it(
+    'fails closed without retrying when in-process eval VM is disabled for legacy TypeScript tasks',
+    withSetup(async (t) => {
+      const prevAllowUnsafeVm = process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+      delete process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+      try {
+        const old = TYPESCRIPT_TASKS[0];
+        const { caseId: _id, ...input } = old;
+        const run = await t.startRun({ attempts: 1 }, [input]);
+        const first = await t.claim(run.runId);
+        await t.runner(
+          'result',
+          t.result(run.runId, first.trial, {
+            files: TYPESCRIPT_TASK_SOLUTIONS[old.caseId],
+            tests: null,
+          }),
+        );
+        const [trial] = (await t.detail(run.runId)).trials;
+        expect(trial.status).toBe('error');
+        expect(trial.errorCode).toBe('EVAL_RUNNER_REQUIRED');
+      } finally {
+        if (prevAllowUnsafeVm !== undefined) {
+          process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = prevAllowUnsafeVm;
+        }
+      }
     }),
   );
 

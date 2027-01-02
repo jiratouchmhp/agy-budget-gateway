@@ -812,7 +812,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     const resolvedSecret = await resolveIdpSourceClientSecret(
       tokenExchangeSource?.clientSecretRef,
       services.config,
-      { fetchImpl },
+      { fetchImpl, isPrimary: tokenExchangeSource?.isPrimary },
     );
 
     // Exchange authorization code + PKCE code_verifier at token_endpoint

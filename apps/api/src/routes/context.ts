@@ -51,7 +51,7 @@ import {
   type BudgetEngine,
 } from '../services/budgetEngine.js';
 import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
-import type { IdpAdapter } from '../services/idpAdapter.js';
+import type { IdpAdapter, VerifiedOidcClaims } from '../services/idpAdapter.js';
 import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import type { EvalRunnerJob } from '../services/evalRunnerJob.js';
 import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
@@ -254,11 +254,30 @@ function deriveDisplayNameFromEmail(email: string): string {
   return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
 }
 
+const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
+  'bu_admin',
+  'team_manager',
+  'developer',
+]);
+const ORG_WIDE_ROLES: ReadonlySet<UserRole> = new Set([
+  'org_admin',
+  'finops_viewer',
+  'security_auditor',
+]);
+
+export function isBuAdminAllowedRole(role: UserRole): boolean {
+  return BU_ADMIN_ALLOWED_ROLES.has(role);
+}
+
+export function isOrgWideRole(role: UserRole): boolean {
+  return ORG_WIDE_ROLES.has(role);
+}
+
 /**
  * Resolves an allowlisted GCP automation service account (`OIDC_ALLOWED_SERVICE_ACCOUNTS`)
- * to a synthetic active `org_admin` user. Used for both direct OIDC Bearer tokens and
- * Cloud Run built-in IAP requests where IAP strips `Authorization` and forwards the
- * verified service account email in `X-Goog-Authenticated-User-Email`.
+ * to a synthetic active user (default `org_admin`). Used for both direct JWKS-verified
+ * `gcp_cloud_identity` OIDC Bearer tokens and Cloud Run built-in IAP requests where Google IAP
+ * strips `Authorization` and forwards the verified service account email.
  */
 export function resolveAllowlistedServiceAccountUser(
   services: AppServices,
@@ -267,8 +286,17 @@ export function resolveAllowlistedServiceAccountUser(
     subject?: string | null;
     provider: IdpProvider;
     displayName?: string | null;
+    /** Optional for IAP callers (which inherit Google IAP verification); OIDC callers must pass verified status explicitly. */
+    emailVerified?: boolean;
+    verifiedByJwks?: boolean;
   },
 ): User | null {
+  if (params.provider !== 'gcp_cloud_identity') {
+    return null;
+  }
+  if (params.emailVerified === false || params.verifiedByJwks === false) {
+    return null;
+  }
   const emailLower = params.email?.trim().toLowerCase() ?? '';
   if (!emailLower) {
     return null;
@@ -563,8 +591,9 @@ export function isAuthenticatedBrokerRelay(
     const rawSecretHeader = req.headers['x-agy-relay-secret'];
     const presentedSecret =
       (Array.isArray(rawSecretHeader) ? rawSecretHeader[0] : rawSecretHeader)?.trim() ?? '';
-    if (services.config.brokerRelaySecret && presentedSecret) {
-      if (timingSafeSecretMatch(presentedSecret, services.config.brokerRelaySecret)) {
+    const expectedSecret = (services.config.brokerRelaySecret ?? '').trim();
+    if (expectedSecret && !/^placeholder[-_]/i.test(expectedSecret) && presentedSecret) {
+      if (timingSafeSecretMatch(presentedSecret, expectedSecret)) {
         return true;
       }
     }
@@ -582,13 +611,8 @@ export function isAuthenticatedBrokerRelay(
           undefined,
           idpSources,
         );
-        const saUser = resolveAllowlistedServiceAccountUser(services, {
-          email: claims.email,
-          subject: claims.subject,
-          provider: claims.provider,
-          displayName: claims.displayName,
-        });
-        if (saUser) {
+        const saUser = resolveVerifiedOidcServiceAccountUser(services, bearer, claims);
+        if (saUser && saUser.role === 'org_admin') {
           return true;
         }
       } catch {
@@ -639,6 +663,44 @@ function decodeVerifiedJwtPayload(token: string): Record<string, unknown> | null
   }
 }
 
+function resolveVerifiedOidcServiceAccountUser(
+  services: AppServices,
+  bearerToken: string,
+  claims: VerifiedOidcClaims,
+): User | null {
+  if (
+    claims.provider !== 'gcp_cloud_identity' ||
+    claims.verifiedByJwks !== true ||
+    claims.isAllowlistedServiceAccount === false
+  ) {
+    return null;
+  }
+  const jwtPayload = decodeVerifiedJwtPayload(bearerToken);
+  const emailVerified =
+    claims.emailVerified === true ||
+    (claims.emailVerified === undefined && jwtPayload?.email_verified === true);
+  if (!emailVerified) {
+    return null;
+  }
+  const strictEmail =
+    claims.verifiedEmail !== undefined
+      ? claims.verifiedEmail
+      : typeof jwtPayload?.email === 'string'
+        ? jwtPayload.email.trim().toLowerCase()
+        : null;
+  if (!strictEmail) {
+    return null;
+  }
+  return resolveAllowlistedServiceAccountUser(services, {
+    email: strictEmail,
+    subject: claims.subject,
+    provider: claims.provider,
+    displayName: claims.displayName,
+    emailVerified: true,
+    verifiedByJwks: true,
+  });
+}
+
 /**
  * Verifies an OIDC Bearer ID token and resolves it to an existing active enterprise user using
  * the same verified-email and `resolveCanonicalUserForSource` rules as the OIDC SSO callback.
@@ -669,12 +731,7 @@ export async function resolveVerifiedOidcBearerUser(
     };
   }
 
-  const saUser = resolveAllowlistedServiceAccountUser(services, {
-    email: claims.email,
-    subject: claims.subject,
-    provider: claims.provider,
-    displayName: claims.displayName,
-  });
+  const saUser = resolveVerifiedOidcServiceAccountUser(services, bearerToken, claims);
   if (saUser) {
     return { user: saUser };
   }

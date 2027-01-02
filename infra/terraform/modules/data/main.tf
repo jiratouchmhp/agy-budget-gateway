@@ -163,6 +163,11 @@ resource "google_redis_instance" "agy_budget_redis" {
   transit_encryption_mode = "SERVER_AUTHENTICATION"
   customer_managed_key    = var.redis_customer_managed_key != "" ? var.redis_customer_managed_key : null
 
+  # Fail writes loudly instead of silently evicting budget, revocation, or replay-protection keys.
+  redis_configs = {
+    "maxmemory-policy" = "noeviction"
+  }
+
   dynamic "persistence_config" {
     for_each = var.redis_enable_rdb_persistence ? [1] : []
     content {

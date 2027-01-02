@@ -573,14 +573,15 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     overrides.litellmMasterKey !== undefined
       ? overrides.litellmMasterKey.trim()
       : (env.LITELLM_MASTER_KEY?.trim() ?? '');
+  const sanitizedLitellmMasterKey = sanitizeSecretValue(effectiveLitellmMasterKey);
   const explicitRelaySecret = sanitizeSecretValue(
     overrides.brokerRelaySecret ?? env.AGY_BROKER_RELAY_SECRET,
   );
   const brokerRelaySecret =
     explicitRelaySecret ||
-    (effectiveLitellmMasterKey
+    (sanitizedLitellmMasterKey
       ? crypto
-          .createHmac('sha256', effectiveLitellmMasterKey)
+          .createHmac('sha256', sanitizedLitellmMasterKey)
           .update('agy-broker-relay-v1')
           .digest('hex')
       : '');
@@ -626,7 +627,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
         ? '/etc/antigravity/corp-ca.pem'
         : env.CORP_CA_CERT_PATH.trim(),
     corsAllowedOrigins: parseCsvList(env.CORS_ALLOWED_ORIGINS),
-    enableGatewaySimulator: parseBool(env.ENABLE_GATEWAY_SIMULATOR, nodeEnv !== 'production'),
+    enableGatewaySimulator: parseBool(
+      env.ENABLE_GATEWAY_SIMULATOR,
+      nodeEnv !== 'production' && authMode === 'dev_open',
+    ),
     mtlsEnabled: parseBool(env.MTLS_ENABLED ?? env.MTLS_TRUST_PROXY_HEADERS, false),
     allowPhase1StaticKeysDefault: parseBool(env.ALLOW_PHASE1_STATIC_KEYS, false),
     estReservationMicroUsd: parseNumber(env.BUDGET_EST_RESERVATION_MICRO_USD, 250_000),

@@ -285,7 +285,10 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
       process.env.AUTH_MODE = 'gcp_identity';
       process.env.TRUST_IAP_HEADERS = 'true';
       process.env.SEED_MODE = 'demo';
-      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-wh-tm-') });
+      const { app } = await buildApp({
+        sqlitePath: makeTempDb('agy-wh-tm-'),
+        enableGatewaySimulator: true,
+      });
       try {
         // David Chen is team_manager of team-payments-core
         const tmHeaders = {
@@ -2125,6 +2128,7 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
       const { app, services } = await buildApp({
         sqlitePath: makeTempDb('agy-wh-live05-'),
         bootstrapAdminEmail: 'org-admin@corp.local',
+        enableGatewaySimulator: true,
       });
       try {
         const users = await services.repo.listUsers({ status: 'active' });

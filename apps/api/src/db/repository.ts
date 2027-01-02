@@ -915,6 +915,8 @@ export interface UpsertUserIdentityInput {
   status?: UserIdentityLinkStatus;
   lastGroups?: string[];
   lastSeenAt?: string;
+  /** Set explicitly to `true` only when intentionally reassigning an existing identity link to another user or source. */
+  allowRelink?: boolean;
 }
 
 export interface UpdateUserIdentityStatusPatch {
@@ -12328,12 +12330,28 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const now = new Date().toISOString();
       const subject = input.idpSubject.trim();
       const normalizedEmail = input.externalEmail.trim().toLowerCase();
+      const allowRelink = input.allowRelink === true;
+      const incomingSourceId =
+        input.sourceId !== undefined ? (input.sourceId?.trim() || null) : undefined;
       const existing = await this.getUserIdentityByProviderSubject(input.idpProvider, subject);
+      if (existing && !allowRelink) {
+        const userChanged = existing.userId !== input.userId;
+        const sourceChanged =
+          Boolean(existing.sourceId) &&
+          Boolean(incomingSourceId) &&
+          existing.sourceId !== incomingSourceId;
+        if (userChanged || sourceChanged) {
+          const conflictErr = new Error(
+            `Identity (${input.idpProvider}, ${subject}) is already linked to another user or identity source`,
+          ) as Error & { code: string; statusCode: number };
+          conflictErr.code = 'IDENTITY_LINK_CONFLICT';
+          conflictErr.statusCode = 409;
+          throw conflictErr;
+        }
+      }
       const identityId = existing?.identityId ?? crypto.randomUUID();
       const sourceId =
-        input.sourceId !== undefined
-          ? (input.sourceId?.trim() || null)
-          : (existing?.sourceId ?? null);
+        incomingSourceId !== undefined ? incomingSourceId : (existing?.sourceId ?? null);
       const emailVerified = input.emailVerified ?? existing?.emailVerified ?? true;
       const isAuthoritative = input.isAuthoritative ?? existing?.isAuthoritative ?? false;
       const status: UserIdentityLinkStatus = input.status ?? existing?.status ?? 'active';
@@ -12352,23 +12370,43 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         ).run(now, input.userId, identityId);
       }
 
-      db.prepare(
-        `INSERT INTO user_identities (
-           identity_id, user_id, source_id, idp_provider, idp_subject,
-           external_email, email_verified, is_authoritative, status,
-           last_groups_json, last_seen_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(idp_provider, idp_subject) DO UPDATE SET
-           user_id = excluded.user_id,
-           source_id = excluded.source_id,
-           external_email = excluded.external_email,
-           email_verified = excluded.email_verified,
-           is_authoritative = excluded.is_authoritative,
-           status = excluded.status,
-           last_groups_json = excluded.last_groups_json,
-           last_seen_at = excluded.last_seen_at,
-           updated_at = excluded.updated_at`,
-      ).run(
+      const upsertSql = allowRelink
+        ? `INSERT INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(idp_provider, idp_subject) DO UPDATE SET
+             user_id = excluded.user_id,
+             source_id = excluded.source_id,
+             external_email = excluded.external_email,
+             email_verified = excluded.email_verified,
+             is_authoritative = excluded.is_authoritative,
+             status = excluded.status,
+             last_groups_json = excluded.last_groups_json,
+             last_seen_at = excluded.last_seen_at,
+             updated_at = excluded.updated_at`
+        : `INSERT INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(idp_provider, idp_subject) DO UPDATE SET
+             source_id = COALESCE(user_identities.source_id, excluded.source_id),
+             external_email = excluded.external_email,
+             email_verified = excluded.email_verified,
+             is_authoritative = excluded.is_authoritative,
+             status = excluded.status,
+             last_groups_json = excluded.last_groups_json,
+             last_seen_at = excluded.last_seen_at,
+             updated_at = excluded.updated_at
+           WHERE user_identities.user_id = excluded.user_id
+             AND (
+               user_identities.source_id IS NULL
+               OR excluded.source_id IS NULL
+               OR user_identities.source_id = excluded.source_id
+             )`;
+      const upsertInfo = db.prepare(upsertSql).run(
         identityId,
         input.userId,
         sourceId,
@@ -12383,6 +12421,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         createdAt,
         now,
       );
+      if (!allowRelink && Number(upsertInfo.changes) === 0) {
+        const conflictErr = new Error(
+          `Identity (${input.idpProvider}, ${subject}) is already linked to another user or identity source`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'IDENTITY_LINK_CONFLICT';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
 
       return (await this.getUserIdentityByProviderSubject(input.idpProvider, subject))!;
     });
@@ -17855,6 +17901,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const nonRetryableError =
         input.errorCode === 'blocked' ||
         input.errorCode === 'downgraded' ||
+        input.errorCode === 'EVAL_RUNNER_REQUIRED' ||
         input.wasDowngraded === true;
       if (
         input.status === 'error' &&

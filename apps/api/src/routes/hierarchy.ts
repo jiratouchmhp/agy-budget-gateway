@@ -52,29 +52,17 @@ import {
 } from '../config.js';
 import { getTopUpLimitUsd } from './topups.js';
 
-const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
-  'bu_admin',
-  'team_manager',
-  'developer',
-]);
-const ORG_WIDE_ROLES: ReadonlySet<UserRole> = new Set([
-  'org_admin',
-  'finops_viewer',
-  'security_auditor',
-]);
-
 const BulkApplyExtraInputSchema = z.object({
   onlyLower: z.boolean().optional(),
 });
 const MAX_BULK_SKIPPED_USERS = 500;
-
-function isBuAdminAllowedRole(role: UserRole): boolean {
-  return BU_ADMIN_ALLOWED_ROLES.has(role);
-}
-
-function isOrgWideRole(role: UserRole): boolean {
-  return ORG_WIDE_ROLES.has(role);
-}
+const IDENTITY_BINDING_FIELDS = [
+  'idpProvider',
+  'idpSubject',
+  'citizenIdHash',
+  'authoritativeSourceId',
+  'statusSource',
+] as const;
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
   getMonthKey,
@@ -99,6 +87,8 @@ import {
   buildMetrics,
   computeEffectiveUserStatus,
   getAuthenticatedUser,
+  isBuAdminAllowedRole,
+  isOrgWideRole,
   makeFallbackPolicy,
   parseOrReply,
   recordAdminAudit,
@@ -2700,6 +2690,23 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
+      if (
+        rawBody &&
+        IDENTITY_BINDING_FIELDS.some(
+          (field) => field !== 'idpProvider' && rawBody[field] !== undefined,
+        )
+      ) {
+        return reply.code(403).send({
+          error: 'Only organization administrators can set identity-binding fields.',
+          code: 'FORBIDDEN_IDENTITY_FIELD_UPDATE',
+        });
+      }
+      if (explicitIdpProvider) {
+        return reply.code(403).send({
+          error: 'Only organization administrators can set identity-binding fields.',
+          code: 'FORBIDDEN_IDENTITY_FIELD_UPDATE',
+        });
+      }
     }
     const existingByEmail = await services.repo.getUserByEmail(input.email);
     if (existingByEmail) {
@@ -3001,6 +3008,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const authUser = getAuthenticatedUser(req);
+    const authEnforced = services.config.authMode !== 'dev_open' || Boolean(authUser);
+    const isOrgAdmin = !authEnforced || authUser?.role === 'org_admin';
     if (authUser?.role === 'bu_admin') {
       if (existing.buId !== authUser.buId) {
         return reply.code(403).send({
@@ -3013,6 +3022,35 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           error:
             'BU admins can only manage bu_admin, team_manager, and developer roles and cannot modify or assign org-wide roles',
           code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+    }
+
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    if (
+      !isOrgAdmin &&
+      IDENTITY_BINDING_FIELDS.some((field) => input[field] !== undefined || rawBody[field] !== undefined)
+    ) {
+      return reply.code(403).send({
+        error: 'Only organization administrators can modify identity-binding fields.',
+        code: 'FORBIDDEN_IDENTITY_FIELD_UPDATE',
+      });
+    }
+
+    if (
+      input.idpProvider &&
+      isStandaloneIdpProvider(input.idpProvider) &&
+      !isStandaloneIdpProvider(existing.idpProvider)
+    ) {
+      const idpConfig = await services.repo.getIdpConfig();
+      if (!isLocalAuthEnabledForDeployment(services.config, idpConfig)) {
+        return reply.code(400).send({
+          error:
+            'Cannot switch a user to local authentication while local authentication is disabled.',
+          code: 'LOCAL_AUTH_DISABLED',
         });
       }
     }
@@ -3040,11 +3078,33 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       });
     }
 
-    const patch = { ...input };
+    const patch: UpdateUserInput = {};
+    if (input.displayName !== undefined) patch.displayName = input.displayName;
+    if (input.buId !== undefined) patch.buId = input.buId;
+    if (input.teamId !== undefined) patch.teamId = input.teamId;
+    if (input.role !== undefined) patch.role = input.role;
+    if (input.status !== undefined) patch.status = input.status;
+    if (input.offboardedReason !== undefined) patch.offboardedReason = input.offboardedReason;
+    if (isOrgAdmin) {
+      if (input.identityConflict !== undefined) patch.identityConflict = input.identityConflict;
+      if (input.identityConflictDetail !== undefined) {
+        patch.identityConflictDetail = input.identityConflictDetail;
+      }
+      if (input.mustChangePassword !== undefined) {
+        patch.mustChangePassword = input.mustChangePassword;
+      }
+      if (input.idpProvider !== undefined) patch.idpProvider = input.idpProvider;
+      if (input.idpSubject !== undefined) patch.idpSubject = input.idpSubject;
+      if (input.citizenIdHash !== undefined) patch.citizenIdHash = input.citizenIdHash;
+      if (input.authoritativeSourceId !== undefined) {
+        patch.authoritativeSourceId = input.authoritativeSourceId;
+      }
+      if (input.statusSource !== undefined) patch.statusSource = input.statusSource;
+    }
     if (patch.status === 'suspended' || patch.status === 'offboarded') {
-      patch.statusSource = input.statusSource ?? 'admin';
+      patch.statusSource = (isOrgAdmin ? input.statusSource : undefined) ?? 'admin';
     } else if (patch.status === 'active' && existing.status !== 'active') {
-      patch.statusSource = input.statusSource ?? 'idp';
+      patch.statusSource = (isOrgAdmin ? input.statusSource : undefined) ?? 'idp';
     }
     if (patch.teamId) {
       const targetTeam = await services.repo.getTeam(patch.teamId);
@@ -3137,6 +3197,29 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             ? 'user.reactivated'
             : 'user.update';
 
+    const identityBindingBefore: Record<string, unknown> = {};
+    const identityBindingAfter: Record<string, unknown> = {};
+    if (patch.idpProvider !== undefined && existing.idpProvider !== updated.idpProvider) {
+      identityBindingBefore.idpProvider = existing.idpProvider;
+      identityBindingAfter.idpProvider = updated.idpProvider;
+    }
+    if (patch.idpSubject !== undefined && existing.idpSubject !== updated.idpSubject) {
+      identityBindingBefore.idpSubject = existing.idpSubject;
+      identityBindingAfter.idpSubject = updated.idpSubject;
+    }
+    if (patch.citizenIdHash !== undefined && existing.citizenIdHash !== updated.citizenIdHash) {
+      identityBindingBefore.hasCitizenIdHash = Boolean(existing.citizenIdHash);
+      identityBindingAfter.hasCitizenIdHash = Boolean(updated.citizenIdHash);
+      identityBindingAfter.citizenIdHashChanged = true;
+    }
+    if (
+      patch.authoritativeSourceId !== undefined &&
+      (existing.authoritativeSourceId ?? null) !== (updated.authoritativeSourceId ?? null)
+    ) {
+      identityBindingBefore.authoritativeSourceId = existing.authoritativeSourceId ?? null;
+      identityBindingAfter.authoritativeSourceId = updated.authoritativeSourceId ?? null;
+    }
+
     await recordAdminAudit(services, req, {
       action: auditAction,
       targetType: 'user',
@@ -3153,6 +3236,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         statusSource: existing.statusSource ?? 'idp',
         teamId: existing.teamId,
         buId: existing.buId,
+        ...identityBindingBefore,
       },
       after: {
         role: updated.role,
@@ -3162,6 +3246,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         offboardedReason: updated.offboardedReason ?? null,
         teamId: updated.teamId,
         buId: updated.buId,
+        ...identityBindingAfter,
         ...(offboardResult
           ? {
               revokedKeysCount: offboardResult.revokedKeysCount,

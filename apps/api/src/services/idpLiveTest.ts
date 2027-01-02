@@ -1403,7 +1403,7 @@ export async function runIdpLiveConnectionTest(
   const resolvedClientSecret = await resolveSecretRef(
     candidateSecretRef,
     services.config.oidcClientSecret,
-    { fetchImpl, nodeEnv: services.config.nodeEnv },
+    { fetchImpl, nodeEnv: services.config.nodeEnv, isPrimary: !isSecondarySource },
   );
   const hasClientSecret = resolvedClientSecret.secret.length > 0;
   const secretSourceDetail = resolvedClientSecret.resolvedFromRef

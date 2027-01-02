@@ -9,6 +9,12 @@ import {
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type { FetchImpl } from './litellmClient.js';
+import {
+  clearSecretManagerCache,
+  resolveSecretRef,
+  type ResolveSecretOptions,
+  type ResolvedSecretResult,
+} from './secretManager.js';
 
 const CLOUD_IDENTITY_BASE_URL = 'https://cloudidentity.googleapis.com/v1';
 const CLOUD_IDENTITY_SCOPE =
@@ -16,8 +22,6 @@ const CLOUD_IDENTITY_SCOPE =
 const ADMIN_DIRECTORY_BASE_URL = 'https://admin.googleapis.com/admin/directory/v1';
 const ADMIN_DIRECTORY_USER_READONLY_SCOPE =
   'https://www.googleapis.com/auth/admin.directory.user.readonly';
-const SECRET_MANAGER_BASE_URL = 'https://secretmanager.googleapis.com/v1';
-const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
 const GCE_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -27,7 +31,6 @@ const GCE_METADATA_EMAIL_URL =
 const METADATA_TIMEOUT_MS = 2_500;
 const API_TIMEOUT_MS = 10_000;
 const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000;
-const SECRET_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute TTL cache for GCP Secret Manager lookups
 const MAX_DISCOVER_PAGES = 10;
 const MAX_MEMBERSHIP_PAGES = 100;
 const ENTRA_PAGE_SIZE = 999;
@@ -37,227 +40,19 @@ const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 const MAX_RETRY_AFTER_MS = 5_000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
 
-const SAFE_ENV_SECRET_REF_RE = /^(?:env:)?([A-Z][A-Z0-9_]{1,127})$/;
-const SAFE_GCP_SECRET_REF_RE =
-  /^projects\/([a-zA-Z0-9._-]+)\/secrets\/([a-zA-Z0-9._-]+)(?:\/versions\/(latest|[0-9]+))?$/;
-
 export type IdpDirectoryConfig = IdpConfig & {
   clientSecretRef?: string | null;
   directoryApiMode?: string | null;
 };
 
-export interface ResolvedIdpClientSecret {
-  secret: string;
-  source: 'env' | 'gcp_secret_manager' | 'fallback_global' | 'none';
-  ref: string | null;
-  resolvedFromRef: boolean;
-  error?: string;
-}
-
-export interface ResolveIdpClientSecretOptions {
-  fetchImpl?: FetchImpl;
-  metadataTokenFetcher?: (scope?: string) => Promise<string>;
-  now?: () => number;
-  nodeEnv?: string;
-  allowGlobalFallback?: boolean;
-}
-
-const gcpSecretValueCache = new Map<string, { value: string; expiresAtMs: number }>();
+export type ResolvedIdpClientSecret = ResolvedSecretResult;
+export type ResolveIdpClientSecretOptions = ResolveSecretOptions;
 
 /**
  * Clears the in-memory 5-minute GCP Secret Manager cache (intended for deterministic unit tests).
  */
 export function clearIdpClientSecretCache(): void {
-  gcpSecretValueCache.clear();
-}
-
-async function fetchGcpSecretManagerAccessToken(
-  options: ResolveIdpClientSecretOptions,
-): Promise<string> {
-  if (options.metadataTokenFetcher) {
-    const token = (await options.metadataTokenFetcher(CLOUD_PLATFORM_SCOPE)).trim();
-    if (!token) {
-      throw new Error('Metadata token fetcher returned an empty Secret Manager token');
-    }
-    return token;
-  }
-  const hasCustomFetch = Boolean(options.fetchImpl);
-  if (!hasCustomFetch && options.nodeEnv === 'test') {
-    throw new Error('GCE metadata server is unavailable in local test environment');
-  }
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const tokenUrl = `${GCE_METADATA_TOKEN_URL}?scopes=${encodeURIComponent(CLOUD_PLATFORM_SCOPE)}`;
-  const res = await fetchImpl(tokenUrl, {
-    method: 'GET',
-    headers: { 'Metadata-Flavor': 'Google' },
-    signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    throw new Error(`GCE metadata token endpoint returned HTTP ${res.status}`);
-  }
-  const payload = (await res.json()) as { access_token?: string };
-  const token = payload.access_token?.trim();
-  if (!token) {
-    throw new Error('GCE metadata token response missing access_token');
-  }
-  return token;
-}
-
-/**
- * Resolves a per-source IdP client secret or directory API token reference:
- * - `env:VAR_NAME` (or uppercase `VAR_NAME`) -> reads `process.env[VAR_NAME]`
- * - `projects/<proj>/secrets/<name>[/versions/<ver|latest>]` -> accesses GCP Secret Manager REST API
- *   with a 5-minute in-memory TTL cache
- * - Cleanly falls back to `fallbackSecret` (typically `services.config.oidcClientSecret`) when
- *   `clientSecretRef` is unset or unavailable (unless `allowGlobalFallback === false`).
- */
-export async function resolveIdpClientSecret(
-  clientSecretRef: string | null | undefined,
-  fallbackSecret = '',
-  options: ResolveIdpClientSecretOptions = {},
-): Promise<ResolvedIdpClientSecret> {
-  const ref = (clientSecretRef ?? '').trim();
-  const fallback = (fallbackSecret ?? '').trim();
-  const allowGlobalFallback = options.allowGlobalFallback !== false;
-
-  if (!ref) {
-    if (allowGlobalFallback && fallback) {
-      return {
-        secret: fallback,
-        source: 'fallback_global',
-        ref: null,
-        resolvedFromRef: false,
-      };
-    }
-    return {
-      secret: '',
-      source: 'none',
-      ref: null,
-      resolvedFromRef: false,
-    };
-  }
-
-  // 1. Environment variable reference (`env:VAR_NAME` or `VAR_NAME`)
-  const envMatch = SAFE_ENV_SECRET_REF_RE.exec(ref);
-  if (envMatch) {
-    const varName = envMatch[1];
-    const envVal = process.env[varName]?.trim() ?? '';
-    if (envVal) {
-      return {
-        secret: envVal,
-        source: 'env',
-        ref,
-        resolvedFromRef: true,
-      };
-    }
-    const errMsg = `Environment variable '${varName}' referenced by clientSecretRef '${ref}' is not set`;
-    if (allowGlobalFallback && fallback) {
-      return {
-        secret: fallback,
-        source: 'fallback_global',
-        ref,
-        resolvedFromRef: false,
-        error: errMsg,
-      };
-    }
-    return {
-      secret: '',
-      source: 'none',
-      ref,
-      resolvedFromRef: false,
-      error: errMsg,
-    };
-  }
-
-  // 2. GCP Secret Manager reference (`projects/<proj>/secrets/<name>[/versions/<ver|latest>]`)
-  const gcpMatch = SAFE_GCP_SECRET_REF_RE.exec(ref);
-  if (gcpMatch) {
-    const project = gcpMatch[1];
-    const secretName = gcpMatch[2];
-    const version = gcpMatch[3] || 'latest';
-    const normalizedPath = `projects/${project}/secrets/${secretName}/versions/${version}`;
-    const nowMs = (options.now ?? (() => Date.now()))();
-    const cached = gcpSecretValueCache.get(normalizedPath);
-    if (cached && cached.expiresAtMs > nowMs) {
-      return {
-        secret: cached.value,
-        source: 'gcp_secret_manager',
-        ref,
-        resolvedFromRef: true,
-      };
-    }
-
-    try {
-      const token = await fetchGcpSecretManagerAccessToken(options);
-      const fetchImpl = options.fetchImpl ?? fetch;
-      const accessUrl = `${SECRET_MANAGER_BASE_URL}/${normalizedPath}:access`;
-      const res = await fetchImpl(accessUrl, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(API_TIMEOUT_MS),
-      });
-      if (!res.ok) {
-        throw new Error(`Secret Manager returned HTTP ${res.status}`);
-      }
-      const body = (await res.json()) as { payload?: { data?: string } };
-      const encoded = body.payload?.data?.trim();
-      if (!encoded) {
-        throw new Error('Secret Manager response missing payload.data');
-      }
-      const decoded = Buffer.from(encoded, 'base64').toString('utf8').trim();
-      if (!decoded) {
-        throw new Error('Secret Manager payload decoded to an empty string');
-      }
-      gcpSecretValueCache.set(normalizedPath, {
-        value: decoded,
-        expiresAtMs: nowMs + SECRET_CACHE_TTL_MS,
-      });
-      return {
-        secret: decoded,
-        source: 'gcp_secret_manager',
-        ref,
-        resolvedFromRef: true,
-      };
-    } catch (err) {
-      const errMsg = `Failed to access GCP Secret Manager '${normalizedPath}': ${
-        err instanceof Error ? err.message : 'unknown error'
-      }`;
-      if (allowGlobalFallback && fallback) {
-        return {
-          secret: fallback,
-          source: 'fallback_global',
-          ref,
-          resolvedFromRef: false,
-          error: errMsg,
-        };
-      }
-      return {
-        secret: '',
-        source: 'none',
-        ref,
-        resolvedFromRef: false,
-        error: errMsg,
-      };
-    }
-  }
-
-  const invalidErr = `Unsupported clientSecretRef format '${ref}'`;
-  if (allowGlobalFallback && fallback) {
-    return {
-      secret: fallback,
-      source: 'fallback_global',
-      ref,
-      resolvedFromRef: false,
-      error: invalidErr,
-    };
-  }
-  return {
-    secret: '',
-    source: 'none',
-    ref,
-    resolvedFromRef: false,
-    error: invalidErr,
-  };
+  clearSecretManagerCache();
 }
 
 /**
@@ -316,7 +111,7 @@ function parseOktaNextLink(linkHeader: string | null | undefined, expectedBaseUr
 function buildOktaActionRequired(): string {
   return (
     `Configure a read-only Okta API token via the source's clientSecretRef ` +
-    `(e.g. env:OKTA_API_TOKEN or projects/<project>/secrets/okta-api-token/versions/latest) ` +
+    `(e.g. env:OKTA_API_TOKEN or projects/<project>/secrets/agy-idp-okta-api-token/versions/latest) ` +
     `with Read-Only Admin permissions to enable live Okta directory sync and auto-offboarding.`
   );
 }
@@ -543,6 +338,7 @@ export class IdpDirectorySyncService {
     { token: string; expiresAtMs: number }
   >();
   private readonly sourceSecretRefRegistry = new Map<string, string>();
+  private readonly secondarySourceKeys = new Set<string>();
 
   constructor(
     private readonly config: Pick<
@@ -601,7 +397,29 @@ export class IdpDirectorySyncService {
    */
   public registerSourceSecretRefs(sources: IdpSourceConfig[]): void {
     this.sourceSecretRefRegistry.clear();
+    this.secondarySourceKeys.clear();
     for (const src of sources) {
+      if (!src.isPrimary) {
+        if (src.provider === 'entra_id') {
+          if (src.entraTenantId.trim() && src.entraClientId.trim()) {
+            this.secondarySourceKeys.add(
+              `entra_id:${src.entraTenantId.trim().toLowerCase()}:${src.entraClientId.trim().toLowerCase()}`,
+            );
+          } else if (src.entraTenantId.trim()) {
+            this.secondarySourceKeys.add(`entra_id:tenant:${src.entraTenantId.trim().toLowerCase()}`);
+          }
+        } else if (src.provider === 'generic_oidc') {
+          if (src.oidcIssuerUrl.trim() && src.oidcClientId.trim()) {
+            this.secondarySourceKeys.add(
+              `generic_oidc:${src.oidcIssuerUrl.trim().toLowerCase()}:${src.oidcClientId.trim().toLowerCase()}`,
+            );
+          } else if (src.oidcIssuerUrl.trim()) {
+            this.secondarySourceKeys.add(
+              `generic_oidc:issuer:${src.oidcIssuerUrl.trim().toLowerCase()}`,
+            );
+          }
+        }
+      }
       const ref = src.clientSecretRef?.trim();
       if (!ref) continue;
       if (src.provider === 'entra_id') {
@@ -632,6 +450,21 @@ export class IdpDirectorySyncService {
         }
       }
     }
+  }
+
+  private isPrimarySourceForConfig(idpConfig: IdpDirectoryConfig): boolean {
+    if (idpConfig.activeProvider === 'entra_id') {
+      const tenant = idpConfig.entraTenantId.trim().toLowerCase();
+      const client = idpConfig.entraClientId.trim().toLowerCase();
+      if (client && this.secondarySourceKeys.has(`entra_id:${tenant}:${client}`)) return false;
+      if (!client && tenant && this.secondarySourceKeys.has(`entra_id:tenant:${tenant}`)) return false;
+    } else if (idpConfig.activeProvider === 'generic_oidc') {
+      const issuer = idpConfig.oidcIssuerUrl.trim().toLowerCase();
+      const client = idpConfig.oidcClientId.trim().toLowerCase();
+      if (client && this.secondarySourceKeys.has(`generic_oidc:${issuer}:${client}`)) return false;
+      if (!client && issuer && this.secondarySourceKeys.has(`generic_oidc:issuer:${issuer}`)) return false;
+    }
+    return true;
   }
 
   private resolveSecretRefForConfig(idpConfig: IdpDirectoryConfig): string | null {
@@ -883,11 +716,12 @@ export class IdpDirectorySyncService {
         : '';
     const clientId = (idpConfig.entraClientId || explicitConfigClientId).trim();
     const secretRef = this.resolveSecretRefForConfig(idpConfig);
-    const resolvedSecret = await resolveIdpClientSecret(secretRef, this.config.oidcClientSecret, {
+    const resolvedSecret = await resolveSecretRef(secretRef, this.config.oidcClientSecret, {
       fetchImpl: this.fetchImpl,
       metadataTokenFetcher: this.customTokenFetcher,
       now: this.now,
       nodeEnv: this.config.nodeEnv,
+      isPrimary: this.isPrimarySourceForConfig(idpConfig),
     });
     const clientSecret = resolvedSecret.secret;
 
@@ -985,7 +819,7 @@ export class IdpDirectorySyncService {
         readFailed: false,
       };
     }
-    const resolved = await resolveIdpClientSecret(secretRef, '', {
+    const resolved = await resolveSecretRef(secretRef, '', {
       fetchImpl: this.fetchImpl,
       metadataTokenFetcher: this.customTokenFetcher,
       now: this.now,

@@ -635,10 +635,18 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
       expect(detect).toContain('Installed:extension_and_agent:antigravity-gateway.agy-connect');
 
       if (targetOs === 'macos') {
+        expect(script).toContain('chmod 0755 "${TMP_DIR}"');
+        expect(script).toContain(
+          'launchctl asuser "${CONSOLE_UID}" sudo -H -u "${CONSOLE_USER}" -- "$cli_bin" --install-extension "${VSIX_PATH}" --force',
+        );
         expect(script).toContain('/binary/darwin/');
         expect(script).toContain('shasum -a 256');
         expect(script).toContain('/usr/local/bin/agy-connect');
-        expect(script).toContain('service install');
+        expect(script).not.toContain('service install');
+        expect(script).toContain(
+          'Background service setup runs when the user completes agy-connect login.',
+        );
+        expect(bundle.notes.join(' ')).not.toContain('service install');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('/usr/local/bin/agy-connect');
         const installFile = path.join(tmpDir, bundle.installScriptFilename);
@@ -660,14 +668,26 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
         expect(script).toContain(
           "[Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')",
         );
-        expect(script).toContain('Scheduled Task');
+        expect(script).not.toContain('service install');
+        expect(script).toContain(
+          'Background service setup runs when the user completes agy-connect login.',
+        );
+        expect(bundle.notes.join(' ')).not.toContain('service install');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('C:\\Program Files\\Antigravity\\agy-connect.exe');
       } else {
+        expect(script).toContain('chmod 0755 "${TMP_DIR}"');
+        expect(script).toContain(
+          'runuser -u "${TARGET_USER}" -- "${CLI_BIN}" --install-extension "${VSIX_PATH}" --force',
+        );
         expect(script).toContain('/binary/linux/');
         expect(script).toContain('sha256sum');
         expect(script).toContain('/usr/local/bin/agy-connect');
-        expect(script).toContain('systemd --user');
+        expect(script).not.toContain('service install');
+        expect(script).toContain(
+          'Background service setup runs when the user completes agy-connect login.',
+        );
+        expect(bundle.notes.join(' ')).not.toContain('service install');
         expect(script).not.toContain('`');
         expect(detect).toContain('managed_extension_settings.json');
         expect(detect).toContain('/usr/local/bin/agy-connect');

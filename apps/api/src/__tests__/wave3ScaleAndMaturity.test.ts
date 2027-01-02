@@ -980,23 +980,65 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     const demotedUser = await built.services.repo.getUser(privilegedItem.userId);
     expect(demotedUser?.role).toBe('developer');
 
-    // Last org_admin protection blocks demoting sole active org_admin
+    // Self-decision is forbidden (403), and another org_admin (synthetic SA) is still blocked from demoting sole active org_admin (409)
     const orgAdminItem = campaign.items.find(
       (i: { userId: string }) => i.userId === orgAdmin.userId,
     );
     if (orgAdminItem) {
+      const selfDemoteRes = await built.app.inject({
+        method: 'POST',
+        url: `/api/v1/access-reviews/${campaign.reviewId}/items/${orgAdminItem.itemId}/decide`,
+        headers: { cookie: adminCookie },
+        payload: { decision: 'demoted' },
+      });
+      expect(selfDemoteRes.statusCode).toBe(403);
+      expect(selfDemoteRes.json().code).toBe('FORBIDDEN_SELF_DECISION');
+
       const otherOrgAdmins = (await built.services.repo.listUsers({ status: 'active' })).filter(
         (u) => u.role === 'org_admin' && u.userId !== orgAdmin.userId,
       );
       if (otherOrgAdmins.length === 0) {
-        const lastAdminRes = await built.app.inject({
-          method: 'POST',
-          url: `/api/v1/access-reviews/${campaign.reviewId}/items/${orgAdminItem.itemId}/decide`,
-          headers: { cookie: adminCookie },
-          payload: { decision: 'demoted' },
-        });
-        expect(lastAdminRes.statusCode).toBe(409);
-        expect(lastAdminRes.json().code).toBe('LAST_ORG_ADMIN_PROTECTED');
+        const saEmail = 'ops-review-sa@proj.iam.gserviceaccount.com';
+        const saBuilt = await buildApp(
+          {
+            sqlitePath: ':memory:',
+            seedMode: 'demo',
+            authMode: 'gcp_identity',
+            trustIapHeaders: true,
+            oidcAllowedServiceAccounts: [saEmail],
+            sessionSecret: 'wave3-test-session-secret-0123456789abcdef',
+          },
+          { redisClient: createMockRedis().mockRedis },
+        );
+        try {
+          const saHeaders = { 'x-goog-authenticated-user-email': `accounts.google.com:${saEmail}` };
+          const saCampaignRes = await saBuilt.app.inject({
+            method: 'POST',
+            url: '/api/v1/access-reviews',
+            headers: saHeaders,
+            payload: {
+              name: 'Q4 Last-Admin Guard Check',
+              quarterLabel: '2026-Q4',
+              scopeType: 'org',
+            },
+          });
+          expect(saCampaignRes.statusCode).toBe(201);
+          const saCampaign = saCampaignRes.json();
+          const saOrgAdminItem = saCampaign.items.find(
+            (i: { userId: string }) => i.userId === SEED_USER_IDS.priya,
+          );
+          expect(saOrgAdminItem).toBeDefined();
+          const lastAdminRes = await saBuilt.app.inject({
+            method: 'POST',
+            url: `/api/v1/access-reviews/${saCampaign.reviewId}/items/${saOrgAdminItem.itemId}/decide`,
+            headers: saHeaders,
+            payload: { decision: 'demoted' },
+          });
+          expect(lastAdminRes.statusCode).toBe(409);
+          expect(lastAdminRes.json().code).toBe('LAST_ORG_ADMIN_PROTECTED');
+        } finally {
+          await saBuilt.app.close();
+        }
       }
     }
 

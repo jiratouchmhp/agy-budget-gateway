@@ -72,6 +72,14 @@ function sendScimJson(reply: FastifyReply, status: number, payload: unknown): Fa
   return reply.code(status).type(SCIM_CONTENT_TYPE).send(payload);
 }
 
+function isIdentityLinkConflictError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      (err as { code?: unknown }).code === 'IDENTITY_LINK_CONFLICT',
+  );
+}
+
 function sendScimError(
   reply: FastifyReply,
   status: number,
@@ -543,9 +551,55 @@ async function applyScimUserStateUpdate(params: {
     emailChanged = true;
   }
 
-  if (hasProfileChange) {
-    currentUser = (await services.repo.updateUser(currentUser.userId, profilePatch)) ?? currentUser;
-    if (emailChanged) {
+  const trimmedExternalId = externalId?.trim() || '';
+  if (hasProfileChange || trimmedExternalId.length > 0) {
+    try {
+      currentUser = await services.repo.withTransaction(async () => {
+        if (trimmedExternalId.length > 0) {
+          const existingIdentity = await services.repo.getUserIdentityByProviderSubject(
+            source.provider,
+            trimmedExternalId,
+          );
+          if (
+            existingIdentity &&
+            (existingIdentity.userId !== currentUser.userId ||
+              (existingIdentity.sourceId && existingIdentity.sourceId !== source.sourceId))
+          ) {
+            const conflictErr = new Error('externalId is already linked to another user.');
+            (conflictErr as { code?: string }).code = 'IDENTITY_LINK_CONFLICT';
+            throw conflictErr;
+          }
+        }
+        const nextUser = hasProfileChange
+          ? ((await services.repo.updateUser(currentUser.userId, profilePatch)) ?? currentUser)
+          : currentUser;
+        if (trimmedExternalId.length > 0) {
+          await services.repo.upsertUserIdentity({
+            userId: nextUser.userId,
+            sourceId: source.sourceId,
+            idpProvider: source.provider,
+            idpSubject: trimmedExternalId,
+            externalEmail: nextUser.email,
+            emailVerified: true,
+            isAuthoritative:
+              !nextUser.authoritativeSourceId ||
+              nextUser.authoritativeSourceId === source.sourceId,
+            status: active === false ? 'disabled_in_idp' : 'active',
+            lastGroups: [],
+            lastSeenAt: nowIso,
+          });
+        }
+        return nextUser;
+      });
+    } catch (err) {
+      if (isIdentityLinkConflictError(err)) {
+        sendScimError(reply, 409, 'externalId is already linked to another user.', 'uniqueness');
+        return null;
+      }
+      throw err;
+    }
+
+    if (hasProfileChange && emailChanged) {
       const redis = (
         services.budgetEngine as unknown as {
           redis?: { del?: (key: string) => Promise<unknown> } | null;
@@ -559,23 +613,6 @@ async function applyScimUserStateUpdate(params: {
         }
       }
     }
-  }
-
-  if (externalId && externalId.trim().length > 0) {
-    await services.repo.upsertUserIdentity({
-      userId: currentUser.userId,
-      sourceId: source.sourceId,
-      idpProvider: source.provider,
-      idpSubject: externalId.trim(),
-      externalEmail: currentUser.email,
-      emailVerified: true,
-      isAuthoritative:
-        !currentUser.authoritativeSourceId ||
-        currentUser.authoritativeSourceId === source.sourceId,
-      status: active === false ? 'disabled_in_idp' : 'active',
-      lastGroups: [],
-      lastSeenAt: nowIso,
-    });
   }
 
   if (active === false) {
@@ -886,18 +923,30 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
       const isAuthoritative =
         !existingUser.authoritativeSourceId ||
         existingUser.authoritativeSourceId === source.sourceId;
-      await services.repo.upsertUserIdentity({
-        userId: existingUser.userId,
-        sourceId: source.sourceId,
-        idpProvider: source.provider,
-        idpSubject: externalId,
-        externalEmail: email,
-        emailVerified: true,
-        isAuthoritative,
-        status: desiredActive ? 'active' : 'disabled_in_idp',
-        lastGroups: [],
-        lastSeenAt: nowIso,
-      });
+      try {
+        await services.repo.upsertUserIdentity({
+          userId: existingUser.userId,
+          sourceId: source.sourceId,
+          idpProvider: source.provider,
+          idpSubject: externalId,
+          externalEmail: email,
+          emailVerified: true,
+          isAuthoritative,
+          status: desiredActive ? 'active' : 'disabled_in_idp',
+          lastGroups: [],
+          lastSeenAt: nowIso,
+        });
+      } catch (err) {
+        if (isIdentityLinkConflictError(err)) {
+          return sendScimError(
+            reply,
+            409,
+            'externalId is already linked to another user.',
+            'uniqueness',
+          );
+        }
+        throw err;
+      }
 
       if (resolution.outcome === 'linked_by_email') {
         await recordAdminAudit(services, req, {
@@ -956,35 +1005,51 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
       );
     }
 
-    const created = await services.repo.createUser({
-      email,
-      displayName,
-      orgId: defaultTeam.orgId,
-      buId: defaultTeam.buId,
-      teamId: defaultTeam.teamId,
-      role: 'developer',
-      status: desiredActive ? 'active' : 'offboarded',
-      statusSource: 'idp',
-      idpProvider: source.provider,
-      idpSubject: externalId,
-      authoritativeSourceId: source.sourceId,
-      identityConflict: false,
-      identityConflictDetail: null,
-      lastIdpSyncAt: nowIso,
-    });
+    let created: User;
+    try {
+      created = await services.repo.withTransaction(async () => {
+        const newUser = await services.repo.createUser({
+          email,
+          displayName,
+          orgId: defaultTeam.orgId,
+          buId: defaultTeam.buId,
+          teamId: defaultTeam.teamId,
+          role: 'developer',
+          status: desiredActive ? 'active' : 'offboarded',
+          statusSource: 'idp',
+          idpProvider: source.provider,
+          idpSubject: externalId,
+          authoritativeSourceId: source.sourceId,
+          identityConflict: false,
+          identityConflictDetail: null,
+          lastIdpSyncAt: nowIso,
+        });
 
-    await services.repo.upsertUserIdentity({
-      userId: created.userId,
-      sourceId: source.sourceId,
-      idpProvider: source.provider,
-      idpSubject: externalId,
-      externalEmail: email,
-      emailVerified: true,
-      isAuthoritative: true,
-      status: desiredActive ? 'active' : 'disabled_in_idp',
-      lastGroups: [],
-      lastSeenAt: nowIso,
-    });
+        await services.repo.upsertUserIdentity({
+          userId: newUser.userId,
+          sourceId: source.sourceId,
+          idpProvider: source.provider,
+          idpSubject: externalId,
+          externalEmail: email,
+          emailVerified: true,
+          isAuthoritative: true,
+          status: desiredActive ? 'active' : 'disabled_in_idp',
+          lastGroups: [],
+          lastSeenAt: nowIso,
+        });
+        return newUser;
+      });
+    } catch (err) {
+      if (isIdentityLinkConflictError(err)) {
+        return sendScimError(
+          reply,
+          409,
+          'externalId is already linked to another user.',
+          'uniqueness',
+        );
+      }
+      throw err;
+    }
 
     await ensureUserDefaultPolicyAndRedisSync(services, created, source);
     if (!desiredActive) {

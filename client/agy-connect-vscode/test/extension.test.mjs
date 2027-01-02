@@ -5813,7 +5813,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
   });
 
   it('constrains 65+ char Cloud Run preconfiguredHost pill cleanly inside .empty-state with ellipsis and strict nonce CSP', () => {
-    const longHost = 'agy-control-plane-argolis-496840467055.asia-southeast1.run.app';
+    const longHost = 'agy-control-plane-example-000000000000.asia-southeast1.run.app';
     assert.ok(longHost.length >= 62, `Expected long Cloud Run hostname, got length ${longHost.length}`);
     const extraLongHost = `enterprise-${longHost}`;
     assert.ok(extraLongHost.length >= 65, `Expected 65+ char hostname, got length ${extraLongHost.length}`);
@@ -5862,7 +5862,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
         getConfiguration: () => ({
           get: (key, def) => {
             if (key === 'defaultPortalUrl') {
-              return 'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me';
+              return 'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/me';
             }
             return def;
           },
@@ -5914,10 +5914,10 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       // Pure URL builder tests: /connect rewrite from /me, /, broker path, and subpath
       assert.equal(
         ext.buildPortalConnectUrl(
-          'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+          'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/me',
           'antigravity',
         ),
-        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=antigravity',
+        'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=antigravity',
       );
       assert.equal(
         ext.buildPortalConnectUrl('https://portal.acme.dev/', 'vscode'),
@@ -5935,9 +5935,9 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       // Pure URL builder tests: /me rewrite from /connect, /, broker path, and strip transient connect params
       assert.equal(
         ext.buildPortalUsageUrl(
-          'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+          'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/me',
         ),
-        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+        'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/me',
       );
       assert.equal(
         ext.buildPortalUsageUrl(
@@ -5967,7 +5967,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       await new Promise((r) => setImmediate(r));
       assert.equal(
         openedUrls[0],
-        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
+        'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
       );
 
       // Explicit openConnectPortal also opens /connect?...
@@ -5975,14 +5975,14 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       await new Promise((r) => setImmediate(r));
       assert.equal(
         openedUrls[1],
-        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
+        'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
       );
 
       // Explicit usage mode opens /me directly
       const usageTarget = await ext.openPortalInBrowser(mockContext, { mode: 'usage' });
       assert.equal(
         usageTarget,
-        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+        'https://agy-control-plane-example-000000000000.asia-southeast1.run.app/me',
       );
     } finally {
       if (ext) {

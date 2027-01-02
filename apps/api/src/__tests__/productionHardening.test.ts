@@ -722,8 +722,8 @@ describe('Production Hardening', () => {
           headers: { 'x-agy-simulate-user-id': SEED_USER_IDS.elena },
           payload: { prompt: 'Should fail when simulator disabled' },
         });
-        expect(simBlocked.statusCode).toBe(403);
-        expect(simBlocked.json().code).toBe('SIMULATOR_DISABLED');
+        expect(simBlocked.statusCode).toBe(404);
+        expect(simBlocked.json().code).toBe('NOT_FOUND');
       } finally {
         await app.close();
       }
@@ -3536,8 +3536,8 @@ describe('Production Hardening', () => {
           headers: { 'x-agy-simulate-user-id': admin.userId },
           payload: { prompt: 'Should stay blocked' },
         });
-        expect(unauthMock.statusCode).toBe(403);
-        expect(unauthMock.json().code).toBe('SIMULATOR_DISABLED');
+        expect(unauthMock.statusCode).toBe(404);
+        expect(unauthMock.json().code).toBe('NOT_FOUND');
       } finally {
         await app.close();
       }

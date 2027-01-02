@@ -260,6 +260,14 @@ jobs:
             echo "ERROR: Private key material detected in tracked files." >&2
             exit 1
           fi
+          if git grep -En -e '-argolis-' -- ':!.github/workflows/ci.yml' ':!*.lock'; then
+            echo "ERROR: Internal environment hostname (-argolis-) detected in tracked files." >&2
+            exit 1
+          fi
+          if git grep -En -e '-[0-9]{12}\.[a-z0-9-]+\.run\.app' -- ':!.github/workflows/ci.yml' ':!*.lock' | grep -Ev -e '-(0{12}|123456789012)\.'; then
+            echo "ERROR: Non-synthetic project-numbered Cloud Run hostname detected in tracked files." >&2
+            exit 1
+          fi
           echo "Hygiene scan passed."
 
   extension_and_packaging:

@@ -159,11 +159,13 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
       'utf8',
     );
 
-    const envMirror = 'https://storage.googleapis.com/agy-public-releases/v1.1.0';
+    const envMirror = 'https://storage.googleapis.com/agy-public-releases/v1.9.0';
+    const relaySecret = 'dist-mdm-test-relay-secret-0123456789';
     built = await buildApp({
       sqlitePath: ':memory:',
       authMode: 'dev_open',
       seedMode: 'bootstrap',
+      brokerRelaySecret: relaySecret,
       gatewayPublicHost: 'https://gw.example.test',
       controlPlaneHost: 'https://cp.example.test',
       clientDownloadsDir: tmpDir,
@@ -192,10 +194,10 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
       downloadUrl: `${envMirror}/agy-connect-macos-universal.pkg`,
     });
     expect(envManifest.artifacts.find((a) => a.id === 'windows-msi')).toMatchObject({
-      available: true,
+      available: false,
       sizeBytes: null,
       sha256: null,
-      downloadUrl: `${envMirror}/agy-connect-windows-amd64.msi`,
+      downloadUrl: 'https://cp.example.test/api/v1/setup/package/windows-msi',
     });
 
     const envRedirectRes = await built.app.inject({
@@ -204,7 +206,8 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
     });
     expect(envRedirectRes.statusCode).toBe(302);
     expect(envRedirectRes.headers.location).toBe(`${envMirror}/agy-connect-macos-universal.pkg`);
-    expect(envRedirectRes.headers['cache-control']).toBe('no-store');
+    expect(envRedirectRes.headers['cache-control']).toBe('private, no-store');
+    expect(envRedirectRes.headers['vary']).toBe('X-AGY-Broker-Relay');
 
     // Local .deb still streams directly (200), not redirected
     const localDebRes = await built.app.inject({
@@ -216,7 +219,7 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
 
     // B. Override with static GitHub Releases officialDownloadDomain:
     const ghReleaseUrl =
-      'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.1.0';
+      'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.9.0';
     const patchStaticRes = await built.app.inject({
       method: 'PATCH',
       url: '/api/v1/ops/settings',
@@ -227,7 +230,10 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
     const ghManifestRes = await built.app.inject({
       method: 'GET',
       url: '/api/v1/setup/manifest',
-      headers: { 'x-agy-broker-relay': 'true' },
+      headers: {
+        'x-agy-broker-relay': 'true',
+        'x-agy-relay-secret': relaySecret,
+      },
     });
     expect(ghManifestRes.statusCode).toBe(200);
     const ghManifest = SetupManifestResponseSchema.parse(ghManifestRes.json());
@@ -250,7 +256,8 @@ describe('External Release Mirrors, Installer Revert & MDM Hardening', () => {
     });
     expect(ghRedirectRes.statusCode).toBe(302);
     expect(ghRedirectRes.headers.location).toBe(`${ghReleaseUrl}/agy-connect-macos-universal.pkg`);
-    expect(ghRedirectRes.headers['cache-control']).toBe('no-store');
+    expect(ghRedirectRes.headers['cache-control']).toBe('private, no-store');
+    expect(ghRedirectRes.headers['vary']).toBe('X-AGY-Broker-Relay');
 
     // /checksums.txt and /binary/linux/amd64 continue serving from the API
     const sumsRes = await built.app.inject({ method: 'GET', url: '/api/v1/setup/checksums.txt' });

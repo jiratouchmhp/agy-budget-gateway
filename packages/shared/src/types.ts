@@ -380,6 +380,7 @@ export interface ModelArmorTemplateOption {
 }
 
 export interface ModelArmorTemplateInspectionResponse extends ModelArmorFilterState {
+  modelArmorMode?: ModelArmorMode;
   status: ModelArmorInspectionStatus;
   templateId: string | null;
   location: string | null;

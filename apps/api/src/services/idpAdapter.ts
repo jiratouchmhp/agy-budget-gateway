@@ -88,6 +88,12 @@ export interface VerifiedOidcClaims {
   sourceId?: string | null;
   subject: string;
   email: string | null;
+  /** True only when the provider token explicitly asserted a verified `email` claim. */
+  emailVerified?: boolean;
+  /** Lowercased `payload.email` strictly (never `preferred_username` or `upn`) when `emailVerified` is true. */
+  verifiedEmail?: string | null;
+  /** True only when a JWKS-verified `gcp_cloud_identity` token has `email_verified === true` and an allowlisted SA `payload.email`. */
+  isAllowlistedServiceAccount?: boolean;
   displayName: string | null;
   groups: string[];
   verifiedByJwks: boolean;
@@ -698,15 +704,23 @@ export class IdpAdapter {
           if (!subject) {
             throw new Error('OIDC token missing subject/oid claim');
           }
+          const strictEmailRaw = typeof payload.email === 'string' ? payload.email.trim() : '';
+          const strictNormalizedEmail = strictEmailRaw ? strictEmailRaw.toLowerCase() : null;
+          const emailVerified = payload.email_verified === true;
           const emailRaw =
             payload.email ?? payload.preferred_username ?? payload.upn ?? null;
-          const normalizedEmail = emailRaw ? String(emailRaw).toLowerCase() : null;
+          const normalizedEmail = emailRaw ? String(emailRaw).trim().toLowerCase() : null;
+          const verifiedByJwks = true;
           const isAllowlistedServiceAccount =
-            normalizedEmail !== null &&
-            this.config.oidcAllowedServiceAccounts.includes(normalizedEmail);
+            candidate.provider === 'gcp_cloud_identity' &&
+            verifiedByJwks &&
+            emailVerified &&
+            strictNormalizedEmail !== null &&
+            (Boolean(this.config.oidcServiceAccountRoles?.[strictNormalizedEmail]) ||
+              this.config.oidcAllowedServiceAccounts.includes(strictNormalizedEmail));
 
           if (candidate.provider === 'gcp_cloud_identity') {
-            if (payload.email_verified !== true) {
+            if (!emailVerified) {
               throw new Error('Google OIDC token email is not verified');
             }
             const requiredDomain = candidate.gcpDomain.trim().toLowerCase();
@@ -752,9 +766,12 @@ export class IdpAdapter {
             sourceId: candidate.sourceId,
             subject,
             email: normalizedEmail,
+            emailVerified,
+            verifiedEmail: emailVerified ? strictNormalizedEmail : null,
+            isAllowlistedServiceAccount,
             displayName: payload.name ? String(payload.name) : null,
             groups,
-            verifiedByJwks: true,
+            verifiedByJwks,
           };
         } catch (err) {
           lastErr = err;
@@ -783,6 +800,9 @@ export class IdpAdapter {
         provider: resolvedProvider,
         subject: isEmail ? `demo-sub:${target.toLowerCase()}` : target,
         email: isEmail ? target.toLowerCase() : null,
+        emailVerified: false,
+        verifiedEmail: null,
+        isAllowlistedServiceAccount: false,
         displayName: null,
         groups: [],
         verifiedByJwks: false,
@@ -809,6 +829,9 @@ export class IdpAdapter {
           provider,
           subject: subject || `jwt:${String(emailRaw)}`,
           email: emailRaw ? String(emailRaw).toLowerCase() : null,
+          emailVerified: false,
+          verifiedEmail: null,
+          isAllowlistedServiceAccount: false,
           displayName: payload.name ? String(payload.name) : null,
           groups,
           verifiedByJwks: false,

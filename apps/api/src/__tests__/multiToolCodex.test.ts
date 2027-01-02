@@ -565,8 +565,8 @@ describe('Release 2: OpenAI Codex settings, broker payloads, and MDM managed too
         const parsedClaude = JSON.parse(claudeFile!.content) as {
           env: Record<string, string>;
           permissions: { deny: string[]; disableBypassPermissionsMode: string };
-          allowManagedMcpServersOnly: boolean;
-          allowedMcpServers: unknown[];
+          allowManagedMcpServersOnly?: boolean;
+          allowedMcpServers?: unknown[];
         };
         expect(parsedClaude.env).toEqual({
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -579,12 +579,15 @@ describe('Release 2: OpenAI Codex settings, broker payloads, and MDM managed too
           'Read(./secrets/**)',
           'Read(**/secrets/**)',
           'Read(~/.config/antigravity/*.key)',
+          'Read(~/.gemini/config/config.json)',
+          'Read(~/.config/antigravity/gateway.env)',
+          'Read(~/.config/antigravity/credentials.enc)',
+          'Read(~/.ssh/**)',
           'Read(/etc/shadow)',
         ]);
         expect(parsedClaude.permissions.disableBypassPermissionsMode).toBe('disable');
-        expect(parsedClaude.allowManagedMcpServersOnly).toBe(true);
-        expect(Array.isArray(parsedClaude.allowedMcpServers)).toBe(true);
-        expect(parsedClaude.allowedMcpServers).toEqual([]);
+        expect(parsedClaude.allowManagedMcpServersOnly).toBeUndefined();
+        expect(parsedClaude.allowedMcpServers).toBeUndefined();
 
         expect(codexFile!.filename).toBe('requirements.toml');
         expect(codexFile!.format).toBe('toml');
@@ -595,6 +598,9 @@ describe('Release 2: OpenAI Codex settings, broker payloads, and MDM managed too
         expect(codexFile!.content).toContain('deny_read = [');
         expect(codexFile!.content).not.toContain('deny_read_paths');
         expect(codexFile!.content).toContain('"~/.config/antigravity/*.key"');
+        expect(codexFile!.content).toContain('"~/.gemini/config/config.json"');
+        expect(codexFile!.content).toContain('"~/.config/antigravity/gateway.env"');
+        expect(codexFile!.content).toContain('"~/.config/antigravity/credentials.enc"');
         expect(codexFile!.content).toContain('"/etc/shadow"');
 
         const claudeB64 = Buffer.from(claudeFile!.content, 'utf8').toString('base64');
@@ -610,16 +616,24 @@ describe('Release 2: OpenAI Codex settings, broker payloads, and MDM managed too
         expect(script).not.toContain('admin_settings.json');
 
         if (targetOs === 'macos') {
+          expect(script).toContain('chmod 0755 "${TMP_DIR}"');
           expect(script).toContain('install -o root -g wheel -m 0644');
           expect(script).toContain(expectedClaudePaths.macos);
           expect(script).toContain(expectedCodexPaths.macos);
+          expect(script).toContain(`${expectedClaudePaths.macos}.agy-recommended`);
+          expect(script).toContain(`${expectedCodexPaths.macos}.agy-recommended`);
+          expect(script).toContain('[WARN] Existing file preserved; review and merge');
           const scriptFile = path.join(tmpDir, `${mode}-macos.sh`);
           fs.writeFileSync(scriptFile, script, 'utf8');
           execFileSync('bash', ['-n', scriptFile]);
         } else if (targetOs === 'linux') {
+          expect(script).toContain('chmod 0755 "${TMP_DIR}"');
           expect(script).toContain('install -o root -g root -m 0644');
           expect(script).toContain(expectedClaudePaths.linux);
           expect(script).toContain(expectedCodexPaths.linux);
+          expect(script).toContain(`${expectedClaudePaths.linux}.agy-recommended`);
+          expect(script).toContain(`${expectedCodexPaths.linux}.agy-recommended`);
+          expect(script).toContain('[WARN] Existing file preserved; review and merge');
           expect(script).not.toContain('`');
           const scriptFile = path.join(tmpDir, `${mode}-linux.sh`);
           fs.writeFileSync(scriptFile, script, 'utf8');
@@ -627,6 +641,9 @@ describe('Release 2: OpenAI Codex settings, broker payloads, and MDM managed too
         } else {
           expect(script).toContain('C:\\Program Files\\ClaudeCode\\managed-settings.json');
           expect(script).toContain("Join-Path $env:ProgramData 'OpenAI\\Codex\\requirements.toml'");
+          expect(script).toContain('.agy-recommended');
+          expect(script).toContain('[WARN] Existing file preserved; review and merge');
+          expect(script).toContain('if ($LASTEXITCODE -ne 0)');
           expect(script).toContain('New-Item -ItemType Directory');
           expect(script).toContain('UTF8Encoding($false)');
         }

@@ -43,6 +43,7 @@ import {
 import {
   getAuthenticatedUser,
   getIapIdentity,
+  isAuthenticatedBrokerRelay,
   parseOrReply,
   recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
@@ -55,6 +56,9 @@ const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
 
 /** Roles permitted to download the standalone laptop safety `admin_settings.json` (matches `GET /api/v1/ops/settings`). */
 const ADMIN_SETTINGS_READ_ROLES: readonly UserRole[] = ['org_admin', 'bu_admin'];
+
+/** Roles permitted to generate turnkey MDM bundles (matches `server.ts` route RBAC). */
+const MDM_BUNDLE_ROLES: readonly UserRole[] = ['org_admin', 'bu_admin', 'team_manager'];
 
 async function resolveSetupCaller(
   req: FastifyRequest,
@@ -92,6 +96,7 @@ async function enforceSetupAdminAccess(
   reply: FastifyReply,
   services: AppServices,
   allowedRoles: readonly UserRole[],
+  requiredAction = 'download admin_settings.json',
 ): Promise<boolean> {
   const user = await resolveSetupCaller(req, services);
   if (user) {
@@ -117,7 +122,7 @@ async function enforceSetupAdminAccess(
   }
 
   reply.code(401).send({
-    error: 'Authentication is required to download admin_settings.json',
+    error: `Authentication is required to ${requiredAction}`,
     code: 'UNAUTHORIZED',
   });
   return false;
@@ -670,7 +675,8 @@ async function inspectDownloadArtifact(
 }
 
 function replyPipeToShellDisabled(reply: FastifyReply, setupBaseUrl: string) {
-  reply.header('Cache-Control', 'no-store');
+  reply.header('Cache-Control', 'private, no-store');
+  reply.header('Vary', 'X-AGY-Broker-Relay');
   return reply.code(403).send({
     error:
       'Pipe-to-shell scripts are disabled by distribution policy. Use the official IDE extension or signed OS installer.',
@@ -703,10 +709,11 @@ const MTLS_DEFAULT_PATHS: Record<
   },
 };
 
-function isRelayRequest(req: FastifyRequest): boolean {
-  const raw = req.headers['x-agy-broker-relay'];
-  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
-  return val === '1' || val === 'true';
+function isExternalReleaseVersionMatch(baseUrl: string, latestVersion: string): boolean {
+  const match = /\/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[/?#]|$)/.exec(baseUrl);
+  if (!match) return true;
+  const normalizedLatest = latestVersion.trim().replace(/^v/i, '');
+  return match[1] === normalizedLatest;
 }
 
 function sanitizeSafeUrl(raw: string): string {
@@ -1796,7 +1803,8 @@ SETUP_BASE_URL='${params.setupBaseUrl}'
 EXPECTED_SHA='${safeExpectedSha}'
 POLICY_DIR="/Library/Application Support/Antigravity"
 POLICY_FILE="${policyPath}"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d /tmp/agy-ext-mdm.XXXXXX)"
+chmod 0755 "\${TMP_DIR}"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
@@ -1831,7 +1839,8 @@ INSTALLED_COUNT=0
 run_install_ext() {
   local cli_bin="$1"
   if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
-    su - "\${CONSOLE_USER}" -c "'$cli_bin' --install-extension '\${VSIX_PATH}' --force" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+    CONSOLE_UID="$(id -u "\${CONSOLE_USER}")"
+    launchctl asuser "\${CONSOLE_UID}" sudo -H -u "\${CONSOLE_USER}" -- "$cli_bin" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
   else
     "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
   fi
@@ -1849,6 +1858,9 @@ for candidate in \\
   fi
 done
 
+if [ "\${INSTALLED_COUNT}" -eq 0 ]; then
+  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension manually." >&2
+fi
 echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
 `;
 
@@ -2005,7 +2017,8 @@ SETUP_BASE_URL='${params.setupBaseUrl}'
 EXPECTED_SHA='${safeExpectedSha}'
 POLICY_DIR="/etc/antigravity"
 POLICY_FILE="${policyPath}"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d /tmp/agy-ext-mdm.XXXXXX)"
+chmod 0755 "\${TMP_DIR}"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
@@ -2043,13 +2056,22 @@ for cli_name in antigravity code; do
     CLI_BIN="$(command -v "\${cli_name}")"
     echo "==> Installing extension via \${CLI_BIN}..."
     if [ -n "\${TARGET_USER}" ] && [ "\${TARGET_USER}" != "root" ] && [ "$(id -u)" = "0" ]; then
-      su - "\${TARGET_USER}" -c "'\${CLI_BIN}' --install-extension '\${VSIX_PATH}' --force" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+      if command -v runuser >/dev/null 2>&1; then
+        runuser -u "\${TARGET_USER}" -- "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+      elif command -v sudo >/dev/null 2>&1; then
+        sudo -H -u "\${TARGET_USER}" -- "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+      else
+        su -s /bin/sh -c 'exec "$1" --install-extension "$2" --force' - "\${TARGET_USER}" -- _ "\${CLI_BIN}" "\${VSIX_PATH}" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+      fi
     else
       "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
     fi
   fi
 done
 
+if [ "\${INSTALLED_COUNT}" -eq 0 ]; then
+  echo "[WARN] No Antigravity or VS Code editors were updated. Install an editor or install the extension manually." >&2
+fi
 echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
 `;
 
@@ -2123,11 +2145,8 @@ mkdir -p /usr/local/bin
 install -o root -g wheel -m 0755 "\${BIN_TMP}" "${binPath}"
 echo "[OK] Verified SHA-256 and installed ${binPath}"
 
-if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
-  su - "\${CONSOLE_USER}" -c "'${binPath}' service install" >/dev/null 2>&1 || true
-elif [ "$(id -u)" != "0" ]; then
-  "${binPath}" service install >/dev/null 2>&1 || true
-fi
+# Background service setup runs when the user completes agy-connect login.
+echo "[INFO] Background service setup runs when the user completes agy-connect login."
 `;
 
     const detectScript = `#!/usr/bin/env bash
@@ -2156,7 +2175,7 @@ fi
         `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
         'Verifies both agy-connect.vsix and agy-connect-darwin-<arch> against SHA-256 checksums before installing (failing closed on mismatch).',
         'Writes pinned-host policy JSON to /Library/Application Support/Antigravity/managed_extension_settings.json and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-        'Installs the per-user launchd background service for the active console user with `agy-connect service install` when a console user is signed in. Users who sign in later can run `agy-connect login` or `agy-connect service install`.',
+        'Background service setup runs when the user completes agy-connect login.',
       ],
     };
   }
@@ -2212,7 +2231,8 @@ try {
     }
 
     Write-Host "[OK] Verified SHA-256 and installed $BinPath"
-    Write-Host "[INFO] Note: each signed-in user should run \`"$BinPath\`" login (or register a per-user Windows Scheduled Task with \`"$BinPath\`" service install) to keep the terminal agent running."
+    # Background service setup runs when the user completes agy-connect login.
+    Write-Host "[INFO] Background service setup runs when the user completes agy-connect login."
 }
 finally {
     Remove-Item -LiteralPath $AgentTempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -2253,7 +2273,7 @@ try {
         `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect.exe terminal agent binary to ${binPath}.`,
         'Verifies both agy-connect.vsix and agy-connect-windows-<arch>.exe via Get-FileHash -Algorithm SHA256 against checksums.txt before installing (failing closed on mismatch).',
         'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-        'Per-user Windows Scheduled Task: after deployment, each developer runs `agy-connect.exe login` (or `agy-connect.exe service install`) in their own session so credentials stay isolated per user.',
+        'Background service setup runs when the user completes agy-connect login in their own session so credentials stay isolated per user.',
       ],
     };
   }
@@ -2290,7 +2310,8 @@ fi
 mkdir -p /usr/local/bin
 install -o root -g root -m 0755 "\${BIN_TMP}" "${binPath}"
 echo "[OK] Verified SHA-256 and installed ${binPath}"
-echo "[INFO] Note: each signed-in user should run '${binPath} login' or '${binPath} service install' to enable the systemd --user background service."
+# Background service setup runs when the user completes agy-connect login.
+echo "[INFO] Background service setup runs when the user completes agy-connect login."
 `;
 
   const verifyScript = `#!/usr/bin/env bash
@@ -2315,7 +2336,7 @@ echo "Installed:extension_and_agent:${safePublisherId}"
       `Installs both the pre-configured ${EXTENSION_DISPLAY_NAME} extension (.vsix) and the standalone agy-connect terminal agent binary to ${binPath}.`,
       'Verifies both agy-connect.vsix and agy-connect-linux-<arch> via sha256sum against checksums.txt before installing (failing closed on mismatch).',
       'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) and leaves each developer\'s Antigravity and VS Code settings.json untouched.',
-      'Per-user systemd --user service: after deployment, each developer runs `agy-connect login` or `agy-connect service install` in their own user session to register and start the background service.',
+      'Background service setup runs when the user completes agy-connect login in their own user session so credentials stay isolated per user.',
     ],
   };
 }
@@ -2334,12 +2355,14 @@ const MANAGED_CLAUDE_CODE_SETTINGS_JSON = `${JSON.stringify(
         'Read(./secrets/**)',
         'Read(**/secrets/**)',
         'Read(~/.config/antigravity/*.key)',
+        'Read(~/.gemini/config/config.json)',
+        'Read(~/.config/antigravity/gateway.env)',
+        'Read(~/.config/antigravity/credentials.enc)',
+        'Read(~/.ssh/**)',
         'Read(/etc/shadow)',
       ],
       disableBypassPermissionsMode: 'disable',
     },
-    allowManagedMcpServersOnly: true,
-    allowedMcpServers: [],
   },
   null,
   2,
@@ -2355,6 +2378,9 @@ const MANAGED_CODEX_REQUIREMENTS_TOML = [
   '  "/**/*.env.*",',
   '  "/**/secrets/**",',
   '  "~/.config/antigravity/*.key",',
+  '  "~/.gemini/config/config.json",',
+  '  "~/.config/antigravity/gateway.env",',
+  '  "~/.config/antigravity/credentials.enc",',
   '  "~/.ssh",',
   '  "/etc/shadow",',
   ']',
@@ -2406,11 +2432,21 @@ function renderManagedToolPoliciesScriptSnippet(
 # Optional managed tool lock-down policies (Claude Code and OpenAI Codex, macOS)
 mkdir -p "/Library/Application Support/ClaudeCode"
 printf '%s' '${claudeB64}' | base64 -D > "\${TMP_DIR}/claude-managed-settings.json"
-install -o root -g wheel -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/Library/Application Support/ClaudeCode/managed-settings.json"
+if [ -e "/Library/Application Support/ClaudeCode/managed-settings.json" ] || [ -L "/Library/Application Support/ClaudeCode/managed-settings.json" ]; then
+  install -o root -g wheel -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/Library/Application Support/ClaudeCode/managed-settings.json.agy-recommended"
+  echo "[WARN] Existing file preserved; review and merge /Library/Application Support/ClaudeCode/managed-settings.json.agy-recommended manually."
+else
+  install -o root -g wheel -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/Library/Application Support/ClaudeCode/managed-settings.json"
+fi
 mkdir -p "/etc/codex"
 printf '%s' '${codexB64}' | base64 -D > "\${TMP_DIR}/codex-requirements.toml"
-install -o root -g wheel -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
-echo "[OK] Deployed managed tool policy files for Claude Code and Codex"
+if [ -e "/etc/codex/requirements.toml" ] || [ -L "/etc/codex/requirements.toml" ]; then
+  install -o root -g wheel -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml.agy-recommended"
+  echo "[WARN] Existing file preserved; review and merge /etc/codex/requirements.toml.agy-recommended manually."
+else
+  install -o root -g wheel -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
+fi
+echo "[OK] Processed managed tool policy files for Claude Code and Codex (review any warnings above)"
 `;
   }
 
@@ -2422,16 +2458,42 @@ $ClaudePolicyDir  = 'C:\\Program Files\\ClaudeCode'
 $ClaudePolicyFile = 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
 New-Item -ItemType Directory -Path $ClaudePolicyDir -Force | Out-Null
 $ClaudePolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${claudeB64}'))
-[System.IO.File]::WriteAllText($ClaudePolicyFile, $ClaudePolicyText, $Utf8NoBom)
-& icacls $ClaudePolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+if (Test-Path -LiteralPath $ClaudePolicyFile) {
+    $ClaudeDest = $ClaudePolicyFile + '.agy-recommended'
+    [System.IO.File]::WriteAllText($ClaudeDest, $ClaudePolicyText, $Utf8NoBom)
+    & icacls $ClaudeDest /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $ClaudeDest (icacls exit code $LASTEXITCODE)"
+    }
+    Write-Warning "[WARN] Existing file preserved; review and merge $ClaudeDest manually."
+} else {
+    [System.IO.File]::WriteAllText($ClaudePolicyFile, $ClaudePolicyText, $Utf8NoBom)
+    & icacls $ClaudePolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $ClaudePolicyFile (icacls exit code $LASTEXITCODE)"
+    }
+}
 
 $CodexPolicyFile = Join-Path $env:ProgramData 'OpenAI\\Codex\\requirements.toml'
 $CodexPolicyDir  = Split-Path -Parent $CodexPolicyFile
 New-Item -ItemType Directory -Path $CodexPolicyDir -Force | Out-Null
 $CodexPolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${codexB64}'))
-[System.IO.File]::WriteAllText($CodexPolicyFile, $CodexPolicyText, $Utf8NoBom)
-& icacls $CodexPolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
-Write-Host "[OK] Deployed managed tool policy files to $ClaudePolicyFile and $CodexPolicyFile"
+if (Test-Path -LiteralPath $CodexPolicyFile) {
+    $CodexDest = $CodexPolicyFile + '.agy-recommended'
+    [System.IO.File]::WriteAllText($CodexDest, $CodexPolicyText, $Utf8NoBom)
+    & icacls $CodexDest /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $CodexDest (icacls exit code $LASTEXITCODE)"
+    }
+    Write-Warning "[WARN] Existing file preserved; review and merge $CodexDest manually."
+} else {
+    [System.IO.File]::WriteAllText($CodexPolicyFile, $CodexPolicyText, $Utf8NoBom)
+    & icacls $CodexPolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $CodexPolicyFile (icacls exit code $LASTEXITCODE)"
+    }
+}
+Write-Host "[OK] Processed managed tool policy files for Claude Code and Codex (review any warnings above)"
 `;
   }
 
@@ -2439,11 +2501,21 @@ Write-Host "[OK] Deployed managed tool policy files to $ClaudePolicyFile and $Co
 # Optional managed tool lock-down policies (Claude Code and OpenAI Codex, Linux)
 mkdir -p "/etc/claude-code"
 printf '%s' '${claudeB64}' | base64 -d > "\${TMP_DIR}/claude-managed-settings.json"
-install -o root -g root -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/etc/claude-code/managed-settings.json"
+if [ -e "/etc/claude-code/managed-settings.json" ] || [ -L "/etc/claude-code/managed-settings.json" ]; then
+  install -o root -g root -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/etc/claude-code/managed-settings.json.agy-recommended"
+  echo "[WARN] Existing file preserved; review and merge /etc/claude-code/managed-settings.json.agy-recommended manually."
+else
+  install -o root -g root -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/etc/claude-code/managed-settings.json"
+fi
 mkdir -p "/etc/codex"
 printf '%s' '${codexB64}' | base64 -d > "\${TMP_DIR}/codex-requirements.toml"
-install -o root -g root -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
-echo "[OK] Deployed managed tool policy files for Claude Code and Codex"
+if [ -e "/etc/codex/requirements.toml" ] || [ -L "/etc/codex/requirements.toml" ]; then
+  install -o root -g root -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml.agy-recommended"
+  echo "[WARN] Existing file preserved; review and merge /etc/codex/requirements.toml.agy-recommended manually."
+else
+  install -o root -g root -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
+fi
+echo "[OK] Processed managed tool policy files for Claude Code and Codex (review any warnings above)"
 `;
 }
 
@@ -2451,7 +2523,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 1. Hosted macOS / Linux 1-line installer (hard server-side kill switch + Bash 3.2 portable + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     if (opsSettings.allowPipeToShellInstallers !== true) {
       return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
     }
@@ -2480,7 +2553,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.type('text/x-shellscript; charset=utf-8');
     return script;
   });
@@ -2488,7 +2562,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 2. Hosted Windows PowerShell 1-line installer (hard server-side kill switch + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.ps1', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     if (opsSettings.allowPipeToShellInstallers !== true) {
       return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
     }
@@ -2517,7 +2592,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.type('text/plain; charset=utf-8');
     return script;
   });
@@ -2525,11 +2601,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 3. Hosted 1-command clean revert script (macOS / Linux)
   app.get('/api/v1/setup/uninstall.sh', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     if (opsSettings.allowPipeToShellInstallers !== true) {
       return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
     }
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.type('text/x-shellscript; charset=utf-8');
     return renderUninstallSh();
   });
@@ -2537,11 +2615,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 4. Hosted 1-command clean revert script (Windows PowerShell)
   app.get('/api/v1/setup/uninstall.ps1', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     if (opsSettings.allowPipeToShellInstallers !== true) {
       return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
     }
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.type('text/plain; charset=utf-8');
     return renderUninstallPs1();
   });
@@ -2549,7 +2629,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 5. Public Distribution Manifest (channels, endpoints, and verified artifact metadata)
   app.get('/api/v1/setup/manifest', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const isRelay = isRelayRequest(req);
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
     const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     const checksumsIndex = await loadChecksumsIndex(downloadsDir);
@@ -2577,6 +2657,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       preconfiguredForHost: vsixAvailable ? vsixResolved.result.preconfiguredHost : null,
     });
 
+    const latestVersion = services.config.clientLatestVersion || CLIENT_LATEST_VERSION;
+    const externalReleaseBaseUrl = endpoints.externalReleaseBaseUrl;
+    const externalVersionMatches = externalReleaseBaseUrl
+      ? isExternalReleaseVersionMatch(externalReleaseBaseUrl, latestVersion)
+      : false;
+
     // Signed OS Desktop Installers (.pkg, .msi, .deb, .rpm)
     const packageEntries = Object.entries(PACKAGE_ALLOWLIST);
     const packageMetas = await Promise.all(
@@ -2587,6 +2673,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     for (let i = 0; i < packageEntries.length; i += 1) {
       const [formatKey, spec] = packageEntries[i];
       const meta = packageMetas[i];
+      const externalSha256 = checksumsIndex.get(spec.filename)?.trim() ?? '';
       if (meta.available) {
         artifacts.push({
           id: formatKey,
@@ -2599,7 +2686,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           sha256: meta.sha256,
           downloadUrl: `${endpoints.setupBaseUrl}/package/${formatKey}`,
         });
-      } else if (endpoints.externalReleaseBaseUrl) {
+      } else if (externalReleaseBaseUrl && externalVersionMatches && externalSha256.length > 0) {
         artifacts.push({
           id: formatKey,
           kind: 'installer',
@@ -2608,8 +2695,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           filename: spec.filename,
           available: true,
           sizeBytes: null,
-          sha256: checksumsIndex.get(spec.filename) ?? null,
-          downloadUrl: `${endpoints.externalReleaseBaseUrl}/${spec.filename}`,
+          sha256: externalSha256,
+          downloadUrl: `${externalReleaseBaseUrl}/${spec.filename}`,
         });
       } else {
         artifacts.push({
@@ -2648,7 +2735,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const latestVersion = services.config.clientLatestVersion || CLIENT_LATEST_VERSION;
     const response: SetupManifestResponse & {
       latestVersion: string;
       minSupportedVersion: string | null;
@@ -2688,7 +2774,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       artifacts,
     };
 
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     return response;
   });
 
@@ -2696,11 +2783,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   app.get('/api/v1/setup/extension.vsix', async (req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     const opsSettings = await services.repo.getOpsSettings();
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
     const vsixResolved = await resolveVsixArtifactForRequest(
       downloadsDir,
       opsSettings,
       services,
-      isRelayRequest(req),
+      isRelay,
     );
     if (vsixResolved.status === 'invalid_path') {
       return reply.code(400).send({
@@ -2717,7 +2805,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
 
     reply.header('Content-Disposition', `attachment; filename="${VSIX_FILENAME}"`);
     reply.header('Content-Length', String(vsixResolved.result.sizeBytes));
-    reply.header('Cache-Control', 'public, max-age=300');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.type('application/vsix');
     return reply.send(vsixResolved.result.buffer);
@@ -2750,10 +2839,25 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         const endpoints = resolvePublicEndpoints(
           opsSettings,
           services.config,
-          isRelayRequest(req),
+          await isAuthenticatedBrokerRelay(req, services),
         );
         if (endpoints.externalReleaseBaseUrl) {
-          reply.header('Cache-Control', 'no-store');
+          const latestVersion = services.config.clientLatestVersion || CLIENT_LATEST_VERSION;
+          const checksumsIndex = await loadChecksumsIndex(downloadsDir);
+          const externalSha256 = checksumsIndex.get(spec.filename)?.trim() ?? '';
+          if (
+            !isExternalReleaseVersionMatch(endpoints.externalReleaseBaseUrl, latestVersion) ||
+            externalSha256.length === 0
+          ) {
+            reply.header('Cache-Control', 'private, no-store');
+            reply.header('Vary', 'X-AGY-Broker-Relay');
+            return reply.code(404).send({
+              error: `Installer package '${spec.filename}' is not available from a verified release matching v${latestVersion}`,
+              code: 'PACKAGE_NOT_FOUND',
+            });
+          }
+          reply.header('Cache-Control', 'private, no-store');
+          reply.header('Vary', 'X-AGY-Broker-Relay');
           return reply.code(302).redirect(`${endpoints.externalReleaseBaseUrl}/${spec.filename}`);
         }
         return reply.code(404).send({
@@ -2775,11 +2879,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   app.get('/api/v1/setup/checksums.txt', async (req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     const opsSettings = await services.repo.getOpsSettings();
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
     const vsixResolved = await resolveVsixArtifactForRequest(
       downloadsDir,
       opsSettings,
       services,
-      isRelayRequest(req),
+      isRelay,
     );
 
     for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
@@ -2788,7 +2893,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       const stat = await safeStatFile(candidatePath);
       if (stat) {
         const rawText = await fs.promises.readFile(candidatePath, 'utf8');
-        reply.header('Cache-Control', 'public, max-age=60');
+        reply.header('Cache-Control', 'private, no-store');
+        reply.header('Vary', 'X-AGY-Broker-Relay');
         reply.type('text/plain; charset=utf-8');
         if (vsixResolved.status === 'ok') {
           return replaceVsixChecksumInText(
@@ -2830,7 +2936,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    reply.header('Cache-Control', 'public, max-age=60');
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     reply.type('text/plain; charset=utf-8');
     return `${lines.join('\n')}\n`;
   });
@@ -2923,6 +3030,15 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       includeToolPolicies?: string;
     };
   }>('/api/v1/ops/mdm-bundle/:os', async (req, reply) => {
+    const allowed = await enforceSetupAdminAccess(
+      req,
+      reply,
+      services,
+      MDM_BUNDLE_ROLES,
+      'generate MDM bundles',
+    );
+    if (!allowed) return;
+
     const parsedOs = WorkstationOsSchema.safeParse(req.params.os.trim().toLowerCase());
     if (!parsedOs.success) {
       return reply.code(400).send({
@@ -2951,7 +3067,9 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const includeToolPolicies = rawIncludeToolPolicies === 'true' || rawIncludeToolPolicies === '1';
     const managedToolPolicies = includeToolPolicies ? buildMdmManagedToolPolicies(os) : undefined;
 
-    const isRelay = isRelayRequest(req);
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Vary', 'X-AGY-Broker-Relay');
     const [opsSettings, models, orgs, servedSet] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
@@ -3321,7 +3439,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const adminSettingsJson = `${JSON.stringify(adminSettingsObj, null, 2)}\n`;
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     let safeBrokerUrl: string;
     let safeGatewayUrl: string;
     let safeSetupBaseUrl: string;

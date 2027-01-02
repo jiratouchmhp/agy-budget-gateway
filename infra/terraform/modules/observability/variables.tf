@@ -47,7 +47,7 @@ variable "soc_audit_cmek_key_id" {
 }
 
 variable "prompt_audit_retention_days" {
-  description = "Default table and partition expiration in days for Model Armor SDP-redacted SOC prompt audit records."
+  description = "Default partition expiration in days for Model Armor SDP-redacted SOC prompt audit records."
   type        = number
   default     = 90
 }

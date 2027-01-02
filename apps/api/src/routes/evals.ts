@@ -105,7 +105,10 @@ import {
   validateTaskHarness,
   type StarterTask,
 } from '../services/evalStarterKit.js';
-import { runDeterministicVerification } from '../services/evalVerifiers.js';
+import {
+  EvalRunnerRequiredError,
+  runDeterministicVerification,
+} from '../services/evalVerifiers.js';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import { isNonChatSpecializedModel } from '../services/modelOnboardingService.js';
 
@@ -1905,20 +1908,44 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const validation = await validateTaskHarness({
-      title: draftResult.draft.title,
-      language: draftResult.draft.language,
-      executionMode: draftResult.draft.executionMode,
-      workspaceFiles: draftResult.draft.workspaceFiles,
-      testCode: draftResult.draft.testCode,
-      allowedPackages: draftResult.draft.allowedPackages,
-      schemaColumns: draftResult.draft.schemaColumns,
-    });
+    const warnings = [...draftResult.warnings];
+    let validation;
+    try {
+      validation = await validateTaskHarness({
+        title: draftResult.draft.title,
+        language: draftResult.draft.language,
+        executionMode: draftResult.draft.executionMode,
+        workspaceFiles: draftResult.draft.workspaceFiles,
+        testCode: draftResult.draft.testCode,
+        allowedPackages: draftResult.draft.allowedPackages,
+        schemaColumns: draftResult.draft.schemaColumns,
+      });
+    } catch (err) {
+      if (err instanceof EvalRunnerRequiredError) {
+        warnings.push(err.message);
+        validation = {
+          valid: false,
+          baselineCompiles: false,
+          compilePassed: false,
+          compileDiagnostics: [],
+          baselineTestsPassed: 0,
+          baselineTestsTotal: 0,
+          baselineFailsAsExpected: false,
+          hallucinations: [],
+          durationMs: 0,
+          warnings: [err.message],
+          errors: [err.message],
+          error: err.message,
+        };
+      } else {
+        throw err;
+      }
+    }
 
     return {
       draftCase: draftResult.draft,
       validation,
-      warnings: draftResult.warnings,
+      warnings,
       judgeUsage: draftResult.judgeUsage,
     };
   });
@@ -2052,18 +2079,28 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         .filter((f) => f.content.length > 0);
     }
 
-    const validation = await validateTaskHarness({
-      title: input.title,
-      language: input.language,
-      executionMode: input.executionMode,
-      workspaceFiles: wsChecked.files,
-      testCode: normalizedTestCode,
-      testFiles: normalizedTestFiles,
-      supportFiles,
-      allowedPackages: input.allowedPackages,
-      schemaColumns: input.schemaColumns,
-    });
-    return validation;
+    try {
+      const validation = await validateTaskHarness({
+        title: input.title,
+        language: input.language,
+        executionMode: input.executionMode,
+        workspaceFiles: wsChecked.files,
+        testCode: normalizedTestCode,
+        testFiles: normalizedTestFiles,
+        supportFiles,
+        allowedPackages: input.allowedPackages,
+        schemaColumns: input.schemaColumns,
+      });
+      return validation;
+    } catch (err) {
+      if (err instanceof EvalRunnerRequiredError) {
+        return reply.code(503).send({
+          error: err.message,
+          code: err.code,
+        });
+      }
+      throw err;
+    }
   });
 
   // 5a. List Evaluation Suites (canViewModelEvaluations; strict SOC & BU filtering)

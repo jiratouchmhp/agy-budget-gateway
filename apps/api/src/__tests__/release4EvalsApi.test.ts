@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_MODEL_PRICING_MAP,
   EVAL_HARD_MAX_BUDGET_USD,
@@ -27,6 +27,21 @@ import { EvalRunnerJob } from '../services/evalRunnerJob.js';
 import { normalizePlainTestCode, scoreAttempt } from '../services/evalScoring.js';
 import { LiteLlmClient, type FetchImpl } from '../services/litellmClient.js';
 import { createEvalTestOrg, iapHeaders, jsonResponse } from './fixtures/evalOrg.js';
+
+const savedAllowUnsafeEvalVm = { value: undefined as string | undefined };
+
+beforeEach(() => {
+  savedAllowUnsafeEvalVm.value = process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = 'true';
+});
+
+afterEach(() => {
+  if (savedAllowUnsafeEvalVm.value === undefined) {
+    delete process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  } else {
+    process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = savedAllowUnsafeEvalVm.value;
+  }
+});
 
 const JOB = 'projects/acme/locations/us-central1/jobs/eval-runner';
 const LOW: EvalSetting = { modelId: 'gemini-4-hydrogen', effort: 'low' };

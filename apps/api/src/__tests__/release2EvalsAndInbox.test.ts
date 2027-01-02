@@ -747,6 +747,7 @@ describe('Release 2: Evaluations lazy payloads, Inbox security counts, and test/
 
   describe('Item #39: mark simulator and eval calls and exclude from Inbox', () => {
     it('tags simulator calls as tests attributed to the admin, ignores spoofed headers, and excludes test/eval rows from Inbox', async () => {
+      setEnv('ENABLE_GATEWAY_SIMULATOR', 'true');
       const ctx = await makeOrg();
       const { repo } = ctx.built.services;
       await repo.upsertOpsSettings({

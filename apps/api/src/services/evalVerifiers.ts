@@ -1403,6 +1403,24 @@ run().catch((err) => {
 });
 `;
 
+export class EvalRunnerRequiredError extends Error {
+  readonly code = 'EVAL_RUNNER_REQUIRED' as const;
+
+  constructor(
+    message = 'In-process JavaScript evaluation is disabled for security; configure the isolated eval-runner job or set ALLOW_UNSAFE_IN_PROCESS_EVAL_VM=true in local development.',
+  ) {
+    super(message);
+    this.name = 'EvalRunnerRequiredError';
+  }
+}
+
+export function isUnsafeInProcessEvalVmAllowed(): boolean {
+  return (
+    process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM === 'true' &&
+    process.env.NODE_ENV !== 'production'
+  );
+}
+
 interface WorkerExecutionOutput {
   testResults: DeterministicTestResult[];
   testsPassed: number;
@@ -1445,6 +1463,9 @@ async function runStageDIsolatedWorkerTests(
       testsTotal: 0,
       testRunnerError: null,
     };
+  }
+  if (!isUnsafeInProcessEvalVmAllowed()) {
+    throw new EvalRunnerRequiredError();
   }
 
   const modules: Record<string, { code: string; isJson: boolean }> = {};
@@ -1493,6 +1514,7 @@ async function runStageDIsolatedWorkerTests(
     const worker = new Worker(WORKER_SANDBOX_SCRIPT, {
       eval: true,
       execArgv: [],
+      env: {},
       workerData: { modules, testModules },
       resourceLimits: {
         maxOldGenerationSizeMb: WORKER_MAX_OLD_GEN_MB,

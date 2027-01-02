@@ -1522,7 +1522,8 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(vsixRes.statusCode).toBe(200);
     expect(vsixRes.headers['content-type']).toContain('application/vsix');
     expect(vsixRes.headers['content-disposition']).toBe('attachment; filename="agy-connect.vsix"');
-    expect(vsixRes.headers['cache-control']).toBe('public, max-age=300');
+    expect(vsixRes.headers['cache-control']).toBe('private, no-store');
+    expect(String(vsixRes.headers.vary ?? '').toLowerCase()).toContain('x-agy-broker-relay');
     expect(vsixRes.rawPayload.equals(vsixPayload)).toBe(true);
 
     const debRes = await built.app.inject({

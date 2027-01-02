@@ -60,7 +60,7 @@ export function getModelArmorIssueReason(
 
 /**
  * Computes the header status for Prompt protection.
- * Shows green only when the live Model Armor template check succeeded.
+ * Shows green only when enforcement mode is mask and block and the live Model Armor template check succeeded.
  */
 export function resolveGuardrailsPosture({
   mode,
@@ -163,33 +163,37 @@ export function resolveGuardrailsPosture({
     };
   }
 
-  // Security auditor (settings not loaded) or initial loading.
-  if (liveVerified) {
+  // Security auditor (settings not loaded) or initial loading when mode is unavailable.
+  if (!templateInspection && !templateError) {
     return {
       icon: ShieldCheck,
-      tone: 'good',
-      title: 'Mask and block active',
-      detail: [loc, filterSummary ?? 'Masking sensitive data and blocking attacks']
+      tone: 'blue',
+      title: 'Checking prompt protection',
+      detail: 'Verifying the configured Model Armor template and enforcement mode.',
+    };
+  }
+  if (liveVerified) {
+    return {
+      icon: AlertTriangle,
+      tone: 'warn',
+      title: 'Enforcement mode unavailable',
+      detail: [
+        loc,
+        filterSummary,
+        'Template is reachable, but the enforcement mode could not be confirmed.',
+      ]
         .filter(Boolean)
         .join(' · '),
     };
   }
-  if (templateInspection || templateError) {
-    return {
-      icon: AlertTriangle,
-      tone: 'warn',
-      title:
-        templateInspection?.status === 'unconfigured' && !hasTemplate
-          ? 'Model Armor not set up'
-          : 'Prompt protection not verified',
-      detail: issueDetail,
-    };
-  }
   return {
-    icon: ShieldCheck,
-    tone: 'blue',
-    title: 'Prompt protection posture',
-    detail: 'Review active Model Armor filters and recent prompt findings.',
+    icon: AlertTriangle,
+    tone: 'warn',
+    title:
+      templateInspection?.status === 'unconfigured' && !hasTemplate
+        ? 'Model Armor not set up'
+        : 'Prompt protection not verified',
+    detail: issueDetail,
   };
 }
 
@@ -312,17 +316,18 @@ export function GuardrailsPage() {
     : null;
   const protectionSpan = can.canViewSocPromptAudit ? 4 : 12;
 
-  const protectionOff = settings?.modelArmorMode === 'disabled';
+  const effectiveMode = settings?.modelArmorMode ?? templateInspection?.modelArmorMode;
+  const protectionOff = effectiveMode === 'disabled';
 
   const posture = useMemo(
     () =>
       resolveGuardrailsPosture({
-        mode: settings?.modelArmorMode,
+        mode: effectiveMode,
         templateInspection,
         templateLoading,
         templateError,
       }),
-    [settings?.modelArmorMode, templateInspection, templateLoading, templateError],
+    [effectiveMode, templateInspection, templateLoading, templateError],
   );
 
   return (

@@ -8,6 +8,7 @@ import { buildApp, type BuiltApp } from '../server.js';
 import { SESSION_COOKIE_NAME, createSessionToken } from '../services/sessionAuth.js';
 
 const TEST_SESSION_SECRET = 'pr40-setup-otlp-test-secret-0123456789abcdef';
+const TEST_RELAY_SECRET = 'pr40-setup-otlp-relay-secret-0123456789abcdef';
 const GATEWAY_HOST = 'https://gw.example.test';
 const CONTROL_PLANE_HOST = 'https://portal.example.test';
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
@@ -55,6 +56,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
       seedMode: 'demo',
       authMode: 'local_pilot',
       sessionSecret: TEST_SESSION_SECRET,
+      brokerRelaySecret: TEST_RELAY_SECRET,
       gatewayPublicHost: GATEWAY_HOST,
       controlPlaneHost: CONTROL_PLANE_HOST,
       corpCaCertPath: '',
@@ -97,6 +99,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     // 1a. macOS broker
     const macBroker = await fetchBundle(built, adminCookie, 'macos', 'broker', {
       'x-agy-broker-relay': '1',
+      'x-agy-relay-secret': TEST_RELAY_SECRET,
     });
     expect(macBroker.os).toBe('macos');
     expect(macBroker.mode).toBe('broker');
@@ -175,6 +178,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     // 2a. Windows broker
     const winBroker = await fetchBundle(built, adminCookie, 'windows', 'broker', {
       'x-agy-broker-relay': '1',
+      'x-agy-relay-secret': TEST_RELAY_SECRET,
     });
     expect(winBroker.os).toBe('windows');
     expect(winBroker.mode).toBe('broker');
@@ -231,6 +235,7 @@ describe('PR40 Track 3: MDM Bundle OTLP Telemetry Provisioning & Static Kit Pari
     // 3a. Linux broker
     const linuxBroker = await fetchBundle(built, adminCookie, 'linux', 'broker', {
       'x-agy-broker-relay': '1',
+      'x-agy-relay-secret': TEST_RELAY_SECRET,
     });
     expect(linuxBroker.os).toBe('linux');
     expect(linuxBroker.mode).toBe('broker');

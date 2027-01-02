@@ -801,6 +801,7 @@ export const ModelArmorTemplateOptionSchema = z.object({
 });
 
 export const ModelArmorTemplateInspectionResponseSchema = ModelArmorFilterStateSchema.extend({
+  modelArmorMode: ModelArmorModeSchema.optional(),
   status: ModelArmorInspectionStatusSchema,
   templateId: z.string().nullable(),
   location: z.string().nullable(),
@@ -1532,6 +1533,22 @@ export const SAFE_PARTNER_SERVICE_NAME_REGEX =
 /** Strictly validates GCP Secret Manager resource references (`projects/<project>/secrets/<secret>[/versions/<num|latest>]`). */
 export const SAFE_SECRET_MANAGER_REF_REGEX =
   /^projects\/[a-z0-9-]{4,64}\/secrets\/[A-Za-z0-9_-]{3,128}(\/versions\/([0-9]+|latest))?$/;
+
+/** Strictly validates Model Armor short template IDs without path traversal or URL metacharacters. */
+export const SAFE_MODEL_ARMOR_SHORT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Strictly validates full Model Armor template resource names (`projects/<project>/locations/<location>/templates/<id>`). */
+export const SAFE_MODEL_ARMOR_RESOURCE_REGEX =
+  /^projects\/([a-z][a-z0-9-]{3,63})\/locations\/([a-z][a-z0-9-]{1,63})\/templates\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+
+export function isValidModelArmorTemplateId(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('..')) return false;
+  return (
+    SAFE_MODEL_ARMOR_SHORT_ID_REGEX.test(trimmed) ||
+    SAFE_MODEL_ARMOR_RESOURCE_REGEX.test(trimmed)
+  );
+}
 
 /**
  * Blocks LiteLLM / shell environment variable interpolation syntax (`os.environ/...` and `${...}`)
@@ -3367,7 +3384,7 @@ export const CodexReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhig
 
 export const OpsSettingsSchema = z.object({
   modelArmorMode: ModelArmorModeSchema,
-  modelArmorTemplateId: z.string().trim().min(1).max(128),
+  modelArmorTemplateId: z.string().trim().min(1).max(288),
   modelArmorToolResultPiAction: ModelArmorToolResultPiActionSchema.optional().default('leave_out'),
   failClosedOnRedisError: z.boolean(),
   slackWebhookUrl: z.string().nullable(),
@@ -3441,7 +3458,16 @@ export const OpsSettingsSchema = z.object({
 
 export const UpdateOpsSettingsInputSchema = z.object({
   modelArmorMode: ModelArmorModeSchema.optional(),
-  modelArmorTemplateId: z.string().trim().min(1).max(128).optional(),
+  modelArmorTemplateId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(288)
+    .refine(isValidModelArmorTemplateId, {
+      message:
+        'Model Armor template ID must be a valid short ID or full projects/<project>/locations/<location>/templates/<id> resource name.',
+    })
+    .optional(),
   modelArmorToolResultPiAction: ModelArmorToolResultPiActionSchema.optional(),
   failClosedOnRedisError: z.boolean().optional(),
   slackWebhookUrl: OptionalNullableUrlSchema.optional(),

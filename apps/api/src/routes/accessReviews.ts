@@ -17,8 +17,11 @@ import {
   type UserRole,
 } from '@agy/shared';
 import type { CreateAccessReviewItemSeed } from '../db/repository.js';
+import { ROLE_PRIVILEGE_RANK } from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
+  isBuAdminAllowedRole,
+  isOrgWideRole,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
@@ -471,14 +474,23 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         });
       }
 
-      if (input.decision === 'downgrade') {
-        const nextRole: UserRole = input.newRole ?? 'developer';
-        if (nextRole === 'org_admin') {
-          return reply.code(400).send({
-            error: 'Downgrade decision cannot assign the org_admin role',
-            code: 'INVALID_ROLE_DOWNGRADE',
-          });
-        }
+      const targetRole: UserRole | null =
+        input.decision === 'downgrade' ? (input.newRole ?? 'developer') : null;
+      if (targetRole === 'org_admin') {
+        return reply.code(400).send({
+          error: 'Downgrade decision cannot assign the org_admin role',
+          code: 'INVALID_ROLE_DOWNGRADE',
+        });
+      }
+      if (
+        auth.authUser?.role === 'bu_admin' &&
+        targetRole &&
+        !isBuAdminAllowedRole(targetRole)
+      ) {
+        return reply.code(403).send({
+          error: 'BU admins can only downgrade users to bu_admin, team_manager, or developer roles',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
       }
 
       const foundItems = await services.repo.getAccessReviewItemsByIds(
@@ -487,28 +499,59 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
       );
       const itemById = new Map(foundItems.map((i) => [i.itemId, i]));
 
-      // Validate BU scope & role-escalation before applying any mutations
-      if (auth.authUser?.role === 'bu_admin') {
-        for (const item of foundItems) {
-          if (item.buId !== auth.authUser.buId) {
+      const uniqueUserIds = Array.from(new Set(foundItems.map((i) => i.userId)));
+      const liveUsers = await Promise.all(
+        uniqueUserIds.map(async (uid) => [uid, await services.repo.getUser(uid)] as const),
+      );
+      const liveUserById = new Map<string, User | null>(liveUsers);
+
+      // Validate live user scope, self-decision, and downgrade privilege rank before any mutations
+      for (const item of foundItems) {
+        const targetUser = liveUserById.get(item.userId) ?? null;
+        if (!targetUser) {
+          if (auth.authUser?.role === 'bu_admin' && item.buId !== auth.authUser.buId) {
             return reply.code(403).send({
               error: 'BU admins can only decide access review items within their own business unit',
               code: 'FORBIDDEN_BU_SCOPE',
             });
           }
-          if (item.currentRole === 'org_admin' && input.decision !== 'certify') {
+          continue;
+        }
+        if (auth.authUser && targetUser.userId === auth.authUser.userId) {
+          return reply.code(403).send({
+            error: 'Reviewers cannot decide their own access review item',
+            code: 'FORBIDDEN_SELF_DECISION',
+          });
+        }
+        if (auth.authUser?.role === 'bu_admin') {
+          if (targetUser.buId !== auth.authUser.buId) {
             return reply.code(403).send({
-              error: 'BU admins cannot demote or revoke organization administrators',
+              error: 'BU admins can only decide access review items within their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (isOrgWideRole(targetUser.role)) {
+            return reply.code(403).send({
+              error: 'BU admins cannot decide access review items for organization-wide roles',
               code: 'FORBIDDEN_ROLE_ESCALATION',
             });
           }
+        }
+        if (
+          item.decision === 'pending' &&
+          input.decision === 'downgrade' &&
+          targetRole &&
+          ROLE_PRIVILEGE_RANK[targetRole] >= ROLE_PRIVILEGE_RANK[targetUser.role]
+        ) {
+          return reply.code(400).send({
+            error: `Downgrade decision must assign a role with strictly lower privilege than '${targetUser.role}'`,
+            code: 'INVALID_ROLE_DOWNGRADE',
+          });
         }
       }
 
       const actorEmail = resolveActorEmail(req, 'ops-admin');
       const decisionNote = input.rationale ?? input.decisionNote ?? null;
-      const targetRole: UserRole | null =
-        input.decision === 'downgrade' ? (input.newRole ?? 'developer') : null;
 
       let updatedCount = 0;
       let revokedKeysCount = 0;
@@ -527,8 +570,12 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
           continue;
         }
 
-        const targetUser = await services.repo.getUser(item.userId);
-        if (input.decision === 'downgrade' && targetUser && targetRole) {
+        const targetUser = liveUserById.get(item.userId) ?? null;
+        if (!targetUser) {
+          skipped.push({ itemId: item.itemId, reason: 'user_not_found' });
+          continue;
+        }
+        if (input.decision === 'downgrade' && targetRole) {
           if (
             await wouldLeaveZeroActiveOrgAdmins(
               services,
@@ -712,65 +759,91 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         });
       }
 
-      if (auth.authUser?.role === 'bu_admin') {
-        if (item.buId !== auth.authUser.buId) {
+      const targetUser = await services.repo.getUser(item.userId);
+      if (!targetUser) {
+        if (auth.authUser?.role === 'bu_admin' && item.buId !== auth.authUser.buId) {
           return reply.code(403).send({
             error: 'BU admins can only decide access review items within their own business unit',
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        if (item.currentRole === 'org_admin' && input.decision !== 'certify') {
+        return reply.code(404).send({
+          error: `Target user '${item.userId}' for access review item '${item.itemId}' no longer exists`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      if (auth.authUser && targetUser.userId === auth.authUser.userId) {
+        return reply.code(403).send({
+          error: 'Reviewers cannot decide their own access review item',
+          code: 'FORBIDDEN_SELF_DECISION',
+        });
+      }
+
+      const nextRole: UserRole | null =
+        input.decision === 'downgrade' ? (input.newRole ?? 'developer') : null;
+
+      if (auth.authUser?.role === 'bu_admin') {
+        if (targetUser.buId !== auth.authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins cannot demote or revoke organization administrators',
+            error: 'BU admins can only decide access review items within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (isOrgWideRole(targetUser.role)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot decide access review items for organization-wide roles',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        if (nextRole && !isBuAdminAllowedRole(nextRole)) {
+          return reply.code(403).send({
+            error: 'BU admins can only downgrade users to bu_admin, team_manager, or developer roles',
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
       }
 
-      const targetUser = await services.repo.getUser(item.userId);
       let appliedNewRole: UserRole | null = null;
       let revokedKeysCount = 0;
       let revokedDevicesCount = 0;
 
-      if (input.decision === 'downgrade') {
-        const nextRole: UserRole = input.newRole ?? 'developer';
-        if (nextRole === 'org_admin') {
+      if (input.decision === 'downgrade' && nextRole) {
+        if (
+          nextRole === 'org_admin' ||
+          ROLE_PRIVILEGE_RANK[nextRole] >= ROLE_PRIVILEGE_RANK[targetUser.role]
+        ) {
           return reply.code(400).send({
-            error: 'Downgrade decision cannot assign the org_admin role',
+            error:
+              nextRole === 'org_admin'
+                ? 'Downgrade decision cannot assign the org_admin role'
+                : `Downgrade decision must assign a role with strictly lower privilege than '${targetUser.role}'`,
             code: 'INVALID_ROLE_DOWNGRADE',
           });
         }
-        if (targetUser) {
-          if (
-            await wouldLeaveZeroActiveOrgAdmins(
-              services,
-              targetUser.userId,
-              nextRole,
-              targetUser.status,
-            )
-          ) {
-            return reply.code(409).send({
-              error:
-                'Cannot demote the last active organization administrator during access certification.',
-              code: 'LAST_ORG_ADMIN_PROTECTED',
-            });
-          }
-          const updatedUser = await services.repo.updateUser(targetUser.userId, {
-            role: nextRole,
+        if (
+          await wouldLeaveZeroActiveOrgAdmins(
+            services,
+            targetUser.userId,
+            nextRole,
+            targetUser.status,
+          )
+        ) {
+          return reply.code(409).send({
+            error:
+              'Cannot demote the last active organization administrator during access certification.',
+            code: 'LAST_ORG_ADMIN_PROTECTED',
           });
-          await services.repo.bumpUserSessionVersion(targetUser.userId);
-          if (updatedUser) {
-            await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
-          }
+        }
+        const updatedUser = await services.repo.updateUser(targetUser.userId, {
+          role: nextRole,
+        });
+        await services.repo.bumpUserSessionVersion(targetUser.userId);
+        if (updatedUser) {
+          await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
         }
         appliedNewRole = nextRole;
       } else if (input.decision === 'revoke') {
-        if (auth.authUser && auth.authUser.userId === item.userId) {
-          return reply.code(409).send({
-            error: 'Reviewers cannot revoke their own account during access certification.',
-            code: 'SELF_OFFBOARD_FORBIDDEN',
-          });
-        }
         if (targetUser) {
           if (
             await wouldLeaveZeroActiveOrgAdmins(

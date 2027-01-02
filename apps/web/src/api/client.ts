@@ -102,6 +102,7 @@ import type {
   MdmConfigProfile,
   MfaEnrollResponse,
   MfaVerifyResponse,
+  ModelArmorMode,
   ModelArmorTemplateInspectionResponse,
   ModelArmorTemplateOption,
   ModelArmorVerdict,
@@ -2158,6 +2159,7 @@ export async function getOpsHealthSummary(
 export type ModelArmorTemplateInspection = ModelArmorTemplateInspectionResponse & {
   liveVerified?: boolean;
   reason?: string | null;
+  modelArmorMode?: ModelArmorMode;
 };
 
 export async function getModelArmorTemplate(opts?: {

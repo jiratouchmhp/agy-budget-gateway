@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EvalWorkspaceFile } from '@agy/shared';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import {
@@ -18,6 +18,21 @@ function applyPatchFiles(
   }
   return [...map.entries()].map(([path, content]) => ({ path, content }));
 }
+
+const savedAllowUnsafeEvalVm = { value: undefined as string | undefined };
+
+beforeEach(() => {
+  savedAllowUnsafeEvalVm.value = process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = 'true';
+});
+
+afterEach(() => {
+  if (savedAllowUnsafeEvalVm.value === undefined) {
+    delete process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM;
+  } else {
+    process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM = savedAllowUnsafeEvalVm.value;
+  }
+});
 
 describe('Task file path check', () => {
   it('sanitizes valid relative paths and rejects traversal, absolute, null-byte, and oversized paths', () => {
