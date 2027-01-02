@@ -7,6 +7,7 @@ import {
   type EvalMeasure,
   type SettingResult,
 } from '@agy/shared';
+import { useDisplayCurrency } from '../../../session';
 import { Card } from '../../ui/Card';
 import { Segmented } from '../../ui/KpiTabs';
 import { SeriesPathChart, type PathSeries } from '../../viz';
@@ -51,9 +52,10 @@ export function effortSeries(view: EvalView, measure: EvalMeasure): PathSeries[]
 
 /** Is paying more worth it? Solved tasks against cost, time, tokens or steps. */
 export function TradeoffCard({ view, span }: { view: EvalView; span: 6 | 7 | 12 }) {
+  const { currency, rate } = useDisplayCurrency();
   const [measure, setMeasure] = useState<EvalMeasure>('cost');
   const m = MEASURES[measure];
-  const series = useMemo(() => effortSeries(view, measure), [view, measure]);
+  const series = useMemo(() => effortSeries(view, measure), [view, measure, currency, rate]);
   const xs = series.flatMap((s) => s.points.map((p) => p.x));
   const wide = xs.length > 0 && Math.max(...xs) > Math.min(...xs) * WIDE_SPREAD;
   const sTicks = measure === 'steps' && !wide ? stepTicks(xs) : undefined;

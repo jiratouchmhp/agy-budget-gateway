@@ -42,7 +42,7 @@ vi.mock('../components/finops/useRequest', () => ({
   },
 }));
 
-vi.mock('../components/home/useLoad', () => ({
+vi.mock('../components/ui/useLoad', () => ({
   useLoad: (key: string | null) => {
     if (key && key.startsWith('exec-traj')) return mockLoadState;
     return { data: null, loading: false, error: null, reload: () => {} };

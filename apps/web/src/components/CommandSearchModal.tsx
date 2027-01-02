@@ -8,6 +8,7 @@ import { MENU, PAGES, allowedViews, canOpenPage, type PageId, type RouteInput } 
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 import { formatProviderLabel, formatSpendPrecise } from '../utils/format';
+import { getSearchShortcutLabel, isMacPlatform, lockBodyScroll, trapFocusTab } from '../utils/overlay';
 import { PAGE_ICONS } from './pageIcons';
 import { IconTile } from './ui/Chip';
 import { colorFor } from './ui/colors';
@@ -104,25 +105,56 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [selected, setSelected] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const listId = useId();
   const q = query.trim().toLowerCase();
+  const shortcutLabel = getSearchShortcutLabel();
 
   useClosingCopy(rootRef);
   const canSearchPeople = canOpenPage('people', access);
 
   useEffect(() => {
-    const before = document.activeElement as HTMLElement | null;
-    inputRef.current?.focus();
+    const unlockScroll = lockBodyScroll();
+    const before =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    inputRef.current?.focus?.();
+
+    const handleDialogKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab') {
+        trapFocusTab(e, dialogRef.current);
+      }
+    };
+    document.addEventListener('keydown', handleDialogKey);
+
+    const ctrl = new AbortController();
     if (canOpenPage('models', access)) {
-      getModels()
-        .then(setModels)
-        .catch(() => setModels([]));
+      getModels({ signal: ctrl.signal })
+        .then((res) => {
+          if (!ctrl.signal.aborted) setModels(res);
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) setModels([]);
+        });
     } else {
       setModels([]);
     }
-    return () => before?.focus?.();
+    return () => {
+      ctrl.abort();
+      document.removeEventListener('keydown', handleDialogKey);
+      unlockScroll();
+      before?.focus?.();
+    };
   }, [access]);
 
   useEffect(() => {
@@ -131,16 +163,25 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
       setSearching(false);
       return;
     }
-    let current = true;
+    const ctrl = new AbortController();
     setSearching(true);
     const timer = window.setTimeout(() => {
-      getPaginatedUsers({ q, page: 1, pageSize: MAX_PER_GROUP, sortBy: 'spend_desc' })
-        .then((res) => current && setPeople(res))
-        .catch(() => current && setPeople(null))
-        .finally(() => current && setSearching(false));
+      getPaginatedUsers(
+        { q, page: 1, pageSize: MAX_PER_GROUP, sortBy: 'spend_desc' },
+        { signal: ctrl.signal },
+      )
+        .then((res) => {
+          if (!ctrl.signal.aborted) setPeople(res);
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) setPeople(null);
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setSearching(false);
+        });
     }, 180);
     return () => {
-      current = false;
+      ctrl.abort();
       window.clearTimeout(timer);
     };
   }, [canSearchPeople, q]);
@@ -305,11 +346,8 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
     navigate(result.to);
   }
 
-  function onKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+  function onInputKeyDown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (flat.length > 0) {
         setSelected((at + (e.key === 'ArrowDown' ? 1 : -1) + flat.length) % flat.length);
@@ -317,9 +355,6 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
     } else if (e.key === 'Enter') {
       e.preventDefault();
       choose(flat[at]);
-    } else if (e.key === 'Tab') {
-      // The field is the only stop. Results are reached with the arrow keys.
-      e.preventDefault();
     }
   }
 
@@ -332,9 +367,11 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Search"
+        aria-keyshortcuts={isMacPlatform() ? 'Meta+K' : 'Control+K'}
         data-testid="command-search-modal"
         className="anim-pop w-full max-w-xl overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--shadow-floating)]"
       >
@@ -351,7 +388,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
             placeholder="Search pages, people, teams and models"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={onKeyDown}
+            onKeyDown={onInputKeyDown}
             className="w-full bg-transparent text-lead text-ink placeholder:text-muted focus:outline-none"
           />
           <button
@@ -413,6 +450,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
             ['↑↓', 'Move'],
             ['↵', 'Open'],
             ['Esc', 'Close'],
+            [shortcutLabel, 'Toggle'],
           ].map(([key, what]) => (
             <span key={key} className="flex items-center gap-1.5">
               <kbd className="rounded-[5px] border border-line bg-card px-[5px] leading-[18px]">{key}</kbd>

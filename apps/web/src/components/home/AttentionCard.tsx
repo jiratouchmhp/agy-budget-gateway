@@ -8,7 +8,7 @@ import { Card, type CardProps } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { ApproveDialog } from './ApproveDialog';
-import type { Loaded } from './useLoad';
+import type { Loaded } from '../ui/useLoad';
 
 export const ATTENTION_ROWS = 5;
 

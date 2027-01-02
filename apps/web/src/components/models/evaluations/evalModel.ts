@@ -30,22 +30,50 @@ import {
   type UntestedResult,
 } from '@agy/shared';
 import { isEvalRunActive } from '../../../api/evals';
+import {
+  formatDisplayCurrency,
+  getActiveDisplayCurrency,
+  isLocalDisplayCurrencyActive,
+} from '../../../utils/format';
 import { inferVendorFromModel } from '../../icons/BrandIcons';
 
 // Numbers -------------------------------------------------------------------
 
-/** "$0.09", "$0.053", "$82.10", "<$0.001". */
+/** Formats a USD amount in the active org display currency (e.g. "$0.09", "$0.053", "$82.10", "<$0.001"). */
 export function usd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  if (v <= 0) return '$0.00';
-  if (v < 0.001) return '<$0.001';
-  if (v < 0.1) return `$${v.toFixed(3).replace(/0$/, '')}`;
-  return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (isLocalDisplayCurrencyActive()) {
+    if (v <= 0) return formatDisplayCurrency(0);
+    const { currency, rate } = getActiveDisplayCurrency();
+    const local = v * rate;
+    if (currency === 'JPY' || currency === 'IDR') {
+      if (local < 0.01) return `<${formatDisplayCurrency(0.01 / rate, { decimals: 2 })}`;
+      if (local < 1) return formatDisplayCurrency(v, { decimals: 2 });
+      return formatDisplayCurrency(v, { decimals: 0 });
+    }
+    if (local < 0.001) return `<${formatDisplayCurrency(0.001 / rate, { decimals: 3 })}`;
+    if (local < 0.1) return formatDisplayCurrency(v, { decimals: 3 }).replace(/0$/, '');
+    if (local < 100) return formatDisplayCurrency(v, { decimals: 2 });
+    return formatDisplayCurrency(v);
+  }
+  if (v <= 0) return formatDisplayCurrency(0, { decimals: 2 });
+  if (v < 0.001) return `<${formatDisplayCurrency(0.001, { decimals: 3 })}`;
+  if (v < 0.1) return formatDisplayCurrency(v, { decimals: 3 }).replace(/0$/, '');
+  return formatDisplayCurrency(v, { decimals: 2 });
 }
 
-/** "$2", "$2.50". */
+/** Compact currency string without trailing ".00" for whole-unit values (e.g. "$2", "$2.50"). */
 export function usdShort(v: number): string {
-  return Number.isInteger(v) ? `$${v.toLocaleString('en-US')}` : usd(v);
+  if (!Number.isFinite(v)) return '—';
+  if (isLocalDisplayCurrencyActive()) {
+    const { rate } = getActiveDisplayCurrency();
+    const local = v * rate;
+    if (Number.isFinite(local) && Math.abs(local - Math.round(local)) < 1e-6) {
+      return formatDisplayCurrency(v, { decimals: 0 });
+    }
+    return usd(v);
+  }
+  return Number.isInteger(v) ? formatDisplayCurrency(v, { decimals: 0 }) : usd(v);
 }
 
 /** "45s", "1m 10s", "1h 05m". */
@@ -742,7 +770,7 @@ export function formatPointsDelta(pts: number): string {
 export function formatCostDelta(usdDelta: number | null, pctDelta: number | null): string {
   if (usdDelta === null || !Number.isFinite(usdDelta)) return 'N/A';
   const abs = Math.abs(usdDelta);
-  if (abs < 0.0005) return '$0.00';
+  if (abs < 0.0005) return usd(0);
   const sign = usdDelta > 0 ? '+' : '-';
   const pct =
     pctDelta !== null && Number.isFinite(pctDelta) && Math.round(pctDelta) !== 0

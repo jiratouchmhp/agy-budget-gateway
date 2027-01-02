@@ -1,10 +1,12 @@
-import { startTransition, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Info, Share2, TriangleAlert } from 'lucide-react';
 import { describeMonth, type HomeSummaryResponse, type MonthSummaryResult, type ScopeType, type SeriesKind, type UserRole } from '@agy/shared';
 import { buildExecutiveReportUrl, getPaginatedUsers, getUsageAnalytics } from '../api/client';
 import { getHomeSummary } from '../api/home';
 import { getInbox } from '../api/inbox';
 import { getSeries } from '../api/series';
+import { downloadExportFile } from '../components/costs/costsUtils';
+import { ExportErrorBanner } from '../components/costs/parts';
 import { AttentionCard, ATTENTION_ROWS } from '../components/home/AttentionCard';
 import { ChangeCard } from '../components/home/ChangeCard';
 import { ExecutiveCompareCard } from '../components/home/ExecutiveCompareCard';
@@ -12,7 +14,7 @@ import { SetupCard, isNewInstallation, setupSteps } from '../components/home/Set
 import { ModelsCard, SavingsCard } from '../components/home/SmallCards';
 import { SpendCard } from '../components/home/SpendCard';
 import { TeamsCard } from '../components/home/TeamsCard';
-import { useLoad } from '../components/home/useLoad';
+import { useLoad } from '../components/ui/useLoad';
 import { useToast } from '../components/ToastProvider';
 import { Card, Grid, Outlook, type CardProps } from '../components/ui/Card';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
@@ -215,9 +217,41 @@ export function HomePage() {
     [home, currency, exchangeRateToUsd],
   );
 
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const handleOpenExecutiveReport = useCallback(
+    async (url: string) => {
+      setExportError(null);
+      setExporting(true);
+      try {
+        const result = await downloadExportFile(url, 'executive-report.html', {
+          openInNewTab: true,
+          openServerUrl: true,
+        });
+        if (!result.ok) {
+          setExportError(result.error);
+          pushToast({ variant: 'error', title: 'Could not open executive report', description: result.error });
+        }
+      } finally {
+        setExporting(false);
+      }
+    },
+    [pushToast],
+  );
+
   const reportScopeType = scope?.scopeType ?? scopeType;
   const reportScopeId = scope?.scopeId ?? scopeId;
   const canPrint = role === null || role === 'org_admin' || role === 'bu_admin' || role === 'finops_viewer';
+  const executiveReportUrl =
+    canPrint && reportScopeType && reportScopeId && reportScopeType !== 'user'
+      ? buildExecutiveReportUrl({ scopeType: reportScopeType, scopeId: reportScopeId, range: 'mtd', month, format: 'html' })
+      : undefined;
+
+  useEffect(() => {
+    setExportError(null);
+  }, [executiveReportUrl]);
+
   const shareItems: MenuItem[] = [
     {
       id: 'copy-link',
@@ -230,13 +264,14 @@ export function HomePage() {
         navigator.clipboard.writeText(window.location.href).then(() => pushToast({ variant: 'success', title: 'Link copied' }), failed);
       },
     },
-    ...(canPrint && reportScopeType && reportScopeId && reportScopeType !== 'user'
+    ...(executiveReportUrl
       ? [
           {
             id: 'executive-report',
             label: 'Executive report',
             hint: 'Printable summary for leadership review',
-            href: buildExecutiveReportUrl({ scopeType: reportScopeType, scopeId: reportScopeId, range: 'mtd', month, format: 'html' }),
+            disabled: exporting,
+            onSelect: () => void handleOpenExecutiveReport(executiveReportUrl),
           },
         ]
       : []),
@@ -300,6 +335,9 @@ export function HomePage() {
         scopeLabel={scope?.scopeType === 'user' ? scope.scopeName : undefined}
         actions={<MenuButton label="Share" leadIcon={Share2} items={shareItems} testId="home-share-menu" />}
       />
+      {exportError ? (
+        <ExportErrorBanner message={exportError} onDismiss={() => setExportError(null)} testId="home-export-error" />
+      ) : null}
       {treeError && !home ? <LoadError what="Organization hierarchy" detail={treeError} onRetry={() => void reloadTree()} /> : null}
       {home && summary ? (
         <>

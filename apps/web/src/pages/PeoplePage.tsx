@@ -8,6 +8,8 @@ import {
 } from '../api/client';
 import type { DirectoryPerson } from '../components/budgets/budgetsUtils';
 import { useBudgetUnits } from '../components/budgets/useBudgetTree';
+import { downloadExportFile } from '../components/costs/costsUtils';
+import { ExportErrorBanner } from '../components/costs/parts';
 import { UserIdentitiesDrawer } from '../components/identity/UserIdentitiesDrawer';
 import { PaginationBar } from '../components/PaginationBar';
 import { ConfirmPeopleDialog } from '../components/people/ConfirmPeopleDialog';
@@ -48,6 +50,8 @@ export function PeoplePage() {
     email,
     buId,
     teamId: ownTeamId,
+    tree,
+    treeError,
     capabilities,
     reloadTree,
     refreshInbox,
@@ -86,6 +90,8 @@ export function PeoplePage() {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlyMap<string, DirectoryPerson>>(() => new Map());
   const [idpSources, setIdpSources] = useState<IdpSourceConfig[]>([]);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const clearSelection = useCallback(() => setSelected(new Map()), []);
 
   const query = useMemo(
@@ -303,10 +309,19 @@ export function PeoplePage() {
       : []),
     {
       id: 'export-csv',
-      label: 'Export CSV',
+      label: exporting ? 'Exporting…' : 'Export CSV',
       hint: 'Everyone in the current filter',
       icon: Download,
-      href: buildUsersExportCsvUrl(query),
+      disabled: exporting,
+      onSelect: () => {
+        if (exporting) return;
+        setExporting(true);
+        setExportError(null);
+        void downloadExportFile(buildUsersExportCsvUrl(query), 'agy-people.csv').then((result) => {
+          setExporting(false);
+          if (!result.ok) setExportError(result.error);
+        });
+      },
     },
   ];
 
@@ -343,6 +358,22 @@ export function PeoplePage() {
           </>
         }
       />
+
+      {treeError && !tree ? (
+        <LoadError
+          what="Organization units"
+          detail={treeError}
+          onRetry={() => void reloadTree()}
+        />
+      ) : null}
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="people-export-error"
+        />
+      ) : null}
 
       <Grid>
         <PeopleDirectoryCharts

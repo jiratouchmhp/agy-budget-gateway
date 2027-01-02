@@ -724,7 +724,7 @@ export function inferVendorFromModel(
   if (lower.includes('azure')) {
     return 'azure_openai';
   }
-  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3') || lower.includes('o4')) {
+  if (/(^|[-_/.:])(chatgpt|gpt|codex)(?=\d|[-_/.:]|$)|(^|[-_/.:])o[134](?=[-_/.:]|$)/.test(lower)) {
     return 'openai';
   }
   if (lower.includes('grok')) {
@@ -776,25 +776,25 @@ export function ModelVendorIcon({
   const resolved = inferVendorFromModel(modelId, provider);
 
   const colorMap: Record<ModelProvider, { text: string; bg: string }> = {
-    google: { text: 'text-[#3186ff]', bg: 'bg-well' },
-    anthropic: { text: 'text-[#d97757]', bg: 'bg-well' },
+    google: { text: 'text-[#3186ff] dark:text-[#60a5fa]', bg: 'bg-well' },
+    anthropic: { text: 'text-[#d97757] dark:text-[#f09a7e]', bg: 'bg-well' },
     openai: { text: 'text-ink', bg: 'bg-well' },
     xai: { text: 'text-ink', bg: 'bg-well' },
-    meta: { text: 'text-[#0082fb]', bg: 'bg-well' },
-    mistral: { text: 'text-[#ea580c]', bg: 'bg-well' },
-    deepseek: { text: 'text-[#2563eb]', bg: 'bg-well' },
-    azure_openai: { text: 'text-[#0078d4]', bg: 'bg-well' },
+    meta: { text: 'text-[#0082fb] dark:text-[#60a5fa]', bg: 'bg-well' },
+    mistral: { text: 'text-[#ea580c] dark:text-[#fb923c]', bg: 'bg-well' },
+    deepseek: { text: 'text-[#2563eb] dark:text-[#60a5fa]', bg: 'bg-well' },
+    azure_openai: { text: 'text-[#0078d4] dark:text-[#38bdf8]', bg: 'bg-well' },
     custom_openai: { text: 'text-mid', bg: 'bg-well' },
-    qwen: { text: 'text-[#615ced]', bg: 'bg-well' },
-    aws_bedrock: { text: 'text-[#d97706]', bg: 'bg-well' },
-    groq: { text: 'text-[#f55036]', bg: 'bg-well' },
-    together: { text: 'text-[#0284c7]', bg: 'bg-well' },
-    openrouter: { text: 'text-[#64748b]', bg: 'bg-well' },
-    ai21: { text: 'text-[#7c3aed]', bg: 'bg-well' },
-    zai: { text: 'text-[#0ea5e9]', bg: 'bg-well' },
-    writer: { text: 'text-[#4f46e5]', bg: 'bg-well' },
-    moonshot: { text: 'text-[#0f766e]', bg: 'bg-well' },
-    minimax: { text: 'text-[#e11d48]', bg: 'bg-well' },
+    qwen: { text: 'text-[#615ced] dark:text-[#a5b4fc]', bg: 'bg-well' },
+    aws_bedrock: { text: 'text-[#d97706] dark:text-[#fbbf24]', bg: 'bg-well' },
+    groq: { text: 'text-[#f55036] dark:text-[#fb923c]', bg: 'bg-well' },
+    together: { text: 'text-[#0284c7] dark:text-[#38bdf8]', bg: 'bg-well' },
+    openrouter: { text: 'text-[#64748b] dark:text-[#cbd5e1]', bg: 'bg-well' },
+    ai21: { text: 'text-[#7c3aed] dark:text-[#c4b5fd]', bg: 'bg-well' },
+    zai: { text: 'text-[#0ea5e9] dark:text-[#38bdf8]', bg: 'bg-well' },
+    writer: { text: 'text-[#4f46e5] dark:text-[#a5b4fc]', bg: 'bg-well' },
+    moonshot: { text: 'text-[#0f766e] dark:text-[#2dd4bf]', bg: 'bg-well' },
+    minimax: { text: 'text-[#e11d48] dark:text-[#fda4af]', bg: 'bg-well' },
     vertex_partner: { text: 'text-plot', bg: 'bg-well' },
   };
   const palette = colorMap[resolved] ?? colorMap.vertex_partner;

@@ -12,6 +12,7 @@ import {
   type UserRole,
 } from '@agy/shared';
 import {
+  clearHierarchyRequestCache,
   getAuthMethods,
   getCapabilities,
   getHealth,
@@ -27,7 +28,7 @@ import {
 import { getInbox } from './api/inbox';
 import { AccessPendingScreen, IapSignInRequiredScreen, SessionExpiredDialog } from './components/AccessScreens';
 import { CommandSearchModal } from './components/CommandSearchModal';
-import { ErrorBanner, LoadingLedger } from './components/PageState';
+import { ErrorBanner, LoadingLedger, PageErrorBoundary } from './components/PageState';
 import { MobileTopBar, Sidebar } from './components/Sidebar';
 import { ThemeProvider } from './components/ThemeProvider';
 import { ToastProvider, useToast } from './components/ToastProvider';
@@ -38,6 +39,12 @@ import {
   readDeviceApproval,
   type DeviceApprovalRequest,
 } from './deviceApproval';
+import {
+  LOCALE_CHANGE_EVENT,
+  LOCALE_STORAGE_KEY,
+  readStoredLocale,
+  type PortalLocale,
+} from './i18n/portalCopy';
 import { RouterProvider, useRouter } from './router';
 import {
   PAGES,
@@ -50,9 +57,16 @@ import {
   type AccessContext,
   type Route,
 } from './routes';
-import { SessionContext, type Session } from './session';
+import {
+  DisplayCurrencyProvider,
+  SessionContext,
+  createCoalescedLoader,
+  shouldResetSessionDerivedState,
+  type Session,
+  type SessionIdentity,
+} from './session';
 import { cn } from './utils/cn';
-import { setActiveDisplayCurrency } from './utils/format';
+import { setActiveDisplayCurrency, setActiveDisplayTimeZone } from './utils/format';
 
 let homePageModulePromise: Promise<{ default: typeof import('./pages/HomePage').HomePage }> | null =
   null;
@@ -155,33 +169,6 @@ function PageOutlet({ page }: { page: Route['page'] }) {
   }
 }
 
-class PageErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  { message: string | null }
-> {
-  state = { message: null as string | null };
-
-  static getDerivedStateFromError(error: Error) {
-    return { message: error.message || 'Unexpected error' };
-  }
-
-  render() {
-    if (this.state.message === null) return this.props.children;
-    return (
-      <div role="alert" className="ledger-surface p-6">
-        <h1 className="text-title font-semibold text-ink">This page stopped working</h1>
-        <p className="mt-1 max-w-[72ch] text-body text-mid">
-          Nothing was changed. Load it again, and if it still fails, send your administrator this
-          message: {this.state.message}
-        </p>
-        <button type="button" onClick={() => window.location.reload()} className="ledger-btn-secondary mt-4">
-          Load again
-        </button>
-      </div>
-    );
-  }
-}
-
 interface Boot {
   capabilities: OpsCapabilities;
   whoAmI: PortalWhoAmIResponse;
@@ -208,34 +195,80 @@ function Console() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [pageBarSlot, setPageBarSlot] = useState<HTMLElement | null>(null);
+  const [portalLocale, setPortalLocale] = useState<PortalLocale>(() => readStoredLocale());
+  const lastIdentityRef = useRef<SessionIdentity | null>(null);
+  const sessionGenRef = useRef(0);
+  const treeAbortRef = useRef<AbortController | null>(null);
+  const inboxAbortRef = useRef<AbortController | null>(null);
+  const redirected = useRef<string | null>(null);
 
-  const load = useCallback(async (showSpinner: boolean) => {
-    if (showSpinner) setBooting(true);
-    setBootError(null);
-    try {
-      const [capabilities, whoAmI, health, authMethods] = await Promise.all([
-        getCapabilities(),
-        getPortalWhoAmI(),
-        getHealth().catch(() => null),
-        getAuthMethods().catch(() => null),
-      ]);
-      setActiveDisplayCurrency(capabilities.displayCurrency, capabilities.exchangeRateToUsd);
-      let finished = whoAmI.onboardingCompleted ?? capabilities.onboardingCompleted;
-      if (
-        whoAmI.authenticated &&
-        whoAmI.user?.role === 'org_admin' &&
-        whoAmI.user.mustChangePassword !== true
-      ) {
-        finished = (await getOnboardingStatus().catch(() => null))?.completed ?? finished;
-      }
-      setSetupFinished(finished);
-      setBoot({ capabilities, whoAmI, health, authMethods });
-    } catch (err) {
-      setBootError(err instanceof Error ? err.message : 'The console could not reach its server.');
-    } finally {
-      setBooting(false);
-    }
+  const invalidateSessionFetches = useCallback(() => {
+    sessionGenRef.current += 1;
+    treeAbortRef.current?.abort();
+    treeAbortRef.current = null;
+    inboxAbortRef.current?.abort();
+    inboxAbortRef.current = null;
   }, []);
+
+  const abortAndResetSessionData = useCallback(() => {
+    invalidateSessionFetches();
+    clearHierarchyRequestCache();
+    setTree(null);
+    setTreeError(null);
+    setInboxCounts(null);
+    setInboxSettled(false);
+    setActiveDisplayTimeZone('UTC');
+    redirected.current = null;
+  }, [invalidateSessionFetches]);
+
+  const bootLoader = useMemo(() => {
+    const loader = createCoalescedLoader<[boolean]>(async (generation, showSpinner) => {
+      if (showSpinner) setBooting(true);
+      setBootError(null);
+      try {
+        const [capabilities, whoAmI, health, authMethods] = await Promise.all([
+          getCapabilities(),
+          getPortalWhoAmI(),
+          getHealth().catch(() => null),
+          getAuthMethods().catch(() => null),
+        ]);
+        if (!loader.isCurrent(generation)) return;
+        const nextIdentity: SessionIdentity = {
+          authenticated: whoAmI.authenticated,
+          userId: whoAmI.authenticated ? (whoAmI.user?.userId ?? null) : null,
+          email: whoAmI.authenticated ? (whoAmI.user?.email ?? whoAmI.email ?? null) : null,
+        };
+        if (shouldResetSessionDerivedState(lastIdentityRef.current, nextIdentity)) {
+          abortAndResetSessionData();
+        }
+        lastIdentityRef.current = nextIdentity;
+        setActiveDisplayCurrency(capabilities.displayCurrency, capabilities.exchangeRateToUsd);
+        let finished = whoAmI.onboardingCompleted ?? capabilities.onboardingCompleted;
+        if (
+          whoAmI.authenticated &&
+          whoAmI.user?.role === 'org_admin' &&
+          whoAmI.user.mustChangePassword !== true
+        ) {
+          finished = (await getOnboardingStatus().catch(() => null))?.completed ?? finished;
+          if (!loader.isCurrent(generation)) return;
+        }
+        setSetupFinished(finished);
+        setBoot({ capabilities, whoAmI, health, authMethods });
+      } catch (err) {
+        if (!loader.isCurrent(generation)) return;
+        setBootError(err instanceof Error ? err.message : 'The console could not reach its server.');
+      } finally {
+        if (loader.isCurrent(generation)) setBooting(false);
+      }
+    });
+    return loader;
+  }, [abortAndResetSessionData]);
+
+  const load = useCallback(
+    (showSpinner: boolean, options?: { force?: boolean }) =>
+      bootLoader.run(showSpinner, options),
+    [bootLoader],
+  );
 
   const shouldPreloadHome =
     route?.page === 'home' ||
@@ -251,8 +284,22 @@ function Console() {
   useEffect(() => {
     void load(true);
   }, [load]);
-  useEffect(() => onUnauthorizedSession(() => void load(false)), [load]);
-  useEffect(() => onIapSessionExpired(() => setSessionExpired(true)), []);
+  useEffect(
+    () =>
+      onUnauthorizedSession(() => {
+        invalidateSessionFetches();
+        void load(false);
+      }),
+    [invalidateSessionFetches, load],
+  );
+  useEffect(
+    () =>
+      onIapSessionExpired(() => {
+        invalidateSessionFetches();
+        setSessionExpired(true);
+      }),
+    [invalidateSessionFetches],
+  );
 
   const capabilities = boot?.capabilities ?? null;
   const whoAmI = boot?.whoAmI ?? null;
@@ -304,24 +351,49 @@ function Console() {
   const usesConsole = ready && !approvingDevice && can.canViewOrgAndFinops;
 
   const reloadTree = useCallback(async () => {
+    const gen = sessionGenRef.current;
+    treeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    treeAbortRef.current = ctrl;
     setTreeError(null);
     try {
       const next = await getHierarchy({ includeUsers: false });
+      if (ctrl.signal.aborted || gen !== sessionGenRef.current) return;
       assignUnitColors(next);
+      setActiveDisplayTimeZone(next.organizations[0]?.policy?.resetTimezone || 'UTC');
       setTree(next);
     } catch (err) {
+      if (ctrl.signal.aborted || gen !== sessionGenRef.current) return;
       setTreeError(err instanceof Error ? err.message : 'Units and teams could not be loaded.');
+    } finally {
+      if (treeAbortRef.current === ctrl) treeAbortRef.current = null;
     }
   }, []);
 
+  const modelGardenMaasOnly = capabilities?.modelGardenMaasOnly !== false;
+  const sessionUserId = whoAmI?.user?.userId ?? null;
+  const sessionEmail = whoAmI?.user?.email ?? whoAmI?.email ?? null;
+
   const refreshInbox = useCallback(() => {
-    getInbox({ pageSize: 1 })
-      .then((res) => setInboxCounts(res.counts))
+    const gen = sessionGenRef.current;
+    inboxAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    inboxAbortRef.current = ctrl;
+    getInbox({ pageSize: 1, modelGardenMaasOnly }, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted || gen !== sessionGenRef.current) return;
+        setInboxCounts(res.counts);
+      })
       .catch(() => {
         // The Inbox page reports its own errors. A missing count is not worth a message.
       })
-      .finally(() => setInboxSettled(true));
-  }, []);
+      .finally(() => {
+        if (inboxAbortRef.current === ctrl) inboxAbortRef.current = null;
+        if (!ctrl.signal.aborted && gen === sessionGenRef.current) {
+          setInboxSettled(true);
+        }
+      });
+  }, [modelGardenMaasOnly]);
 
   useEffect(() => {
     if (!usesConsole) return;
@@ -330,8 +402,14 @@ function Console() {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') refreshInbox();
     }, INBOX_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [usesConsole, reloadTree, refreshInbox]);
+    return () => {
+      window.clearInterval(timer);
+      treeAbortRef.current?.abort();
+      treeAbortRef.current = null;
+      inboxAbortRef.current?.abort();
+      inboxAbortRef.current = null;
+    };
+  }, [usesConsole, signedIn, sessionUserId, sessionEmail, reloadTree, refreshInbox]);
 
   // Choose a start page when the address names none. Only a team manager waits briefly for the
   // Inbox count so they can start in Inbox when work is waiting; every other role redirects at once.
@@ -354,7 +432,6 @@ function Console() {
 
   // Send people to a page they may open when an address is meant for another role.
   const allowedRoute = ready && route ? resolveAllowedRoute(route, access, inboxCounts?.all ?? 0) : null;
-  const redirected = useRef<string | null>(null);
   useEffect(() => {
     if (!route || !allowedRoute || sameRoute(route, allowedRoute)) return;
     if (route.page !== allowedRoute.page && redirected.current !== route.page) {
@@ -382,6 +459,38 @@ function Console() {
     }
   }, [mustChangePassword, approvingDevice, ready, allowedRoute]);
 
+  const isLocalizedPortal =
+    Boolean(ready && !approvingDevice && !setupOpen && allowedRoute) &&
+    (allowedRoute!.page === 'me' || allowedRoute!.page === 'connect');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onLocaleChange = (evt: Event) => {
+      const detail = (evt as CustomEvent<PortalLocale>).detail;
+      if (detail === 'en' || detail === 'th') {
+        setPortalLocale(detail);
+      }
+    };
+    const onStorage = (evt: StorageEvent) => {
+      if (evt.key === LOCALE_STORAGE_KEY && (evt.newValue === 'en' || evt.newValue === 'th')) {
+        setPortalLocale(evt.newValue);
+      }
+    };
+    window.addEventListener(LOCALE_CHANGE_EVENT, onLocaleChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(LOCALE_CHANGE_EVENT, onLocaleChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    if (ready && !approvingDevice && !setupOpen && allowedRoute) {
+      document.documentElement.lang = isLocalizedPortal ? portalLocale : 'en';
+    }
+  }, [ready, approvingDevice, setupOpen, allowedRoute, isLocalizedPortal, portalLocale]);
+
   useEffect(() => {
     if (!usesConsole) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -395,26 +504,25 @@ function Console() {
   }, [usesConsole]);
 
   async function handleSignedIn(session: AuthSessionResponse) {
+    invalidateSessionFetches();
     setSetupFinished(session.onboardingCompleted);
     setBreakGlassRequested(false);
     setDevice(readDeviceApproval());
-    await load(false);
+    await load(false, { force: true });
   }
 
   async function handleSignOut() {
     setSigningOut(true);
+    invalidateSessionFetches();
     try {
       await logoutUser();
     } finally {
       setSigningOut(false);
       setSetupOpen(false);
       setBreakGlassRequested(false);
-      setTree(null);
-      setInboxCounts(null);
-      setInboxSettled(false);
-      redirected.current = null;
+      abortAndResetSessionData();
       setMenuOpen(false);
-      await load(false);
+      await load(false, { force: true });
     }
   }
 
@@ -487,14 +595,16 @@ function Console() {
     );
   } else if (needsSignIn) {
     screen = (
-      <Suspense fallback={loading}>
-        <AuthGatePage
-          capabilities={capabilities}
-          authMethods={authMethods}
-          onAuthenticated={handleSignedIn}
-          onExitBreakGlass={() => setBreakGlassRequested(false)}
-        />
-      </Suspense>
+      <PageErrorBoundary variant="screen" resetKey="auth-gate" title="Sign-in stopped working">
+        <Suspense fallback={loading}>
+          <AuthGatePage
+            capabilities={capabilities}
+            authMethods={authMethods}
+            onAuthenticated={handleSignedIn}
+            onExitBreakGlass={() => setBreakGlassRequested(false)}
+          />
+        </Suspense>
+      </PageErrorBoundary>
     );
   } else if (needsIap) {
     screen = (
@@ -520,54 +630,71 @@ function Console() {
     );
   } else if (mustChangePassword) {
     screen = (
-      <Suspense fallback={loading}>
-        <PasswordRotationScreen
-          email={session.email ?? ''}
-          displayName={whoAmI?.user?.displayName ?? null}
-          isAdmin={whoAmI?.user?.role === 'org_admin'}
-          mfaEnabled={Boolean(whoAmI?.user?.mfaEnabled)}
-          onCompleted={() => void load(false)}
-          onSignOut={() => void handleSignOut()}
-        />
-      </Suspense>
+      <PageErrorBoundary variant="screen" resetKey="password-rotation" title="Password update stopped working">
+        <Suspense fallback={loading}>
+          <PasswordRotationScreen
+            email={session.email ?? ''}
+            displayName={whoAmI?.user?.displayName ?? null}
+            isAdmin={whoAmI?.user?.role === 'org_admin'}
+            mfaEnabled={Boolean(whoAmI?.user?.mfaEnabled)}
+            onCompleted={() => void load(false, { force: true })}
+            onSignOut={() => void handleSignOut()}
+          />
+        </Suspense>
+      </PageErrorBoundary>
     );
   } else if (approvingDevice && device) {
     screen = (
-      <Suspense fallback={loading}>
-        <DeviceApprovalCard
-          initialEnrollmentId={device.enrollmentId}
-          initialUserCode={device.userCode}
-          userEmail={session.email ?? ''}
-          userDisplayName={whoAmI?.user?.displayName ?? null}
-          deploymentProfile={capabilities.deploymentProfile ?? 'enterprise'}
-          onDone={() => {
-            clearDeviceApproval();
-            setDevice(null);
-            navigate({ page: 'me' }, { replace: true });
-          }}
-        />
-      </Suspense>
+      <PageErrorBoundary variant="screen" resetKey="device-approval" title="Device approval stopped working">
+        <Suspense fallback={loading}>
+          <DeviceApprovalCard
+            initialEnrollmentId={device.enrollmentId}
+            initialUserCode={device.userCode}
+            userEmail={session.email ?? ''}
+            userDisplayName={whoAmI?.user?.displayName ?? null}
+            deploymentProfile={capabilities.deploymentProfile ?? 'enterprise'}
+            onDone={() => {
+              clearDeviceApproval();
+              setDevice(null);
+              navigate({ page: 'me' }, { replace: true });
+            }}
+          />
+        </Suspense>
+      </PageErrorBoundary>
     );
   } else if (setupOpen) {
     screen = (
-      <Suspense fallback={loading}>
-        <OnboardingWizardPage
-          adminEmail={session.email ?? undefined}
-          onSkip={() => setSetupOpen(false)}
-          onCompleted={async () => {
-            setSetupFinished(true);
-            setSetupOpen(false);
-            navigate({ page: 'home' });
-            await load(false);
-          }}
-        />
-      </Suspense>
+      <PageErrorBoundary variant="screen" resetKey="onboarding" title="Setup stopped working">
+        <Suspense fallback={loading}>
+          <OnboardingWizardPage
+            adminEmail={session.email ?? undefined}
+            onSkip={() => setSetupOpen(false)}
+            onCompleted={async () => {
+              setSetupFinished(true);
+              setSetupOpen(false);
+              navigate({ page: 'home' });
+              await load(false, { force: true });
+            }}
+          />
+        </Suspense>
+      </PageErrorBoundary>
     );
   } else if (!allowedRoute) {
     screen = loading;
   } else {
+    const skipLabel =
+      isLocalizedPortal && portalLocale === 'th'
+        ? 'ข้ามไปยังเนื้อหา'
+        : 'Skip to content';
     screen = (
       <div className="min-h-screen bg-canvas text-ink lg:flex">
+        <a
+          href="#main"
+          data-testid="skip-to-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-lg focus:bg-card focus:px-3 focus:py-2 focus:text-body focus:shadow-[var(--shadow-popover)]"
+        >
+          {skipLabel}
+        </a>
         {usesConsole ? (
           <Sidebar
             mobileOpen={menuOpen}
@@ -589,7 +716,10 @@ function Console() {
             <div ref={setPageBarSlot} className={cn('z-20 lg:sticky', usesConsole ? 'lg:top-0' : 'lg:top-14')} />
             <div className="mx-auto w-full max-w-[1360px] flex-1 px-4 pt-[18px] pb-10 sm:px-7 lg:pt-[22px] lg:pb-12">
               <PageBarSlot.Provider value={pageBarSlot}>
-                <PageErrorBoundary key={`${allowedRoute.page}/${allowedRoute.view ?? ''}`}>
+                <PageErrorBoundary
+                  key={`${allowedRoute.page}/${allowedRoute.view ?? ''}`}
+                  resetKey={`${allowedRoute.page}/${allowedRoute.view ?? ''}`}
+                >
                   <Suspense fallback={<LoadingLedger rows={4} />}>
                     <PageOutlet page={allowedRoute.page} />
                   </Suspense>
@@ -606,10 +736,15 @@ function Console() {
   }
 
   return (
-    <SessionContext.Provider value={session}>
-      {screen}
-      {sessionExpired ? <SessionExpiredDialog /> : null}
-    </SessionContext.Provider>
+    <DisplayCurrencyProvider
+      currency={capabilities?.displayCurrency}
+      rate={capabilities?.exchangeRateToUsd}
+    >
+      <SessionContext.Provider value={session}>
+        {screen}
+        {sessionExpired ? <SessionExpiredDialog /> : null}
+      </SessionContext.Provider>
+    </DisplayCurrencyProvider>
   );
 }
 
@@ -619,7 +754,9 @@ export function App() {
       <MotionConfig reducedMotion="user">
         <ToastProvider>
           <RouterProvider>
-            <Console />
+            <PageErrorBoundary variant="app" title="The console stopped working">
+              <Console />
+            </PageErrorBoundary>
           </RouterProvider>
         </ToastProvider>
       </MotionConfig>

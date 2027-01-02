@@ -27,6 +27,8 @@ import { getSeries } from '../../api/series';
 import { cn } from '../../utils/cn';
 import { formatRoleLabel } from '../../utils/format';
 import { sanitizePlainText } from '../finops/finopsFormat';
+import { downloadExportFile } from '../costs/costsUtils';
+import { ExportErrorBanner } from '../costs/parts';
 import { PaginationBar } from '../PaginationBar';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
@@ -271,6 +273,8 @@ export function AuditChangesView() {
   const kind = ADMIN_CHANGE_KINDS.find((k) => k === filters.kind) ?? null;
 
   const [pageSize, setPageSize] = useState(25);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const filterKey = JSON.stringify([q, kind, range, day, unitId, fromDate, toDate, timeZone]);
   const [page, setPage] = usePage(filterKey);
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(new Set());
@@ -295,7 +299,7 @@ export function AuditChangesView() {
   };
   const list = useLoad(
     filters.ready ? JSON.stringify([filterKey, page, pageSize]) : null,
-    () => getAdminAuditLogs({ ...query, page, limit: pageSize }),
+    (signal) => getAdminAuditLogs({ ...query, page, limit: pageSize }, { signal }),
     'The admin changes could not be read.',
     true,
   );
@@ -330,6 +334,18 @@ export function AuditChangesView() {
     });
   }
 
+  async function handleExport(format: 'csv' | 'ndjson') {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    const filename = format === 'csv' ? 'agy-admin-audit.csv' : 'agy-admin-audit.ndjson';
+    const result = await downloadExportFile(exportAdminAuditUrl(format, query), filename);
+    setExporting(false);
+    if (!result.ok) {
+      setExportError(result.error);
+    }
+  }
+
   return (
     <div className="space-y-[18px]" data-testid="admin-audit-table">
       <AuditTopRow filters={filters}>
@@ -342,15 +358,35 @@ export function AuditChangesView() {
             }}
           />
           <MenuButton
-            label="Export"
+            label={exporting ? 'Exporting…' : 'Export'}
             testId="audit-changes-export-menu"
             items={[
-              { id: 'csv', label: 'Export CSV', hint: 'For spreadsheets, matching your filters', href: exportAdminAuditUrl('csv', query), disabled: events.length === 0 },
-              { id: 'ndjson', label: 'Export NDJSON', hint: 'Newline-delimited JSON for SIEM and log pipelines', href: exportAdminAuditUrl('ndjson', query), disabled: events.length === 0 },
+              {
+                id: 'csv',
+                label: 'Export CSV',
+                hint: 'For spreadsheets, matching your filters',
+                onSelect: () => void handleExport('csv'),
+                disabled: exporting || events.length === 0,
+              },
+              {
+                id: 'ndjson',
+                label: 'Export NDJSON',
+                hint: 'Newline-delimited JSON for SIEM and log pipelines',
+                onSelect: () => void handleExport('ndjson'),
+                disabled: exporting || events.length === 0,
+              },
             ]}
           />
         </div>
       </AuditTopRow>
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="audit-changes-export-error"
+        />
+      ) : null}
 
       <Grid>
         {perDay && inChart === 0 ? null : (

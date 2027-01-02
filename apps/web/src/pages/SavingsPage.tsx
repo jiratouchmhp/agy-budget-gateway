@@ -20,7 +20,7 @@ import { useSession } from '../session';
 
 export function SavingsPage() {
   const { route } = useRoute();
-  const { access, role } = useSession();
+  const { access, role, treeError, reloadTree } = useSession();
   const scope = useScope();
   const period = usePeriod();
   const views = allowedViews('savings', access);
@@ -66,40 +66,59 @@ export function SavingsPage() {
       <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="savings" views={views} active={view} params={route.params} />
 
-      {data && effHealth.unavailable ? (
-        <UsageUnavailableBanner
-          title={effHealth.title}
-          detail={effHealth.detail}
-          onRetry={() => {
-            efficiency.reload();
-            usage.reload();
-          }}
-          testId="savings-usage-unavailable"
-        />
-      ) : data ? (
-        <div aria-busy={efficiency.loading} className={efficiency.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
-          {effHealth.partial ? (
-            <UsageUnavailableBanner
-              title={effHealth.title}
-              detail={effHealth.detail}
-              onRetry={efficiency.reload}
-              testId="savings-usage-degraded"
-            />
+      {!scope && treeError ? (
+        <LoadError what="Organization hierarchy" detail={treeError} onRetry={() => void reloadTree()} />
+      ) : data && effHealth.unavailable ? (
+        <div className="space-y-[18px]">
+          {efficiency.error ? (
+            <LoadError what="Latest savings figures" detail={efficiency.error} onRetry={efficiency.reload} />
           ) : null}
-          {view === 'plan' ? (
-            <SavingsPlannerView
-              key={`${data.scope.scopeId}:${data.range}:${data.month}`}
-              efficiency={data}
-              commitments={commitments}
-              onPolicyApplied={efficiency.reload}
-            />
-          ) : (
-            <SavingsOpportunitiesView
-              efficiency={data}
-              usage={safeUsage}
-              lengths={lengths}
-            />
-          )}
+          <UsageUnavailableBanner
+            title={effHealth.title}
+            detail={effHealth.detail}
+            onRetry={() => {
+              efficiency.reload();
+              usage.reload();
+            }}
+            testId="savings-usage-unavailable"
+          />
+        </div>
+      ) : data ? (
+        <div className="space-y-[18px]">
+          {efficiency.error ? (
+            <LoadError what="Latest savings figures" detail={efficiency.error} onRetry={efficiency.reload} />
+          ) : null}
+          <div
+            aria-busy={efficiency.loading}
+            className={
+              efficiency.loading || efficiency.error
+                ? 'space-y-[18px] opacity-60 transition-opacity'
+                : 'space-y-[18px] transition-opacity'
+            }
+          >
+            {effHealth.partial ? (
+              <UsageUnavailableBanner
+                title={effHealth.title}
+                detail={effHealth.detail}
+                onRetry={efficiency.reload}
+                testId="savings-usage-degraded"
+              />
+            ) : null}
+            {view === 'plan' ? (
+              <SavingsPlannerView
+                key={`${data.scope.scopeId}:${data.range}:${data.month ?? ''}:${query.from ?? ''}:${query.to ?? ''}`}
+                efficiency={data}
+                commitments={commitments}
+                onPolicyApplied={efficiency.reload}
+              />
+            ) : (
+              <SavingsOpportunitiesView
+                efficiency={data}
+                usage={safeUsage}
+                lengths={lengths}
+              />
+            )}
+          </div>
         </div>
       ) : efficiency.error ? (
         <LoadError what="Savings" detail={efficiency.error} onRetry={efficiency.reload} />

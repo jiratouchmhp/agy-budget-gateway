@@ -19,6 +19,8 @@ import { decideTopUpRequest, withdrawTopUpRequest } from '../../api/topups';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
+import { downloadExportFile } from '../costs/costsUtils';
+import { ExportErrorBanner } from '../costs/parts';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../TopUpDrawer';
@@ -165,16 +167,19 @@ export function AuditRequestsView() {
     filters.ready
       ? JSON.stringify([status, q, day, effectiveBounds.from, effectiveBounds.to, page, pageSize])
       : null,
-    () =>
-      getTopUpsPage({
-        status: status ?? undefined,
-        search: q.trim() || undefined,
-        day: day ?? undefined,
-        from: effectiveBounds.from,
-        to: effectiveBounds.to,
-        page,
-        pageSize,
-      }),
+    (signal) =>
+      getTopUpsPage(
+        {
+          status: status ?? undefined,
+          search: q.trim() || undefined,
+          day: day ?? undefined,
+          from: effectiveBounds.from,
+          to: effectiveBounds.to,
+          page,
+          pageSize,
+        },
+        { signal },
+      ),
     'The budget requests could not be read.',
     true,
   );
@@ -207,6 +212,8 @@ export function AuditRequestsView() {
   const [revokeReason, setRevokeReason] = useState('');
   const [revoking, setRevoking] = useState(false);
   const [topUpDrawerTarget, setTopUpDrawerTarget] = useState<TopUpDrawerTarget | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const [higherRoleByUserId, setHigherRoleByUserId] = useState<ReadonlyMap<string, UserRole>>(
     () => new Map(),
@@ -215,12 +222,15 @@ export function AuditRequestsView() {
 
   const needsHigherRoleLookup = useMemo(() => {
     if (role !== 'team_manager' && role !== 'bu_admin') return false;
-    return rows.some(
-      (r) =>
-        r.scopeType === 'user' &&
-        (r.status === 'pending' ||
-          (r.status === 'approved' && (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()))),
-    );
+    return rows.some((r) => {
+      if (r.scopeType !== 'user') return false;
+      const actionable =
+        r.status === 'pending' ||
+        (r.status === 'approved' && (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()));
+      if (!actionable) return false;
+      const inlineRole = (r as TopUpRequest & { targetUserRole?: UserRole | null; userRole?: UserRole | null });
+      return !inlineRole.targetUserRole && !inlineRole.userRole;
+    });
   }, [role, rows]);
 
   useEffect(() => {
@@ -481,16 +491,25 @@ export function AuditRequestsView() {
           </Link>
         ) : null}
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <a
-            href={exportCsvHref}
-            download
+          <button
+            type="button"
             aria-label="Export CSV"
             data-testid="audit-requests-export-csv"
+            disabled={exporting || total === 0}
+            onClick={() => {
+              if (exporting) return;
+              setExporting(true);
+              setExportError(null);
+              void downloadExportFile(exportCsvHref, 'agy-budget-requests.csv').then((result) => {
+                setExporting(false);
+                if (!result.ok) setExportError(result.error);
+              });
+            }}
             className="ledger-btn-secondary"
           >
             <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Export
-          </a>
+            {exporting ? 'Exporting…' : 'Export'}
+          </button>
           <RefreshButton loading={list.loading || seriesLoad.loading} onClick={reload} />
           {canRequest ? (
             <button
@@ -514,6 +533,14 @@ export function AuditRequestsView() {
           ) : null}
         </div>
       </AuditTopRow>
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="audit-requests-export-error"
+        />
+      ) : null}
 
       <Grid>
         {isEmpty ? null : (

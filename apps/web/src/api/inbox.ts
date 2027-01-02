@@ -8,11 +8,17 @@ import type {
   InboxKind,
   InboxResponse,
   ScopeType,
+  UserRole,
 } from '@agy/shared';
 import { requestJson, toQueryString } from './client';
 
 export type RequestInboxItem = InboxItem & {
   requesterCount?: number;
+  targetUserRole?: UserRole | null;
+};
+
+export type InboxListResponse = Omit<InboxResponse, 'items'> & {
+  items: RequestInboxItem[];
 };
 
 export type RequestInboxItemDetail = InboxItemDetail & {
@@ -34,6 +40,7 @@ export type RequestInboxItemDetail = InboxItemDetail & {
   scopeType?: ScopeType | null;
   scopeId?: string | null;
   scopeName?: string | null;
+  targetUserRole?: UserRole | null;
 };
 
 export interface InboxCloseAllSpendInput {
@@ -50,10 +57,27 @@ export interface InboxParams {
   kind?: InboxKind;
   page?: number;
   pageSize?: number;
+  search?: string;
+  modelGardenMaasOnly?: boolean;
 }
 
-export function getInbox(params: InboxParams = {}, signal?: AbortSignal): Promise<InboxResponse> {
-  return requestJson<InboxResponse>(`/api/v1/inbox${toQueryString({ ...params })}`, { signal });
+export function getInbox(
+  params: InboxParams = {},
+  signal?: AbortSignal,
+): Promise<InboxListResponse> {
+  const qs = toQueryString({
+    kind: params.kind,
+    page: params.page,
+    pageSize: params.pageSize,
+    search: params.search?.trim() || undefined,
+    modelGardenMaasOnly:
+      params.modelGardenMaasOnly === undefined
+        ? undefined
+        : params.modelGardenMaasOnly
+          ? 'true'
+          : 'false',
+  });
+  return requestJson<InboxListResponse>(`/api/v1/inbox${qs}`, { signal });
 }
 
 export function getInboxItem(id: string, signal?: AbortSignal): Promise<RequestInboxItemDetail> {

@@ -391,6 +391,11 @@ html.dark {
     color: var(--ink);
   }
 
+  body:has([role="dialog"][aria-modal="true"]),
+  body:has([role="alertdialog"][aria-modal="true"]) {
+    overflow: hidden;
+  }
+
   h1, h2, h3, h4 {
     letter-spacing: -0.02em;
   }

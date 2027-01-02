@@ -166,6 +166,7 @@ export const EN_COPY = {
     statusNearCap: 'Near limit',
     scopeNameUserDaily: 'your daily allowance',
     scopeNameUserMonthly: 'your monthly ceiling',
+    monthlyCeilingUsed: (pct: string) => `${pct} of optional monthly ceiling used`,
     scopeNameTeamMonthly: 'your team pool',
     scopeNameBuMonthly: 'your business unit pool',
     reachesCapAround: 'May reach limit around',

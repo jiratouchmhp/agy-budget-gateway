@@ -72,7 +72,14 @@ export function RequestsTable({
             Boolean(req.canWithdraw) ||
             (userId !== null && req.requesterUserId === userId) ||
             (email !== null && req.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase());
-          const targetRole = req.scopeType === 'user' ? resolvedRoleById.get(req.scopeId) : undefined;
+          const inlineRole = req as TopUpRequest & {
+            targetUserRole?: UserRole | null;
+            userRole?: UserRole | null;
+          };
+          const targetRole =
+            req.scopeType === 'user'
+              ? (inlineRole.targetUserRole ?? inlineRole.userRole ?? resolvedRoleById.get(req.scopeId))
+              : undefined;
           const isHigherRoleTarget =
             req.scopeType === 'user' &&
             ((isTeamManager && (targetRole === 'org_admin' || targetRole === 'bu_admin')) ||

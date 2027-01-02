@@ -36,7 +36,7 @@ const SOURCES: readonly string[] = ['gateway_wire', 'client_otlp'] satisfies Too
 
 export function AdoptionPage() {
   const { route, navigate, setParams } = useRoute();
-  const { access, can, role } = useSession();
+  const { access, can, role, treeError, reloadTree } = useSession();
   const scope = useScope();
   const period = usePeriod();
   const scopeType = scope?.scopeType;
@@ -175,6 +175,8 @@ export function AdoptionPage() {
       scopeId,
       range,
       month,
+      from,
+      to,
       toolCategory: category,
       telemetrySource: source,
       search: search || undefined,
@@ -239,85 +241,121 @@ export function AdoptionPage() {
         />
       ) : null}
 
-      {shown.error && !shown.data ? (
+      {!scope && treeError ? (
+        <LoadError what="Organization hierarchy" detail={treeError} onRetry={() => void reloadTree()} />
+      ) : shown.error && !shown.data ? (
         <LoadError what={tools ? 'Tool usage' : 'Adoption data'} detail={shown.error} onRetry={shown.reload} />
       ) : tools && toolUse.data && toolHealth.unavailable ? (
-        <UsageUnavailableBanner
-          title={toolHealth.title}
-          detail={toolHealth.detail}
-          onRetry={toolUse.reload}
-          testId="adoption-tools-unavailable"
-        />
-      ) : tools && toolUse.data ? (
-        <div aria-busy={toolUse.loading} className={toolUse.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
-          {toolHealth.partial ? (
-            <UsageUnavailableBanner
-              title={toolHealth.title}
-              detail={toolHealth.detail}
-              onRetry={toolUse.reload}
-              testId="adoption-tools-degraded"
-            />
+        <div className="space-y-[18px]">
+          {toolUse.error ? (
+            <LoadError what="Latest tool usage" detail={toolUse.error} onRetry={toolUse.reload} />
           ) : null}
-          <ToolsView
-            data={toolUse.data}
-            diagnostics={toolDiagnostics}
-            category={category}
-            source={source}
-            search={search}
-            onFilter={(next) => setParams(next)}
-            sort={toolSort}
-            onSort={setToolSort}
-            page={page}
-            pageSize={pageSize}
-            onPage={setPage}
-            onPageSize={setPageSize}
+          <UsageUnavailableBanner
+            title={toolHealth.title}
+            detail={toolHealth.detail}
+            onRetry={toolUse.reload}
+            testId="adoption-tools-unavailable"
           />
         </div>
-      ) : !tools && usage.data && usageHealth.unavailable ? (
-        <UsageUnavailableBanner
-          title={usageHealth.title}
-          detail={usageHealth.detail}
-          onRetry={() => {
-            usage.reload();
-            efficiency.reload();
-          }}
-          testId="adoption-usage-unavailable"
-        />
-      ) : !tools && usage.data ? (
-        <div aria-busy={usage.loading} className={usage.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
-          {usageHealth.partial || effHealth.partial ? (
-            <UsageUnavailableBanner
-              title={usageHealth.partial ? usageHealth.title : effHealth.title}
-              detail={usageHealth.partial ? usageHealth.detail : effHealth.detail}
-              onRetry={() => {
-                usage.reload();
-                efficiency.reload();
-              }}
-              testId="adoption-usage-degraded"
-            />
+      ) : tools && toolUse.data ? (
+        <div className="space-y-[18px]">
+          {toolUse.error ? (
+            <LoadError what="Latest tool usage" detail={toolUse.error} onRetry={toolUse.reload} />
           ) : null}
-          <PeopleView
-            data={usage.data}
-            efficiency={safeEfficiency}
-            last7={last7}
-            last28={last28}
-            spread={spread}
-            cohorts={cohorts}
-            cohortGranularity={cohortGranularity}
-            onCohortGranularity={setCohortGranularity}
-            seatPriceUsd={seatPriceUsd}
-            onSeatPriceChange={setSeatPriceUsd}
-            table={{
-              search,
-              onSearch: (q) => setParams({ q: q || undefined }),
-              sort: childSort,
-              onSort: setChildSort,
-              page,
-              pageSize,
-              onPage: setPage,
-              onPageSize: setPageSize,
+          <div
+            aria-busy={toolUse.loading}
+            className={
+              toolUse.loading || toolUse.error
+                ? 'space-y-[18px] opacity-60 transition-opacity'
+                : 'space-y-[18px] transition-opacity'
+            }
+          >
+            {toolHealth.partial ? (
+              <UsageUnavailableBanner
+                title={toolHealth.title}
+                detail={toolHealth.detail}
+                onRetry={toolUse.reload}
+                testId="adoption-tools-degraded"
+              />
+            ) : null}
+            <ToolsView
+              data={toolUse.data}
+              diagnostics={toolDiagnostics}
+              category={category}
+              source={source}
+              search={search}
+              onFilter={(next) => setParams(next)}
+              sort={toolSort}
+              onSort={setToolSort}
+              page={page}
+              pageSize={pageSize}
+              onPage={setPage}
+              onPageSize={setPageSize}
+            />
+          </div>
+        </div>
+      ) : !tools && usage.data && usageHealth.unavailable ? (
+        <div className="space-y-[18px]">
+          {usage.error ? (
+            <LoadError what="Latest adoption data" detail={usage.error} onRetry={usage.reload} />
+          ) : null}
+          <UsageUnavailableBanner
+            title={usageHealth.title}
+            detail={usageHealth.detail}
+            onRetry={() => {
+              usage.reload();
+              efficiency.reload();
             }}
+            testId="adoption-usage-unavailable"
           />
+        </div>
+      ) : !tools && usage.data ? (
+        <div className="space-y-[18px]">
+          {usage.error ? (
+            <LoadError what="Latest adoption data" detail={usage.error} onRetry={usage.reload} />
+          ) : null}
+          <div
+            aria-busy={usage.loading}
+            className={
+              usage.loading || usage.error
+                ? 'space-y-[18px] opacity-60 transition-opacity'
+                : 'space-y-[18px] transition-opacity'
+            }
+          >
+            {usageHealth.partial || effHealth.partial ? (
+              <UsageUnavailableBanner
+                title={usageHealth.partial ? usageHealth.title : effHealth.title}
+                detail={usageHealth.partial ? usageHealth.detail : effHealth.detail}
+                onRetry={() => {
+                  usage.reload();
+                  efficiency.reload();
+                }}
+                testId="adoption-usage-degraded"
+              />
+            ) : null}
+            <PeopleView
+              data={usage.data}
+              efficiency={safeEfficiency}
+              last7={last7}
+              last28={last28}
+              spread={spread}
+              cohorts={cohorts}
+              cohortGranularity={cohortGranularity}
+              onCohortGranularity={setCohortGranularity}
+              seatPriceUsd={seatPriceUsd}
+              onSeatPriceChange={setSeatPriceUsd}
+              table={{
+                search,
+                onSearch: (q) => setParams({ q: q || undefined }),
+                sort: childSort,
+                onSort: setChildSort,
+                page,
+                pageSize,
+                onPage: setPage,
+                onPageSize: setPageSize,
+              }}
+            />
+          </div>
         </div>
       ) : (
         <Grid>

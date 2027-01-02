@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Download, Link2, X } from 'lucide-react';
 import type { EvalRun, EvalRunDetail } from '@agy/shared';
 import { getEvalRunExportCsvUrl, isEvalRunActive } from '../../../api/evals';
-import { formatDateTime, pluralize } from '../../../utils/format';
+import { useDisplayCurrency } from '../../../session';
+import { formatDateTime, formatUsdSubtitle, pluralize } from '../../../utils/format';
 import { downloadExportFile } from '../../costs/costsUtils';
 import { Chip } from '../../ui/Chip';
 import { SearchableSelect, type SearchableOption } from '../../ui/SearchableSelect';
@@ -61,6 +62,7 @@ export function RunBar({
   /** Buttons on the right. */
   children?: ReactNode;
 }) {
+  const { currency, rate } = useDisplayCurrency();
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -98,7 +100,7 @@ export function RunBar({
     return compareRunId
       ? [{ value: '', label: 'Stop comparing', hint: 'Show this run only' }, ...items]
       : items;
-  }, [compareCandidates, compareRunId]);
+  }, [compareCandidates, compareRunId, currency, rate]);
 
   async function handleCopy() {
     if (!run) return;
@@ -184,7 +186,7 @@ export function RunBar({
             {pluralize(run.cases.length, 'task')} × {pluralize(run.attempts, 'try', 'tries')}
           </Chip>
           {run.harness === 'agy' ? null : <Chip title="Made before evaluations used the Antigravity CLI">Older run</Chip>}
-          <Chip tone={phase.tone}>
+          <Chip tone={phase.tone} title={formatUsdSubtitle(run.totalCostUsd) ?? undefined}>
             {phase.label} · {usd(run.totalCostUsd)}
           </Chip>
         </>

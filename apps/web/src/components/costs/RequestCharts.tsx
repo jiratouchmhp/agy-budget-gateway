@@ -34,20 +34,23 @@ export function RequestCharts({
   wait,
   provider,
   modelId,
+  clientSurface,
 }: {
   scope: SelectedScope;
   period: SelectedPeriod;
   wait: boolean;
   provider?: string;
   modelId?: string;
+  clientSurface?: string;
 }) {
   const [latencyMode, setLatencyMode] = useState<LatencyMode>('timeseries');
   const seriesFilters = useMemo(
     () => ({
       provider: provider && provider !== 'all' ? provider : undefined,
       modelId: modelId || undefined,
+      clientSurface: clientSurface || undefined,
     }),
-    [provider, modelId],
+    [provider, modelId, clientSurface],
   );
   const state = useSeries(wait ? [] : ['outcomes_by_day'], scope, period, undefined, seriesFilters);
 
@@ -69,6 +72,7 @@ export function RequestCharts({
         ...periodQueryParams(period),
         provider: seriesFilters.provider,
         modelId: seriesFilters.modelId,
+        clientSurface: seriesFilters.clientSurface,
       },
       { signal: controller.signal },
     )
@@ -94,6 +98,7 @@ export function RequestCharts({
     isCustomRange,
     seriesFilters.provider,
     seriesFilters.modelId,
+    seriesFilters.clientSurface,
     reliabilityAttempt,
   ]);
 

@@ -1,12 +1,43 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { ModelAnalyticsView } from '../components/models/ModelAnalyticsView';
 import { ModelCatalog } from '../components/models/ModelCatalog';
-import { ModelEvaluationsView } from '../components/models/ModelEvaluationsView';
-import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
-import { ModelRoutingView } from '../components/models/ModelRoutingView';
-import { ProviderKeys } from '../components/models/ProviderKeys';
-import { ViewTabs } from '../components/ui/Page';
+import { PageErrorBoundary } from '../components/PageState';
+import { Card, Grid } from '../components/ui/Card';
+import { Skeleton, ViewTabs } from '../components/ui/Page';
+
+const ModelAnalyticsView = lazy(() =>
+  import('../components/models/ModelAnalyticsView').then((m) => ({ default: m.ModelAnalyticsView })),
+);
+const ModelEvaluationsView = lazy(() =>
+  import('../components/models/ModelEvaluationsView').then((m) => ({ default: m.ModelEvaluationsView })),
+);
+const ModelGardenBrowser = lazy(() =>
+  import('../components/models/ModelGardenBrowser').then((m) => ({ default: m.ModelGardenBrowser })),
+);
+const ModelRoutingView = lazy(() =>
+  import('../components/models/ModelRoutingView').then((m) => ({ default: m.ModelRoutingView })),
+);
+const ProviderKeys = lazy(() =>
+  import('../components/models/ProviderKeys').then((m) => ({ default: m.ProviderKeys })),
+);
+
+function ModelsTabFallback() {
+  return (
+    <div className="space-y-[18px]" aria-busy="true" data-testid="models-tab-loading">
+      <Grid>
+        <Card span={6} wide label="Loading">
+          <Skeleton className="h-[240px] w-full" />
+        </Card>
+        <Card span={6} wide label="Loading">
+          <Skeleton className="h-[240px] w-full" />
+        </Card>
+        <Card span={12} label="Loading">
+          <Skeleton className="h-[320px] w-full" />
+        </Card>
+      </Grid>
+    </div>
+  );
+}
 import { PageBar } from '../components/ui/PageBar';
 import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { useScope } from '../components/ui/ScopeBar';
@@ -82,24 +113,44 @@ export function ModelsPage() {
       {effectiveView === 'analytics' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
       <ViewTabs page="models" views={views} active={effectiveView} />
       {effectiveView === 'routing' ? (
-        <ModelRoutingView />
+        <PageErrorBoundary resetKey="models:routing">
+          <Suspense fallback={<ModelsTabFallback />}>
+            <ModelRoutingView />
+          </Suspense>
+        </PageErrorBoundary>
       ) : effectiveView === 'garden' ? (
-        <ModelGardenBrowser />
+        <PageErrorBoundary resetKey="models:garden">
+          <Suspense fallback={<ModelsTabFallback />}>
+            <ModelGardenBrowser />
+          </Suspense>
+        </PageErrorBoundary>
       ) : effectiveView === 'analytics' ? (
-        <ModelAnalyticsView onResolvedScopeName={handleResolvedScopeName} />
+        <PageErrorBoundary resetKey="models:analytics">
+          <Suspense fallback={<ModelsTabFallback />}>
+            <ModelAnalyticsView onResolvedScopeName={handleResolvedScopeName} />
+          </Suspense>
+        </PageErrorBoundary>
       ) : effectiveView === 'evaluations' ? (
-        <ModelEvaluationsView
-          launcherOpen={adding === 'eval'}
-          onLauncherOpenChange={(open) => setAdding(open ? 'eval' : null)}
-        />
+        <PageErrorBoundary resetKey="models:evaluations">
+          <Suspense fallback={<ModelsTabFallback />}>
+            <ModelEvaluationsView
+              launcherOpen={adding === 'eval'}
+              onLauncherOpenChange={(open) => setAdding(open ? 'eval' : null)}
+            />
+          </Suspense>
+        </PageErrorBoundary>
       ) : effectiveView === 'credentials' ? (
-        <ProviderKeys
-          canManage={can.canManageModelsAndVault}
-          vaultAllowed={capabilities.allowManagedVaultApiKeys}
-          gcpProjectId={capabilities.gcpProjectId ?? null}
-          addOpen={adding === 'key'}
-          onAddOpenChange={(open) => setAdding(open ? 'key' : null)}
-        />
+        <PageErrorBoundary resetKey="models:credentials">
+          <Suspense fallback={<ModelsTabFallback />}>
+            <ProviderKeys
+              canManage={can.canManageModelsAndVault}
+              vaultAllowed={capabilities.allowManagedVaultApiKeys}
+              gcpProjectId={capabilities.gcpProjectId ?? null}
+              addOpen={adding === 'key'}
+              onAddOpenChange={(open) => setAdding(open ? 'key' : null)}
+            />
+          </Suspense>
+        </PageErrorBoundary>
       ) : (
         <ModelCatalog
           wizardOpen={adding === 'model'}

@@ -4,7 +4,6 @@ import {
   describeMcpServers,
   describeToolCalls,
   describeMostFailingTool,
-  formatClientSurfaceLabel,
   formatToolCategoryLabel,
   type ToolCategory,
   type ToolDeepDiveDiagnosticsResponse,
@@ -13,6 +12,7 @@ import {
 } from '@agy/shared';
 import { MonitorSmartphone, Plug, SquareTerminal, TriangleAlert, Wrench, Zap } from 'lucide-react';
 import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
+import { formatClientSurfaceLabel } from '../costs/costsUtils';
 import { Link } from '../../router';
 import { canOpenPage, type RouteParams } from '../../routes';
 import { useSession } from '../../session';

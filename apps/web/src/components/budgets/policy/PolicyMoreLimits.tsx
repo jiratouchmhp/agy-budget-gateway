@@ -1,6 +1,7 @@
 import { ArrowRight } from 'lucide-react';
 import { Link } from '../../../router';
 import { linkClass } from '../../ui/Page';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { ChipListInput } from './ChipListInput';
 import type { PolicyForm, PolicyTarget } from './usePolicyForm';
 
@@ -136,7 +137,7 @@ export function PolicyMoreLimits({
             id="policy-allowed-mcp-servers"
             label="Allowed MCP servers (optional)"
             placeholder="e.g. github, jira, bigquery"
-            hint="Leave blank to allow all servers permitted by parent levels. Matches both Antigravity (mcp_server_tool) and Copilot (server-tool) names."
+            hint="Leave blank to allow all servers permitted by parent levels. Matches Antigravity (mcp_server_tool), Copilot (server-tool), Claude Code (mcp__server__tool), and Codex MCP server names."
             items={allowedMcpServers}
             draft={allowedMcpDraft}
             onDraftChange={setAllowedMcpDraft}
@@ -147,7 +148,7 @@ export function PolicyMoreLimits({
             id="policy-blocked-mcp-servers"
             label="Blocked MCP servers"
             placeholder="e.g. shell-exec"
-            hint="Blocked servers always override allowlists. Matches both Antigravity (mcp_server_tool) and Copilot (server-tool) names."
+            hint="Blocked servers always override allowlists. Matches Antigravity (mcp_server_tool), Copilot (server-tool), Claude Code (mcp__server__tool), and Codex MCP server names."
             items={blockedMcpServers}
             draft={blockedMcpDraft}
             onDraftChange={setBlockedMcpDraft}
@@ -251,28 +252,34 @@ export function PolicyMoreLimits({
                     className="size-3.5 shrink-0 text-muted"
                     aria-hidden="true"
                   />
-                  <select
-                    aria-label={`Fallback model for ${modelLabel(sourceModel)}`}
+                  <SearchableSelect
+                    ariaLabel={`Fallback model for ${modelLabel(sourceModel)}`}
                     value={downgradeMap[sourceModel] ?? fallbackOptions[0] ?? ''}
-                    onChange={(e) =>
+                    onChange={(next) =>
                       setDowngradeMap((prev) => ({
                         ...prev,
-                        [sourceModel]: e.target.value,
+                        [sourceModel]: next,
                       }))
                     }
-                    className="ledger-input w-48 py-1 text-small"
-                  >
-                    {downgradeMap[sourceModel] && !fallbackOptions.includes(downgradeMap[sourceModel]) ? (
-                      <option value={downgradeMap[sourceModel]}>
-                        {modelLabel(downgradeMap[sourceModel])} (unavailable)
-                      </option>
-                    ) : null}
-                    {fallbackOptions.map((fb) => (
-                      <option key={fb} value={fb}>
-                        {modelLabel(fb)}
-                      </option>
-                    ))}
-                  </select>
+                    options={[
+                      ...(downgradeMap[sourceModel] && !fallbackOptions.includes(downgradeMap[sourceModel])
+                        ? [
+                            {
+                              value: downgradeMap[sourceModel],
+                              label: `${modelLabel(downgradeMap[sourceModel])} (unavailable)`,
+                              searchText: downgradeMap[sourceModel],
+                            },
+                          ]
+                        : []),
+                      ...fallbackOptions.map((fb) => ({
+                        value: fb,
+                        label: modelLabel(fb),
+                        searchText: fb,
+                      })),
+                    ]}
+                    searchPlaceholder="Search models..."
+                    className="w-52"
+                  />
                 </div>
               </div>
             ))}

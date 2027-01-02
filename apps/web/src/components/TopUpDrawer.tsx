@@ -23,6 +23,7 @@ import { BudgetPreview } from './topup/BudgetPreview';
 import { requestScope, type TopUpBudget, type TopUpDrawerTarget, type TopUpScopeOption } from './topup/types';
 import { whyNoTopUp } from './topup/whyNot';
 import { Callout } from './ui/Callout';
+import { SearchableSelect } from './ui/SearchableSelect';
 import { formatMoney } from './viz';
 
 export type { TopUpDrawerTarget, TopUpScopeOption } from './topup/types';
@@ -1006,19 +1007,19 @@ export function TopUpDrawer({
                   <label htmlFor="topup-team-select" className="ledger-label">
                     {t.whichTeam}
                   </label>
-                  <select
+                  <SearchableSelect
                     id="topup-team-select"
-                    data-testid="topup-team-select"
+                    testId="topup-team-select"
+                    ariaLabel={t.whichTeam}
                     value={activeTeamOption?.scopeId ?? ''}
-                    onChange={(e) => setSelectedTeamId(e.target.value)}
-                    className="ledger-input"
-                  >
-                    {teamOptions.map((tm) => (
-                      <option key={tm.scopeId} value={tm.scopeId}>
-                        {tm.scopeName}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setSelectedTeamId}
+                    searchPlaceholder={isTh ? 'ค้นหาทีม...' : 'Search teams...'}
+                    options={teamOptions.map((tm) => ({
+                      value: tm.scopeId,
+                      label: tm.scopeName,
+                      searchText: tm.scopeId,
+                    }))}
+                  />
                 </div>
               ) : null}
             </section>

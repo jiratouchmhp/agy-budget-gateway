@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  formatClientSurfaceLabel,
   formatToolCategoryLabel,
   type LanguageUsageRow,
   type McpQuadrantPoint,
@@ -13,6 +12,7 @@ import {
   type ToolSchemaBloatRow,
   type ToolUsageEvent,
 } from '@agy/shared';
+import { formatClientSurfaceLabel } from '../costs/costsUtils';
 import {
   AlertOctagon,
   Code2,

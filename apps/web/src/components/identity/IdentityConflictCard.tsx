@@ -5,6 +5,7 @@ import { resolveUserIdentityConflict, type UserIdentitiesResponse } from '../../
 import { formatIdpProviderLabel, formatRoleLabel } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { IconTile } from '../ui/Chip';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type { UserIdentitiesTeamOption } from './UserIdentitiesDrawer';
 
 const ASSIGNABLE_ROLES: UserRole[] = ['developer', 'team_manager', 'bu_admin', 'finops_viewer', 'org_admin'];
@@ -117,14 +118,25 @@ export function IdentityConflictCard({
               <label htmlFor="resolve-team-override" className="ledger-label">
                 Move to team (optional)
               </label>
-              <select id="resolve-team-override" data-testid="resolve-team-override" value={teamId} onChange={(e) => setTeamId(e.target.value)} className="ledger-input">
-                <option value="">Keep current team</option>
-                {teams.map((t) => (
-                  <option key={t.teamId} value={t.teamId}>
-                    {t.name} ({t.buName})
-                  </option>
-                ))}
-              </select>
+              <SearchableSelect
+                id="resolve-team-override"
+                testId="resolve-team-override"
+                ariaLabel="Move to team (optional)"
+                value={teamId}
+                onChange={setTeamId}
+                options={[
+                  { value: '', label: 'Keep current team' },
+                  ...teams.map((t) => ({
+                    value: t.teamId,
+                    label: t.name,
+                    hint: t.buName,
+                    searchText: `${t.name} ${t.buName} ${t.teamId}`,
+                  })),
+                ]}
+                placeholder="Keep current team"
+                searchPlaceholder="Search teams or units…"
+                emptyText="No matching teams."
+              />
             </div>
             <div>
               <label htmlFor="resolve-role-override" className="ledger-label">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   describeHealth,
   isLocalSetup,
@@ -259,23 +259,52 @@ export function normalizeAlertChannelHealth(
   });
 }
 
-/** Per-channel alert delivery health over the last 7 days. Omitted when no channels have deliveries. */
+/** Per-channel alert delivery health over the last 7 days. Omitted when no channels have deliveries and there is no error. */
 export function AlertChannelsCard({
   channels,
+  error,
+  onRetry,
   timeZone,
   canOpenSettings,
 }: {
   channels: readonly AlertChannelHealthSummary[] | null | undefined;
+  error?: string | null;
+  onRetry?: () => void;
   timeZone: string;
   canOpenSettings: boolean;
 }) {
   const rows = useMemo(() => normalizeAlertChannelHealth(channels), [channels]);
-  if (rows.length === 0) return null;
+  if (rows.length === 0 && !error) return null;
+
+  if (rows.length === 0 && error) {
+    return (
+      <Card
+        span={12}
+        wide
+        icon={Bell}
+        tone="warn"
+        title="Alert channels"
+        finding="Alert channel delivery status could not be checked."
+        info="Shows per-channel delivery results from the last 7 days for email, Slack, Microsoft Teams, and PagerDuty."
+        testId="health-alert-channels-card"
+        action={
+          canOpenSettings ? (
+            <Link to={{ page: 'settings', view: 'notifications' }} className={linkClass}>
+              Notification settings
+            </Link>
+          ) : null
+        }
+      >
+        <LoadError what="Alert channel health" detail={error} onRetry={onRetry} />
+      </Card>
+    );
+  }
 
   const failingCount = rows.filter((r) => r.lastStatus === 'failed').length;
   const recoveredCount = rows.filter((r) => r.lastStatus === 'sent' && r.recentFailureCount > 0).length;
-  const finding =
-    failingCount > 0
+  const finding = error
+    ? 'Could not refresh alert channel health. Showing the most recent results.'
+    : failingCount > 0
       ? failingCount === 1
         ? '**1** alert channel had a recent delivery failure.'
         : `**${failingCount}** alert channels had recent delivery failures.`
@@ -290,7 +319,7 @@ export function AlertChannelsCard({
       span={12}
       wide
       icon={Bell}
-      tone={failingCount > 0 || recoveredCount > 0 ? 'warn' : 'good'}
+      tone={error || failingCount > 0 || recoveredCount > 0 ? 'warn' : 'good'}
       title="Alert channels"
       finding={finding}
       info="Shows per-channel delivery results from the last 7 days for email, Slack, Microsoft Teams, and PagerDuty. Channels without recent deliveries are omitted."
@@ -306,6 +335,11 @@ export function AlertChannelsCard({
         </div>
       }
     >
+      {error ? (
+        <div className="mb-3">
+          <LoadError what="Latest alert channel health" detail={error} onRetry={onRetry} />
+        </div>
+      ) : null}
       <ul className="-my-2.5 divide-y divide-line">
         {rows.map((row) => {
           const meta = ALERT_CHANNEL_META[row.channel] ?? {
@@ -413,8 +447,9 @@ export function SystemHealthPage() {
   const windowId = parseHealthWindow(route.params.range);
   const windowMeta = HEALTH_WINDOWS.find((w) => w.id === windowId) ?? HEALTH_WINDOWS[0];
 
-  // "Run checks" asks the services again. Otherwise an answer from the last half minute is good enough.
+  // "Run checks" asks the services again once (one-shot ref). Subsequent auto-refresh ticks use the server cache.
   const [round, setRound] = useState(0);
+  const forceNextRef = useRef(false);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [autoTick, setAutoTick] = useState(0);
 
@@ -436,7 +471,11 @@ export function SystemHealthPage() {
 
   const summaryLoad = useLoad(
     canLoadReliability ? `checks:${round}:${autoTick}` : null,
-    () => getOpsHealthSummary(round > 0),
+    (signal) => {
+      const force = forceNextRef.current;
+      forceNextRef.current = false;
+      return getOpsHealthSummary(force, { signal });
+    },
     'Could not complete health checks.',
     true,
   );
@@ -473,12 +512,12 @@ export function SystemHealthPage() {
     true,
   );
 
-  const alertChannelsLoad = useLoad<AlertChannelsHealthResponse | null>(
+  const alertChannelsLoad = useLoad<AlertChannelsHealthResponse>(
     canLoadAlertChannels ? `alert-channels:${round}:${autoTick}:${role ?? 'anon'}` : null,
     (signal) =>
       requestJson<AlertChannelsHealthResponse>('/api/v1/ops/alert-channels/health', {
         signal,
-      }).catch(() => null),
+      }),
     'Could not load alert channel health.',
     true,
   );
@@ -613,7 +652,16 @@ export function SystemHealthPage() {
           />
 
           <Grid>
-            <RequestPathCard summary={summary} requests={requests24h} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
+            <RequestPathCard
+              summary={summary}
+              requests={requests24h}
+              isLocal={isLocal}
+              checking={checking}
+              onRunChecks={() => {
+                forceNextRef.current = true;
+                setRound((n) => n + 1);
+              }}
+            />
             <KeyWarningsCard summary={summary} timeZone={timeZone} />
             {usageRowGap && usageRowGap.status === 'degraded' && usageRowGap.last7Days > 0 ? (
               <UsageRowGapCard gap={usageRowGap} canOpenSettings={canOpenSettings} />
@@ -682,7 +730,13 @@ export function SystemHealthPage() {
             {usageRowGap && !(usageRowGap.status === 'degraded' && usageRowGap.last7Days > 0) ? (
               <UsageRowGapCard gap={usageRowGap} canOpenSettings={canOpenSettings} />
             ) : null}
-            <AlertChannelsCard channels={alertChannels} timeZone={timeZone} canOpenSettings={canOpenSettings} />
+            <AlertChannelsCard
+              channels={alertChannels}
+              error={alertChannelsLoad.error}
+              onRetry={alertChannelsLoad.reload}
+              timeZone={timeZone}
+              canOpenSettings={canOpenSettings}
+            />
           </Grid>
         </>
       )}

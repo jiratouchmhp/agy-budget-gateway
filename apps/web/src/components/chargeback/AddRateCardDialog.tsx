@@ -7,6 +7,7 @@ import {
 import { createRateCard, getModels } from '../../api/client';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
+import { SearchableSelect } from '../ui/SearchableSelect';
 
 function formatDiscountedRate(baseUsd: number, discountFraction: number): string {
   return (baseUsd * (1 - discountFraction)).toFixed(4).replace(/\.?0+$/, '');
@@ -168,34 +169,31 @@ export function AddRateCardDialog({
             <label htmlFor="rc-model" className="ledger-label">
               Model
             </label>
-            <select
+            <SearchableSelect
               id="rc-model"
-              data-testid="rc-model"
+              testId="rc-model"
+              ariaLabel="Model"
               value={modelId || models[0]?.modelId || ''}
-              onChange={(e) => {
-                setModelId(e.target.value);
-                applyDiscountForModel(e.target.value, discountPct);
+              disabled={models.length === 0}
+              placeholder={loadingModels ? 'Loading models...' : 'No models available'}
+              searchPlaceholder="Search models..."
+              onChange={(nextId) => {
+                setModelId(nextId);
+                applyDiscountForModel(nextId, discountPct);
               }}
-              className="ledger-input"
-            >
-              {models.length > 0 ? (
-                models.map((m) => {
-                  const tags: string[] = [];
-                  if (!m.enabled) tags.push('Disabled');
-                  if (m.lifecycleStatus === 'deprecated') tags.push('Deprecated');
-                  if (m.lifecycleStatus === 'pilot') tags.push('Pilot');
-                  const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : '';
-                  return (
-                    <option key={m.modelId} value={m.modelId}>
-                      {m.displayName}
-                      {suffix}
-                    </option>
-                  );
-                })
-              ) : (
-                <option value="">{loadingModels ? 'Loading models…' : 'No models available'}</option>
-              )}
-            </select>
+              options={models.map((m) => {
+                const tags: string[] = [];
+                if (!m.enabled) tags.push('Disabled');
+                if (m.lifecycleStatus === 'deprecated') tags.push('Deprecated');
+                if (m.lifecycleStatus === 'pilot') tags.push('Pilot');
+                const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : '';
+                return {
+                  value: m.modelId,
+                  label: `${m.displayName}${suffix}`,
+                  searchText: `${m.modelId} ${m.provider}`,
+                };
+              })}
+            />
           </div>
           <div>
             <label htmlFor="rc-effective-from" className="ledger-label">

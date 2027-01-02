@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ModelCatalogEntry, ToolCategory, ToolExecutionStatus, ToolTelemetrySource, ToolUsageEvent } from '@agy/shared';
+import {
+  normalizeClientSurface,
+  type ModelCatalogEntry,
+  type ToolCategory,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
+  type ToolUsageEvent,
+} from '@agy/shared';
 import { getToolLogsPage } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
@@ -13,6 +20,7 @@ import { EmptyArt } from '../ui/EmptyArt';
 import { Face } from '../ui/Face';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { Table, Th } from '../ui/Table';
 import { formatCount } from '../viz';
 import { ToolCharts, toolIcon } from './ToolCharts';
@@ -20,6 +28,7 @@ import {
   TOOL_CATEGORY_OPTIONS,
   TOOL_SOURCE_OPTIONS,
   TOOL_STATUS_OPTIONS,
+  buildClientSurfaceFilterOptions,
   buildModelNameLookup,
   buildTreeNameLookups,
   computePeriodIsoBounds,
@@ -43,12 +52,14 @@ interface CostsToolsViewProps {
 const VALID_CATEGORIES = new Set<string>(TOOL_CATEGORY_OPTIONS.map((o) => o.value).filter(Boolean));
 const VALID_STATUSES = new Set<string>(TOOL_STATUS_OPTIONS.map((o) => o.value).filter(Boolean));
 const VALID_SOURCES = new Set<string>(TOOL_SOURCE_OPTIONS.map((o) => o.value).filter(Boolean));
+const CLIENT_FILTER_FETCH_LIMIT = 200;
 
 export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
   const { route, setParams } = useRoute();
   const { tree, capabilities } = useSession();
 
   const urlQ = route.params.q ?? '';
+  const appFilter = route.params.app ? normalizeClientSurface(route.params.app) : '';
   const categoryFilter = (
     route.params.kind && VALID_CATEGORIES.has(route.params.kind) ? route.params.kind : ''
   ) as '' | ToolCategory;
@@ -80,49 +91,65 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
   const { buNames, teamNames } = useMemo(() => buildTreeNameLookups(tree), [tree]);
   const modelNames = useMemo(() => buildModelNameLookup(models), [models]);
 
+  const appOptions = useMemo(
+    () =>
+      buildClientSurfaceFilterOptions([
+        appFilter || null,
+        ...items.map((ev) => ev.clientSurface),
+      ]),
+    [appFilter, items],
+  );
+
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;
   const teamId = scope.scopeType === 'team' ? scope.scopeId : undefined;
   const userId = scope.scopeType === 'user' ? scope.scopeId : undefined;
+  const hasClientFilter = appFilter !== '';
 
   // A new selection starts again at the first page, without asking for a page that is not wanted.
-  const selection = [buId, teamId, userId, fromIso, toIso, categoryFilter, statusFilter, sourceFilter, urlQ].join('|');
+  const selection = [buId, teamId, userId, fromIso, toIso, categoryFilter, statusFilter, sourceFilter, appFilter, urlQ].join('|');
   const [paging, setPaging] = useState({ selection, page: 1 });
   const page = paging.selection === selection ? paging.page : 1;
   const setPage = (next: number) => setPaging({ selection, page: next });
 
+  const requestPage = hasClientFilter ? 1 : page;
+  const requestPageSize = hasClientFilter ? CLIENT_FILTER_FETCH_LIMIT : pageSize;
+
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
-    getToolLogsPage({
-      buId,
-      teamId,
-      userId,
-      from: fromIso,
-      to: toIso,
-      toolCategory: categoryFilter || undefined,
-      status: statusFilter || undefined,
-      telemetrySource: sourceFilter || undefined,
-      search: urlQ || undefined,
-      page,
-      pageSize,
-    })
+    getToolLogsPage(
+      {
+        buId,
+        teamId,
+        userId,
+        from: fromIso,
+        to: toIso,
+        toolCategory: categoryFilter || undefined,
+        status: statusFilter || undefined,
+        telemetrySource: sourceFilter || undefined,
+        search: urlQ || undefined,
+        page: requestPage,
+        pageSize: requestPageSize,
+      },
+      { signal: controller.signal },
+    )
       .then((res) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setItems(res.items);
         setTotal(res.total);
       })
       .catch((err) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Unable to load tool calls');
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [
     buId,
@@ -134,10 +161,25 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
     statusFilter,
     sourceFilter,
     urlQ,
-    page,
-    pageSize,
+    requestPage,
+    requestPageSize,
     reloadTick,
   ]);
+
+  const filteredItems = useMemo(() => {
+    if (!hasClientFilter) return items;
+    return items.filter((ev) => normalizeClientSurface(ev.clientSurface) === appFilter);
+  }, [items, hasClientFilter, appFilter]);
+
+  const visibleItems = useMemo(() => {
+    if (!hasClientFilter) return filteredItems;
+    const start = (page - 1) * pageSize;
+    return filteredItems.slice(start, start + pageSize);
+  }, [filteredItems, hasClientFilter, page, pageSize]);
+
+  const effectiveTotal = hasClientFilter ? filteredItems.length : total;
+  const effectiveTotalPages = Math.max(1, Math.ceil(effectiveTotal / pageSize));
+  const effectivePage = Math.min(page, effectiveTotalPages);
 
   const openTrace = useCallback(
     (traceId: string) => {
@@ -150,11 +192,12 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
     setParams({ item: undefined }, { replace: true });
   }, [setParams]);
 
-  const hasFilters = Boolean(urlQ || categoryFilter || statusFilter || sourceFilter);
+  const hasFilters = Boolean(urlQ || categoryFilter || statusFilter || sourceFilter || appFilter);
 
   // One empty picture says enough, so the charts stay away until there is something to draw.
   const nothingYet = !loading && !error && !hasFilters && total === 0;
-  const clearAllFilters = () => setParams({ q: undefined, kind: undefined, status: undefined, source: undefined }, { replace: true });
+  const clearAllFilters = () =>
+    setParams({ q: undefined, kind: undefined, status: undefined, source: undefined, app: undefined }, { replace: true });
   const retry = () => setReloadTick((n) => n + 1);
 
   return (
@@ -165,7 +208,8 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
             scope={scope}
             period={period}
             wait={loading && items.length === 0 && !error}
-            recentEvents={items}
+            clientSurface={appFilter || undefined}
+            recentEvents={filteredItems}
             onSearchServer={(server) => setParams({ q: server }, { replace: true })}
             onOpenTrace={openTrace}
           />
@@ -202,6 +246,16 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                 options={TOOL_SOURCE_OPTIONS}
                 onChange={(v) => setParams({ source: v || undefined }, { replace: true })}
               />
+              <SearchableSelect
+                testId="costs-tools-app-filter"
+                ariaLabel="Filter by client app"
+                value={appFilter}
+                options={appOptions}
+                onChange={(v) => setParams({ app: v || undefined }, { replace: true })}
+                placeholder="All apps"
+                searchPlaceholder="Search apps..."
+                className="w-full sm:w-[164px]"
+              />
               {hasFilters ? (
                 <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
                   Clear filters
@@ -210,7 +264,11 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
             </div>
             {loading && items.length === 0 ? null : (
               <p className="font-mono-tabular text-small text-mid">
-                <b className="font-semibold text-ink">{formatCount(total)}</b> {total === 1 ? 'tool call' : 'tool calls'}
+                <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
+                {effectiveTotal === 1 ? 'tool call' : 'tool calls'}
+                {hasClientFilter && total > CLIENT_FILTER_FETCH_LIMIT ? (
+                  <span className="text-caption text-muted"> (in latest {CLIENT_FILTER_FETCH_LIMIT})</span>
+                ) : null}
               </p>
             )}
           </div>
@@ -224,7 +282,7 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
             <div className="px-[18px] pb-[18px]" aria-busy="true">
               <Skeleton className="h-96 w-full" />
             </div>
-          ) : items.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             error ? null : (
               <EmptyArt
                 scene={hasFilters ? 'search' : 'list'}
@@ -246,12 +304,12 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
               minWidth={840}
               className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
               footer={
-                total > pageSize || page > 1 ? (
+                effectiveTotal > pageSize || effectivePage > 1 ? (
                   <PaginationBar
-                    page={page}
+                    page={effectivePage}
                     pageSize={pageSize}
-                    total={total}
-                    totalPages={Math.max(1, Math.ceil(total / pageSize))}
+                    total={effectiveTotal}
+                    totalPages={effectiveTotalPages}
                     itemLabel="tool calls"
                     onPageChange={setPage}
                     onPageSizeChange={(next) => {
@@ -275,7 +333,7 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                 </tr>
               </thead>
               <tbody>
-                {items.map((ev) => {
+                {visibleItems.map((ev) => {
                   const result = describeToolStatus(ev.status);
                   const app = `${formatClientSurfaceLabel(ev.clientSurface)}${ev.clientVersion ? ` ${ev.clientVersion}` : ''}`;
                   const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), app].filter(Boolean).join(' · ');

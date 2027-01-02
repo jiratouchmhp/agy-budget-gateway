@@ -18,6 +18,7 @@ import {
   findFailedStart,
   type EvalOverviewApiResponse,
 } from '../../api/evals';
+import { useDisplayCurrency } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
@@ -112,6 +113,7 @@ function Launcher({
   const maxBudgetUsd = overview.evalHardMaxBudgetUsd || EVAL_HARD_MAX_BUDGET_USD;
   const draftModelId = overview.defaultJudgeModelId ?? undefined;
 
+  const { currency, rate } = useDisplayCurrency();
   const pricingCatalog = useMemo(
     () => (catalogModels.length > 0 ? catalogModels : (overview.activeModels ?? [])),
     [catalogModels, overview.activeModels],
@@ -218,7 +220,7 @@ function Launcher({
         preflight,
         limitUsd: limitOk ? limitUsd : 0,
       }),
-    [overviewBudget.budgetBlocked, overviewBudget.budgetWarnings, preflight, limitOk, limitUsd],
+    [overviewBudget.budgetBlocked, overviewBudget.budgetWarnings, preflight, limitOk, limitUsd, currency, rate],
   );
 
   const hasPrompts = tasks.current.hasPrompts;
@@ -297,7 +299,7 @@ function Launcher({
   const lines = useMemo(() => {
     const note = limitOk ? limitLine(cost, attempts, limitUsd) : null;
     return [proofLine(tasks.chosen), ...(note ? [note] : [])];
-  }, [tasks.chosen, limitOk, cost, attempts, limitUsd]);
+  }, [tasks.chosen, limitOk, cost, attempts, limitUsd, currency, rate]);
 
   function applyWay(way: Saving) {
     switch (way.kind) {

@@ -329,7 +329,14 @@ export function AccessDevicesView() {
   const filters = `${status}|${query}`;
   const page = place.of === filters ? place.page : 1;
   const filtered = Boolean(query) || status !== 'active';
-  const elevatedRoles = useElevatedRoleLookup(role);
+  const needsElevatedRoleLookup = Boolean(
+    data?.items.some((dev) => {
+      if (dev.status !== 'active') return false;
+      const withRole = dev as EnrolledDevice & { targetUserRole?: UserRole | null; userRole?: UserRole | null };
+      return !withRole.targetUserRole && !withRole.userRole;
+    }),
+  );
+  const elevatedRoles = useElevatedRoleLookup(role, needsElevatedRoleLookup);
 
   useEffect(() => {
     if (!setupLinkCopied) return;
@@ -536,8 +543,13 @@ export function AccessDevicesView() {
               <tbody>
                 {data.items.map((dev) => {
                   const active = dev.status === 'active';
+                  const devWithRole = dev as EnrolledDevice & {
+                    targetUserRole?: UserRole | null;
+                    userRole?: UserRole | null;
+                  };
                   const targetRole =
-                    (dev as EnrolledDevice & { userRole?: UserRole }).userRole ??
+                    devWithRole.targetUserRole ??
+                    devWithRole.userRole ??
                     elevatedRoles.get(dev.userId);
                   const canRevokeRow = active && canRevokeForTargetRole(role, targetRole);
                   return (

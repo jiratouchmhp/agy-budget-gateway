@@ -1,8 +1,10 @@
 /**
- * Typed HTTP & Server-Sent Events client for the Antigravity Control Plane API
- * and Live Gateway SSE Endpoint. Zero hardcoded mocks — all reads & mutations
+ * Typed HTTP & Server-Sent Events client for the AI Enterprise Gateway Control Plane API
+ * and Live Gateway SSE Endpoint. Zero hardcoded mocks; all reads and mutations
  * execute live against `/api/v1/*` and `/gateway/v1beta/*`.
  */
+
+import { isSafeRelativePath } from '../utils/url';
 
 import type {
   AccessReviewCampaign,
@@ -289,6 +291,18 @@ export class ApiError extends Error {
 /** Hierarchy requests that are still running, keyed by query string. See `getHierarchy`. */
 const runningHierarchyRequests = new Map<string, Promise<HierarchyTreeResponse>>();
 
+/** Clears any in-flight deduplicated hierarchy requests (called on session expiry or user switch). */
+export function clearHierarchyRequestCache(): void {
+  runningHierarchyRequests.clear();
+}
+
+export type SignalOption = AbortSignal | { signal?: AbortSignal };
+
+function resolveSignal(options?: SignalOption): AbortSignal | undefined {
+  if (!options) return undefined;
+  return 'aborted' in options ? options : options.signal;
+}
+
 const unauthorizedListeners = new Set<() => void>();
 const iapSessionExpiredListeners = new Set<() => void>();
 
@@ -415,12 +429,14 @@ export interface HealthResponse {
   timestamp?: string;
 }
 
-export async function getHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>('/api/v1/health');
+export async function getHealth(options?: SignalOption): Promise<HealthResponse> {
+  return requestJson<HealthResponse>('/api/v1/health', { signal: resolveSignal(options) });
 }
 
-export async function getCapabilities(): Promise<OpsCapabilities> {
-  return requestJson<OpsCapabilities>('/api/v1/ops/capabilities');
+export async function getCapabilities(options?: SignalOption): Promise<OpsCapabilities> {
+  return requestJson<OpsCapabilities>('/api/v1/ops/capabilities', {
+    signal: resolveSignal(options),
+  });
 }
 
 export interface UsageAnalyticsParams {
@@ -578,8 +594,12 @@ export function buildTopSpendersCsvUrl(params?: TopSpendersParams): string {
 // Self-Serve Session Authentication & Dynamic Login
 // ---------------------------------------------------------------------------
 
-export async function getAuthMethods(): Promise<PublicLoginMethodsResponse> {
-  return requestJson<PublicLoginMethodsResponse>('/api/v1/auth/methods');
+export async function getAuthMethods(
+  options?: SignalOption,
+): Promise<PublicLoginMethodsResponse> {
+  return requestJson<PublicLoginMethodsResponse>('/api/v1/auth/methods', {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function discoverAuthMethod(email: string): Promise<AuthDiscoverResponse> {
@@ -589,8 +609,10 @@ export async function discoverAuthMethod(email: string): Promise<AuthDiscoverRes
   });
 }
 
-export async function getAuthTeams(): Promise<PublicTeamOption[]> {
-  const data = await requestJson<{ teams?: PublicTeamOption[] }>('/api/v1/auth/teams');
+export async function getAuthTeams(options?: SignalOption): Promise<PublicTeamOption[]> {
+  const data = await requestJson<{ teams?: PublicTeamOption[] }>('/api/v1/auth/teams', {
+    signal: resolveSignal(options),
+  });
   return unwrapArray<PublicTeamOption>(data, ['teams', 'items', 'data']);
 }
 
@@ -654,7 +676,7 @@ export function buildSsoStartUrl(baseStartUrl: string, options?: SsoStartUrlOpti
     url.searchParams.set('sourceId', options.sourceId.trim());
   }
   const safeReturnTo = options?.returnTo?.trim();
-  if (safeReturnTo && safeReturnTo.startsWith('/') && !safeReturnTo.startsWith('//')) {
+  if (isSafeRelativePath(safeReturnTo)) {
     url.searchParams.set('returnTo', safeReturnTo);
   }
   if (options?.mode) {
@@ -801,8 +823,12 @@ export interface OnboardingSyncIdpUsersResponse {
   onboardingState: OnboardingState;
 }
 
-export async function getOnboardingStatus(): Promise<OnboardingStatusResponse> {
-  return requestJson<OnboardingStatusResponse>('/api/v1/onboarding/status');
+export async function getOnboardingStatus(
+  options?: SignalOption,
+): Promise<OnboardingStatusResponse> {
+  return requestJson<OnboardingStatusResponse>('/api/v1/onboarding/status', {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function testOnboardingIdp(
@@ -1273,8 +1299,8 @@ export async function bulkApplyCap(
 // Model Catalog & Pricing CRUD
 // ---------------------------------------------------------------------------
 
-export async function getModels(): Promise<ModelCatalogEntry[]> {
-  const data = await requestJson<unknown>('/api/v1/models');
+export async function getModels(options?: SignalOption): Promise<ModelCatalogEntry[]> {
+  const data = await requestJson<unknown>('/api/v1/models', { signal: resolveSignal(options) });
   return unwrapArray<ModelCatalogEntry>(data, ['models', 'items', 'data']);
 }
 
@@ -1327,8 +1353,12 @@ export async function testModelLive(
 // Guided Model Onboarding, Pre-Flight Verification & Provider Credential Vault
 // ---------------------------------------------------------------------------
 
-export async function getModelOnboardingReadiness(): Promise<ModelOnboardingReadinessResponse> {
-  return requestJson<ModelOnboardingReadinessResponse>('/api/v1/models/onboarding-readiness');
+export async function getModelOnboardingReadiness(
+  options?: SignalOption,
+): Promise<ModelOnboardingReadinessResponse> {
+  return requestJson<ModelOnboardingReadinessResponse>('/api/v1/models/onboarding-readiness', {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function discoverModelGarden(params?: {
@@ -1439,14 +1469,14 @@ export async function promoteModelLifecycle(
   return res.model ?? res;
 }
 
-export async function getProviderCredentials(): Promise<{
+export async function getProviderCredentials(options?: SignalOption): Promise<{
   credentials: ProviderCredential[];
   allowManagedVaultApiKeys: boolean;
 }> {
   const data = await requestJson<{
     credentials?: ProviderCredential[];
     allowManagedVaultApiKeys?: boolean;
-  }>('/api/v1/model-credentials');
+  }>('/api/v1/model-credentials', { signal: resolveSignal(options) });
   return {
     credentials: unwrapArray<ProviderCredential>(data, ['credentials', 'items', 'data']),
     allowManagedVaultApiKeys: Boolean(data?.allowManagedVaultApiKeys),
@@ -1518,19 +1548,24 @@ export async function deleteProviderCredential(
 // Top-Up Approvals & Emergency Top-Up
 // ---------------------------------------------------------------------------
 
-export async function getTopUps(params?: {
-  status?: TopUpStatus;
-  scopeType?: TopUpScopeType;
-  page?: number;
-  pageSize?: number;
-}): Promise<TopUpRequest[]> {
+export async function getTopUps(
+  params?: {
+    status?: TopUpStatus;
+    scopeType?: TopUpScopeType;
+    page?: number;
+    pageSize?: number;
+  },
+  options?: SignalOption,
+): Promise<TopUpRequest[]> {
   const qs = toQueryString({
     status: params?.status,
     scopeType: params?.scopeType,
     page: params?.page,
     pageSize: params?.pageSize,
   });
-  const data = await requestJson<unknown>(`/api/v1/topups${qs}`);
+  const data = await requestJson<unknown>(`/api/v1/topups${qs}`, {
+    signal: resolveSignal(options),
+  });
   return unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
 }
 
@@ -1553,16 +1588,19 @@ export function buildTopUpsExportCsvUrl(params?: {
   return `/api/v1/topups/export.csv${qs}`;
 }
 
-export async function getTopUpsPage(params?: {
-  status?: TopUpStatus;
-  scopeType?: TopUpScopeType;
-  search?: string;
-  from?: string;
-  to?: string;
-  day?: string;
-  page?: number;
-  pageSize?: number;
-}): Promise<{ topups: TopUpRequest[]; total: number; page: number; pageSize: number; totalPages: number }> {
+export async function getTopUpsPage(
+  params?: {
+    status?: TopUpStatus;
+    scopeType?: TopUpScopeType;
+    search?: string;
+    from?: string;
+    to?: string;
+    day?: string;
+    page?: number;
+    pageSize?: number;
+  },
+  options?: SignalOption,
+): Promise<{ topups: TopUpRequest[]; total: number; page: number; pageSize: number; totalPages: number }> {
   const qs = toQueryString({
     status: params?.status,
     scopeType: params?.scopeType,
@@ -1579,7 +1617,7 @@ export async function getTopUpsPage(params?: {
     page?: number;
     pageSize?: number;
     totalPages?: number;
-  }>(`/api/v1/topups${qs}`);
+  }>(`/api/v1/topups${qs}`, { signal: resolveSignal(options) });
   const topups = unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
   return {
     topups,
@@ -1651,8 +1689,8 @@ export async function cancelOrRevokeTopUp(
 // Identity & Access (Entra ID / GCP Cloud Identity)
 // ---------------------------------------------------------------------------
 
-export async function getIdpConfig(): Promise<IdpConfig> {
-  return requestJson<IdpConfig>('/api/v1/identity/config');
+export async function getIdpConfig(options?: SignalOption): Promise<IdpConfig> {
+  return requestJson<IdpConfig>('/api/v1/identity/config', { signal: resolveSignal(options) });
 }
 
 export async function updateIdpConfig(
@@ -1664,16 +1702,24 @@ export async function updateIdpConfig(
   });
 }
 
-export async function getRolesMatrix(): Promise<RolesMatrixResponse> {
-  return requestJson<RolesMatrixResponse>('/api/v1/roles/matrix');
+export async function getRolesMatrix(options?: SignalOption): Promise<RolesMatrixResponse> {
+  return requestJson<RolesMatrixResponse>('/api/v1/roles/matrix', {
+    signal: resolveSignal(options),
+  });
 }
 
-export async function getIdpStatus(): Promise<IdpStatusSummary> {
-  return requestJson<IdpStatusSummary>('/api/v1/identity/status');
+export async function getIdpStatus(options?: SignalOption): Promise<IdpStatusSummary> {
+  return requestJson<IdpStatusSummary>('/api/v1/identity/status', {
+    signal: resolveSignal(options),
+  });
 }
 
-export async function getAuthPostureReadiness(): Promise<AuthPostureReadinessResponse> {
-  return requestJson<AuthPostureReadinessResponse>('/api/v1/identity/auth-posture/readiness');
+export async function getAuthPostureReadiness(
+  options?: SignalOption,
+): Promise<AuthPostureReadinessResponse> {
+  return requestJson<AuthPostureReadinessResponse>('/api/v1/identity/auth-posture/readiness', {
+    signal: resolveSignal(options),
+  });
 }
 
 export interface UpdateAuthPostureResponse {
@@ -1716,9 +1762,10 @@ export async function updateMultiIdpPolicies(payload: {
   });
 }
 
-export async function getIdpSources(): Promise<IdpSourceConfig[]> {
+export async function getIdpSources(options?: SignalOption): Promise<IdpSourceConfig[]> {
   const data = await requestJson<{ sources?: IdpSourceConfig[] } | IdpSourceConfig[]>(
     '/api/v1/identity/sources',
+    { signal: resolveSignal(options) },
   );
   return unwrapArray<IdpSourceConfig>(data, ['sources', 'items', 'data']);
 }
@@ -1809,6 +1856,7 @@ export interface PaginatedServiceAccountsResponse {
 
 export async function listServiceAccountsPage(
   params?: ListServiceAccountsParams,
+  options?: SignalOption,
 ): Promise<PaginatedServiceAccountsResponse> {
   const qs = toQueryString({
     status: params?.status && params.status !== 'all' ? params.status : undefined,
@@ -1826,7 +1874,7 @@ export async function listServiceAccountsPage(
     page?: number;
     pageSize?: number;
     totalPages?: number;
-  }>(`/api/v1/service-accounts${qs}`);
+  }>(`/api/v1/service-accounts${qs}`, { signal: resolveSignal(options) });
   const serviceAccounts = unwrapArray<ServiceAccount>(data, ['serviceAccounts', 'items', 'data']);
   const total = typeof data.total === 'number' ? data.total : serviceAccounts.length;
   const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
@@ -1840,8 +1888,9 @@ export async function listServiceAccountsPage(
 
 export async function listServiceAccounts(
   params?: ListServiceAccountsParams,
+  options?: SignalOption,
 ): Promise<ServiceAccount[]> {
-  const res = await listServiceAccountsPage(params);
+  const res = await listServiceAccountsPage(params, options);
   return res.serviceAccounts;
 }
 
@@ -1962,8 +2011,10 @@ export async function previewCandidateIdpSync(payload: {
   });
 }
 
-export async function getIdpMappings(): Promise<IdpGroupMapping[]> {
-  const data = await requestJson<unknown>('/api/v1/identity/mappings');
+export async function getIdpMappings(options?: SignalOption): Promise<IdpGroupMapping[]> {
+  const data = await requestJson<unknown>('/api/v1/identity/mappings', {
+    signal: resolveSignal(options),
+  });
   return unwrapArray<IdpGroupMapping>(data, ['mappings', 'items', 'data']);
 }
 
@@ -1996,6 +2047,7 @@ export async function deleteIdpMapping(mappingId: string): Promise<{ deleted: bo
 export async function getPortalMe(
   userIdOrParams?: string | { userId?: string; range?: string },
   range?: string,
+  options?: SignalOption,
 ): Promise<PortalMeResponse> {
   const params =
     typeof userIdOrParams === 'object' && userIdOrParams !== null
@@ -2003,11 +2055,14 @@ export async function getPortalMe(
       : { userId: userIdOrParams, range };
   return requestJson<PortalMeResponse>(
     `/api/v1/portal/me${toQueryString({ userId: params.userId, range: params.range })}`,
+    { signal: resolveSignal(options) },
   );
 }
 
-export async function getSetupManifest(): Promise<SetupManifestResponse> {
-  return requestJson<SetupManifestResponse>('/api/v1/setup/manifest');
+export async function getSetupManifest(options?: SignalOption): Promise<SetupManifestResponse> {
+  return requestJson<SetupManifestResponse>('/api/v1/setup/manifest', {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function createSelfBootstrap(): Promise<SelfBootstrapResponse> {
@@ -2106,8 +2161,10 @@ export async function resolveUserIdentityConflict(
 // Developer Self-Serve Portal & Auth Token Broker
 // ---------------------------------------------------------------------------
 
-export async function getPortalWhoAmI(): Promise<PortalWhoAmIResponse> {
-  return requestJson<PortalWhoAmIResponse>('/api/v1/portal/whoami');
+export async function getPortalWhoAmI(options?: SignalOption): Promise<PortalWhoAmIResponse> {
+  return requestJson<PortalWhoAmIResponse>('/api/v1/portal/whoami', {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function selfEnrollDeveloper(
@@ -2137,8 +2194,8 @@ export async function exchangeOidcToken(input: TokenExchangeInput): Promise<Toke
 // Operations & Guardrails + Live MDM Config Generator
 // ---------------------------------------------------------------------------
 
-export async function getOpsSettings(): Promise<OpsSettings> {
-  return requestJson<OpsSettings>('/api/v1/ops/settings');
+export async function getOpsSettings(options?: SignalOption): Promise<OpsSettings> {
+  return requestJson<OpsSettings>('/api/v1/ops/settings', { signal: resolveSignal(options) });
 }
 
 export type ExtendedOpsHealthSummaryResponse = Omit<OpsHealthSummaryResponse, 'slo24h'> & {
@@ -2151,9 +2208,12 @@ export type ExtendedOpsHealthSummaryResponse = Omit<OpsHealthSummaryResponse, 's
 
 export async function getOpsHealthSummary(
   force = false,
+  options?: SignalOption,
 ): Promise<ExtendedOpsHealthSummaryResponse> {
   const qs = force ? '?force=1' : '';
-  return requestJson<ExtendedOpsHealthSummaryResponse>(`/api/v1/ops/health-summary${qs}`);
+  return requestJson<ExtendedOpsHealthSummaryResponse>(`/api/v1/ops/health-summary${qs}`, {
+    signal: resolveSignal(options),
+  });
 }
 
 export type ModelArmorTemplateInspection = ModelArmorTemplateInspectionResponse & {
@@ -2162,11 +2222,14 @@ export type ModelArmorTemplateInspection = ModelArmorTemplateInspectionResponse 
   modelArmorMode?: ModelArmorMode;
 };
 
-export async function getModelArmorTemplate(opts?: {
-  templateId?: string;
-  includeList?: boolean;
-  force?: boolean;
-}): Promise<ModelArmorTemplateInspection> {
+export async function getModelArmorTemplate(
+  opts?: {
+    templateId?: string;
+    includeList?: boolean;
+    force?: boolean;
+  },
+  options?: SignalOption,
+): Promise<ModelArmorTemplateInspection> {
   const qs = toQueryString({
     templateId: opts?.templateId?.trim() || undefined,
     includeList: opts?.includeList ? '1' : undefined,
@@ -2174,6 +2237,7 @@ export async function getModelArmorTemplate(opts?: {
   });
   return requestJson<ModelArmorTemplateInspection>(
     `/api/v1/ops/model-armor/template${qs}`,
+    { signal: resolveSignal(options) },
   );
 }
 
@@ -2213,7 +2277,10 @@ export interface AdminKeysParams {
   pageSize?: number;
 }
 
-export async function getAdminKeys(params?: AdminKeysParams): Promise<PaginatedKeysResponse> {
+export async function getAdminKeys(
+  params?: AdminKeysParams,
+  options?: SignalOption,
+): Promise<PaginatedKeysResponse> {
   const qs = toQueryString({
     status: params?.status,
     authPhase: params?.authPhase,
@@ -2223,7 +2290,9 @@ export async function getAdminKeys(params?: AdminKeysParams): Promise<PaginatedK
     page: params?.page,
     pageSize: params?.pageSize,
   });
-  return requestJson<PaginatedKeysResponse>(`/api/v1/keys${qs}`);
+  return requestJson<PaginatedKeysResponse>(`/api/v1/keys${qs}`, {
+    signal: resolveSignal(options),
+  });
 }
 
 export async function revokeAdminKey(
@@ -2337,6 +2406,7 @@ export interface FinOpsLogsFilterParams {
 
 export async function getFinOpsLogsPage(
   params?: FinOpsLogsFilterParams,
+  options?: SignalOption,
 ): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
   const limit = params?.limit ?? 50;
   const page = params?.page ?? 1;
@@ -2355,6 +2425,7 @@ export async function getFinOpsLogsPage(
   });
   const data = await requestJson<{ events?: FinOpsEvent[]; total?: number; page?: number; limit?: number }>(
     `/api/v1/logs/finops${qs}`,
+    { signal: resolveSignal(options) },
   );
   const events = unwrapArray<FinOpsEvent>(data, ['events', 'logs', 'items', 'data']);
   return {
@@ -2380,24 +2451,30 @@ export function buildFinOpsExportCsvUrl(params?: FinOpsLogsFilterParams): string
   return `/api/v1/logs/finops/export.csv${qs}`;
 }
 
-export async function getFinOpsLogs(params?: FinOpsLogsFilterParams): Promise<FinOpsEvent[]> {
-  const res = await getFinOpsLogsPage({ ...params, limit: params?.limit ?? 120 });
+export async function getFinOpsLogs(
+  params?: FinOpsLogsFilterParams,
+  options?: SignalOption,
+): Promise<FinOpsEvent[]> {
+  const res = await getFinOpsLogsPage({ ...params, limit: params?.limit ?? 120 }, options);
   return res.events;
 }
 
-export async function getSocLogsPage(params?: {
-  buId?: string;
-  verdict?: ModelArmorVerdict;
-  triageStatus?: SocTriageStatus;
-  search?: string;
-  from?: string;
-  to?: string;
-  limit?: number;
-  page?: number;
-  includeFullBody?: boolean;
-  includeTest?: boolean;
-  includeEval?: boolean;
-}): Promise<{ events: SocAuditEvent[]; total: number; page: number; limit: number }> {
+export async function getSocLogsPage(
+  params?: {
+    buId?: string;
+    verdict?: ModelArmorVerdict;
+    triageStatus?: SocTriageStatus;
+    search?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    page?: number;
+    includeFullBody?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
+  },
+  options?: SignalOption,
+): Promise<{ events: SocAuditEvent[]; total: number; page: number; limit: number }> {
   const limit = params?.limit ?? 50;
   const page = params?.page ?? 1;
   const qs = toQueryString({
@@ -2415,6 +2492,7 @@ export async function getSocLogsPage(params?: {
   });
   const data = await requestJson<{ events?: SocAuditEvent[]; total?: number; page?: number; limit?: number }>(
     `/api/v1/logs/soc${qs}`,
+    { signal: resolveSignal(options) },
   );
   const events = unwrapArray<SocAuditEvent>(data, ['events', 'logs', 'items', 'data']);
   return {
@@ -2425,15 +2503,18 @@ export async function getSocLogsPage(params?: {
   };
 }
 
-export async function getSocLogs(params?: {
-  buId?: string;
-  verdict?: ModelArmorVerdict;
-  search?: string;
-  from?: string;
-  to?: string;
-  limit?: number;
-}): Promise<SocAuditEvent[]> {
-  const res = await getSocLogsPage({ ...params, limit: params?.limit ?? 100 });
+export async function getSocLogs(
+  params?: {
+    buId?: string;
+    verdict?: ModelArmorVerdict;
+    search?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+  },
+  options?: SignalOption,
+): Promise<SocAuditEvent[]> {
+  const res = await getSocLogsPage({ ...params, limit: params?.limit ?? 100 }, options);
   return res.events;
 }
 
@@ -2454,9 +2535,11 @@ function socLookupQueryString(hints?: SocAuditLookupHints): string {
 export async function getSocLogDetail(
   auditId: string,
   hints?: SocAuditLookupHints,
+  options?: SignalOption,
 ): Promise<SocAuditEvent> {
   return requestJson<SocAuditEvent>(
     `/api/v1/logs/soc/${encodeURIComponent(auditId)}${socLookupQueryString(hints)}`,
+    { signal: resolveSignal(options) },
   );
 }
 
@@ -2542,17 +2625,20 @@ export function exportSocAuditUrl(params?: SocAuditExportParams): string {
   return `/api/v1/logs/soc/export.json${qs}`;
 }
 
-export async function getAdminAuditLogs(params?: {
-  action?: string;
-  kind?: AdminChangeKind;
-  actorEmail?: string;
-  buId?: string;
-  search?: string;
-  from?: string;
-  to?: string;
-  limit?: number;
-  page?: number;
-}): Promise<{ events: AdminAuditEvent[]; total: number; page: number; limit: number }> {
+export async function getAdminAuditLogs(
+  params?: {
+    action?: string;
+    kind?: AdminChangeKind;
+    actorEmail?: string;
+    buId?: string;
+    search?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    page?: number;
+  },
+  options?: SignalOption,
+): Promise<{ events: AdminAuditEvent[]; total: number; page: number; limit: number }> {
   const limit = params?.limit ?? 50;
   const page = params?.page ?? 1;
   const qs = toQueryString({
@@ -2571,7 +2657,7 @@ export async function getAdminAuditLogs(params?: {
     total?: number;
     page?: number;
     limit?: number;
-  }>(`/api/v1/logs/admin${qs}`);
+  }>(`/api/v1/logs/admin${qs}`, { signal: resolveSignal(options) });
   const events = unwrapArray<AdminAuditEvent>(data, ['events', 'items', 'data']);
   return {
     events,
@@ -2581,17 +2667,28 @@ export async function getAdminAuditLogs(params?: {
   };
 }
 
-export async function getTraceDetail(traceId: string): Promise<TraceDetailResponse> {
-  return requestJson<TraceDetailResponse>(`/api/v1/logs/traces/${encodeURIComponent(traceId)}`);
+export async function getTraceDetail(
+  traceId: string,
+  options?: SignalOption,
+): Promise<TraceDetailResponse> {
+  return requestJson<TraceDetailResponse>(`/api/v1/logs/traces/${encodeURIComponent(traceId)}`, {
+    signal: resolveSignal(options),
+  });
 }
 
+export type AlertsLogKind = 'all' | 'alerts' | 'anomalies' | 'budget' | 'spend';
+
 export function buildBudgetAlertsExportCsvUrl(params?: {
+  buId?: string;
+  kind?: AlertsLogKind;
   from?: string;
   to?: string;
   search?: string;
   acknowledged?: boolean;
 }): string {
   const qs = toQueryString({
+    buId: params?.buId?.trim() || undefined,
+    kind: params?.kind && params.kind !== 'all' ? params.kind : undefined,
     from: params?.from,
     to: params?.to,
     search: params?.search?.trim() || undefined,
@@ -2601,16 +2698,22 @@ export function buildBudgetAlertsExportCsvUrl(params?: {
   return `/api/v1/logs/alerts/export.csv${qs}`;
 }
 
-export async function getBudgetAlerts(params?: {
-  limit?: number;
-  page?: number;
-  pageSize?: number;
-  from?: string;
-  to?: string;
-  search?: string;
-  acknowledged?: boolean;
-}): Promise<{
+export async function getBudgetAlerts(
+  params?: {
+    limit?: number;
+    page?: number;
+    pageSize?: number;
+    buId?: string;
+    kind?: AlertsLogKind;
+    from?: string;
+    to?: string;
+    search?: string;
+    acknowledged?: boolean;
+  },
+  options?: SignalOption,
+): Promise<{
   alerts: BudgetAlertEvent[];
+  anomalies?: FinOpsAnomaly[];
   total: number;
   page: number;
   pageSize: number;
@@ -2620,6 +2723,8 @@ export async function getBudgetAlerts(params?: {
     limit: params?.limit ?? params?.pageSize ?? 100,
     page: params?.page,
     pageSize: params?.pageSize,
+    buId: params?.buId?.trim() || undefined,
+    kind: params?.kind && params.kind !== 'all' ? params.kind : undefined,
     from: params?.from,
     to: params?.to,
     search: params?.search?.trim() || undefined,
@@ -2628,11 +2733,12 @@ export async function getBudgetAlerts(params?: {
   });
   const data = await requestJson<{
     alerts?: BudgetAlertEvent[];
+    anomalies?: FinOpsAnomaly[];
     total?: number;
     page?: number;
     pageSize?: number;
     totalPages?: number;
-  }>(`/api/v1/logs/alerts${qs}`);
+  }>(`/api/v1/logs/alerts${qs}`, { signal: resolveSignal(options) });
   const alerts = unwrapArray<BudgetAlertEvent>(data, ['alerts', 'items', 'data']);
   const total = typeof data.total === 'number' ? data.total : alerts.length;
   const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
@@ -2642,7 +2748,14 @@ export async function getBudgetAlerts(params?: {
     typeof data.totalPages === 'number'
       ? data.totalPages
       : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
-  return { alerts, total, page, pageSize, totalPages };
+  return {
+    alerts,
+    ...(Array.isArray(data.anomalies) ? { anomalies: data.anomalies } : {}),
+    total,
+    page,
+    pageSize,
+    totalPages,
+  };
 }
 
 export async function acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent> {
@@ -3270,7 +3383,7 @@ export async function updateFinOpsAnomalyStatus(
 }
 
 // ---------------------------------------------------------------------------
-// Dual-Layer Antigravity Tool & Agentic Usage Telemetry
+// Dual-Layer AI Enterprise Gateway Tool & Agentic Usage Telemetry
 // ---------------------------------------------------------------------------
 
 export interface ToolAnalyticsParams {
@@ -3278,6 +3391,8 @@ export interface ToolAnalyticsParams {
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
+  from?: string;
+  to?: string;
   toolCategory?: 'all' | ToolCategory;
   mcpServer?: string;
   telemetrySource?: 'all' | ToolTelemetrySource;
@@ -3302,6 +3417,8 @@ export async function getToolUsageAnalytics(
     scopeId: params.scopeId,
     range: params.range,
     month: params.month,
+    from: params.from,
+    to: params.to,
     toolCategory: params.toolCategory,
     mcpServer: params.mcpServer,
     telemetrySource: params.telemetrySource,
@@ -3321,6 +3438,8 @@ export function buildToolAnalyticsExportCsvUrl(params: ToolAnalyticsParams = {})
     scopeId: params.scopeId,
     range: params.range,
     month: params.month,
+    from: params.from,
+    to: params.to,
     toolCategory: params.toolCategory,
     mcpServer: params.mcpServer,
     telemetrySource: params.telemetrySource,
@@ -3348,6 +3467,7 @@ export interface ToolLogsParams {
 
 export async function getToolLogsPage(
   params: ToolLogsParams = {},
+  options?: SignalOption,
 ): Promise<PaginatedToolLogsResponse> {
   const qs = toQueryString({
     search: params.search,
@@ -3364,7 +3484,9 @@ export async function getToolLogsPage(
     page: params.page,
     pageSize: params.pageSize,
   });
-  return requestJson<PaginatedToolLogsResponse>(`/api/v1/logs/tools${qs}`);
+  return requestJson<PaginatedToolLogsResponse>(`/api/v1/logs/tools${qs}`, {
+    signal: resolveSignal(options),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3476,9 +3598,12 @@ export async function getMdmBundle(
   return requestJson<MdmBundleResponse>(`/api/v1/ops/mdm-bundle/${encodeURIComponent(os)}${qs}`);
 }
 
-export async function getPartnerConfigs(): Promise<PartnerFederationConfig[]> {
+export async function getPartnerConfigs(
+  options?: SignalOption,
+): Promise<PartnerFederationConfig[]> {
   const data = await requestJson<{ partners?: PartnerFederationConfig[] }>(
     '/api/v1/identity/partners',
+    { signal: resolveSignal(options) },
   );
   return unwrapArray<PartnerFederationConfig>(data, ['partners', 'items', 'data']);
 }
@@ -3557,6 +3682,7 @@ export interface PaginatedAdminApiTokensResponse {
 
 export async function listAdminApiTokensPage(
   params?: ListAdminApiTokensParams,
+  options?: SignalOption,
 ): Promise<PaginatedAdminApiTokensResponse> {
   const qs = toQueryString({
     status: params?.status && params.status !== 'all' ? params.status : undefined,
@@ -3573,7 +3699,7 @@ export async function listAdminApiTokensPage(
     page?: number;
     pageSize?: number;
     totalPages?: number;
-  }>(`/api/v1/auth/api-tokens${qs}`);
+  }>(`/api/v1/auth/api-tokens${qs}`, { signal: resolveSignal(options) });
   const tokens = unwrapArray<AdminApiToken>(data, ['tokens', 'items', 'data']);
   const total = typeof data.total === 'number' ? data.total : tokens.length;
   const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
@@ -3588,8 +3714,9 @@ export async function listAdminApiTokensPage(
 
 export async function listAdminApiTokens(
   params?: ListAdminApiTokensParams,
+  options?: SignalOption,
 ): Promise<AdminApiToken[]> {
-  const res = await listAdminApiTokensPage(params);
+  const res = await listAdminApiTokensPage(params, options);
   return res.tokens;
 }
 
@@ -3640,6 +3767,7 @@ export interface ListAccessReviewsParams {
 
 export async function listAccessReviews(
   params?: ListAccessReviewsParams,
+  options?: SignalOption,
 ): Promise<AccessReviewCampaign[]> {
   const qs = toQueryString({
     status: params?.status && params.status !== 'all' ? params.status : undefined,
@@ -3648,6 +3776,7 @@ export async function listAccessReviews(
   });
   const data = await requestJson<{ reviews?: AccessReviewCampaign[] } | AccessReviewCampaign[]>(
     `/api/v1/access-reviews${qs}`,
+    { signal: resolveSignal(options) },
   );
   return unwrapArray<AccessReviewCampaign>(data, ['reviews', 'campaigns', 'items', 'data']);
 }
@@ -3663,9 +3792,14 @@ export async function createAccessReviewCampaign(
 
 export async function getAccessReviewCampaign(
   reviewId: string,
+  options?: { includeItems?: boolean; signal?: AbortSignal },
 ): Promise<EnrichedAccessReviewWithItems> {
+  const qs = toQueryString({
+    includeItems: options?.includeItems === false ? 'false' : undefined,
+  });
   return requestJson<EnrichedAccessReviewWithItems>(
-    `/api/v1/access-reviews/${encodeURIComponent(reviewId)}`,
+    `/api/v1/access-reviews/${encodeURIComponent(reviewId)}${qs}`,
+    { signal: options?.signal },
   );
 }
 
@@ -3696,6 +3830,7 @@ export interface PaginatedAccessReviewItemsResponse {
 export async function listAccessReviewItems(
   reviewId: string,
   params?: ListAccessReviewItemsParams,
+  options?: SignalOption,
 ): Promise<PaginatedAccessReviewItemsResponse> {
   const qs = toQueryString({
     page: params?.page ?? 1,
@@ -3711,7 +3846,9 @@ export async function listAccessReviewItems(
     pageSize?: number;
     totalPages?: number;
     counts?: Partial<Record<AccessReviewItemDecision, number>>;
-  }>(`/api/v1/access-reviews/${encodeURIComponent(reviewId)}/items${qs}`);
+  }>(`/api/v1/access-reviews/${encodeURIComponent(reviewId)}/items${qs}`, {
+    signal: resolveSignal(options),
+  });
   const items = unwrapArray<EnrichedAccessReviewItem>(data, ['items', 'data']);
   const total = typeof data.total === 'number' ? data.total : items.length;
   const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
@@ -3898,12 +4035,15 @@ export interface EnrichedRateCardEntry extends ModelPricingHistoryEntry {
   provider?: string;
 }
 
-export async function listRateCards(modelId?: string): Promise<EnrichedRateCardEntry[]> {
+export async function listRateCards(
+  modelId?: string,
+  options?: SignalOption,
+): Promise<EnrichedRateCardEntry[]> {
   const qs = toQueryString({ modelId: modelId?.trim() || undefined });
   const data = await requestJson<{
     rateCards?: EnrichedRateCardEntry[];
     items?: EnrichedRateCardEntry[];
-  }>(`/api/v1/finops/rate-cards${qs}`);
+  }>(`/api/v1/finops/rate-cards${qs}`, { signal: resolveSignal(options) });
   return unwrapArray<EnrichedRateCardEntry>(data, ['rateCards', 'items', 'data']);
 }
 
@@ -3994,12 +4134,12 @@ export async function deleteCommitment(
   );
 }
 
-export async function listPeriodLocks(): Promise<BillingPeriodClosure[]> {
+export async function listPeriodLocks(options?: SignalOption): Promise<BillingPeriodClosure[]> {
   const data = await requestJson<{
     periodLocks?: BillingPeriodClosure[];
     closures?: BillingPeriodClosure[];
     items?: BillingPeriodClosure[];
-  }>('/api/v1/finops/period-locks');
+  }>('/api/v1/finops/period-locks', { signal: resolveSignal(options) });
   return unwrapArray<BillingPeriodClosure>(data, ['periodLocks', 'closures', 'items', 'data']);
 }
 

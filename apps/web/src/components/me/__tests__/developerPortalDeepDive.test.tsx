@@ -29,7 +29,6 @@ import {
   vsixCliCommand,
   type LaptopConnection,
 } from '../connect/connection';
-import { DesktopPanel } from '../connect/DesktopPanel';
 import { IdePanel } from '../connect/IdePanel';
 import { resolveConnectLaunchUri, type LaptopLink } from '../connect/useLaptopLink';
 import { makeMyFormat } from '../format';
@@ -782,7 +781,7 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(connectedHtml).toContain('1 active device');
   });
 
-  it('renders IdePanel and DesktopPanel 3-step flows completely localized in Thai (th-TH)', () => {
+  it('renders IdePanel 3-step flow completely localized in Thai (th-TH)', () => {
     const ideThHtml = renderToStaticMarkup(
       createElement(IdePanel, {
         connection: sampleConnection,
@@ -809,24 +808,6 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(ideThHtml).toContain('ตรวจสอบการเชื่อมต่อ');
     expect(ideThHtml).not.toContain('Host-pinned for');
     expect(ideThHtml).not.toContain('Check connection');
-
-    const desktopThHtml = renderToStaticMarkup(
-      createElement(DesktopPanel, {
-        connection: sampleConnection,
-        link: idleLink,
-        allowed: true,
-        activeDevices: 1,
-        devices: [activeDevice],
-        onRefreshDevices: () => {},
-        copy: TH_COPY,
-        format: TH_FMT,
-      }),
-    );
-    expect(desktopThHtml).toContain('portal-desktop-step3');
-    expect(desktopThHtml).toContain('agy-connect doctor');
-    expect(desktopThHtml).toContain('agy -p &quot;Hello&quot;');
-    expect(desktopThHtml).toContain('เชื่อมต่อแล้ว · Alice MacBook Pro');
-    expect(desktopThHtml).toContain('ใช้งานอยู่ 1 อุปกรณ์');
   });
 
   it('auto-expands ConnectLaptopCard with anchor id #portal-zero-exposure-connect for deep-link intents', () => {
@@ -887,7 +868,6 @@ describe('Track 4 typography, jargon, and public repo hygiene guard', () => {
       resolve(import.meta.dirname, '../usePortalData.ts'),
       resolve(import.meta.dirname, '../connect/ConnectLaptopCard.tsx'),
       resolve(import.meta.dirname, '../connect/IdePanel.tsx'),
-      resolve(import.meta.dirname, '../connect/DesktopPanel.tsx'),
       resolve(import.meta.dirname, '../connect/useLaptopLink.ts'),
       resolve(import.meta.dirname, '../connect/connection.ts'),
       resolve(import.meta.dirname, '../../../i18n/copy.en.ts'),

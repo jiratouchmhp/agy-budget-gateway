@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { crashSummary, settingKey, type Certainty, type EvalSetting, type SettingResult } from '@agy/shared';
+import { useDisplayCurrency } from '../../../session';
 import { cn } from '../../../utils/cn';
 import { pluralize } from '../../../utils/format';
 import { Card, InfoButton } from '../../ui/Card';
@@ -35,6 +36,7 @@ export function AnswerCard({
   action?: ReactNode;
   onOpen: (setting: EvalSetting) => void;
 }) {
+  useDisplayCurrency();
   const { answer } = view;
   const rows = sideBySide(view);
   const totalFinished = view.results.filter((r) => r.attempts > 0).length;

@@ -303,27 +303,26 @@ export function TokenDrawer({
             <label htmlFor="pat-bu" className="ledger-label">
               {needsBu ? 'Business unit scope (required)' : 'Business unit scope (optional)'}
             </label>
-            <select
+            <SearchableSelect
               id="pat-bu"
-              data-testid="pat-bu"
-              required={needsBu}
+              testId="pat-bu"
+              ariaLabel="Business unit scope"
               value={buId}
-              onChange={(e) => setBuId(e.target.value)}
-              className="ledger-input"
-            >
-              {needsBu ? (
-                <option value="" disabled>
-                  Select a business unit…
-                </option>
-              ) : (
-                <option value="">Organization (all business units)</option>
-              )}
-              {buOptions.map((b) => (
-                <option key={b.buId} value={b.buId}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
+              onChange={setBuId}
+              options={[
+                ...(!needsBu
+                  ? [{ value: '', label: 'Organization (all business units)' }]
+                  : []),
+                ...buOptions.map((b) => ({
+                  value: b.buId,
+                  label: b.name,
+                  searchText: `${b.name} ${b.buId}`,
+                })),
+              ]}
+              placeholder={needsBu ? 'Select a business unit…' : 'Organization (all business units)'}
+              searchPlaceholder="Search business units…"
+              emptyText="No active business units available."
+            />
           </div>
         ) : null}
 

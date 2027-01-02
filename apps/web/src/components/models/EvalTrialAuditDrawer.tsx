@@ -23,12 +23,15 @@ import {
   isTrialPayloadMissing,
   type EvalTrialDetail,
 } from '../../api/evals';
+import { useDisplayCurrency } from '../../session';
 import { cn } from '../../utils/cn';
+import { formatUsdSubtitle } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
 import { Chip } from '../ui/Chip';
 import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type { Tone } from '../ui/tones';
 import { DiffView } from './evaluations/DiffView';
 import { BUDGET_CAPPED_STATE, duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
@@ -186,6 +189,7 @@ function Audit({
   cachedTrials: Readonly<Record<string, EvalTrialDetail>>;
   loadTrial: (runId: string, trialId: string) => Promise<EvalTrialDetail>;
 }) {
+  useDisplayCurrency();
   const first = useMemo(() => startingPair(view, run, start), [start]); // eslint-disable-line react-hooks/exhaustive-deps
   const [caseId, setCaseId] = useState(first.caseId);
   const [left, setLeft] = useState(first.left);
@@ -304,24 +308,27 @@ function Audit({
     >
       <div className="space-y-4">
         <div className="flex flex-wrap items-end gap-3">
-          <label className="block min-w-0 flex-[1_1_260px]">
-            <span className="ledger-label">Task</span>
-            <select
-              data-testid="eval-audit-task"
+          <div className="block min-w-0 flex-[1_1_260px]">
+            <label htmlFor="eval-audit-task" className="ledger-label">
+              Task
+            </label>
+            <SearchableSelect
+              id="eval-audit-task"
+              testId="eval-audit-task"
+              ariaLabel="Task"
               value={caseId}
-              onChange={(e) => {
-                setCaseId(e.target.value);
+              onChange={(next) => {
+                setCaseId(next);
                 setAttempt('1');
               }}
-              className="ledger-input"
-            >
-              {run.cases.map((c) => (
-                <option key={c.caseId} value={c.caseId}>
-                  {c.title}
-                </option>
-              ))}
-            </select>
-          </label>
+              searchPlaceholder="Search tasks..."
+              options={run.cases.map((c) => ({
+                value: c.caseId,
+                label: c.title,
+                searchText: c.caseId,
+              }))}
+            />
+          </div>
           {attempts > 1 ? (
             <div>
               <span className="ledger-label">Attempt</span>
@@ -461,18 +468,18 @@ function Side({
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex min-w-0 flex-[1_1_180px] items-center gap-2.5">
           {result ? <ModelDot color={result.ruledOutBy.length > 0 ? 'var(--subtle)' : view.models.shadeOf(result.setting)} /> : null}
-          <select
-            aria-label={side === 'left' ? 'First setting' : 'Second setting'}
+          <SearchableSelect
+            ariaLabel={side === 'left' ? 'First setting' : 'Second setting'}
             value={chosen}
-            onChange={(e) => onChoose(e.target.value)}
-            className="ledger-input min-w-0 flex-1 font-semibold"
-          >
-            {view.all.map((r) => (
-              <option key={settingKey(r.setting)} value={settingKey(r.setting)}>
-                {fullSetting(r)}
-              </option>
-            ))}
-          </select>
+            onChange={onChoose}
+            searchPlaceholder="Search settings..."
+            options={view.all.map((r) => ({
+              value: settingKey(r.setting),
+              label: fullSetting(r),
+              searchText: r.setting.modelId,
+            }))}
+            className="min-w-0 flex-1 [&_button]:font-semibold"
+          />
         </div>
         <Chip tone={outcome.tone}>{outcome.label}</Chip>
       </div>
@@ -481,16 +488,16 @@ function Side({
         <>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl bg-paper px-3.5 py-3 sm:grid-cols-4">
             {[
-              ['Cost', usd(trial.costUsd)],
-              ['Time', duration(trial.latencyMs)],
-              ['Steps', steps(trial.stepsCount || trial.turnsCount)],
+              ['Cost', usd(trial.costUsd), formatUsdSubtitle(trial.costUsd) ?? undefined],
+              ['Time', duration(trial.latencyMs), undefined],
+              ['Steps', steps(trial.stepsCount || trial.turnsCount), undefined],
               trial.testsTotal > 0
-                ? ['Tests passed', `${trial.testsPassed} of ${trial.testsTotal}`]
-                : ['Tokens', tokens(trial.inputTokens + trial.outputTokens + trial.thinkingTokens)],
-            ].map(([label, value]) => (
+                ? ['Tests passed', `${trial.testsPassed} of ${trial.testsTotal}`, undefined]
+                : ['Tokens', tokens(trial.inputTokens + trial.outputTokens + trial.thinkingTokens), undefined],
+            ].map(([label, value, tip]) => (
               <div key={label}>
                 <dt className="text-caption text-muted">{label}</dt>
-                <dd className="font-mono-tabular text-body font-semibold text-secondary-ink">{value}</dd>
+                <dd title={tip} className="font-mono-tabular text-body font-semibold text-secondary-ink">{value}</dd>
               </div>
             ))}
           </dl>

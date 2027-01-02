@@ -10,6 +10,12 @@ import {
   type FailureCost,
   type FailureCostLine,
 } from '@agy/shared';
+import { useDisplayCurrency } from '../../../session';
+import {
+  formatDisplayCurrency,
+  getActiveDisplayCurrency,
+  isLocalDisplayCurrencyActive,
+} from '../../../utils/format';
 import { Card, Finding } from '../../ui/Card';
 import { CrossoverChart, type CrossoverLine, type CrossoverSpan } from '../../viz';
 import { isSolePick, usd, usdShort, type EvalView } from './evalModel';
@@ -125,11 +131,19 @@ export function linesToDraw(view: EvalView, cost: FailureCost): EvalSetting[] {
   return [...chosen.values()];
 }
 
-const dollars = (v: number) => (v >= 10 ? `$${Math.round(v).toLocaleString('en-US')}` : usd(v));
-const dollarTick = (v: number) => (v === 0 ? '$0' : v >= 10_000 ? `$${Number((v / 1000).toFixed(1)).toLocaleString('en-US')}k` : usdShort(v));
+const dollars = (v: number) => {
+  const local = isLocalDisplayCurrencyActive() ? v * getActiveDisplayCurrency().rate : v;
+  return local >= 10 ? formatDisplayCurrency(v, { decimals: 0 }) : usd(v);
+};
+const dollarTick = (v: number) => {
+  if (v === 0) return formatDisplayCurrency(0, { decimals: 0 });
+  const local = isLocalDisplayCurrencyActive() ? v * getActiveDisplayCurrency().rate : v;
+  return local >= 10_000 ? formatDisplayCurrency(v, { compact: true }) : usdShort(v);
+};
 
 /** What 100 tasks cost once a developer has to fix the failed ones. */
 export function FailureCostCard({ view, span = 6 }: { view: EvalView; span?: 6 | 12 }) {
+  useDisplayCurrency();
   const [rate, setRate] = useState(readDeveloperRate);
   const cost = useMemo(() => failureCost(view.results, rate, view.names), [view, rate]);
   if (!cost || !hasFailureCost(view)) return null;
@@ -219,20 +233,25 @@ function FreeHeight({ least, children }: { least: number; children: (height: num
   );
 }
 
-/** "Developer: $60 an hour", where the number can be typed over. */
+/** "Developer: $60 an hour", where the number can be typed over (canonical USD input). */
 function DeveloperRate({ rate, onChange }: { rate: number; onChange: (rate: number) => void }) {
+  const { currency } = useDisplayCurrency();
+  const isLocal = currency !== 'USD';
   const [text, setText] = useState(String(rate));
   useEffect(() => setText(String(rate)), [rate]);
   return (
-    <label className="group inline-flex min-h-10 cursor-text items-center rounded-[9px] border border-line bg-card px-3 text-small font-medium whitespace-nowrap text-ink shadow-[var(--elevation-button)] transition-[border-color,box-shadow] duration-150 focus-within:border-plot focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--plot)_16%,transparent)] hover:border-line-strong sm:min-h-8">
-      Developer: $
+    <label
+      title={isLocal ? `Entered in USD (about ${formatDisplayCurrency(rate, { decimals: 0 })} an hour)` : undefined}
+      className="group inline-flex min-h-10 cursor-text items-center rounded-[9px] border border-line bg-card px-3 text-small font-medium whitespace-nowrap text-ink shadow-[var(--elevation-button)] transition-[border-color,box-shadow] duration-150 focus-within:border-plot focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--plot)_16%,transparent)] hover:border-line-strong sm:min-h-8"
+    >
+      Developer: {isLocal ? 'USD ' : ''}$
       <input
         type="number"
         inputMode="numeric"
         min={LOWEST_RATE}
         max={HIGHEST_RATE}
         step={5}
-        aria-label="What a developer costs an hour, in dollars"
+        aria-label="What a developer costs an hour, in US dollars"
         data-testid="eval-developer-rate"
         value={text}
         onChange={(e) => {

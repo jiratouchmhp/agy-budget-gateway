@@ -3,15 +3,15 @@ import { fill, type PortalCopy } from '../../../i18n/portalCopy';
 import { cn } from '../../../utils/cn';
 import { GitHubCopilotLogo } from '../../icons/BrandIcons';
 import { Card, Marked } from '../../ui/Card';
+import { meetsMinVersion } from './connection';
 import { Disclosure } from './parts';
 
 function CopilotTileGlyph({ className }: { className?: string }) {
   return <GitHubCopilotLogo className={cn(className, 'text-ink')} />;
 }
 
-/** Copilot support came with version 1.4.0. A device that sent no version number counts as new enough. */
-const knowsCopilot = (extensionVersion: string) =>
-  !/^\d/.test(extensionVersion) || extensionVersion.localeCompare('1.4.0', 'en', { numeric: true }) >= 0;
+/** Copilot support came with version 1.4.0. A device that sent no numeric version counts as new enough. */
+const knowsCopilot = (extensionVersion: string) => meetsMinVersion(extensionVersion, '1.4.0');
 
 /** For a connected device: the same sign-in puts the company's models into Copilot Chat. */
 export function CopilotCard({

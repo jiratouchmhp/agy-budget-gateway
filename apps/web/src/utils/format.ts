@@ -23,36 +23,81 @@ const DISPLAY_CURRENCY_SYMBOL: Record<DisplayCurrency, string> = {
   AUD: 'A$',
 };
 
+export interface DisplayCurrencyState {
+  currency: DisplayCurrency;
+  rate: number;
+}
+
 let activeDisplayCurrency: DisplayCurrency = 'USD';
 let activeExchangeRateToUsd = 1;
+let activeDisplayCurrencySnapshot: DisplayCurrencyState = { currency: 'USD', rate: 1 };
+const displayCurrencyListeners = new Set<() => void>();
+
+let activeDisplayTimeZone = 'UTC';
+
+function resolveSafeTimeZone(timeZone?: string | null): string {
+  const candidate = (timeZone ?? '').trim();
+  if (!candidate) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
+export function setActiveDisplayTimeZone(timeZone?: string | null): void {
+  activeDisplayTimeZone = resolveSafeTimeZone(timeZone);
+}
+
+export function getActiveDisplayTimeZone(): string {
+  return activeDisplayTimeZone;
+}
+
+export function normalizeDisplayCurrency(
+  currency?: DisplayCurrency | string | null,
+  rate?: number | null,
+): DisplayCurrencyState {
+  const normalized = (currency ?? 'USD').toUpperCase() as DisplayCurrency;
+  const nextCurrency: DisplayCurrency = VALID_DISPLAY_CURRENCIES.has(normalized)
+    ? normalized
+    : 'USD';
+  const nextRate =
+    nextCurrency !== 'USD' && typeof rate === 'number' && Number.isFinite(rate) && rate > 0
+      ? rate
+      : 1;
+  return { currency: nextCurrency, rate: nextRate };
+}
 
 export function setActiveDisplayCurrency(
   currency?: DisplayCurrency | string | null,
   rate?: number | null,
 ): void {
-  const normalized = (currency ?? 'USD').toUpperCase() as DisplayCurrency;
-  if (VALID_DISPLAY_CURRENCIES.has(normalized)) {
-    activeDisplayCurrency = normalized;
-  } else {
-    activeDisplayCurrency = 'USD';
+  const { currency: nextCurrency, rate: nextRate } = normalizeDisplayCurrency(currency, rate);
+  if (nextCurrency === activeDisplayCurrency && nextRate === activeExchangeRateToUsd) {
+    return;
   }
-  if (
-    activeDisplayCurrency !== 'USD' &&
-    typeof rate === 'number' &&
-    Number.isFinite(rate) &&
-    rate > 0
-  ) {
-    activeExchangeRateToUsd = rate;
-  } else {
-    activeExchangeRateToUsd = 1;
+  activeDisplayCurrency = nextCurrency;
+  activeExchangeRateToUsd = nextRate;
+  activeDisplayCurrencySnapshot = { currency: nextCurrency, rate: nextRate };
+  for (const listener of displayCurrencyListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore listener errors.
+    }
   }
 }
 
-export function getActiveDisplayCurrency(): { currency: DisplayCurrency; rate: number } {
-  return {
-    currency: activeDisplayCurrency,
-    rate: activeExchangeRateToUsd,
+export function subscribeDisplayCurrency(listener: () => void): () => void {
+  displayCurrencyListeners.add(listener);
+  return () => {
+    displayCurrencyListeners.delete(listener);
   };
+}
+
+export function getActiveDisplayCurrency(): DisplayCurrencyState {
+  return activeDisplayCurrencySnapshot;
 }
 
 export function isLocalDisplayCurrencyActive(): boolean {
@@ -224,30 +269,115 @@ export function formatLatency(ms: number | null | undefined): string {
   return `${safe}ms`;
 }
 
+export interface FormatDateTimeOptions {
+  timeZone?: string | null;
+  includeTimeZone?: boolean;
+}
+
+/**
+ * Formats an ISO timestamp in a consistent time zone (defaulting to the active organization time
+ * zone, or UTC when unset) so date and timestamp columns stay aligned without off-by-one shifts.
+ * Kept unary so callers such as `timestamps.map(formatDateTime)` remain type-safe.
+ */
 export function formatDateTime(iso: string | null | undefined): string {
+  return formatDateTimeInTimeZone(iso);
+}
+
+/** Formats an ISO timestamp with an explicit time zone override and optional short zone label. */
+export function formatDateTimeInTimeZone(
+  iso: string | null | undefined,
+  options?: string | FormatDateTimeOptions,
+): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(d);
+  const rawTz = typeof options === 'string' ? options : options?.timeZone;
+  const includeTimeZone = typeof options === 'object' && options?.includeTimeZone === true;
+  const timeZone = resolveSafeTimeZone(rawTz ?? activeDisplayTimeZone);
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+      timeZone,
+      ...(includeTimeZone ? { timeZoneName: 'short' } : {}),
+    }).format(d);
+  } catch {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+      timeZone: 'UTC',
+      ...(includeTimeZone ? { timeZoneName: 'short' } : {}),
+    }).format(d);
+  }
 }
 
+/** Formats a full timestamp with an explicit time zone suffix for standardized hover tooltips. */
+export function formatDateTimeTooltip(
+  iso: string | null | undefined,
+  timeZone?: string | null,
+): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const resolved = resolveSafeTimeZone(timeZone ?? activeDisplayTimeZone);
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+      timeZone: resolved,
+      timeZoneName: 'short',
+    }).format(d);
+  } catch {
+    return `${d.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+  }
+}
+
+/**
+ * Formats a calendar date or ISO timestamp as `Jan 2`. Date-only `YYYY-MM-DD` values stay in UTC;
+ * full timestamps use the active organization time zone (default UTC).
+ * Kept unary so callers such as `days.map(formatShortDate)` remain type-safe.
+ */
 export function formatShortDate(isoOrDate: string | null | undefined): string {
+  return formatShortDateInTimeZone(isoOrDate);
+}
+
+/** Formats a calendar date or ISO timestamp as `Jan 2` in an explicit time zone. */
+export function formatShortDateInTimeZone(
+  isoOrDate: string | null | undefined,
+  timeZone?: string | null,
+): string {
   if (!isoOrDate) return '—';
-  const normalized = isoOrDate.length === 10 ? `${isoOrDate}T00:00:00Z` : isoOrDate;
+  const isDateOnly = isoOrDate.length === 10;
+  const normalized = isDateOnly ? `${isoOrDate}T00:00:00Z` : isoOrDate;
   const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return isoOrDate;
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-  }).format(d);
+  const resolved = isDateOnly ? 'UTC' : resolveSafeTimeZone(timeZone ?? activeDisplayTimeZone);
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: resolved,
+    }).format(d);
+  } catch {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    }).format(d);
+  }
 }
 
 export function formatRelativeTime(iso: string | null | undefined): string {

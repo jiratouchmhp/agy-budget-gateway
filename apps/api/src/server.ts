@@ -167,7 +167,10 @@ export interface BuildAppServiceOverrides {
 const HEALTH_PROBE_PATHS = new Set(['/livez', '/healthz', '/health', '/api/v1/health']);
 
 const BROWSER_CSP_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+const EXECUTIVE_REPORT_CSP_POLICY =
+  "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox allow-modals";
 
 const COMPRESS_MIN_BYTES = 1024;
 
@@ -1445,7 +1448,17 @@ export async function buildApp(
     if (config.nodeEnv === 'production' || isHttpsRequest(req)) {
       reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
-    reply.header('Content-Security-Policy', BROWSER_CSP_POLICY);
+    const responseMime = String(reply.getHeader('content-type') ?? '')
+      .split(';', 1)[0]
+      .trim()
+      .toLowerCase();
+    const isExecutiveReportHtml =
+      (pathname === '/api/v1/finops/executive-report' && responseMime === 'text/html') ||
+      pathname.endsWith('/executive-report.html');
+    reply.header(
+      'Content-Security-Policy',
+      isExecutiveReportHtml ? EXECUTIVE_REPORT_CSP_POLICY : BROWSER_CSP_POLICY,
+    );
 
     if (pathname.startsWith('/api/') || pathname.startsWith('/scim/')) {
       const existingCacheControl = reply.getHeader('cache-control');

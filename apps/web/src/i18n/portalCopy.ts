@@ -1,15 +1,70 @@
+/// <reference types="vite/client" />
 import { createElement, useCallback, useEffect, useState } from 'react';
 import { EN_COPY, type PortalCopy } from './copy.en';
-import { TH_COPY } from './copy.th';
 
 export type { PortalCopy };
 
 export type PortalLocale = 'en' | 'th';
 
 export const LOCALE_STORAGE_KEY = 'agy.locale';
-const LOCALE_CHANGE_EVENT = 'agy:locale-change';
+export const LOCALE_CHANGE_EVENT = 'agy:locale-change';
+const LANGUAGE_LABELS: Record<PortalLocale, string> = {
+  en: EN_COPY.common.languageLabel,
+  th: 'เลือกภาษา',
+};
 
-function readStoredLocale(): PortalLocale {
+let cachedThCopy: PortalCopy | null = null;
+let pendingThCopy: Promise<PortalCopy> | null = null;
+const thCopyListeners = new Set<() => void>();
+
+function notifyThaiCopyLoaded(): void {
+  for (const listener of thCopyListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore listener errors.
+    }
+  }
+}
+
+/**
+ * Dynamically imports the Thai copy bundle on demand so English-only initial loads do not download it.
+ */
+export function loadThaiCopy(): Promise<PortalCopy> {
+  if (cachedThCopy) return Promise.resolve(cachedThCopy);
+  if (!pendingThCopy) {
+    pendingThCopy = import('./copy.th')
+      .then((mod) => {
+        cachedThCopy = mod.TH_COPY;
+        notifyThaiCopyLoaded();
+        return mod.TH_COPY;
+      })
+      .catch((err) => {
+        pendingThCopy = null;
+        throw err;
+      });
+  }
+  return pendingThCopy;
+}
+
+/** Returns whether the Thai portal copy module is already loaded in memory. */
+export function isThaiCopyLoaded(): boolean {
+  return cachedThCopy !== null;
+}
+
+/** Clears the cached Thai copy bundle so unit tests can verify lazy loading behavior. */
+export function resetThaiCopyCacheForTest(): void {
+  cachedThCopy = null;
+  pendingThCopy = null;
+}
+
+// In Vitest, preserve synchronous top-level `PORTAL_COPY.th` reads used by existing component tests.
+// Vite replaces `import.meta.env.MODE` with `"production"` during builds so this branch is stripped.
+if (import.meta.env?.MODE === 'test' && !import.meta.env?.PROD) {
+  cachedThCopy = (await import('./copy.th')).TH_COPY;
+}
+
+export function readStoredLocale(): PortalLocale {
   if (typeof window === 'undefined') return 'en';
   try {
     const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
@@ -36,20 +91,57 @@ function writeStoredLocale(locale: PortalLocale): void {
 
 export const PORTAL_COPY: Record<PortalLocale, PortalCopy> = {
   en: EN_COPY,
-  th: TH_COPY,
+  get th(): PortalCopy {
+    return cachedThCopy ?? EN_COPY;
+  },
 };
 
-export function usePortalLocale(): {
+export interface UsePortalLocaleOptions {
+  /** Sync `document.documentElement.lang` when the active locale changes. Defaults to `true`. */
+  syncDocumentLang?: boolean;
+  /** Lazily load `copy.th` when the locale is Thai. Defaults to `syncDocumentLang`. */
+  loadThai?: boolean;
+}
+
+export function usePortalLocale(options?: UsePortalLocaleOptions): {
   locale: PortalLocale;
   setLocale: (next: PortalLocale) => void;
   copy: PortalCopy;
 } {
+  const syncDocumentLang = options?.syncDocumentLang ?? true;
+  const loadThai = options?.loadThai ?? syncDocumentLang;
   const [locale, setLocaleState] = useState<PortalLocale>(() => readStoredLocale());
+  const [, setThVersion] = useState(0);
 
   const setLocale = useCallback((next: PortalLocale) => {
     setLocaleState(next);
     writeStoredLocale(next);
   }, []);
+
+  useEffect(() => {
+    if (!syncDocumentLang) return;
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.lang = locale;
+    }
+  }, [locale, syncDocumentLang]);
+
+  useEffect(() => {
+    if (!loadThai || locale !== 'th' || cachedThCopy) return;
+    let active = true;
+    const onLoaded = () => {
+      if (active) setThVersion((v) => v + 1);
+    };
+    thCopyListeners.add(onLoaded);
+    void loadThaiCopy()
+      .then(onLoaded)
+      .catch(() => {
+        // Keep English fallback if the Thai chunk cannot be fetched.
+      });
+    return () => {
+      active = false;
+      thCopyListeners.delete(onLoaded);
+    };
+  }, [locale, loadThai]);
 
   useEffect(() => {
     const onCustomEvent = (evt: Event) => {
@@ -74,7 +166,7 @@ export function usePortalLocale(): {
   return {
     locale,
     setLocale,
-    copy: PORTAL_COPY[locale],
+    copy: loadThai && locale === 'th' ? (cachedThCopy ?? EN_COPY) : EN_COPY,
   };
 }
 
@@ -112,8 +204,16 @@ export function formatNextMonthlyResetDate(
     return { dateLabel, timeZone: safeTz };
   } catch {
     const now = new Date();
+    const isBeforeStartDay = now.getUTCDate() < startDay;
     const nextMonthUtc = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, startDay, 12, 0, 0),
+      Date.UTC(
+        now.getUTCFullYear(),
+        isBeforeStartDay ? now.getUTCMonth() : now.getUTCMonth() + 1,
+        startDay,
+        12,
+        0,
+        0,
+      ),
     );
     const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-US', {
       month: 'short',
@@ -143,7 +243,7 @@ export function PortalLocaleToggle({
   onChange,
   className = '',
 }: PortalLocaleToggleProps) {
-  const label = PORTAL_COPY[locale].common.languageLabel;
+  const label = LANGUAGE_LABELS[locale];
   const activeCls =
     'inline-grid min-h-10 min-w-10 place-items-center rounded px-2.5 py-1 text-caption font-semibold sm:min-h-0 sm:min-w-0 bg-card text-ink shadow-[var(--shadow-ledger)] transition-colors';
   const idleCls =

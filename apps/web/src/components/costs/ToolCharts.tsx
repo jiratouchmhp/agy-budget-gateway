@@ -61,6 +61,7 @@ export function ToolCharts({
   scope,
   period,
   wait,
+  clientSurface,
   recentEvents,
   onSearchServer,
   onOpenTrace,
@@ -68,6 +69,7 @@ export function ToolCharts({
   scope: SelectedScope;
   period: SelectedPeriod;
   wait: boolean;
+  clientSurface?: string;
   recentEvents?: readonly ToolUsageEvent[];
   onSearchServer?: (server: string) => void;
   onOpenTrace?: (traceId: string) => void;
@@ -120,7 +122,7 @@ export function ToolCharts({
     setDiagLoading(true);
     setDiagError(null);
     getToolDeepDiveDiagnostics(
-      { scopeType, scopeId, ...periodParams },
+      { scopeType, scopeId, ...periodParams, clientSurface: clientSurface || undefined },
       { signal: controller.signal },
     )
       .then((res) => {
@@ -136,7 +138,7 @@ export function ToolCharts({
         if (!controller.signal.aborted) setDiagLoading(false);
       });
     return () => controller.abort();
-  }, [wait, canDeepDive, scopeType, scopeId, periodParams, attempt]);
+  }, [wait, canDeepDive, scopeType, scopeId, periodParams, clientSurface, attempt]);
 
   const handleInspectLoop = useCallback(
     async (row: ToolRetryLoopRow) => {

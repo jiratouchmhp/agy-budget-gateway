@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { UserRole } from '@agy/shared';
 import { formatRoleLabel, pluralize } from '../../utils/format';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { ROLE_OPTIONS } from './peopleFilters';
 
 const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
@@ -43,6 +44,18 @@ export function PeopleBulkBar({
 }) {
   const [bulkMoveTeamId, setBulkMoveTeamId] = useState('');
   const [bulkSetRole, setBulkSetRole] = useState<UserRole | ''>('');
+  const teamOptions = useMemo(
+    () =>
+      units.flatMap((bu) =>
+        bu.teams.map((t) => ({
+          value: t.teamId,
+          label: t.name,
+          hint: bu.name,
+          searchText: `${t.name} ${bu.name} ${t.teamId} ${bu.buId}`,
+        })),
+      ),
+    [units],
+  );
   const restoreDisabled = busy || (inactiveCount !== undefined && inactiveCount === 0);
   return (
     <div
@@ -57,25 +70,18 @@ export function PeopleBulkBar({
         {canManageUsers ? (
           <>
             <div className="flex items-center gap-1.5">
-              <select
-                aria-label="Move selected people to team"
-                data-testid="bulk-move-team-select"
+              <SearchableSelect
+                ariaLabel="Move selected people to team"
+                testId="bulk-move-team-select"
                 value={bulkMoveTeamId}
-                onChange={(e) => setBulkMoveTeamId(e.target.value)}
-                disabled={busy}
-                className="h-9 sm:h-8 max-w-[200px] rounded-lg border border-line bg-card px-2 text-small text-ink focus:border-plot focus:outline-none"
-              >
-                <option value="">Move to team…</option>
-                {units.map((bu) => (
-                  <optgroup key={bu.buId} label={bu.name}>
-                    {bu.teams.map((t) => (
-                      <option key={t.teamId} value={t.teamId}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+                onChange={setBulkMoveTeamId}
+                options={teamOptions}
+                placeholder="Move to team…"
+                searchPlaceholder="Search teams or units…"
+                emptyText="No matching teams."
+                disabled={busy || teamOptions.length === 0}
+                className="w-48 sm:w-52"
+              />
               <button
                 type="button"
                 data-testid="bulk-move-team-btn"

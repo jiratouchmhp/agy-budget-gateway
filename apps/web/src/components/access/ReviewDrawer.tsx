@@ -65,6 +65,7 @@ export function ReviewDrawer({
   const [serverItems, setServerItems] = useState<PaginatedAccessReviewItemsResponse | null>(null);
   const [serverItemsSupported, setServerItemsSupported] = useState(true);
   const [itemsLoading, setItemsLoading] = useState(false);
+  const [itemsError, setItemsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -75,6 +76,8 @@ export function ReviewDrawer({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkConfirm, setBulkConfirm] = useState<'certify' | 'revoke' | null>(null);
   const [toConfirm, setToConfirm] = useState<{ item: EnrichedAccessReviewItem; decision: 'downgrade' | 'revoke' } | null>(null);
+  const activeReviewIdRef = useRef<string | null>(reviewId);
+  activeReviewIdRef.current = reviewId;
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -84,41 +87,67 @@ export function ReviewDrawer({
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  const loadCampaign = useCallback(async (id: string, isCurrent: () => boolean) => {
-    setError(null);
-    try {
-      const full = await getAccessReviewCampaign(id);
-      if (isCurrent()) setReview(full);
-    } catch (err) {
-      if (isCurrent()) setError(err instanceof Error ? err.message : 'Unable to load this review.');
-    }
-  }, []);
-
-  const loadServerPage = useCallback(
-    async (id: string, opts: { page: number; status: 'all' | Decision; search: string }, isCurrent: () => boolean) => {
-      setItemsLoading(true);
+  const loadCampaign = useCallback(
+    async (
+      id: string,
+      isCurrent: () => boolean,
+      opts?: { includeItems?: boolean; signal?: AbortSignal },
+    ) => {
+      setError(null);
       try {
-        const res = await listAccessReviewItems(id, {
-          page: opts.page,
-          pageSize: PAGE_SIZE,
-          status: opts.status,
-          search: opts.search || undefined,
+        const full = await getAccessReviewCampaign(id, {
+          includeItems: opts?.includeItems ?? false,
+          signal: opts?.signal,
         });
-        if (isCurrent()) {
-          setServerItems(res);
-          setServerItemsSupported(true);
-        }
+        if (isCurrent()) setReview(full);
       } catch (err) {
-        if (!isCurrent()) return;
-        if (err instanceof ApiError && err.status === 404) {
-          setServerItemsSupported(false);
-          setServerItems(null);
-        }
-      } finally {
-        if (isCurrent()) setItemsLoading(false);
+        if (opts?.signal?.aborted) return;
+        if (isCurrent()) setError(err instanceof Error ? err.message : 'Unable to load this review.');
       }
     },
     [],
+  );
+
+  const loadServerPage = useCallback(
+    async (
+      id: string,
+      opts: { page: number; status: 'all' | Decision; search: string; signal?: AbortSignal },
+      isCurrent: () => boolean,
+    ) => {
+      setItemsLoading(true);
+      setItemsError(null);
+      try {
+        const res = await listAccessReviewItems(
+          id,
+          {
+            page: opts.page,
+            pageSize: PAGE_SIZE,
+            status: opts.status,
+            search: opts.search || undefined,
+          },
+          { signal: opts.signal },
+        );
+        if (isCurrent()) {
+          setServerItems(res);
+          setServerItemsSupported(true);
+          setItemsError(null);
+        }
+      } catch (err) {
+        if (opts.signal?.aborted || !isCurrent()) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setServerItemsSupported(false);
+          setServerItems(null);
+          setItemsError(null);
+          // Legacy server without `/items`: load full review once for client-side pagination.
+          void loadCampaign(id, () => activeReviewIdRef.current === id, { includeItems: true });
+          return;
+        }
+        setItemsError(err instanceof Error ? err.message : 'Unable to load review items.');
+      } finally {
+        if (!opts.signal?.aborted && isCurrent()) setItemsLoading(false);
+      }
+    },
+    [loadCampaign],
   );
 
   const startedRef = useRef(started);
@@ -127,6 +156,7 @@ export function ReviewDrawer({
     setReview(null);
     setServerItems(null);
     setServerItemsSupported(true);
+    setItemsError(null);
     setError(null);
     setSearch('');
     setDebouncedSearch('');
@@ -138,27 +168,35 @@ export function ReviewDrawer({
       setReview(startedRef.current);
       return;
     }
-    let current = true;
-    void loadCampaign(reviewId, () => current);
+    const ctrl = new AbortController();
+    void loadCampaign(reviewId, () => !ctrl.signal.aborted && activeReviewIdRef.current === reviewId, {
+      includeItems: false,
+      signal: ctrl.signal,
+    });
     return () => {
-      current = false;
+      ctrl.abort();
     };
   }, [reviewId, loadCampaign]);
 
   useEffect(() => {
     if (!reviewId || !serverItemsSupported) return;
-    let current = true;
-    void loadServerPage(reviewId, { page, status: filter, search: debouncedSearch }, () => current);
+    const ctrl = new AbortController();
+    void loadServerPage(
+      reviewId,
+      { page, status: filter, search: debouncedSearch, signal: ctrl.signal },
+      () => !ctrl.signal.aborted && activeReviewIdRef.current === reviewId,
+    );
     return () => {
-      current = false;
+      ctrl.abort();
     };
   }, [reviewId, serverItemsSupported, page, filter, debouncedSearch, loadServerPage]);
 
   const refreshAll = useCallback(async () => {
     if (!reviewId) return;
-    await loadCampaign(reviewId, () => true);
+    const isCurrent = () => activeReviewIdRef.current === reviewId;
+    await loadCampaign(reviewId, isCurrent, { includeItems: !serverItemsSupported });
     if (serverItemsSupported) {
-      await loadServerPage(reviewId, { page, status: filter, search: debouncedSearch }, () => true);
+      await loadServerPage(reviewId, { page, status: filter, search: debouncedSearch }, isCurrent);
     }
   }, [reviewId, loadCampaign, serverItemsSupported, loadServerPage, page, filter, debouncedSearch]);
 
@@ -177,10 +215,12 @@ export function ReviewDrawer({
         next.delete(item.itemId);
         return next;
       });
+      const targetReviewId = review.reviewId;
+      const isCurrent = () => activeReviewIdRef.current === targetReviewId;
       if (res.review) setReview(res.review);
-      else await loadCampaign(review.reviewId, () => true);
+      else await loadCampaign(targetReviewId, isCurrent, { includeItems: !serverItemsSupported });
       if (serverItemsSupported) {
-        await loadServerPage(review.reviewId, { page, status: filter, search: debouncedSearch }, () => true);
+        await loadServerPage(targetReviewId, { page, status: filter, search: debouncedSearch }, isCurrent);
       }
       pushToast({
         variant: decision === 'revoke' ? 'warning' : 'success',
@@ -271,6 +311,13 @@ export function ReviewDrawer({
       }
       return byDecision;
     }
+    if (review && review.items.length === 0) {
+      if (typeof review.certifiedItems === 'number') byDecision.set('certify', review.certifiedItems);
+      if (typeof review.downgradedItems === 'number') byDecision.set('downgrade', review.downgradedItems);
+      if (typeof review.revokedItems === 'number') byDecision.set('revoke', review.revokedItems);
+      if (typeof review.pendingItems === 'number') byDecision.set('pending', review.pendingItems);
+      return byDecision;
+    }
     for (const i of review?.items ?? []) byDecision.set(i.decision, (byDecision.get(i.decision) ?? 0) + 1);
     return byDecision;
   }, [review, serverItems]);
@@ -345,7 +392,16 @@ export function ReviewDrawer({
         testId="access-review-detail-drawer"
       >
         {error && !review ? (
-          <LoadError what="Access review" detail={error} onRetry={() => reviewId && void loadCampaign(reviewId, () => true)} />
+          <LoadError
+            what="Access review"
+            detail={error}
+            onRetry={() =>
+              reviewId &&
+              void loadCampaign(reviewId, () => activeReviewIdRef.current === reviewId, {
+                includeItems: !serverItemsSupported,
+              })
+            }
+          />
         ) : !review ? (
           <div className="space-y-3" aria-busy="true">
             <Skeleton className="h-16 w-full" />
@@ -353,6 +409,13 @@ export function ReviewDrawer({
           </div>
         ) : (
           <div className="space-y-4">
+            {error ? (
+              <LoadError
+                what="Latest review summary"
+                detail={error}
+                onRetry={() => void refreshAll()}
+              />
+            ) : null}
             <div>
               <SplitBar
                 label="Decisions"
@@ -441,10 +504,34 @@ export function ReviewDrawer({
               </div>
             ) : null}
 
-            {pageItems.length === 0 && !itemsLoading ? (
-              <EmptyArt size="sm" scene="search" title="No users match this filter" />
+            {itemsError ? (
+              <LoadError
+                what={usingServer ? 'Latest review items' : 'Review items'}
+                detail={itemsError}
+                onRetry={() =>
+                  reviewId &&
+                  void loadServerPage(
+                    reviewId,
+                    { page, status: filter, search: debouncedSearch },
+                    () => activeReviewIdRef.current === reviewId,
+                  )
+                }
+              />
+            ) : null}
+
+            {pageItems.length === 0 && itemsLoading ? (
+              <div className="space-y-2 rounded-xl border border-line bg-card p-4" aria-busy="true">
+                <Skeleton className="h-14 w-full" />
+                <Skeleton className="h-14 w-full" />
+                <Skeleton className="h-14 w-full" />
+              </div>
+            ) : pageItems.length === 0 && !itemsLoading ? (
+              itemsError ? null : <EmptyArt size="sm" scene="search" title="No users match this filter" />
             ) : (
-              <div className="overflow-hidden rounded-xl border border-line bg-card" aria-busy={itemsLoading || undefined}>
+              <div
+                className={`overflow-hidden rounded-xl border border-line bg-card transition-opacity${itemsError ? ' opacity-60' : ''}`}
+                aria-busy={itemsLoading || undefined}
+              >
                 {canWrite && campaignOpen && pendingOnPage.length > 0 ? (
                   <div className="flex items-center justify-between gap-2 border-b border-line bg-head/60 px-4 py-2 text-caption text-mid">
                     <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink">

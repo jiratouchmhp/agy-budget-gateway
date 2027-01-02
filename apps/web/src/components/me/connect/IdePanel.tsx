@@ -16,6 +16,7 @@ import {
 import type { EnrolledDevice } from '@agy/shared';
 import { fill, type PortalCopy } from '../../../i18n/portalCopy';
 import { cn } from '../../../utils/cn';
+import { EXTERNAL_LINK_REL, isSafeRelativePath, safeHttpUrl } from '../../../utils/url';
 import { Marked } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { Segmented } from '../../ui/KpiTabs';
@@ -168,6 +169,16 @@ export function IdePanel({
       </span>
     ) : null;
 
+  const safeMarketplaceUrl = safeHttpUrl(marketplaceUrl);
+  const rawVsixUrl = vsix?.downloadUrl ?? `${setupUrl}/extension.vsix`;
+  const isLoopbackHttp = (u: string) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(u.trim());
+  const safeVsixUrl = isSafeRelativePath(rawVsixUrl)
+    ? rawVsixUrl.trim()
+    : safeHttpUrl(rawVsixUrl, { allowHttp: isLoopbackHttp(rawVsixUrl) });
+  const safeChecksumsUrl = isSafeRelativePath(checksumsUrl)
+    ? checksumsUrl.trim()
+    : safeHttpUrl(checksumsUrl, { allowHttp: isLoopbackHttp(checksumsUrl) });
+
   return (
     <div data-testid="portal-channel-panel-ide_extension" className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -221,11 +232,11 @@ export function IdePanel({
           ) : null}
           <p className="text-small text-mid">{marketplaceUrl ? tp.ideMarketplaceDesc : tp.ideOfflineDesc}</p>
           <div className="flex flex-wrap gap-2">
-            {marketplaceUrl ? (
+            {safeMarketplaceUrl ? (
               <a
-                href={marketplaceUrl}
+                href={safeMarketplaceUrl}
                 target="_blank"
-                rel="noopener noreferrer"
+                rel={EXTERNAL_LINK_REL}
                 data-testid="btn-open-vsx-marketplace"
                 className="ledger-btn-secondary"
               >
@@ -233,14 +244,14 @@ export function IdePanel({
                 {tp.btnInstallOpenVsx}
               </a>
             ) : null}
-            {vsix && !vsix.available ? (
+            {(vsix && !vsix.available) || !safeVsixUrl ? (
               <button type="button" disabled data-testid="btn-download-vsix" className="ledger-btn-secondary">
                 <Download className="size-3.5" aria-hidden="true" />
                 {marketplaceUrl ? tp.btnDownloadVsix : tp.btnDownloadFullVsix}
               </button>
             ) : (
               <a
-                href={vsix?.downloadUrl ?? `${setupUrl}/extension.vsix`}
+                href={safeVsixUrl}
                 download="agy-connect.vsix"
                 data-testid="btn-download-vsix"
                 className="ledger-btn-secondary"
@@ -271,9 +282,11 @@ export function IdePanel({
                 SHA-256: {checksumSha256.slice(0, 16)}…
               </span>
               <CopyButton quiet value={checksumSha256} copy={copy} label={tp.copySha256} />
-              <a href={checksumsUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>
-                checksums.txt
-              </a>
+              {safeChecksumsUrl ? (
+                <a href={safeChecksumsUrl} target="_blank" rel={EXTERNAL_LINK_REL} className={linkClass}>
+                  checksums.txt
+                </a>
+              ) : null}
             </div>
           ) : null}
         </Step>

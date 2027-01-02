@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { EVAL_CHECK_LABELS, settingKey, type EvalSetting, type SettingResult } from '@agy/shared';
+import { useDisplayCurrency } from '../../../session';
 import { cn } from '../../../utils/cn';
+import { formatUsdSubtitle } from '../../../utils/format';
 import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { Table, Th } from '../../ui/Table';
@@ -103,11 +105,29 @@ function columnsFor(view: EvalView): Column[] {
       head: 'Cost per solved task',
       what: perSolvedNote,
       value: (r) => r.costPerSolvedUsd,
-      show: (r) => <span className="font-semibold">{usd(r.costPerSolvedUsd)}</span>,
+      show: (r) => (
+        <span className="font-semibold" title={formatUsdSubtitle(r.costPerSolvedUsd) ?? undefined}>
+          {usd(r.costPerSolvedUsd)}
+        </span>
+      ),
       low: true,
     },
-    { id: 'cost', head: 'Typical cost', what: 'Half of the attempts cost less than this.', value: (r) => r.costUsd.typical, show: (r) => usd(r.costUsd.typical), low: true },
-    { id: 'costHigh', head: 'High cost', what: 'Only 1 in 20 attempts cost more than this.', value: (r) => r.costUsd.high, show: (r) => usd(r.costUsd.high), low: true },
+    {
+      id: 'cost',
+      head: 'Typical cost',
+      what: 'Half of the attempts cost less than this.',
+      value: (r) => r.costUsd.typical,
+      show: (r) => <span title={formatUsdSubtitle(r.costUsd.typical) ?? undefined}>{usd(r.costUsd.typical)}</span>,
+      low: true,
+    },
+    {
+      id: 'costHigh',
+      head: 'High cost',
+      what: 'Only 1 in 20 attempts cost more than this.',
+      value: (r) => r.costUsd.high,
+      show: (r) => <span title={formatUsdSubtitle(r.costUsd.high) ?? undefined}>{usd(r.costUsd.high)}</span>,
+      low: true,
+    },
     { id: 'time', head: 'Typical time', what: 'Half of the attempts were faster than this.', value: (r) => r.timeMs.typical, show: (r) => duration(r.timeMs.typical), low: true },
     { id: 'timeHigh', head: 'High time', what: 'Only 1 in 20 attempts took longer than this.', value: (r) => r.timeMs.high, show: (r) => duration(r.timeMs.high), low: true },
     { id: 'cached', head: 'Cached input', what: 'Share of the input that came from the cache, which costs less.', value: (r) => r.cachedShare, show: (r) => percent(r.cachedShare) },
@@ -126,6 +146,7 @@ export function SettingsTable({
   onOpen: (setting: EvalSetting) => void;
   startOpen?: boolean;
 }) {
+  useDisplayCurrency();
   const [open, setOpen] = useState(startOpen);
   const [sort, setSort] = useState<{ id: string; up: boolean } | null>(null);
   const [moreRight, setMoreRight] = useState(false);

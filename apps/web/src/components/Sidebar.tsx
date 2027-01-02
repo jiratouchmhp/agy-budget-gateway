@@ -1,10 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { Menu, Search, X } from 'lucide-react';
+import { usePortalLocale } from '../i18n/portalCopy';
 import { useRoute } from '../router';
 import { Link } from '../router';
 import { MENU, PAGES, canOpenPage, type PageId } from '../routes';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
+import { getSearchShortcutLabel } from '../utils/overlay';
 import { AccountMenu } from './AccountMenu';
 import { BrandMark } from './auth/AuthShell';
 import { PAGE_ICONS } from './pageIcons';
@@ -102,7 +104,7 @@ function SidebarBody({
         >
           <Search className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
           <span className="flex-1 text-left">Search</span>
-          <kbd className="rounded-[5px] border border-line px-[5px] text-caption leading-[18px]">⌘K</kbd>
+          <kbd className="rounded-[5px] border border-line px-[5px] text-caption leading-[18px]">{getSearchShortcutLabel()}</kbd>
         </button>
       </div>
 
@@ -171,12 +173,6 @@ export function Sidebar({
 }: ShellActions & { mobileOpen: boolean; onCloseMobile: () => void; onOpenSearch: () => void }) {
   return (
     <>
-      <a
-        href="#main"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-lg focus:bg-card focus:px-3 focus:py-2 focus:text-body focus:shadow-[var(--shadow-popover)]"
-      >
-        Skip to content
-      </a>
       <aside className="sticky top-0 z-30 hidden h-screen w-[236px] shrink-0 flex-col border-r border-line bg-card lg:flex">
         <div className="flex h-[58px] shrink-0 items-center border-b border-line px-4">
           <Brand to="home" />
@@ -277,7 +273,19 @@ export function MobileTopBar({
 }: ShellActions & { hasMenu: boolean; onOpenMenu: () => void }) {
   const { route } = useRoute();
   const { inboxCounts } = useSession();
+  const shouldLocalizePortal = !hasMenu && (route.page === 'me' || route.page === 'connect');
+  const { locale, copy } = usePortalLocale({
+    syncDocumentLang: false,
+    loadThai: shouldLocalizePortal,
+  });
   const waiting = inboxCounts?.all ?? 0;
+  const localizePortalNav = shouldLocalizePortal && locale === 'th';
+  const portalNavLabel = (page: 'me' | 'connect') =>
+    localizePortalNav
+      ? page === 'me'
+        ? copy.portal.pageTitle
+        : copy.portal.connectPageTitle
+      : PAGES[page].label;
   return (
     <header
       data-testid="top-bar"
@@ -302,7 +310,7 @@ export function MobileTopBar({
         <Brand to={hasMenu ? 'home' : 'me'} />
         {!hasMenu ? (
           <nav
-            aria-label="Personal"
+            aria-label={localizePortalNav ? 'ส่วนตัว' : 'Personal'}
             data-testid="developer-top-nav"
             className="flex shrink-0 items-center gap-1 rounded-xl bg-well p-1"
           >
@@ -324,7 +332,7 @@ export function MobileTopBar({
                   )}
                 >
                   <Icon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                  <span>{PAGES[page].label}</span>
+                  <span>{portalNavLabel(page)}</span>
                 </Link>
               );
             })}

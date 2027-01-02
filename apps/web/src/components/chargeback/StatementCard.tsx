@@ -5,6 +5,8 @@ import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
 import { formatPercent, pluralize } from '../../utils/format';
+import { downloadExportFile } from '../costs/costsUtils';
+import { ExportErrorBanner } from '../costs/parts';
 import { formatHumanDate } from '../finops/finopsFormat';
 import { BarList } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -245,6 +247,8 @@ export function StatementCard({
   const [sort, setSort] = useState<{ key: StatementSortKey; dir: StatementSortDirection } | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [modelCache, setModelCache] = useState<Record<string, { loading: boolean; models: ConstituentModelRow[] }>>({});
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const inflight = useRef<Set<string>>(new Set());
 
   const teamNamesByBuId = useMemo(() => {
@@ -274,6 +278,24 @@ export function StatementCard({
   useEffect(() => {
     setExpanded(new Set());
   }, [periodScopeKey]);
+
+  useEffect(() => {
+    setExportError(null);
+  }, [periodScopeKey, downloadHref]);
+
+  const handleFallbackDownload = useCallback(async () => {
+    if (!downloadHref || exporting) return;
+    setExportError(null);
+    setExporting(true);
+    try {
+      const res = await downloadExportFile(downloadHref, 'billing-summary.csv');
+      if (!res.ok) {
+        setExportError(res.error);
+      }
+    } finally {
+      setExporting(false);
+    }
+  }, [downloadHref, exporting]);
 
   const loadModelsForRow = useCallback(
     (r: CostCentre) => {
@@ -379,22 +401,38 @@ export function StatementCard({
             </Link>
           ) : null}
           {(onDownload || downloadHref) && rows.length > 0 ? (
-            onDownload ? (
-              <button type="button" onClick={onDownload} className="ledger-btn-secondary ledger-btn-sm">
-                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Download
-              </button>
-            ) : (
-              <a href={downloadHref} download className="ledger-btn-secondary ledger-btn-sm">
-                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Download
-              </a>
-            )
+            <button
+              type="button"
+              disabled={exporting}
+              aria-busy={exporting || undefined}
+              data-testid="statement-download-btn"
+              onClick={() => {
+                setExportError(null);
+                if (onDownload) {
+                  onDownload();
+                } else if (downloadHref) {
+                  void handleFallbackDownload();
+                }
+              }}
+              className="ledger-btn-secondary ledger-btn-sm"
+            >
+              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              {exporting ? 'Downloading…' : 'Download'}
+            </button>
           ) : null}
         </span>
       }
       testId="cost-center-bva-table"
     >
+      {exportError ? (
+        <div className="border-t border-line px-4 py-3">
+          <ExportErrorBanner
+            message={exportError}
+            onDismiss={() => setExportError(null)}
+            testId="statement-export-error"
+          />
+        </div>
+      ) : null}
       {rows.length === 0 ? (
         <EmptyArt
           size="sm"

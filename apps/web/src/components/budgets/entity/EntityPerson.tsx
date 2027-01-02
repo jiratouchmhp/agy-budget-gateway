@@ -1,6 +1,7 @@
 import type { IdpProvider, UserRole, UserStatus } from '@agy/shared';
 import { Plus, ShieldOff, TriangleAlert, X } from 'lucide-react';
 import { Dialog } from '../../ui/Dialog';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { PasswordField } from './PasswordField';
 import { isLocalIdpProvider, type EntityDrawerState, type EntityForm } from './useEntityForm';
 
@@ -256,29 +257,28 @@ export function EntityPerson({
 
           {canManageSecondaryMemberships ? (
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Add secondary team"
-                data-testid="add-secondary-team-select"
+              <SearchableSelect
+                ariaLabel="Add secondary team"
+                testId="add-secondary-team-select"
                 value={pendingSecondaryTeamId}
-                onChange={(e) => setPendingSecondaryTeamId(e.target.value)}
+                onChange={setPendingSecondaryTeamId}
                 disabled={membershipBusy || allActiveTeamsGrouped.length === 0}
-                className="ledger-input min-w-[200px] flex-1"
-              >
-                <option value="">
-                  {allActiveTeamsGrouped.length > 0
-                    ? 'Select a team to add…'
-                    : 'No other active teams available'}
-                </option>
-                {allActiveTeamsGrouped.map((group) => (
-                  <optgroup key={group.buId} label={group.buName}>
-                    {group.teams.map((tm) => (
-                      <option key={tm.teamId} value={tm.teamId}>
-                        {tm.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+                placeholder={
+                  allActiveTeamsGrouped.length > 0
+                    ? 'Select a team to add...'
+                    : 'No other active teams available'
+                }
+                searchPlaceholder="Search teams or business units..."
+                options={allActiveTeamsGrouped.flatMap((group) =>
+                  group.teams.map((tm) => ({
+                    value: tm.teamId,
+                    label: tm.name,
+                    hint: group.buName,
+                    searchText: `${group.buName} ${tm.teamId}`,
+                  })),
+                )}
+                className="min-w-[200px] flex-1"
+              />
               <button
                 type="button"
                 data-testid="btn-add-secondary-team"

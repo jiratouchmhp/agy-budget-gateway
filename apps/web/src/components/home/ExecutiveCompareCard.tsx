@@ -42,7 +42,7 @@ import {
   type VizTable,
 } from '../viz';
 import { shortDay } from './days';
-import { useLoad } from './useLoad';
+import { useLoad } from '../ui/useLoad';
 
 export type ExecutiveViewMode = '6m' | '12m' | 'compare';
 export type CompareWindow = 'mtd' | '30d' | '6m' | '12m';

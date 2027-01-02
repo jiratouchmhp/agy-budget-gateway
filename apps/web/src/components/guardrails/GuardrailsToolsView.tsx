@@ -1189,7 +1189,7 @@ export function GuardrailsToolsView({
                         id="org-allowed-mcp-servers"
                         label="Allowed MCP servers (optional)"
                         placeholder="e.g. github, jira, bigquery"
-                        hint="Leave blank to allow any MCP server not listed as blocked."
+                        hint="Leave blank to allow any MCP server not listed as blocked. Matches Antigravity (mcp_server_tool), GitHub Copilot (server-tool), Claude Code (mcp__server__tool), and Codex server names."
                         items={draft.allowedMcpServers}
                         draft={allowedMcpDraft}
                         onDraftChange={setAllowedMcpDraft}
@@ -1202,7 +1202,7 @@ export function GuardrailsToolsView({
                         id="org-blocked-mcp-servers"
                         label="Blocked MCP servers"
                         placeholder="e.g. shell-exec, prod-sql-mcp"
-                        hint="Blocked servers always override allowlists across every unit and team."
+                        hint="Blocked servers always override allowlists across every unit and team. Matches Antigravity (mcp_server_tool), GitHub Copilot (server-tool), Claude Code (mcp__server__tool), and Codex server names."
                         items={draft.blockedMcpServers}
                         draft={blockedMcpDraft}
                         onDraftChange={setBlockedMcpDraft}

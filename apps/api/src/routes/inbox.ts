@@ -1,6 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { InboxKind } from '@agy/shared';
+import type {
+  InboxItem,
+  InboxKind,
+  InboxResponse,
+  UserRole,
+} from '@agy/shared';
 import {
   InboxHttpError,
   closeAllSpend,
@@ -19,6 +24,21 @@ import {
 
 const InboxKindEnum = z.enum(['request', 'budget', 'spend', 'security', 'access']);
 
+const OptionalSearchSchema = z.preprocess((val) => {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 128) : undefined;
+}, z.string().optional());
+
+const OptionalBooleanQuerySchema = z.preprocess((val) => {
+  if (typeof val === 'boolean') return val;
+  if (typeof val !== 'string') return undefined;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return undefined;
+}, z.boolean().optional());
+
 const InboxListQuerySchema = z.object({
   kind: z
     .preprocess((val) => {
@@ -28,7 +48,49 @@ const InboxListQuerySchema = z.object({
     }, InboxKindEnum.optional()),
   page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
   pageSize: z.coerce.number().int().min(1).max(100).optional().default(25),
+  search: OptionalSearchSchema,
+  q: OptionalSearchSchema,
+  modelGardenMaasOnly: OptionalBooleanQuerySchema,
 });
+
+function extractTargetUserId(item: Pick<InboxItem, 'id' | 'scopeType' | 'scopeId'>): string | null {
+  if (item.scopeType === 'user' && item.scopeId && item.scopeId.trim()) {
+    return item.scopeId.trim();
+  }
+  if (item.id.startsWith('access:conflict:')) {
+    const candidate = item.id.slice('access:conflict:'.length).trim();
+    return candidate || null;
+  }
+  return null;
+}
+
+async function enrichInboxItemsWithTargetUserRole(
+  services: AppServices,
+  items: readonly InboxItem[],
+): Promise<Array<InboxItem & { targetUserRole: UserRole | null }>> {
+  if (items.length === 0) return [];
+  const userIds = Array.from(
+    new Set(
+      items
+        .map((item) => extractTargetUserId(item))
+        .filter((id): id is string => id !== null),
+    ),
+  );
+  const roleByUserId = new Map<string, UserRole>();
+  if (userIds.length > 0) {
+    const users = await services.repo.listUsersByIdsOrEmails({ userIds });
+    for (const user of users) {
+      roleByUserId.set(user.userId, user.role);
+    }
+  }
+  return items.map((item) => {
+    const targetUserId = extractTargetUserId(item);
+    return {
+      ...item,
+      targetUserRole: targetUserId ? (roleByUserId.get(targetUserId) ?? null) : null,
+    };
+  });
+}
 
 const InboxCloseBodySchema = z.object({
   action: z.enum(['acknowledge', 'resolve']),
@@ -63,13 +125,26 @@ export function registerInboxRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    return listInbox(services, {
+    const search = (query.search ?? query.q)?.trim().toLowerCase() ?? '';
+    const maasOnly = query.modelGardenMaasOnly === true;
+
+    const result = await listInbox(services, {
       authUser,
       kind: query.kind as InboxKind | undefined,
       page: query.page,
       pageSize: query.pageSize,
+      search: search || undefined,
+      modelGardenMaasOnly: maasOnly,
       log: req.log,
     });
+
+    const response: Omit<InboxResponse, 'items'> & {
+      items: Array<InboxItem & { targetUserRole: UserRole | null }>;
+    } = {
+      ...result,
+      items: await enrichInboxItemsWithTargetUserRole(services, result.items),
+    };
+    return response;
   });
 
   // Reading pane detail for a single Inbox item (404 when gone or not visible)
@@ -89,7 +164,12 @@ export function registerInboxRoutes(app: FastifyInstance, services: AppServices)
         code: 'NOT_FOUND',
       });
     }
-    return detail;
+    const [enrichedItem] = await enrichInboxItemsWithTargetUserRole(services, [detail.item]);
+    return {
+      ...detail,
+      item: enrichedItem ?? detail.item,
+      targetUserRole: enrichedItem?.targetUserRole ?? null,
+    };
   });
 
   // Close a budget, spend, or security Inbox item (idempotent, records admin audit log)

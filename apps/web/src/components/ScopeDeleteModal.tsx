@@ -20,6 +20,7 @@ import { formatRoleLabel, pluralize } from '../utils/format';
 import { useToast } from './ToastProvider';
 import { Dialog } from './ui/Dialog';
 import { Skeleton } from './ui/Page';
+import { SearchableSelect } from './ui/SearchableSelect';
 
 export type ScopeDeleteTarget =
   | { kind: 'org'; org: OrgNode; totalOrgs?: number; activeOrgsCount?: number }
@@ -478,22 +479,23 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
                   Move teams, people, rules, and service accounts to
                 </label>
                 {target.alternateBus.length > 0 ? (
-                  <select
+                  <SearchableSelect
                     id="scope-delete-reassign-bu"
-                    data-testid="scope-delete-reassign-select"
+                    testId="scope-delete-reassign-select"
+                    ariaLabel="Move teams, people, rules, and service accounts to"
                     value={reassignId}
-                    onChange={(e) => setReassignId(e.target.value)}
-                    required
+                    onChange={setReassignId}
+                    options={target.alternateBus.map((alt) => ({
+                      value: alt.buId,
+                      label: alt.name,
+                      hint: `${pluralize(alt.teamCount, 'team')} · ${pluralize(alt.userCount, 'person', 'people')}`,
+                      searchText: `${alt.name} ${alt.buId}`,
+                    }))}
+                    placeholder="Select a business unit…"
+                    searchPlaceholder="Search business units…"
+                    emptyText="No matching business units."
                     disabled={deleting || impactLoading}
-                    className="ledger-input"
-                  >
-                    {target.alternateBus.map((alt) => (
-                      <option key={alt.buId} value={alt.buId}>
-                        {alt.name} ({pluralize(alt.teamCount, 'team')} ·{' '}
-                        {pluralize(alt.userCount, 'person', 'people')})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 ) : (
                   <p className="text-small text-status-alert">
                     No other active business unit is available. Add another business unit before
@@ -610,24 +612,28 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
                   ) : null}
                 </label>
                 {target.alternateTeams.length > 0 ? (
-                  <select
+                  <SearchableSelect
                     id="scope-delete-reassign-team"
-                    data-testid="scope-delete-reassign-select"
+                    testId="scope-delete-reassign-select"
+                    ariaLabel="Move people, rules, and service accounts to"
                     value={reassignId}
-                    onChange={(e) => setReassignId(e.target.value)}
-                    required={teamRequiresReassign}
+                    onChange={setReassignId}
+                    options={[
+                      ...(!teamRequiresReassign
+                        ? [{ value: '', label: 'None, delete without moving' }]
+                        : []),
+                      ...target.alternateTeams.map((alt) => ({
+                        value: alt.teamId,
+                        label: alt.name,
+                        hint: alt.buName,
+                        searchText: `${alt.name} ${alt.buName} ${alt.teamId}`,
+                      })),
+                    ]}
+                    placeholder="Select a team…"
+                    searchPlaceholder="Search teams or units…"
+                    emptyText="No matching teams."
                     disabled={deleting || impactLoading}
-                    className="ledger-input"
-                  >
-                    {!teamRequiresReassign ? (
-                      <option value="">None — delete without moving</option>
-                    ) : null}
-                    {target.alternateTeams.map((alt) => (
-                      <option key={alt.teamId} value={alt.teamId}>
-                        {alt.name} ({alt.buName})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 ) : teamRequiresReassign ? (
                   <p className="text-small text-status-alert">
                     No other active team is available to receive members or linked rules. Add

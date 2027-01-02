@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Settings2 } from 'lucide-react';
 import { EVAL_ABSOLUTE_MAX_BUDGET_USD } from '@agy/shared';
 import { updateOpsSettings } from '../../../api/client';
+import { useDisplayCurrency } from '../../../session';
 import { useToast } from '../../ToastProvider';
 import { Popover } from '../../ui/Popover';
 import { MIN_RUN_BUDGET_USD } from './launcherModel';
@@ -17,6 +18,7 @@ export function SpendLimits({
   maxUsd: number;
   onSaved: (caps: { defaultUsd: number; maxUsd: number }) => void;
 }) {
+  useDisplayCurrency();
   const { pushToast } = useToast();
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);

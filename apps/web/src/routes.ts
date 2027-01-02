@@ -6,6 +6,7 @@
  * so bookmarks, emails and chat messages that people already have keep working.
  */
 import { getRoleCapabilities, type UserRole } from '@agy/shared';
+import { isSafeRelativePath } from './utils/url';
 
 export type PageId =
   | 'home'
@@ -353,7 +354,10 @@ const TRANSIENT_AUTH_QUERY_PARAMS = new Set([
  */
 export function buildSafeReturnTo(pathname: string, search = ''): string | null {
   const cleanPath = pathname.trim() || '/';
-  if (!cleanPath.startsWith('/') || cleanPath.startsWith('//')) return null;
+  if (!isSafeRelativePath(cleanPath)) return null;
+  if (search && !isSafeRelativePath(`${cleanPath}${search.startsWith('?') ? search : `?${search}`}`)) {
+    return null;
+  }
 
   const params = new URLSearchParams(search);
   for (const key of [...params.keys()]) {

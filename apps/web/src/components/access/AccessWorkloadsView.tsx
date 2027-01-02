@@ -23,7 +23,7 @@ import {
 } from '../../api/client';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
-import { useSession } from '../../session';
+import { hasAdminRole, useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { formatShortDate } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
@@ -423,7 +423,7 @@ export function AccessWorkloadsView({
   const { pushToast } = useToast();
   const when = useWhen();
   const teams = useTeamOptions();
-  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
+  const canManage = hasAdminRole(role, capabilities?.authMode);
   const query = route.params.q ?? '';
   const status = toStatus(route.params.status);
 

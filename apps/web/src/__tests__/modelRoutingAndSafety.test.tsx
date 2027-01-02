@@ -604,8 +604,8 @@ describe('ModelRoutingView rendering', () => {
     expect(html).toContain('data-testid="routing-models-matrix-card"');
     expect(html).toContain('Active models routing overview');
     expect(html).toContain('data-testid="row-downgrade-select-gemini-4-carbon"');
+    expect(html).toContain('role="combobox"');
     expect(html).toContain('Global default (Gemini 4 Hydrogen Lite)');
-    expect(html).toContain('value="__none__"');
     expect(html).toContain('Never downgrade');
     expect(html).toContain('data-testid="row-savings-chip-gemini-4-carbon"');
     expect(html).toContain('Saves 97%');
@@ -787,9 +787,8 @@ describe('ModelEditForm & FallbackEditor global default messaging', () => {
     );
 
     expect(html).toContain('data-testid="model-downgrade-target"');
+    expect(html).toContain('role="combobox"');
     expect(html).toContain('Follow global default (Gemini 4 Hydrogen)');
-    expect(html).toContain('value="__none__"');
-    expect(html).toContain('Never downgrade');
     expect(html).toContain('Using global error failover chain');
     expect(html).toContain('Gemini 4 Neon');
     expect(html).toContain('href="/models/routing"');
@@ -809,7 +808,8 @@ describe('ModelEditForm & FallbackEditor global default messaging', () => {
       '/models',
     );
     expect(neverHtml).not.toContain('currently unavailable');
-    expect(neverHtml).toContain('value="__none__" selected=""');
+    expect(neverHtml).toContain('data-testid="model-downgrade-target"');
+    expect(neverHtml).toContain('Never downgrade');
   });
 
   it('renders FallbackEditor global hint safely even outside RouterProvider', () => {

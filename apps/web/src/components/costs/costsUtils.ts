@@ -1,6 +1,8 @@
 import {
   TOOL_CATEGORY_LABELS,
   addDaysToDateKey,
+  formatClientSurfaceLabel as formatSharedClientSurfaceLabel,
+  normalizeClientSurface,
   resolveReportingWindow,
   type BudgetDecision,
   type FinOpsEvent,
@@ -35,8 +37,58 @@ import {
   getActiveDisplayCurrency,
   isLocalDisplayCurrencyActive,
 } from '../../utils/format';
+import { EXTERNAL_LINK_REL, isSafeRelativePath } from '../../utils/url';
 
-export { formatClientSurfaceLabel, formatToolCategoryLabel } from '@agy/shared';
+export { formatToolCategoryLabel } from '@agy/shared';
+
+/** Formats a client app identifier for display, keeping `codex-vscode` distinct from `codex-cli`. */
+export function formatClientSurfaceLabel(raw: string | null | undefined): string {
+  if (normalizeClientSurface(raw) === 'codex-vscode') return 'Codex (VS Code)';
+  return formatSharedClientSurfaceLabel(raw);
+}
+
+export const CLIENT_SURFACE_IDS: readonly string[] = [
+  'antigravity',
+  'antigravity-ide',
+  'antigravity-cli',
+  'desktop',
+  'claude-code',
+  'codex-cli',
+  'codex-vscode',
+  'copilot-vscode',
+  'copilot-cli',
+  'vscode',
+  'visual-studio',
+  'jetbrains',
+  'cursor',
+  'web',
+  'ci',
+  'api',
+];
+
+/**
+ * Builds canonical client-app filter options covering supported coding tools and editors,
+ * plus any additional normalized surfaces seen in loaded rows.
+ */
+export function buildClientSurfaceFilterOptions(
+  observed?: readonly (string | null | undefined)[],
+  includeAll = true,
+): ReadonlyArray<{ value: string; label: string }> {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const add = (raw: string | null | undefined) => {
+    const normalized = normalizeClientSurface(raw);
+    if (!normalized || normalized === 'all' || seen.has(normalized)) return;
+    seen.add(normalized);
+    ordered.push(normalized);
+  };
+  for (const id of CLIENT_SURFACE_IDS) add(id);
+  for (const raw of observed ?? []) add(raw);
+  return [
+    ...(includeAll ? [{ value: '', label: 'All apps' }] : []),
+    ...ordered.map((value) => ({ value, label: formatClientSurfaceLabel(value) })),
+  ];
+}
 
 export type ProviderFilter = 'all' | ModelProvider | (string & {});
 
@@ -607,20 +659,68 @@ function extractErrorMessageFromBody(text: string, status: number): string {
   return 'The export could not be downloaded. Please try again.';
 }
 
+export interface DownloadExportFileOptions {
+  openInNewTab?: boolean;
+  /** Allow downloading `application/json` payloads as a file instead of treating HTTP 200 JSON as an error body. */
+  allowJson?: boolean;
+  /**
+   * Open the real same-origin server URL after verifying a successful `text/html` preflight instead
+   * of navigating a `blob:` URL, so the browser enforces the server's sandbox CSP header.
+   */
+  openServerUrl?: boolean;
+}
+
+function resolveSameOriginExportUrl(rawUrl: string, responseUrl?: string): string | null {
+  const hasOrigin =
+    typeof window !== 'undefined' &&
+    typeof window.location?.origin === 'string' &&
+    window.location.origin !== '' &&
+    window.location.origin !== 'null';
+  const trimmed = rawUrl.trim();
+  let resolved: string | null = null;
+  if (isSafeRelativePath(trimmed)) {
+    resolved = hasOrigin ? new URL(trimmed, window.location.origin).toString() : trimmed;
+  } else if (hasOrigin && /^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.origin === window.location.origin) {
+        resolved = parsed.toString();
+      }
+    } catch {
+      resolved = null;
+    }
+  }
+  if (!resolved) return null;
+  if (responseUrl && hasOrigin) {
+    try {
+      const parsedResponse = new URL(responseUrl);
+      if (parsedResponse.origin !== window.location.origin) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return resolved;
+}
+
 /**
  * Fetches an export endpoint with credentials, surfacing HTTP 503 and JSON error payloads
  * inline instead of silently saving an error body or empty file.
+ * When opening HTML in a new tab, navigates directly to the verified same-origin server URL
+ * instead of a `blob:` URL so server-sent `Content-Security-Policy` headers remain enforced.
  */
 export async function downloadExportFile(
   url: string,
   fallbackFilename: string,
-  options?: { openInNewTab?: boolean },
+  options?: DownloadExportFileOptions,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  const wantsNewTab = Boolean(options?.openInNewTab || options?.openServerUrl);
   // Open the blank tab synchronously while user activation is active so slow exports
   // are not silently blocked by popup blockers after awaiting fetch().
   let pendingWin: Window | null = null;
   if (
-    options?.openInNewTab &&
+    wantsNewTab &&
     typeof window !== 'undefined' &&
     typeof window.open === 'function'
   ) {
@@ -661,15 +761,59 @@ export async function downloadExportFile(
 
   if (!res.ok) {
     closePending();
-    const text = await res.text().catch(() => '');
+    const text = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
     return { ok: false, error: extractErrorMessageFromBody(text, res.status) };
   }
 
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-  if (!options?.openInNewTab && contentType.includes('application/json')) {
+  const mediaType = contentType.split(';', 1)[0].trim();
+  const isJsonResponse = mediaType === 'application/json' || mediaType.endsWith('+json');
+  const isHtmlResponse = mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
+
+  if (!options?.allowJson && isJsonResponse) {
     closePending();
-    const text = await res.text().catch(() => '');
+    const text = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
     return { ok: false, error: extractErrorMessageFromBody(text, res.status) };
+  }
+
+  if (options?.openServerUrl && !isHtmlResponse) {
+    closePending();
+    const text = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+    return { ok: false, error: extractErrorMessageFromBody(text, res.status) };
+  }
+
+  if (wantsNewTab && (options?.openServerUrl || isHtmlResponse)) {
+    const contentLength = res.headers.get('content-length');
+    if (contentLength !== null && contentLength.trim() !== '' && Number(contentLength) === 0) {
+      closePending();
+      void res.body?.cancel?.().catch?.(() => {});
+      return { ok: false, error: 'The export returned no data. Please try again.' };
+    }
+    const resolvedUrl = resolveSameOriginExportUrl(url, res.url);
+    void res.body?.cancel?.().catch?.(() => {});
+    if (!resolvedUrl) {
+      closePending();
+      return { ok: false, error: 'The export could not be opened. Please try again.' };
+    }
+    if (pendingWin) {
+      if (!pendingWin.closed) {
+        if (typeof pendingWin.location?.replace === 'function') {
+          pendingWin.location.replace(resolvedUrl);
+        } else if (pendingWin.location) {
+          pendingWin.location.href = resolvedUrl;
+        }
+      }
+    } else {
+      const anchor = document.createElement('a');
+      anchor.href = resolvedUrl;
+      anchor.rel = EXTERNAL_LINK_REL;
+      anchor.target = '_blank';
+      anchor.style.display = 'none';
+      document.body?.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    }
+    return { ok: true };
   }
 
   const blob = await res.blob();
@@ -683,13 +827,15 @@ export async function downloadExportFile(
     fallbackFilename,
   );
   const blobUrl = URL.createObjectURL(blob);
-  if (pendingWin && !pendingWin.closed) {
-    pendingWin.location.href = blobUrl;
+  if (pendingWin) {
+    if (!pendingWin.closed) {
+      pendingWin.location.href = blobUrl;
+    }
   } else {
     const anchor = document.createElement('a');
     anchor.href = blobUrl;
-    anchor.rel = 'noopener noreferrer';
-    if (options?.openInNewTab) {
+    anchor.rel = EXTERNAL_LINK_REL;
+    if (wantsNewTab) {
       anchor.target = '_blank';
     } else {
       anchor.download = filename;
@@ -776,12 +922,12 @@ export async function fetchTopSpendersWithPeriod(
   });
 }
 
-/** Fetches `/api/v1/logs/finops` with optional server-side `provider` filter. */
+/** Fetches `/api/v1/logs/finops` with optional server-side `provider` and `clientSurface` filters. */
 export async function fetchFinOpsLogsFiltered(
-  params: FinOpsLogsFilterParams & { provider?: string },
+  params: FinOpsLogsFilterParams & { provider?: string; clientSurface?: string },
   options?: { signal?: AbortSignal },
 ): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
-  if (!params.provider && !options?.signal) {
+  if (!params.provider && !params.clientSurface && !options?.signal) {
     return getFinOpsLogsPage(params);
   }
   const limit = params.limit ?? 50;
@@ -791,6 +937,7 @@ export async function fetchFinOpsLogsFiltered(
     teamId: params.teamId,
     userId: params.userId,
     provider: params.provider && params.provider !== 'all' ? params.provider : undefined,
+    clientSurface: params.clientSurface && params.clientSurface !== 'all' ? params.clientSurface : undefined,
     modelId: params.modelId,
     budgetAction: params.budgetAction,
     httpStatusClass: params.httpStatusClass,

@@ -34,7 +34,7 @@ function parseCodexReasoningEffort(value: string): CodexReasoningEffort | null {
 }
 
 interface UsageSegment {
-  id: 'antigravity' | 'copilot' | 'claude-code' | 'codex' | 'other';
+  id: 'antigravity' | 'ide-extensions' | 'copilot' | 'claude-code' | 'codex' | 'other';
   label: string;
   count: number;
   pct: number;
@@ -46,21 +46,27 @@ const ANTIGRAVITY_SURFACES = new Set([
   'antigravity-ide',
   'antigravity-cli',
   'desktop',
-  'vscode',
-  'visual-studio',
-  'jetbrains',
 ]);
+
+const IDE_EXTENSION_SURFACES = new Set(['vscode', 'visual-studio', 'jetbrains']);
 
 const COPILOT_SURFACES = new Set(['copilot-vscode', 'copilot-cli']);
 const CLAUDE_CODE_SURFACES = new Set(['claude-code', 'claude-code-cli', 'claude-code-vscode']);
 const CODEX_SURFACES = new Set(['codex', 'codex-cli', 'codex-vscode', 'codex-cli-rs', 'openai-codex']);
 
-function buildUsageSegments(rows: readonly SurfaceUsageRow[] | undefined): {
+export function buildUsageSegments(rows: readonly SurfaceUsageRow[] | undefined): {
   total: number;
   segments: UsageSegment[];
 } {
   if (!rows || rows.length === 0) return { total: 0, segments: [] };
-  const counts = { antigravity: 0, copilot: 0, 'claude-code': 0, codex: 0, other: 0 };
+  const counts = {
+    antigravity: 0,
+    'ide-extensions': 0,
+    copilot: 0,
+    'claude-code': 0,
+    codex: 0,
+    other: 0,
+  };
   for (const row of rows) {
     const count = Number.isFinite(row.requestCount) && row.requestCount > 0 ? row.requestCount : 0;
     if (count === 0) continue;
@@ -68,15 +74,22 @@ function buildUsageSegments(rows: readonly SurfaceUsageRow[] | undefined): {
     if (CODEX_SURFACES.has(normalized)) counts.codex += count;
     else if (CLAUDE_CODE_SURFACES.has(normalized)) counts['claude-code'] += count;
     else if (COPILOT_SURFACES.has(normalized)) counts.copilot += count;
+    else if (IDE_EXTENSION_SURFACES.has(normalized)) counts['ide-extensions'] += count;
     else if (ANTIGRAVITY_SURFACES.has(normalized)) counts.antigravity += count;
     else counts.other += count;
   }
   const total =
-    counts.antigravity + counts.copilot + counts['claude-code'] + counts.codex + counts.other;
+    counts.antigravity +
+    counts['ide-extensions'] +
+    counts.copilot +
+    counts['claude-code'] +
+    counts.codex +
+    counts.other;
   if (total <= 0) return { total: 0, segments: [] };
 
   const definitions: ReadonlyArray<{ id: UsageSegment['id']; label: string; color: string }> = [
     { id: 'antigravity', label: 'Antigravity', color: 'var(--blue-4)' },
+    { id: 'ide-extensions', label: 'IDE extensions', color: 'var(--blue-5)' },
     { id: 'copilot', label: 'GitHub Copilot', color: 'var(--blue-3)' },
     { id: 'claude-code', label: 'Claude Code', color: 'var(--blue-2)' },
     { id: 'codex', label: 'Codex', color: 'var(--blue-1)' },

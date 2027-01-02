@@ -3,10 +3,14 @@ import {
   INBOX_KINDS,
   type InboxCounts,
   type InboxKind,
-  type InboxResponse,
   type UserRole,
 } from '@agy/shared';
-import { getInbox, getInboxItem, type RequestInboxItemDetail } from '../api/inbox';
+import {
+  getInbox,
+  getInboxItem,
+  type InboxListResponse,
+  type RequestInboxItemDetail,
+} from '../api/inbox';
 import { InboxDetailPane } from '../components/inbox/InboxDetailPane';
 import { InboxList } from '../components/inbox/InboxList';
 import { InboxSummary } from '../components/inbox/InboxSummary';
@@ -19,9 +23,10 @@ import { Link, useRoute } from '../router';
 import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
+import { formatDateTime } from '../utils/format';
 
 const PAGE_SIZE = 15;
-const SEARCH_FETCH_SIZE = 100;
+const SEARCH_DEBOUNCE_MS = 250;
 
 function visibleKindsForRole(role: UserRole | null, counts: InboxCounts | null): InboxKind[] {
   let base: InboxKind[];
@@ -79,7 +84,8 @@ export function InboxPage() {
 
   const [page, setPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
-  const [list, setList] = useState<InboxResponse | null>(null);
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [list, setList] = useState<InboxListResponse | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [listReloadKey, setListReloadKey] = useState(0);
@@ -89,14 +95,29 @@ export function InboxPage() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailReloadKey, setDetailReloadKey] = useState(0);
 
-  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const normalizedSearch = searchQuery.trim();
 
-  // Reset to page 1 when switching category filter or search text
+  // Debounce server search text while keeping the input responsive and clearing immediately when emptied.
+  useEffect(() => {
+    if (normalizedSearch === debouncedSearch) return;
+    if (!normalizedSearch) {
+      setDebouncedSearch('');
+      setPage(1);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(normalizedSearch);
+      setPage(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [normalizedSearch, debouncedSearch]);
+
+  // Reset to page 1 when switching category filter
   useEffect(() => {
     setPage(1);
-  }, [activeKind, normalizedSearch]);
+  }, [activeKind]);
 
-  // Load inbox list once per (kind, page, search mode)
+  // Load inbox list once per (kind, page, debouncedSearch, modelGardenMaasOnly)
   useEffect(() => {
     const ctrl = new AbortController();
     setListLoading(true);
@@ -104,16 +125,19 @@ export function InboxPage() {
     getInbox(
       {
         kind: activeKind ?? undefined,
-        page: normalizedSearch ? 1 : page,
-        pageSize: normalizedSearch ? SEARCH_FETCH_SIZE : PAGE_SIZE,
+        page,
+        pageSize: PAGE_SIZE,
+        search: debouncedSearch || undefined,
+        modelGardenMaasOnly,
       },
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         setList(res);
         // The last item of the last page was closed: go back to the page that is now the last one.
-        if (!normalizedSearch && res.items.length === 0 && res.page > res.totalPages) {
-          setPage(res.totalPages);
+        if (res.items.length === 0 && res.page > Math.max(1, res.totalPages)) {
+          setPage(Math.max(1, res.totalPages));
         }
       })
       .catch((err) => {
@@ -124,26 +148,9 @@ export function InboxPage() {
         if (!ctrl.signal.aborted) setListLoading(false);
       });
     return () => ctrl.abort();
-  }, [activeKind, page, normalizedSearch, listReloadKey]);
+  }, [activeKind, page, debouncedSearch, modelGardenMaasOnly, listReloadKey]);
 
-  const items = useMemo(() => {
-    const base = (list?.items ?? []).filter(
-      (it) => !modelGardenMaasOnly || !it.id.startsWith('access:credential:'),
-    );
-    if (!normalizedSearch) return base;
-    return base.filter((it) => {
-      const haystack = [
-        it.title,
-        it.detail,
-        it.scopeName ?? '',
-        it.note ?? '',
-        KIND_LABELS[it.kind],
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(normalizedSearch);
-    });
-  }, [list?.items, modelGardenMaasOnly, normalizedSearch]);
+  const items = useMemo(() => list?.items ?? [], [list?.items]);
 
   // Desktop defaults to showing the first visible item in the reading pane without mutating the URL.
   // Mobile shows the list first when no `?item=` is in the URL.
@@ -162,6 +169,7 @@ export function InboxPage() {
       return;
     }
     const ctrl = new AbortController();
+    setDetail((prev) => (prev && (prev.item?.id ?? prev.id) === selectedId ? prev : null));
     setDetailLoading(true);
     setDetailError(null);
     getInboxItem(selectedId, ctrl.signal)
@@ -217,14 +225,28 @@ export function InboxPage() {
     refreshInbox();
   }, [refreshInbox, setParams]);
 
+  const selectedListItem = useMemo(
+    () => (selectedId ? (items.find((it) => it.id === selectedId) ?? null) : null),
+    [items, selectedId],
+  );
+  const resolvedDetail = useMemo<RequestInboxItemDetail | null>(() => {
+    if (!detail) return null;
+    const rowRole = selectedListItem?.targetUserRole ?? null;
+    if (detail.targetUserRole !== undefined || !rowRole) return detail;
+    return {
+      ...detail,
+      targetUserRole: rowRole,
+      item: { ...detail.item, targetUserRole: rowRole },
+    };
+  }, [detail, selectedListItem]);
+
   const visibleKinds = useMemo(() => visibleKindsForRole(role, list?.counts ?? null), [role, list?.counts]);
-  const canCloseAllSpend = role === null || role === 'org_admin' || role === 'bu_admin';
+  const canCloseAllSpend =
+    role === 'org_admin' || role === 'bu_admin' || (role === null && capabilities.authMode === 'dev_open');
   const isBuScoped = role === 'bu_admin';
   const unavailable = (list?.unavailable ?? []).map((k) => KIND_LABELS[k]);
   const showMobileDetail = !isDesktop && Boolean(urlItemId);
-  const updated = list
-    ? new Date(list.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-    : null;
+  const updated = list ? formatDateTime(list.generatedAt) : null;
 
   const body = () => {
     if (!list) {
@@ -248,7 +270,7 @@ export function InboxPage() {
         </Columns>
       );
     }
-    if (items.length === 0 && !normalizedSearch && !urlItemId && !listLoading) {
+    if (items.length === 0 && !normalizedSearch && !debouncedSearch && !urlItemId && !listLoading) {
       const elsewhere = activeKind !== null && list.counts.all > 0;
       return (
         <Columns>
@@ -310,15 +332,15 @@ export function InboxPage() {
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             page={list.page}
-            totalPages={normalizedSearch ? 1 : list.totalPages}
-            total={normalizedSearch ? items.length : list.total}
+            totalPages={Math.max(1, list.totalPages)}
+            total={list.total}
             onPageChange={setPage}
           />
         </Card>
         {selectedId && (isDesktop || showMobileDetail) ? (
           <Card label="Selected item" className="lg:col-span-7 lg:min-h-[440px]">
             <InboxDetailPane
-              detail={detail}
+              detail={resolvedDetail}
               loading={detailLoading}
               error={detailError}
               onRetry={() => setDetailReloadKey((k) => k + 1)}
@@ -351,7 +373,14 @@ export function InboxPage() {
           onRetry={() => setListReloadKey((k) => k + 1)}
         />
       ) : null}
-      {body()}
+      {list && listError ? (
+        <LoadError
+          what="Latest inbox items"
+          detail={listError}
+          onRetry={() => setListReloadKey((k) => k + 1)}
+        />
+      ) : null}
+      <div className={cn(list && listError && 'opacity-60 transition-opacity')}>{body()}</div>
     </div>
   );
 }

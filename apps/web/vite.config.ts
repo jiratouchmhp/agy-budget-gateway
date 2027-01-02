@@ -363,6 +363,8 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    // Keep all @fontsource webfont subsets as external self-hosted files so strict `font-src 'self'` CSP never blocks inlined data: URIs.
+    assetsInlineLimit: (filePath) => (/\.(woff2?|ttf|otf|eot)(\?.*)?$/i.test(filePath) ? false : undefined),
     rollupOptions: {
       output: {
         manualChunks: {

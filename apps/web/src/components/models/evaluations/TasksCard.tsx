@@ -13,6 +13,7 @@ import { formatShortDate, pluralize } from '../../../utils/format';
 import { useToast } from '../../ToastProvider';
 import { Segmented } from '../../ui/KpiTabs';
 import { prefersReducedMotion } from '../../ui/motion';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { LogTasksPanel, type LogSource } from './LogTasksPanel';
 import { TaskList, mergeTaskFiles, readSelectedFiles } from './TaskList';
 import {
@@ -359,21 +360,24 @@ export function TasksCard({
               Use your developers' work
             </button>
             {saved.length > 0 ? (
-              <select
-                aria-label="Use a saved set"
-                data-testid="eval-saved-suite-select"
+              <SearchableSelect
+                ariaLabel="Use a saved set"
+                testId="eval-saved-suite-select"
                 value={set === 'own' ? (current.suiteId ?? '') : ''}
                 disabled={opening !== null}
-                onChange={(e) => e.target.value && void tasks.open(e.target.value)}
-                className="ledger-input w-full! sm:ml-auto sm:min-h-[30px]! sm:w-[172px]! sm:py-0.5!"
-              >
-                <option value="">Use a saved set</option>
-                {saved.map((s) => (
-                  <option key={s.suiteId} value={s.suiteId}>
-                    {s.name} ({s.cases?.length ?? s.caseCount ?? 0}), {formatShortDate(s.updatedAt)}
-                  </option>
-                ))}
-              </select>
+                placeholder="Use a saved set"
+                searchPlaceholder="Search saved sets..."
+                onChange={(nextId) => {
+                  if (nextId) void tasks.open(nextId);
+                }}
+                options={saved.map((s) => ({
+                  value: s.suiteId,
+                  label: s.name,
+                  hint: `${s.cases?.length ?? s.caseCount ?? 0} tasks · ${formatShortDate(s.updatedAt)}`,
+                  searchText: s.suiteId,
+                }))}
+                className="w-full sm:ml-auto sm:w-[196px]"
+              />
             ) : null}
           </div>
 

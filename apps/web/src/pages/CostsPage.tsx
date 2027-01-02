@@ -1,20 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ModelCatalogEntry } from '@agy/shared';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { normalizeClientSurface, type ModelCatalogEntry } from '@agy/shared';
 import { Download, ListFilter } from 'lucide-react';
 import {
   buildExecutiveReportUrl,
   buildFinOpsExportCsvUrl,
+  buildToolAnalyticsExportCsvUrl,
   buildTopSpendersCsvUrl,
   buildUsageExportCsvUrl,
   getModels,
+  type ToolAnalyticsParams,
 } from '../api/client';
-import { CostsDeepDiveView } from '../components/costs/CostsDeepDiveView';
 import { CostsOverviewView, OverviewSkeleton } from '../components/costs/CostsOverviewView';
-import { CostsPeopleView } from '../components/costs/CostsPeopleView';
-import { CostsRequestsView } from '../components/costs/CostsRequestsView';
-import { CostsToolsView } from '../components/costs/CostsToolsView';
 import {
   TELEMETRY_SOURCE_OPTIONS,
+  buildClientSurfaceFilterOptions,
   buildProviderFilterOptions,
   computePeriodIsoBounds,
   downloadExportFile,
@@ -27,6 +26,20 @@ import {
   telemetrySourceLabel,
 } from '../components/costs/costsUtils';
 import { ExportErrorBanner, FilterPill } from '../components/costs/parts';
+import { PageErrorBoundary } from '../components/PageState';
+
+const CostsDeepDiveView = lazy(() =>
+  import('../components/costs/CostsDeepDiveView').then((m) => ({ default: m.CostsDeepDiveView })),
+);
+const CostsPeopleView = lazy(() =>
+  import('../components/costs/CostsPeopleView').then((m) => ({ default: m.CostsPeopleView })),
+);
+const CostsRequestsView = lazy(() =>
+  import('../components/costs/CostsRequestsView').then((m) => ({ default: m.CostsRequestsView })),
+);
+const CostsToolsView = lazy(() =>
+  import('../components/costs/CostsToolsView').then((m) => ({ default: m.CostsToolsView })),
+);
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
@@ -92,20 +105,22 @@ export function CostsPage() {
   }, [scope?.scopeType, route.view, route.params, navigate]);
 
   // Fetch model catalog once so provider filters and model display names stay dynamic.
+  // Mark fetched only after resolution so React StrictMode double-mounts and transient failures retry cleanly.
   useEffect(() => {
     if (view !== 'overview' && view !== 'requests' && view !== 'tools' && view !== 'deep-dive') return;
     if (modelsFetchedRef.current) return;
-    modelsFetchedRef.current = true;
-    let active = true;
-    getModels()
+    const controller = new AbortController();
+    getModels({ signal: controller.signal })
       .then((list) => {
-        if (active) setModels(list);
+        if (controller.signal.aborted) return;
+        modelsFetchedRef.current = true;
+        setModels(list);
       })
       .catch(() => {
-        // Non-fatal: fallback display-name formatter handles missing catalog
+        // Non-fatal: fallback display-name formatter handles missing catalog and next mount retries.
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [view]);
 
@@ -117,7 +132,13 @@ export function CostsPage() {
     view === 'overview' || view === 'people'
       ? parseTelemetrySource(route.params.source)
       : 'all';
-  const app = view === 'overview' || view === 'deep-dive' ? (route.params.app ?? null) : null;
+  const app =
+    view === 'overview' || view === 'deep-dive'
+      ? route.params.app
+        ? normalizeClientSurface(route.params.app)
+        : null
+      : null;
+  const appOptions = useMemo(() => buildClientSurfaceFilterOptions(app ? [app] : undefined), [app]);
 
   const billingCycleStartDay = capabilities.billingCycleStartDay ?? 1;
   const orgTimeZone = capabilities.orgTimeZone ?? 'UTC';
@@ -193,6 +214,26 @@ export function CostsPage() {
         disabled: exporting,
         onSelect: () => void handleExport(requestsCsvUrl, 'request-log.csv'),
       });
+      if (view === 'tools') {
+        const toolsCsvUrl = buildToolAnalyticsExportCsvUrl({
+          scopeType,
+          scopeId,
+          range,
+          month,
+          from,
+          to,
+          toolCategory: route.params.kind as ToolAnalyticsParams['toolCategory'],
+          telemetrySource: route.params.source as ToolAnalyticsParams['telemetrySource'],
+          search: route.params.q || undefined,
+        });
+        items.push({
+          id: 'tools-csv',
+          label: 'Tool usage (CSV)',
+          hint: 'Tool calls, error rates, and attributed spend for this range',
+          disabled: exporting,
+          onSelect: () => void handleExport(toolsCsvUrl, 'tool-usage.csv'),
+        });
+      }
     }
 
     const canOpenExecutiveReport =
@@ -270,8 +311,20 @@ export function CostsPage() {
         });
       }
     }
+    if (view === 'overview' || view === 'deep-dive') {
+      for (const opt of appOptions) {
+        const active = (app ?? '') === opt.value;
+        items.push({
+          id: `app-${opt.value || 'all'}`,
+          label: opt.value === '' ? 'All apps' : `App: ${opt.label}`,
+          hint: active ? 'Selected' : undefined,
+          onSelect: () =>
+            setParams({ app: opt.value === '' ? undefined : opt.value }, { replace: true }),
+        });
+      }
+    }
     return items;
-  }, [view, provider, providerOptions, telemetrySource, setParams]);
+  }, [view, provider, providerOptions, telemetrySource, app, appOptions, setParams]);
 
   const hasMenu = view === 'overview' || view === 'people' || view === 'deep-dive';
   const pills = [
@@ -336,6 +389,7 @@ export function CostsPage() {
           range: route.params.range,
           from: route.params.from,
           to: route.params.to,
+          app: route.params.app,
         }}
       />
 
@@ -360,25 +414,41 @@ export function CostsPage() {
           <OverviewSkeleton />
         )
       ) : view === 'people' ? (
-        <CostsPeopleView
-          scope={scope}
-          period={period}
-          source={telemetrySource}
-          onResolvedScopeName={handleResolvedScopeName}
-        />
+        <PageErrorBoundary resetKey="costs:people">
+          <Suspense fallback={<OverviewSkeleton />}>
+            <CostsPeopleView
+              scope={scope}
+              period={period}
+              source={telemetrySource}
+              onResolvedScopeName={handleResolvedScopeName}
+            />
+          </Suspense>
+        </PageErrorBoundary>
       ) : view === 'requests' ? (
-        <CostsRequestsView scope={scope} period={period} models={models} />
+        <PageErrorBoundary resetKey="costs:requests">
+          <Suspense fallback={<OverviewSkeleton />}>
+            <CostsRequestsView scope={scope} period={period} models={models} />
+          </Suspense>
+        </PageErrorBoundary>
       ) : view === 'tools' ? (
-        <CostsToolsView scope={scope} period={period} models={models} />
+        <PageErrorBoundary resetKey="costs:tools">
+          <Suspense fallback={<OverviewSkeleton />}>
+            <CostsToolsView scope={scope} period={period} models={models} />
+          </Suspense>
+        </PageErrorBoundary>
       ) : view === 'deep-dive' ? (
-        <CostsDeepDiveView
-          scope={scope}
-          period={period}
-          provider={provider}
-          app={app}
-          models={models}
-          onResolvedScopeName={handleResolvedScopeName}
-        />
+        <PageErrorBoundary resetKey="costs:deep-dive">
+          <Suspense fallback={<OverviewSkeleton />}>
+            <CostsDeepDiveView
+              scope={scope}
+              period={period}
+              provider={provider}
+              app={app}
+              models={models}
+              onResolvedScopeName={handleResolvedScopeName}
+            />
+          </Suspense>
+        </PageErrorBoundary>
       ) : (
         <CostsOverviewView
           scope={scope}

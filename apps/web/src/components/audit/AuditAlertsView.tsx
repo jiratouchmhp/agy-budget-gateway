@@ -20,10 +20,13 @@ import {
 import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { useSession } from '../../session';
+import { downloadExportFile } from '../costs/costsUtils';
+import { ExportErrorBanner } from '../costs/parts';
 import { useToast } from '../ToastProvider';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
+import { MenuButton } from '../ui/Menu';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { SearchBox } from '../ui/SearchBox';
 import { useLoad } from '../ui/useLoad';
@@ -32,16 +35,13 @@ import { AlertList, AnomalyList, anomalyStatus } from './AlertLists';
 import { AuditTopRow, DateRangeInputs, FilterRow, FilterSelect, UnitFilter } from './AuditControls';
 import { DayChartCard } from './DayChartCard';
 import {
-  anomalyDay,
-  belongsToSelectedUnit,
   buildModelNameMap,
   customAuditWindow,
   seriesWindowParams,
 } from './auditUtils';
 import { useAuditFilters, usePage } from './useAuditFilters';
 
-const ANOMALY_LIMIT = 100;
-const isOpenAnomaly = (a: FinOpsAnomaly) => a.status === 'open' || a.status === 'acked';
+const ANOMALY_SERVER_CAP = 25_000;
 
 export interface AlertsServerChartModel {
   days: string[];
@@ -98,77 +98,8 @@ export function buildAlertsSummaryFromSeries(
   };
 }
 
-function escapeCsvCell(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
-  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
-}
-
-function downloadAlertsCsv(alerts: readonly BudgetAlertEvent[], anomalies: readonly FinOpsAnomaly[]) {
-  const header = [
-    'kind',
-    'event_ts',
-    'scope_type',
-    'scope_name',
-    'user_email',
-    'model',
-    'threshold_or_severity',
-    'spend_usd',
-    'limit_or_baseline_usd',
-    'action_or_status',
-    'acknowledged',
-  ];
-  const lines = [header.join(',')];
-  for (const a of alerts) {
-    lines.push(
-      [
-        'budget_alert',
-        a.eventTs,
-        a.scopeType,
-        a.scopeName,
-        a.userEmail ?? '',
-        a.requestedModel,
-        `${a.thresholdPct}%`,
-        a.spendUsd.toFixed(4),
-        a.effectiveLimitUsd.toFixed(4),
-        a.actionTaken,
-        a.acknowledged ? 'true' : 'false',
-      ]
-        .map(escapeCsvCell)
-        .join(','),
-    );
-  }
-  for (const an of anomalies) {
-    lines.push(
-      [
-        'spend_anomaly',
-        an.detectedAt,
-        an.scopeType,
-        an.scopeName,
-        '',
-        '',
-        an.severity,
-        an.observedUsd.toFixed(4),
-        an.baselineUsd.toFixed(4),
-        an.status,
-        an.status === 'open' ? 'false' : 'true',
-      ]
-        .map(escapeCsvCell)
-        .join(','),
-    );
-  }
-  const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `agy-audit-alerts-${new Date().toISOString().slice(0, 10)}.csv`;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
 export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry[] }) {
-  const { access, tree, refreshInbox } = useSession();
+  const { access, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const filters = useAuditFilters('30d');
   const { q, range, day, unitId, timeZone, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
@@ -183,8 +114,12 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
   const canRunSweep = !access.role || access.role === 'org_admin';
 
   const [alertPageSize, setAlertPageSize] = useState(25);
+  const [anomalyPageSize, setAnomalyPageSize] = useState(25);
   const alertFilterKey = JSON.stringify([q, status, range, day, unitId, fromDate, toDate]);
   const [alertPage, setAlertPage] = usePage(alertFilterKey);
+  const [anomalyPage, setAnomalyPage] = usePage(alertFilterKey);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const effectiveBounds = useMemo(
     () => customAuditWindow(range, day, timeZone, fromDate, toDate),
@@ -208,33 +143,56 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     true,
   );
 
+  const acknowledgedFilter = status === 'open' ? false : status === 'closed' ? true : undefined;
+
   const pagedAlertLoad = useLoad(
     filters.ready
-      ? `alerts-page:${JSON.stringify([status, q, effectiveBounds.from, effectiveBounds.to, alertPage, alertPageSize])}`
+      ? `alerts-page:${JSON.stringify([status, q, unitId, effectiveBounds.from, effectiveBounds.to, alertPage, alertPageSize])}`
       : null,
-    () =>
-      getBudgetAlerts({
-        page: alertPage,
-        pageSize: alertPageSize,
-        limit: alertPageSize,
-        search: q.trim() || undefined,
-        acknowledged: status === 'open' ? false : status === 'closed' ? true : undefined,
-        from: effectiveBounds.from,
-        to: effectiveBounds.to,
-      }),
+    (signal) =>
+      getBudgetAlerts(
+        {
+          page: alertPage,
+          pageSize: alertPageSize,
+          limit: alertPageSize,
+          buId: unitId || undefined,
+          kind: 'alerts',
+          search: q.trim() || undefined,
+          acknowledged: acknowledgedFilter,
+          from: effectiveBounds.from,
+          to: effectiveBounds.to,
+        },
+        { signal },
+      ),
     'The budget alerts could not be read.',
     true,
   );
 
   const anomalyLoad = useLoad(
-    'anomalies',
-    (signal) => listFinOpsAnomalies({ status: 'all', limit: ANOMALY_LIMIT }, { signal }),
+    filters.ready
+      ? `anomalies-page:${JSON.stringify([status, q, unitId, effectiveBounds.from, effectiveBounds.to, anomalyPage, anomalyPageSize])}`
+      : null,
+    (signal) =>
+      getBudgetAlerts(
+        {
+          page: anomalyPage,
+          pageSize: anomalyPageSize,
+          limit: anomalyPageSize,
+          buId: unitId || undefined,
+          kind: 'anomalies',
+          search: q.trim() || undefined,
+          acknowledged: acknowledgedFilter,
+          from: effectiveBounds.from,
+          to: effectiveBounds.to,
+        },
+        { signal },
+      ),
     'The unusual spend could not be read.',
+    true,
   );
 
   // Optimistic updates applied on this page before the reloaded series settles.
   const [acked, setAcked] = useState<ReadonlySet<string> | 'all'>(new Set());
-  const [checked, setChecked] = useState<FinOpsAnomaly[] | null>(null);
   const [changed, setChanged] = useState<Record<string, FinOpsAnomaly>>({});
 
   const [checkingSpend, setCheckingSpend] = useState(false);
@@ -243,16 +201,11 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
   const [updatingAnomalyId, setUpdatingAnomalyId] = useState<string | null>(null);
 
   const modelNames = useMemo(() => buildModelNameMap(models), [models]);
-  const anomalies = useMemo(
-    () => (checked ?? anomalyLoad.data?.anomalies ?? []).map((a) => changed[a.anomalyId] ?? a),
-    [anomalyLoad.data, checked, changed],
-  );
 
   async function handleCheckUnusualSpendNow() {
     setCheckingSpend(true);
     try {
-      const res = await listFinOpsAnomalies({ status: 'all', limit: ANOMALY_LIMIT, evaluate: true });
-      setChecked(res.anomalies);
+      const res = await listFinOpsAnomalies({ status: 'all', limit: 1, evaluate: true });
       setChanged({});
       const newlyFound = res.newlyDetectedCount ?? res.newlyDetected ?? 0;
       pushToast({
@@ -264,6 +217,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             : 'No new unusual spend detected.',
       });
       seriesLoad.reload();
+      anomalyLoad.reload();
       refreshInbox();
     } catch (err) {
       pushToast({
@@ -344,48 +298,59 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     }
   }
 
-  const periodAnomalies = useMemo(() => {
-    const from = Date.parse(effectiveBounds.from ?? '');
-    const to = Date.parse(effectiveBounds.to ?? '');
-    return anomalies.filter((a) => {
-      if (!belongsToSelectedUnit(a.scopeType, a.scopeId, unitId, tree)) return false;
-      const ms = Date.parse(a.detectedAt);
-      if (Number.isFinite(from) && ms < from) return false;
-      if (Number.isFinite(to) && ms > to) return false;
-      return true;
-    });
-  }, [anomalies, effectiveBounds.from, effectiveBounds.to, unitId, tree]);
-
-  const search = q.trim().toLowerCase();
-  const matches = (...texts: Array<string | null>) => !search || texts.join(' ').toLowerCase().includes(search);
-
   const serverPagedAlerts = useMemo(() => {
     const raw = pagedAlertLoad.data?.alerts ?? [];
-    return raw
-      .filter((a) => belongsToSelectedUnit(a.scopeType, a.scopeId, unitId, tree))
-      .map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a));
-  }, [pagedAlertLoad.data, acked, unitId, tree]);
+    return raw.map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a));
+  }, [pagedAlertLoad.data, acked]);
 
   const displayedAlertTotal = pagedAlertLoad.data?.total ?? 0;
   const displayedAlertPages = Math.max(1, Math.ceil(displayedAlertTotal / alertPageSize));
 
-  const serverAlertsExportHref = useMemo(
+  const shownAnomalies = useMemo(() => {
+    const raw = anomalyLoad.data?.anomalies ?? [];
+    return raw.map((a) => changed[a.anomalyId] ?? a);
+  }, [anomalyLoad.data, changed]);
+
+  const displayedAnomalyTotal = anomalyLoad.data?.total ?? 0;
+  const displayedAnomalyPages = Math.max(1, Math.ceil(displayedAnomalyTotal / anomalyPageSize));
+  const anomaliesMayBeTruncated = displayedAnomalyTotal >= ANOMALY_SERVER_CAP;
+
+  const budgetAlertsExportHref = useMemo(
     () =>
       buildBudgetAlertsExportCsvUrl({
+        buId: unitId || undefined,
+        kind: 'alerts',
         search: q.trim() || undefined,
-        acknowledged: status === 'open' ? false : status === 'closed' ? true : undefined,
+        acknowledged: acknowledgedFilter,
         from: effectiveBounds.from,
         to: effectiveBounds.to,
       }),
-    [q, status, effectiveBounds.from, effectiveBounds.to],
+    [unitId, q, acknowledgedFilter, effectiveBounds.from, effectiveBounds.to],
   );
 
-  const shownAnomalies = periodAnomalies.filter(
-    (a) =>
-      (!status || isOpenAnomaly(a) === (status === 'open')) &&
-      (!day || anomalyDay(a, timeZone) === day) &&
-      matches(a.scopeName, a.scopeId, a.anomalyType, a.severity, a.status),
+  const spendAnomaliesExportHref = useMemo(
+    () =>
+      buildBudgetAlertsExportCsvUrl({
+        buId: unitId || undefined,
+        kind: 'anomalies',
+        search: q.trim() || undefined,
+        acknowledged: acknowledgedFilter,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
+      }),
+    [unitId, q, acknowledgedFilter, effectiveBounds.from, effectiveBounds.to],
   );
+
+  async function handleExportCsv(url: string, fallbackFilename: string) {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    const result = await downloadExportFile(url, fallbackFilename);
+    setExporting(false);
+    if (!result.ok) {
+      setExportError(result.error);
+    }
+  }
 
   const alertsSeries = seriesLoad.data?.alertsByDay ?? null;
   const chartModel = useMemo(
@@ -422,7 +387,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     alertsSeries !== null &&
     inPeriod === 0 &&
     displayedAlertTotal === 0 &&
-    periodAnomalies.length === 0;
+    displayedAnomalyTotal === 0;
   const openBudgetAlertsCount = limitWaiting;
   const hasAnyFilter = filters.hasFilters || Boolean(fromDate || toDate);
 
@@ -433,28 +398,27 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           Pending in Inbox
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {kind === 'budget' || shownAnomalies.length === 0 || displayedAlertTotal > serverPagedAlerts.length ? (
-            <a
-              href={serverAlertsExportHref}
-              download
-              data-testid="audit-alerts-export-csv"
-              className="ledger-btn-secondary"
-            >
-              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Export CSV
-            </a>
-          ) : (
-            <button
-              type="button"
-              data-testid="audit-alerts-export-csv"
-              disabled={serverPagedAlerts.length === 0 && shownAnomalies.length === 0}
-              onClick={() => downloadAlertsCsv(serverPagedAlerts, shownAnomalies)}
-              className="ledger-btn-secondary"
-            >
-              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Export CSV
-            </button>
-          )}
+          <MenuButton
+            label={exporting ? 'Exporting…' : 'Export'}
+            leadIcon={Download}
+            testId="audit-alerts-export-menu"
+            items={[
+              {
+                id: 'budget-csv',
+                label: 'Budget alerts (CSV)',
+                hint: 'Budget threshold alerts matching your filters',
+                disabled: exporting || (pagedAlertLoad.data !== null && displayedAlertTotal === 0),
+                onSelect: () => void handleExportCsv(budgetAlertsExportHref, 'agy-budget-alerts.csv'),
+              },
+              {
+                id: 'anomalies-csv',
+                label: 'Spend anomalies (CSV)',
+                hint: 'Unusual spend events matching your filters',
+                disabled: exporting || (anomalyLoad.data !== null && displayedAnomalyTotal === 0),
+                onSelect: () => void handleExportCsv(spendAnomaliesExportHref, 'agy-spend-anomalies.csv'),
+              },
+            ]}
+          />
           {canRunSweep ? (
             <button
               type="button"
@@ -481,6 +445,14 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           ) : null}
         </div>
       </AuditTopRow>
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="audit-alerts-export-error"
+        />
+      ) : null}
 
       <Grid>
         {isEmpty ? (
@@ -705,17 +677,36 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             title="Unusual spend"
             testId="finops-anomalies-panel"
             finding={
-              anomalyLoad.data || checked
-                ? `**${countOf(shownAnomalies.length, 'event', 'events')}**${hasAnyFilter ? ' match' : ', newest first'}.`
+              anomalyLoad.data
+                ? `**${countOf(displayedAnomalyTotal, 'event', 'events')}**${hasAnyFilter ? ' match' : ', newest first'}.`
                 : null
             }
             info="Hourly or daily spend significantly above the historical baseline for the same user, team, or business unit."
           >
+            {anomaliesMayBeTruncated ? (
+              <p
+                data-testid="audit-anomalies-truncation-notice"
+                className="px-[18px] pb-2 text-caption text-muted"
+              >
+                Showing the newest {ANOMALY_SERVER_CAP.toLocaleString('en-US')} events. Narrow the date range or business unit to see older events.
+              </p>
+            ) : null}
             <AnomalyList
               load={anomalyLoad}
               anomalies={shownAnomalies}
               timeZone={timeZone}
-              filterKey={JSON.stringify([q, status, range, day, unitId, fromDate, toDate])}
+              filterKey={alertFilterKey}
+              serverPagination={{
+                page: anomalyPage,
+                pageSize: anomalyPageSize,
+                total: displayedAnomalyTotal,
+                totalPages: displayedAnomalyPages,
+                onPageChange: setAnomalyPage,
+                onPageSizeChange: (size) => {
+                  setAnomalyPageSize(size);
+                  setAnomalyPage(1);
+                },
+              }}
               canManage={canManageAnomalies}
               busyId={updatingAnomalyId}
               onUpdate={(anomaly, next) => void handleUpdateAnomaly(anomaly, next)}

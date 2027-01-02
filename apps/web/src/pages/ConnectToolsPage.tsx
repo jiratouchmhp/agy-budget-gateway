@@ -14,7 +14,7 @@ import { makeMyFormat } from '../components/me/format';
 import { MyDevicesCard } from '../components/me/MyDevicesCard';
 import { resolvePortalPeriod } from '../components/me/portalPeriod';
 import { usePortalData } from '../components/me/usePortalData';
-import { Grid } from '../components/ui/Card';
+import { Card, Grid } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
@@ -168,9 +168,37 @@ export function ConnectToolsPage() {
     const codexEnabled = me.codexEnabled ?? capabilities.codexEnabled ?? false;
     const shared = { copy, format };
 
+    const hasToolPreview = activeDevices === 0 && (claudeCodeEnabled || codexEnabled);
+    const showToolsGrid =
+      canConnect &&
+      ((activeDevices > 0 && (showCopilot || claudeCodeEnabled || codexEnabled)) || hasToolPreview);
+
     body = (
       <div key={user.userId} className="space-y-[18px]">
         <Grid>
+          {!canConnect ? (
+            <Card
+              span={12}
+              label={
+                locale === 'th' ? 'การเชื่อมต่ออุปกรณ์ปิดใช้งานอยู่' : 'Device connection unavailable'
+              }
+              testId="connect-broker-disabled"
+            >
+              <EmptyArt
+                scene="list"
+                title={
+                  locale === 'th'
+                    ? 'การเชื่อมต่ออุปกรณ์ปิดใช้งานอยู่'
+                    : 'Device connection is turned off'
+                }
+                detail={
+                  locale === 'th'
+                    ? 'ผู้ดูแลระบบองค์กรของคุณปิดการเชื่อมต่ออุปกรณ์แบบอัตโนมัติไว้ โปรดติดต่อผู้ดูแลระบบเพื่อขอสิทธิ์เชื่อมต่อเครื่องมือ'
+                    : 'Your organization administrator has turned off automated device sign-in. Contact your administrator if you need access to connect coding tools.'
+                }
+              />
+            </Card>
+          ) : null}
           {canConnect ? (
             <ConnectLaptopCard
               key="connect"
@@ -186,14 +214,16 @@ export function ConnectToolsPage() {
               fromExtension={appliedConnect?.fromExtension ?? false}
             />
           ) : null}
-          {canConnect && activeDevices > 0 && (showCopilot || claudeCodeEnabled || codexEnabled) ? (
+          {showToolsGrid ? (
             <ConnectedToolsGrid
-              showCopilot={showCopilot}
+              showCopilot={activeDevices > 0 && showCopilot}
               copilotEnabled={capabilities.copilotEnabled ?? true}
               copilotHeading={manifest?.copilotModelHeading}
               claudeCodeEnabled={claudeCodeEnabled}
               codexEnabled={codexEnabled}
               extensionVersions={connected.map((d) => d.clientVersion)}
+              preview={hasToolPreview}
+              locale={locale}
               copy={copy}
             />
           ) : null}

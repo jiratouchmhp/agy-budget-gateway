@@ -519,7 +519,7 @@ describe('Release 2 Item #28 (an3): Audit log partition and cluster query hints'
     expect(auditSrc).toContain('hints={activeLookupHints}');
     expect(auditSrc).toContain('includeTest: false');
     expect(auditSrc).toContain('includeEval: false');
-    expect(drawerSrc).toContain('getSocLogDetail(auditId, hintsRef.current)');
+    expect(drawerSrc).toContain('getSocLogDetail(auditId, hintsRef.current');
     expect(drawerSrc).toContain('eventTs: detail.eventTs || hintsRef.current?.eventTs');
   });
 });

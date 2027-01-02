@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { ArrowUpRight, Check, ShieldCheck, Undo2, X } from 'lucide-react';
-import type { InboxItemDetail } from '@agy/shared';
+import type { InboxItemDetail, UserRole } from '@agy/shared';
 import { ApiError, updateFinOpsAnomalyStatus } from '../../api/client';
-import { closeInboxItem } from '../../api/inbox';
+import { closeInboxItem, type RequestInboxItem } from '../../api/inbox';
 import { decideTopUpRequest, withdrawTopUpRequest } from '../../api/topups';
 import { Link } from '../../router';
 import { parseRoute, type RouteInput } from '../../routes';
+import { SessionContext } from '../../session';
 import { useToast } from '../ToastProvider';
 import { Callout } from '../ui/Callout';
 import { linkClass } from '../ui/Page';
@@ -84,8 +85,19 @@ export function ItemActions({
   const isRequest = item.kind === 'request';
   const targetPeriod = detail.targetPeriod ?? item.targetPeriod ?? (item.scopeType === 'user' ? 'daily' : 'monthly');
   const isDailyRequest = isRequest && targetPeriod === 'daily';
-  const canApprove = isRequest && item.actions.includes('approve');
-  const canDecline = isRequest && item.actions.includes('decline');
+  const session = useContext(SessionContext);
+  const actorRole: UserRole | null = session?.role ?? null;
+  const targetUserRole: UserRole | null =
+    detail.targetUserRole ?? (item as RequestInboxItem).targetUserRole ?? null;
+  const blockedByHigherRole =
+    isRequest &&
+    item.scopeType === 'user' &&
+    targetUserRole !== null &&
+    ((actorRole === 'bu_admin' && targetUserRole === 'org_admin') ||
+      (actorRole === 'team_manager' &&
+        (targetUserRole === 'org_admin' || targetUserRole === 'bu_admin')));
+  const canApprove = isRequest && !blockedByHigherRole && item.actions.includes('approve');
+  const canDecline = isRequest && !blockedByHigherRole && item.actions.includes('decline');
   const canWithdraw = isRequest && Boolean(detail.canWithdraw ?? item.canWithdraw);
   const selfAdminOverride = isRequest && Boolean(detail.selfAdminOverride ?? item.selfAdminOverride);
   const close = item.actions.includes('acknowledge')
@@ -276,11 +288,16 @@ export function ItemActions({
 
   // Non-actionable item that cannot be withdrawn (e.g. needs higher admin or read-only viewer).
   if (!canAct) {
+    const noteText =
+      item.note ??
+      (blockedByHigherRole
+        ? 'An administrator with a higher role must review requests for this account.'
+        : null);
     return (
       <section data-testid="inbox-decision-bar" aria-label="Item actions" className="space-y-2.5">
-        {item.note ? (
+        {noteText ? (
           <Callout tone="info" testId="inbox-readonly-note">
-            <p className="text-small text-mid">{item.note}</p>
+            <p className="text-small text-mid">{noteText}</p>
           </Callout>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">{openLink}</div>

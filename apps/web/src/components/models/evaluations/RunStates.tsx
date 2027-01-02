@@ -9,7 +9,8 @@ import {
   type EvalSetting,
 } from '@agy/shared';
 import { getEvalRunDetail, resumeEvalRun } from '../../../api/evals';
-import { pluralize } from '../../../utils/format';
+import { useDisplayCurrency } from '../../../session';
+import { formatCurrency, pluralize } from '../../../utils/format';
 import { Callout } from '../../ui/Callout';
 import { Card } from '../../ui/Card';
 import { IconTile } from '../../ui/Chip';
@@ -95,6 +96,7 @@ export function RunProgress({
   onCancel?: () => void;
   onResume?: () => void;
 }) {
+  useDisplayCurrency();
   const starting = runPhase(run) === 'starting';
   const paused = canContinue(run);
   const total = Math.max(run.totalTrials, run.trials.length);
@@ -305,8 +307,11 @@ export function RunEnded({
   /** Called when resuming fails so the UI reloads any limit or status saved before dispatch failed. */
   onRefresh?: () => void | Promise<void>;
 }) {
+  const { currency } = useDisplayCurrency();
+  const isLocalCurrency = currency !== 'USD';
   const inputId = useId();
   const hardCap = Number.isFinite(maxBudgetUsd) && maxBudgetUsd > 0 ? maxBudgetUsd : EVAL_HARD_MAX_BUDGET_USD;
+  const hardCapUsd = formatCurrency(hardCap, Number.isInteger(hardCap) ? 0 : 2);
   const floorUsd = Math.max(run.maxBudgetUsd, run.totalCostUsd);
   const roundedFloorUsd = Number(floorUsd.toFixed(2));
   const roundedHardCap = Number(hardCap.toFixed(2));
@@ -450,7 +455,7 @@ export function RunEnded({
         <div className="mt-2.5 space-y-1.5" data-testid="eval-resume-at-cap">
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor={inputId} className="text-caption font-medium text-mid">
-              New limit (up to {usdShort(hardCap)})
+              {isLocalCurrency ? `New limit in USD (up to ${hardCapUsd})` : `New limit (up to ${hardCapUsd})`}
             </label>
             <span className="flex h-8 w-[88px] items-center rounded-lg border border-line-strong bg-card px-2 text-small font-semibold text-secondary-ink focus-within:border-plot">
               <span aria-hidden="true">$</span>

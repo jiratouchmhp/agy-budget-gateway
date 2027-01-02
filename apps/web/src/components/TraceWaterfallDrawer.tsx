@@ -19,6 +19,7 @@ import {
 import { getTraceDetail } from '../api/client';
 import { cn } from '../utils/cn';
 import { formatLatency } from '../utils/format';
+import { EXTERNAL_LINK_REL, safeHttpUrl } from '../utils/url';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { Legend, SplitBar } from './ui/Bars';
 import { Finding } from './ui/Card';
@@ -275,6 +276,8 @@ export function TraceWaterfallDrawer({
   const parts = trace ? timeSplit(trace.spans, totalMs) : null;
   const finding = parts ? describeSlowestStep(parts, totalMs) : null;
   const spanDepths = trace ? computeSpanDepthMap(trace.spans) : new Map<string, number>();
+  const safeCloudLoggingUrl = safeHttpUrl(trace?.cloudLoggingUrl);
+  const safeCloudTraceUrl = safeHttpUrl(trace?.cloudTraceUrl);
 
   return (
     <SlideOverDrawer
@@ -286,11 +289,11 @@ export function TraceWaterfallDrawer({
       testId="trace-waterfall-drawer"
       footer={
         <>
-          {trace?.cloudLoggingUrl ? (
+          {safeCloudLoggingUrl ? (
             <a
-              href={trace.cloudLoggingUrl}
+              href={safeCloudLoggingUrl}
               target="_blank"
-              rel="noopener noreferrer"
+              rel={EXTERNAL_LINK_REL}
               id="btn-open-cloud-logging-footer"
               data-testid="btn-open-cloud-logging"
               className="ledger-btn-secondary"
@@ -299,11 +302,11 @@ export function TraceWaterfallDrawer({
               Open in Cloud Logging
             </a>
           ) : null}
-          {trace?.cloudTraceUrl ? (
+          {safeCloudTraceUrl ? (
             <a
-              href={trace.cloudTraceUrl}
+              href={safeCloudTraceUrl}
               target="_blank"
-              rel="noopener noreferrer"
+              rel={EXTERNAL_LINK_REL}
               id="btn-open-cloud-trace-footer"
               data-testid="btn-open-cloud-trace"
               className="ledger-btn-secondary"

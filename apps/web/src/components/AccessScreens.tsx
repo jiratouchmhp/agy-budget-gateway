@@ -10,7 +10,9 @@ import {
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
+import { usePortalLocale, type PortalLocale } from '../i18n/portalCopy';
 import { formatIdpProviderLabel } from '../utils/format';
+import { lockBodyScroll, trapFocusTab } from '../utils/overlay';
 import { AuthCard, AuthShell } from './auth/AuthShell';
 import { IconTile } from './ui/Chip';
 import { Face } from './ui/Face';
@@ -24,18 +26,31 @@ function RetryIcon() {
 export function IapSignInRequiredScreen({
   breakGlassAvailable = false,
   onOpenBreakGlass,
+  locale: localeOverride,
 }: {
   /** Retained for backwards compatibility; top-level navigation is always used to trigger IAP. */
   onRetry?: () => void;
   breakGlassAvailable?: boolean;
   onOpenBreakGlass?: () => void;
+  locale?: PortalLocale;
 }) {
+  const { locale: storedLocale, setLocale } = usePortalLocale({
+    syncDocumentLang: localeOverride === undefined,
+    loadThai: false,
+  });
+  const locale = localeOverride ?? storedLocale;
+  const th = locale === 'th';
+
   return (
-    <AuthShell testId="gcp-identity-required">
+    <AuthShell testId="gcp-identity-required" locale={locale} onLocaleChange={setLocale}>
       <AuthCard
         icon={ShieldCheck}
-        title="Sign in with Google to continue"
-        detail="This console is protected by Google Cloud Identity-Aware Proxy. Continue below to sign in with your work Google account."
+        title={th ? 'ลงชื่อเข้าใช้ด้วย Google เพื่อดำเนินการต่อ' : 'Sign in with Google to continue'}
+        detail={
+          th
+            ? 'คอนโซลนี้ได้รับการปกป้องโดย Google Cloud Identity-Aware Proxy ดำเนินการต่อด้านล่างเพื่อลงชื่อเข้าใช้ด้วยบัญชี Google ของที่ทำงาน'
+            : 'This console is protected by Google Cloud Identity-Aware Proxy. Continue below to sign in with your work Google account.'
+        }
       >
         <div className="space-y-2.5">
           <button
@@ -46,7 +61,7 @@ export function IapSignInRequiredScreen({
             className="ledger-btn-primary min-h-10 w-full"
           >
             <LogIn className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            Sign in with Google
+            {th ? 'ลงชื่อเข้าใช้ด้วย Google' : 'Sign in with Google'}
           </button>
           <a
             href="/_gcp_iap/clear_login_cookie"
@@ -55,7 +70,7 @@ export function IapSignInRequiredScreen({
             className="ledger-btn-secondary min-h-10 w-full"
           >
             <RefreshCw className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            Switch Google account
+            {th ? 'สลับบัญชี Google' : 'Switch Google account'}
           </a>
         </div>
         {breakGlassAvailable ? (
@@ -73,7 +88,7 @@ export function IapSignInRequiredScreen({
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-small font-medium text-mid transition-colors hover:bg-well hover:text-ink"
             >
               <LifeBuoy className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              Emergency admin recovery
+              {th ? 'การกู้คืนผู้ดูแลระบบฉุกเฉิน' : 'Emergency admin recovery'}
             </button>
           </div>
         ) : null}
@@ -86,11 +101,19 @@ export function AccessPendingScreen({
   email,
   provider,
   onRetry,
+  locale: localeOverride,
 }: {
   email: string | null;
   provider: string;
   onRetry: () => void;
+  locale?: PortalLocale;
 }) {
+  const { locale: storedLocale, setLocale } = usePortalLocale({
+    syncDocumentLang: localeOverride === undefined,
+    loadThai: false,
+  });
+  const locale = localeOverride ?? storedLocale;
+  const th = locale === 'th';
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -116,19 +139,23 @@ export function AccessPendingScreen({
   }
 
   return (
-    <AuthShell testId="iap-access-pending">
+    <AuthShell testId="iap-access-pending" locale={locale} onLocaleChange={setLocale}>
       <AuthCard
         icon={UserCheck}
         tone="warn"
-        title="Access pending"
-        detail={`${formatIdpProviderLabel(provider)} verified your identity, but your account does not have access to this console yet. Contact an administrator to request access.`}
+        title={th ? 'รอการอนุมัติสิทธิ์การเข้าถึง' : 'Access pending'}
+        detail={
+          th
+            ? `${formatIdpProviderLabel(provider)} ยืนยันตัวตนของคุณแล้ว แต่บัญชีของคุณยังไม่มีสิทธิ์เข้าถึงคอนโซลนี้ โปรดติดต่อผู้ดูแลระบบเพื่อขอสิทธิ์`
+            : `${formatIdpProviderLabel(provider)} verified your identity, but your account does not have access to this console yet. Contact an administrator to request access.`
+        }
       >
         <div className="flex items-center gap-3 rounded-xl border border-line bg-paper px-3.5 py-3">
           <Face name={email ?? '?'} size={34} />
           <p className="min-w-0 flex-1 text-small text-mid">
-            Signed-in account
+            {th ? 'บัญชีที่ลงชื่อเข้าใช้' : 'Signed-in account'}
             <strong data-testid="iap-pending-email" className="block text-body font-semibold break-all text-ink">
-              {email ?? 'Unknown account'}
+              {email ?? (th ? 'ไม่ทราบบัญชี' : 'Unknown account')}
             </strong>
           </p>
           {email ? (
@@ -141,12 +168,12 @@ export function AccessPendingScreen({
               {copied ? (
                 <>
                   <Check className="size-3.5 text-good" strokeWidth={2} aria-hidden="true" />
-                  Copied
+                  {th ? 'คัดลอกแล้ว' : 'Copied'}
                 </>
               ) : (
                 <>
                   <Copy className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  Copy email
+                  {th ? 'คัดลอกอีเมล' : 'Copy email'}
                 </>
               )}
             </button>
@@ -161,7 +188,7 @@ export function AccessPendingScreen({
             className="ledger-btn-primary min-h-10 w-full"
           >
             <RetryIcon />
-            Retry access check
+            {th ? 'ตรวจสอบสิทธิ์อีกครั้ง' : 'Retry access check'}
           </button>
           <a
             href="/_gcp_iap/clear_login_cookie"
@@ -169,7 +196,7 @@ export function AccessPendingScreen({
             className="ledger-btn-secondary min-h-10 w-full"
           >
             <RefreshCw className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            Switch account
+            {th ? 'สลับบัญชี' : 'Switch account'}
           </a>
         </div>
       </AuthCard>
@@ -178,21 +205,32 @@ export function AccessPendingScreen({
 }
 
 /** Cannot be closed: nothing on the page works until the person has signed in again. */
-export function SessionExpiredDialog() {
+export function SessionExpiredDialog({ locale: localeOverride }: { locale?: PortalLocale }) {
+  const { locale: storedLocale } = usePortalLocale({ syncDocumentLang: false });
+  const locale = localeOverride ?? storedLocale;
+  const th = locale === 'th';
+  const dialogRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
-    buttonRef.current?.focus();
+    const unlockScroll = lockBodyScroll();
+    buttonRef.current?.focus?.();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Tab') {
-        e.preventDefault();
-        buttonRef.current?.focus();
+        trapFocusTab(e, dialogRef.current);
       }
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      unlockScroll();
+    };
   }, []);
+
   return (
     <div
+      ref={dialogRef}
+      lang={locale}
       data-testid="iap-session-expired-modal"
       role="alertdialog"
       aria-modal="true"
@@ -205,19 +243,22 @@ export function SessionExpiredDialog() {
           <IconTile icon={Clock} tone="warn" />
           <div className="min-w-0">
             <h2 id="session-expired-title" className="text-lead font-semibold text-secondary-ink">
-              Your session has expired
+              {th ? 'เซสชันของคุณหมดอายุแล้ว' : 'Your session has expired'}
             </h2>
             <p id="session-expired-body" className="mt-1 text-body text-mid">
-              Sign in again to continue. Any unsaved changes will be lost.
+              {th
+                ? 'ลงชื่อเข้าใช้อีกครั้งเพื่อดำเนินการต่อ การเปลี่ยนแปลงที่ยังไม่ได้บันทึกจะหายไป'
+                : 'Sign in again to continue. Any unsaved changes will be lost.'}
             </p>
           </div>
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <a
             href="/_gcp_iap/clear_login_cookie"
+            data-testid="btn-iap-switch-account-expired"
             className="ledger-btn-secondary"
           >
-            Switch account
+            {th ? 'สลับบัญชี' : 'Switch account'}
           </a>
           <button
             ref={buttonRef}
@@ -228,7 +269,7 @@ export function SessionExpiredDialog() {
             className="ledger-btn-primary"
           >
             <LogIn className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            Sign in again
+            {th ? 'ลงชื่อเข้าใช้อีกครั้ง' : 'Sign in again'}
           </button>
         </div>
       </div>

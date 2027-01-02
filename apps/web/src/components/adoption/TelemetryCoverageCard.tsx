@@ -1,4 +1,5 @@
-import { formatClientSurfaceLabel, type ClientTelemetryCoverage } from '@agy/shared';
+import type { ClientTelemetryCoverage } from '@agy/shared';
+import { formatClientSurfaceLabel } from '../costs/costsUtils';
 import { ArrowUpRight, CheckCircle2, Radio, TriangleAlert } from 'lucide-react';
 import { Link } from '../../router';
 import { canOpenPage } from '../../routes';

@@ -7,13 +7,16 @@ import {
   Undo2,
   type LucideIcon,
 } from 'lucide-react';
-import type { PortalCopy } from '../../../i18n/portalCopy';
+import type { PortalCopy, PortalLocale } from '../../../i18n/portalCopy';
 import { cn } from '../../../utils/cn';
 import { ClaudeIcon, OpenAiIcon } from '../../icons/BrandIcons';
 import { Card, Marked } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
+import { compareSemver, meetsMinVersion } from './connection';
 import { CopilotCard } from './CopilotCard';
 import { Disclosure } from './parts';
+
+export { compareSemver, meetsMinVersion };
 
 function ClaudeTileGlyph({ className }: { className?: string }) {
   return <ClaudeIcon size={18} className={cn(className, 'text-ink')} />;
@@ -23,26 +26,46 @@ function OpenAiTileGlyph({ className }: { className?: string }) {
   return <OpenAiIcon size={18} className={cn(className, 'text-ink')} />;
 }
 
-/** Claude Code support came with version 1.8.0. A device without a numeric version counts as new enough. */
-const knowsClaudeCode = (version: string) =>
-  !/^\d/.test(version) || version.localeCompare('1.8.0', 'en', { numeric: true }) >= 0;
+/** Claude Code support came with version 1.8.0. Strips leading `v` and rejects prereleases below 1.8.0. */
+export const knowsClaudeCode = (version: string) => meetsMinVersion(version, '1.8.0');
 
-/** Codex support came with version 1.9.0. A device without a numeric version counts as new enough. */
-const knowsCodex = (version: string) =>
-  !/^\d/.test(version) || version.localeCompare('1.9.0', 'en', { numeric: true }) >= 0;
+/** Codex support came with version 1.9.0. Strips leading `v` and rejects prereleases below 1.9.0. */
+export const knowsCodex = (version: string) => meetsMinVersion(version, '1.9.0');
+
+function formatMultiDeviceUpdateChip(outdated: number, total: number, locale: PortalLocale): string {
+  if (locale === 'th') return `ต้องอัปเดต ${outdated} จาก ${total} อุปกรณ์`;
+  return `${outdated} of ${total} ${total === 1 ? 'device' : 'devices'} need update`;
+}
+
+function previewChipLabel(locale: PortalLocale): string {
+  return locale === 'th' ? 'เชื่อมต่ออุปกรณ์ก่อน' : 'Connect a device first';
+}
 
 function ClaudeCodeCard({
   extensionVersions,
   copy,
   compact,
+  preview,
+  locale,
 }: {
   extensionVersions: readonly string[];
   copy: PortalCopy;
   compact: boolean;
+  preview: boolean;
+  locale: PortalLocale;
 }) {
   const tp = copy.portal;
-  const needsUpdate =
-    extensionVersions.length > 0 && !extensionVersions.some((version) => knowsClaudeCode(version));
+  const outdatedCount = extensionVersions.filter((version) => !knowsClaudeCode(version)).length;
+  const allReady = extensionVersions.every((version) => knowsClaudeCode(version));
+  const needsUpdate = !preview && extensionVersions.length > 0 && !allReady;
+  const chipLabel = preview
+    ? previewChipLabel(locale)
+    : needsUpdate
+      ? extensionVersions.length > 1
+        ? formatMultiDeviceUpdateChip(outdatedCount, extensionVersions.length, locale)
+        : tp.claudeCodeUpdateChip
+      : tp.claudeCodeReadyChip;
+  const chipTone = preview ? 'plain' : needsUpdate ? 'warn' : 'good';
 
   const steps = [
     tp.claudeCodeStepInstall,
@@ -65,11 +88,7 @@ function ClaudeCodeCard({
       tone="plain"
       title={tp.claudeCodeTitle}
       finding={tp.claudeCodeFinding}
-      action={
-        <Chip tone={needsUpdate ? 'warn' : 'good'}>
-          {needsUpdate ? tp.claudeCodeUpdateChip : tp.claudeCodeReadyChip}
-        </Chip>
-      }
+      action={<Chip tone={chipTone}>{chipLabel}</Chip>}
       testId="portal-claude-code-card"
       className={compact ? 'h-full' : undefined}
     >
@@ -116,14 +135,27 @@ function CodexCard({
   extensionVersions,
   copy,
   compact,
+  preview,
+  locale,
 }: {
   extensionVersions: readonly string[];
   copy: PortalCopy;
   compact: boolean;
+  preview: boolean;
+  locale: PortalLocale;
 }) {
   const tp = copy.portal;
-  const needsUpdate =
-    extensionVersions.length > 0 && !extensionVersions.some((version) => knowsCodex(version));
+  const outdatedCount = extensionVersions.filter((version) => !knowsCodex(version)).length;
+  const allReady = extensionVersions.every((version) => knowsCodex(version));
+  const needsUpdate = !preview && extensionVersions.length > 0 && !allReady;
+  const chipLabel = preview
+    ? previewChipLabel(locale)
+    : needsUpdate
+      ? extensionVersions.length > 1
+        ? formatMultiDeviceUpdateChip(outdatedCount, extensionVersions.length, locale)
+        : tp.codexUpdateChip
+      : tp.codexReadyChip;
+  const chipTone = preview ? 'plain' : needsUpdate ? 'warn' : 'good';
 
   const steps = [tp.codexStepInstall, tp.codexStepSignIn, tp.codexStepStart];
 
@@ -142,11 +174,7 @@ function CodexCard({
       tone="plain"
       title={tp.codexTitle}
       finding={tp.codexFinding}
-      action={
-        <Chip tone={needsUpdate ? 'warn' : 'good'}>
-          {needsUpdate ? tp.codexUpdateChip : tp.codexReadyChip}
-        </Chip>
-      }
+      action={<Chip tone={chipTone}>{chipLabel}</Chip>}
       testId="portal-codex-card"
       className={compact ? 'h-full' : undefined}
     >
@@ -200,6 +228,8 @@ export function ConnectedToolsGrid({
   claudeCodeEnabled,
   codexEnabled = false,
   extensionVersions,
+  preview = false,
+  locale = 'en',
   copy,
 }: {
   /** True when the IDE extension channel is offered by the organization. */
@@ -214,6 +244,10 @@ export function ConnectedToolsGrid({
   codexEnabled?: boolean;
   /** Active enrolled device client versions. */
   extensionVersions: readonly string[];
+  /** True before the user enrolls their first device (shows setup preview instead of a Ready chip). */
+  preview?: boolean;
+  /** Active portal locale for preview and multi-device update chips. */
+  locale?: PortalLocale;
   copy: PortalCopy;
 }) {
   const showCopilotCard = showCopilot && copilotEnabled;
@@ -248,6 +282,7 @@ export function ConnectedToolsGrid({
       data-wide=""
       style={fullRowStyle}
       data-testid="connected-tools-grid"
+      data-preview={preview ? 'true' : undefined}
       className="space-y-3"
     >
       <div
@@ -271,6 +306,8 @@ export function ConnectedToolsGrid({
             extensionVersions={extensionVersions}
             copy={copy}
             compact={compact}
+            preview={preview}
+            locale={locale}
           />
         ) : null}
         {showCodexCard ? (
@@ -278,6 +315,8 @@ export function ConnectedToolsGrid({
             extensionVersions={extensionVersions}
             copy={copy}
             compact={compact}
+            preview={preview}
+            locale={locale}
           />
         ) : null}
       </div>

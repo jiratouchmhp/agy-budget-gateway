@@ -95,6 +95,86 @@ export function readLaptopConnection(
 
 export type ComputerOs = 'macos' | 'windows' | 'linux';
 
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+  valid: boolean;
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  let s = raw.trim();
+  if (!s) return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+  if (s.startsWith('v') || s.startsWith('V')) s = s.slice(1);
+  const plusIdx = s.indexOf('+');
+  if (plusIdx >= 0) s = s.slice(0, plusIdx);
+  let prerelease: string[] = [];
+  const dashIdx = s.indexOf('-');
+  if (dashIdx >= 0) {
+    const preStr = s.slice(dashIdx + 1).trim();
+    s = s.slice(0, dashIdx);
+    if (preStr) prerelease = preStr.split('.');
+  }
+  const parts = s.split('.');
+  if (parts.length === 0 || parts.length > 3) {
+    return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+  }
+  const nums = [0, 0, 0];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!/^\d+$/.test(parts[i])) {
+      return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+    }
+    nums[i] = Number.parseInt(parts[i], 10);
+  }
+  return { major: nums[0], minor: nums[1], patch: nums[2], prerelease, valid: true };
+}
+
+/**
+ * Compares two SemVer strings (matching `apps/api/src/routes/broker.ts`).
+ * Strips an optional leading `v`/`V` and `+build` metadata, and treats prereleases as lower than
+ * the matching final release (`1.9.0-beta.1 < 1.9.0`). Returns `null` if either string is not semver.
+ */
+export function compareSemver(a: string, b: string): number | null {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa.valid || !pb.valid) return null;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const ai = pa.prerelease[i];
+    const bi = pb.prerelease[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number.parseInt(ai, 10) - Number.parseInt(bi, 10);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Returns true when `version` is `>= minVersion`. Unparseable values (empty or `'unknown'`) return
+ * `true` so devices that do not report a numeric version are not falsely flagged as outdated.
+ */
+export function meetsMinVersion(version: string, minVersion: string): boolean {
+  const cmp = compareSemver(version, minVersion);
+  return cmp === null ? true : cmp >= 0;
+}
+
 export function detectOs(): ComputerOs {
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
   const platform = (nav.userAgentData?.platform || nav.userAgent || '').toLowerCase();

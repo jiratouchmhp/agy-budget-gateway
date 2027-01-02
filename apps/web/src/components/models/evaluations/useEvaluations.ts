@@ -293,7 +293,7 @@ export function useEvaluations({
         if (!isMoving(detail)) {
           // The new prices help estimate the next run.
           const next = await getEvalOverview().catch(() => null);
-          if (next) setOverview(next);
+          if (!stopped && next) setOverview(next);
         }
       } catch {
         // The next tick tries again.

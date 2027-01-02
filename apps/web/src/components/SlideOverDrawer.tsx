@@ -1,11 +1,16 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { lockBodyScroll, trapFocusTab } from '../utils/overlay';
 import { useClosingCopy } from './ui/motion';
 import { useUiWords } from './ui/words';
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const openDrawerStack: symbol[] = [];
+
+/** Returns the number of currently mounted slide-over drawers (for tests). */
+export function getOpenDrawerStackDepth(): number {
+  return openDrawerStack.length;
+}
 
 export interface SlideOverDrawerProps {
   open: boolean;
@@ -40,37 +45,34 @@ function DrawerPanel({
   useClosingCopy(rootRef);
 
   useEffect(() => {
-    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const drawerId = Symbol('slide-over-drawer');
+    openDrawerStack.push(drawerId);
+    const unlockScroll = lockBodyScroll();
+    const previouslyFocused =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     const focusTimer = window.setTimeout(() => {
       panelRef.current?.focus({ preventScroll: true });
     }, 30);
 
+    const isTopmost = () => openDrawerStack[openDrawerStack.length - 1] === drawerId;
+
     const handleKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isTopmost()) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onCloseRef.current();
         return;
       }
-      if (e.key === 'Tab' && panelRef.current) {
-        const focusables = Array.from(
-          panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (
-          e.shiftKey &&
-          (document.activeElement === first || document.activeElement === panelRef.current)
-        ) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
+      if (e.key === 'Tab') {
+        trapFocusTab(e, panelRef.current);
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => {
+      const idx = openDrawerStack.lastIndexOf(drawerId);
+      if (idx !== -1) openDrawerStack.splice(idx, 1);
+      unlockScroll();
       window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', handleKey);
       previouslyFocused?.focus?.();

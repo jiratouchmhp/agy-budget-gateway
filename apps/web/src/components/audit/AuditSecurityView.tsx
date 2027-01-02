@@ -3,6 +3,8 @@ import {
   countOf,
   describeFindingKinds,
   describeRecordDays,
+  formatClientSurfaceLabel,
+  normalizeClientSurface,
   pickPrimarySecurityFindingCode,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -22,6 +24,8 @@ import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
+import { downloadExportFile } from '../costs/costsUtils';
+import { ExportErrorBanner } from '../costs/parts';
 import { PaginationBar } from '../PaginationBar';
 import { StatusTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
@@ -62,6 +66,37 @@ const BLOCKED_COLOR = 'var(--bad-fill)';
 const ANALYTICS_SAMPLE_LIMIT = 500;
 const MAX_HEATMAP_BUS = 10;
 const MAX_HEATMAP_CATEGORIES = 6;
+
+type SocAuditEventWithSurface = SocAuditEvent & { clientSurface?: string | null };
+
+/** Display label for client apps in Audit views, disambiguating `codex-vscode` from `codex-cli`. */
+export function formatAuditClientSurface(raw: string | null | undefined): string {
+  const normalized = normalizeClientSurface(raw);
+  if (normalized === 'codex-vscode') return 'Codex (VS Code)';
+  return formatClientSurfaceLabel(raw);
+}
+
+/** Client app filter options offered on Security findings. */
+export const AUDIT_APP_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'All apps' },
+  { value: 'antigravity', label: 'Antigravity' },
+  { value: 'antigravity-ide', label: 'Antigravity IDE' },
+  { value: 'antigravity-cli', label: 'Antigravity CLI' },
+  { value: 'copilot-vscode', label: 'GitHub Copilot' },
+  { value: 'copilot-cli', label: 'GitHub Copilot CLI' },
+  { value: 'claude-code', label: 'Claude Code' },
+  { value: 'codex-cli', label: 'Codex CLI' },
+  { value: 'codex-vscode', label: 'Codex (VS Code)' },
+  { value: 'vscode', label: 'VS Code' },
+  { value: 'jetbrains', label: 'JetBrains' },
+];
+
+function readEventClientSurface(event: SocAuditEvent): string | null {
+  const raw = (event as SocAuditEventWithSurface).clientSurface;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 const parseVerdict = (raw: string): ModelArmorVerdict | undefined => {
   const upper = raw.toUpperCase();
@@ -303,9 +338,10 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   const { pushToast } = useToast();
   const filters = useAuditFilters('7d');
   const unitOptions = useUnitOptions();
-  const { timeZone, range, day, q, unitId, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
+  const { timeZone, range, day, q, app, unitId, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
   const verdict = parseVerdict(filters.kind);
   const triageStatus = parseTriage(filters.status);
+  const normalizedApp = app ? normalizeClientSurface(app) : '';
 
   const isOff = capabilities.socViewerEnabled === false;
   const canViewSoc = can.canViewSocPromptAudit || (!role && capabilities.authMode === 'dev_open');
@@ -319,10 +355,13 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
 
   const [pageSize, setPageSize] = useState(25);
   const [showTestCalls, setShowTestCalls] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const filterKey = JSON.stringify([
     q,
     verdict,
     triageStatus,
+    normalizedApp,
     range,
     day,
     unitId,
@@ -369,8 +408,8 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
 
   const list = useLoad(
     blocked || !filters.ready ? null : JSON.stringify([filterKey, page, pageSize]),
-    () =>
-      getSocLogsPage({ ...query, page, limit: pageSize }).catch((err: unknown) => {
+    (signal) =>
+      getSocLogsPage({ ...query, page, limit: pageSize }, { signal }).catch((err: unknown) => {
         if (err instanceof ApiError && err.status === 403) setForbidden(true);
         throw err;
       }),
@@ -388,16 +427,19 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     blocked || !filters.ready
       ? null
       : `soc-insights:${JSON.stringify([unitId, summaryBounds.from, summaryBounds.to])}`,
-    () =>
-      getSocLogsPage({
-        buId: unitId || undefined,
-        from: summaryBounds.from,
-        to: summaryBounds.to,
-        includeTest: false,
-        includeEval: false,
-        page: 1,
-        limit: ANALYTICS_SAMPLE_LIMIT,
-      }).catch((err: unknown) => {
+    (signal) =>
+      getSocLogsPage(
+        {
+          buId: unitId || undefined,
+          from: summaryBounds.from,
+          to: summaryBounds.to,
+          includeTest: false,
+          includeEval: false,
+          page: 1,
+          limit: ANALYTICS_SAMPLE_LIMIT,
+        },
+        { signal },
+      ).catch((err: unknown) => {
         if (err instanceof ApiError && err.status === 403) setForbidden(true);
         throw err;
       }),
@@ -405,7 +447,18 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     true,
   );
 
-  const events = list.data?.events ?? [];
+  const rawEvents = list.data?.events ?? [];
+  const events = useMemo(() => {
+    if (!normalizedApp) return rawEvents;
+    return rawEvents.filter((e) => {
+      const surface = readEventClientSurface(e);
+      return surface !== null && normalizeClientSurface(surface) === normalizedApp;
+    });
+  }, [rawEvents, normalizedApp]);
+  const appFilterOmittedUnlabeled = useMemo(
+    () => Boolean(normalizedApp) && rawEvents.some((e) => readEventClientSurface(e) === null),
+    [normalizedApp, rawEvents],
+  );
   const total = list.data?.total ?? 0;
   const found = chart.data?.findingsByDay;
   const chartError = chart.error ?? (chart.data && !found ? 'The findings by day could not be read.' : null);
@@ -416,11 +469,16 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     return [add(false), add(true), (found?.hiddenCount ?? 0) + (found?.blockedCount ?? 0)];
   }, [found]);
 
-  const insightEvents = useMemo(
-    () =>
-      (insightsLoad.data?.events ?? []).map((e) => (saved[e.auditId] ? { ...e, triage: saved[e.auditId] } : e)),
-    [insightsLoad.data, saved],
-  );
+  const insightEvents = useMemo(() => {
+    const updated = (insightsLoad.data?.events ?? []).map((e) =>
+      saved[e.auditId] ? { ...e, triage: saved[e.auditId] } : e,
+    );
+    if (!normalizedApp) return updated;
+    return updated.filter((e) => {
+      const surface = readEventClientSurface(e);
+      return surface !== null && normalizeClientSurface(surface) === normalizedApp;
+    });
+  }, [insightsLoad.data, saved, normalizedApp]);
   const buMatrix = useMemo(() => buildBuFindingMatrix(insightEvents, buNameById), [insightEvents, buNameById]);
   const triageMetrics = useMemo(() => computeSocTriageMetrics(insightEvents), [insightEvents]);
   const insightsTruncated = (insightsLoad.data?.total ?? 0) > insightEvents.length;
@@ -487,13 +545,27 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     );
   }
 
+  async function handleExportJson() {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    // Uses allowJson so downloadExportFile downloads the `application/json` payload directly while still gating non-2xx errors.
+    const result = await downloadExportFile(exportSocAuditUrl(query), 'agy-soc-audit.json', {
+      allowJson: true,
+    });
+    setExporting(false);
+    if (!result.ok) {
+      setExportError(result.error);
+    }
+  }
+
   const menu: MenuItem[] = [
     {
       id: 'export-json',
       label: 'Export JSON',
       hint: 'Masked findings matching your filters',
-      href: exportSocAuditUrl(query),
-      disabled: events.length === 0,
+      onSelect: () => void handleExportJson(),
+      disabled: exporting || events.length === 0,
     },
     ...(isOrgAdmin
       ? [
@@ -513,11 +585,13 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   const listFinding =
     !list.data || total === 0
       ? null
-      : hasAnyFilter
-        ? `**${countOf(total, 'prompt', 'prompts')}** match.`
-        : isWholePeriod && range !== 'all' && passed > 0
-          ? `**${countOf(foundTotal, 'prompt', 'prompts')}** with a finding, ${passed.toLocaleString('en-US')} without.`
-          : `**${countOf(total, 'prompt', 'prompts')}**, newest first.`;
+      : normalizedApp
+        ? `**${countOf(events.length, 'prompt', 'prompts')}** match on this page.`
+        : hasAnyFilter
+          ? `**${countOf(total, 'prompt', 'prompts')}** match.`
+          : isWholePeriod && range !== 'all' && passed > 0
+            ? `**${countOf(foundTotal, 'prompt', 'prompts')}** with a finding, ${passed.toLocaleString('en-US')} without.`
+            : `**${countOf(total, 'prompt', 'prompts')}**, newest first.`;
   const nothingFound = found !== undefined && foundTotal === 0 && buMatrix.totalFindings === 0;
   const selectableUnitIds = new Set(unitOptions.map((u) => u.value));
 
@@ -544,9 +618,17 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               insightsLoad.reload();
             }}
           />
-          <MenuButton label="Export" items={menu} testId="audit-security-export-menu" />
+          <MenuButton label={exporting ? 'Exporting…' : 'Export'} items={menu} testId="audit-security-export-menu" />
         </div>
       </AuditTopRow>
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="audit-security-export-error"
+        />
+      ) : null}
 
       <Grid>
         {nothingFound ? null : (
@@ -806,6 +888,13 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                 options={[{ value: '', label: 'All reviews' }, ...TRIAGE_OPTIONS]}
                 onChange={(status) => filters.set({ status })}
               />
+              <FilterSelect
+                label="Filter by app"
+                testId="audit-security-app-filter"
+                value={app}
+                options={AUDIT_APP_OPTIONS}
+                onChange={(next) => filters.set({ app: next })}
+              />
               <UnitFilter filters={filters} />
               <DateRangeInputs
                 fromDate={fromDate}
@@ -835,6 +924,15 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               </label>
             </FilterRow>
           )}
+
+          {appFilterOmittedUnlabeled ? (
+            <p
+              data-testid="audit-security-app-filter-note"
+              className="px-[18px] pb-3 text-caption text-muted"
+            >
+              Showing findings on this page that match the selected app. Records without a reported app are hidden.
+            </p>
+          ) : null}
 
           {list.error ? (
             <div className="px-[18px] pb-[18px]">
@@ -960,6 +1058,7 @@ export function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEv
   const triage = triageLabel(item.triage?.triageStatus ?? 'open');
   const isBlocked = item.modelArmorVerdict === 'BLOCKED';
   const originBadges = auditOriginBadges(item);
+  const clientSurface = readEventClientSurface(item);
   const isSynthetic = isSyntheticAuditEvent(item);
   const showTriageTag =
     (what.kind || item.triage) &&
@@ -1011,6 +1110,11 @@ export function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEv
               </Chip>
             </span>
           ))}
+          {clientSurface ? (
+            <Chip tone="plain" title={formatAuditClientSurface(clientSurface)}>
+              {formatAuditClientSurface(clientSurface)}
+            </Chip>
+          ) : null}
           <Chip tone={isBlocked ? 'bad' : 'plain'}>{isBlocked ? 'Blocked' : what.kind ? what.kind.label : 'Passed'}</Chip>
           {showTriageTag ? <StatusTag label={triage.label} tone={triage.tone} /> : null}
         </>

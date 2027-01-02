@@ -19,7 +19,7 @@ import {
   type EvalOverviewApiResponse,
 } from '../../api/evals';
 import { useRouter } from '../../router';
-import { useSession } from '../../session';
+import { useDisplayCurrency, useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
@@ -99,6 +99,7 @@ export function ModelEvaluationsView({
 }: ModelEvaluationsViewProps) {
   const { route, setParams } = useRouter();
   const { can } = useSession();
+  useDisplayCurrency();
   const { pushToast } = useToast();
   const routeRef = useRef(route);
   routeRef.current = route;
@@ -444,6 +445,7 @@ function NextStep({
 }) {
   const { navigate } = useRouter();
   const { can } = useSession();
+  useDisplayCurrency();
   const { state, certainty } = view.answer;
   const tooLow = isTooLowToPick(view.best) || (state === 'none_solved' && view.answer.top !== null);
 

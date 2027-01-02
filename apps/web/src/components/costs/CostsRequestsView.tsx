@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { FinOpsEvent, ModelCatalogEntry } from '@agy/shared';
+import { normalizeClientSurface, type FinOpsEvent, type ModelCatalogEntry } from '@agy/shared';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
@@ -13,11 +13,13 @@ import { Face, VendorMark } from '../ui/Face';
 import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { Table, Th } from '../ui/Table';
 import { formatCount, formatMoney } from '../viz';
 import { RequestCharts } from './RequestCharts';
 import {
   REQUEST_RESULT_OPTIONS,
+  buildClientSurfaceFilterOptions,
   buildModelNameLookup,
   buildProviderFilterOptions,
   buildTreeNameLookups,
@@ -67,6 +69,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
 
   const urlQ = route.params.q ?? '';
   const modelFilter = route.params.kind ?? '';
+  const appFilter = route.params.app ? normalizeClientSurface(route.params.app) : '';
   const resultFilter = resolveRequestResultFilter(route.params.status);
   const selectedTraceId = route.params.item ?? null;
 
@@ -127,12 +130,32 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     [models, providerFilter, modelFilter, eventModelIds],
   );
 
+  const appOptions = useMemo(
+    () =>
+      buildClientSurfaceFilterOptions([
+        appFilter || null,
+        ...events.map((ev) => ev.clientSurface),
+      ]),
+    [appFilter, events],
+  );
+  const modelOptions = useMemo(
+    () => [
+      { value: '', label: 'All models' },
+      ...sortedModels.map((m) => ({
+        value: m.modelId,
+        label: m.displayName,
+        searchText: m.modelId,
+      })),
+    ],
+    [sortedModels],
+  );
+
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;
   const teamId = scope.scopeType === 'team' ? scope.scopeId : undefined;
   const userId = scope.scopeType === 'user' ? scope.scopeId : undefined;
   const budgetAction = resultFilter.budgetAction;
   const httpStatusClass = resultFilter.httpStatusClass;
-  const hasClientFilter = quickFilter !== 'all' || authMethodFilter !== '';
+  const hasClientFilter = quickFilter !== 'all' || authMethodFilter !== '' || appFilter !== '';
 
   // A new selection starts again at the first page, without asking for a page that is not wanted.
   const selection = [
@@ -143,6 +166,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     toIso,
     providerFilter,
     modelFilter,
+    appFilter,
     budgetAction,
     httpStatusClass,
     authMethodFilter,
@@ -169,6 +193,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
         from: fromIso,
         to: toIso,
         provider: providerFilter !== 'all' ? providerFilter : undefined,
+        clientSurface: appFilter || undefined,
         modelId: modelFilter || undefined,
         budgetAction,
         httpStatusClass,
@@ -201,6 +226,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     fromIso,
     toIso,
     providerFilter,
+    appFilter,
     modelFilter,
     budgetAction,
     httpStatusClass,
@@ -213,6 +239,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const filteredEvents = useMemo(() => {
     if (!hasClientFilter) return events;
     return events.filter((ev) => {
+      if (appFilter && normalizeClientSurface(ev.clientSurface) !== appFilter) return false;
       if (!matchesAuthMethodFilter(ev, authMethodFilter)) return false;
       if (quickFilter === 'over_1usd' && ev.estimatedUsd < 1) return false;
       if (quickFilter === 'over_100k') {
@@ -221,7 +248,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
       }
       return true;
     });
-  }, [events, hasClientFilter, authMethodFilter, quickFilter]);
+  }, [events, hasClientFilter, appFilter, authMethodFilter, quickFilter]);
 
   const visibleEvents = useMemo(() => {
     if (!hasClientFilter) return filteredEvents;
@@ -247,6 +274,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const hasFilters = Boolean(
     urlQ ||
       modelFilter ||
+      appFilter ||
       resultFilter.value ||
       providerFilter !== 'all' ||
       authMethodFilter ||
@@ -259,7 +287,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     setProviderFilter('all');
     setAuthMethodFilter('');
     setQuickFilter('all');
-    setParams({ q: undefined, kind: undefined, status: undefined }, { replace: true });
+    setParams({ q: undefined, kind: undefined, status: undefined, app: undefined }, { replace: true });
   };
   const retry = () => setReloadTick((n) => n + 1);
 
@@ -273,6 +301,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
             wait={loading && events.length === 0 && !error}
             provider={providerFilter}
             modelId={modelFilter}
+            clientSurface={appFilter || undefined}
           />
         )}
 
@@ -295,13 +324,25 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 onChange={setProviderFilter}
                 className="sm:max-w-[136px]"
               />
-              <FilterSelect
+              <SearchableSelect
                 testId="costs-requests-model-filter"
-                label="Filter by model"
+                ariaLabel="Filter by model"
                 value={modelFilter}
-                options={[{ value: '', label: 'All models' }, ...sortedModels.map((m) => ({ value: m.modelId, label: m.displayName }))]}
+                options={modelOptions}
                 onChange={(v) => setParams({ kind: v || undefined }, { replace: true })}
-                className="sm:max-w-[164px]"
+                placeholder="All models"
+                searchPlaceholder="Search models..."
+                className="w-full sm:w-[176px]"
+              />
+              <SearchableSelect
+                testId="costs-requests-app-filter"
+                ariaLabel="Filter by client app"
+                value={appFilter}
+                options={appOptions}
+                onChange={(v) => setParams({ app: v || undefined }, { replace: true })}
+                placeholder="All apps"
+                searchPlaceholder="Search apps..."
+                className="w-full sm:w-[164px]"
               />
               <FilterSelect
                 testId="costs-requests-result-filter"

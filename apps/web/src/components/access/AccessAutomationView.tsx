@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Bot, KeyRound, Plus, ShieldCheck } from 'lucide-react';
-import { useSession } from '../../session';
+import { hasAdminRole, useSession } from '../../session';
 import { Chip, IconTile } from '../ui/Chip';
 import { AccessTokensView } from './AccessTokensView';
 import { AccessWorkloadsView } from './AccessWorkloadsView';
@@ -20,7 +20,7 @@ export function AccessAutomationView({
   onClose: () => void;
 }) {
   const { role, capabilities } = useSession();
-  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
+  const canManage = hasAdminRole(role, capabilities?.authMode);
   const iapProtected = capabilities?.iapProtected === true;
   const [tokenOpen, setTokenOpen] = useState(false);
 

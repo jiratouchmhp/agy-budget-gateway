@@ -7,6 +7,7 @@ import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
 import { linkClass } from '../../ui/Page';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { TEST_PRESETS } from './presets';
 import { modelDisplayName, type ModelTestState, type TestPerson } from './useModelTest';
 
@@ -171,28 +172,28 @@ export function RequestCard({
           </div>
           <div className="flex items-center gap-2">
             {model ? <VendorMark provider={model.provider} size={36} /> : null}
-            <select
+            <SearchableSelect
               id="sim-model-select"
-              data-testid="sim-model-select"
+              testId="sim-model-select"
+              ariaLabel="Model"
               value={test.selectedModelId}
-              onChange={(e) => test.selectModel(e.target.value)}
-              className="ledger-input"
-            >
-              {models.map((m) => {
+              onChange={(nextId) => test.selectModel(nextId)}
+              searchPlaceholder="Search models..."
+              className="min-w-0 flex-1"
+              options={models.map((m) => {
                 const badge =
                   m.lifecycleStatus === 'pilot'
                     ? ' (Pilot)'
                     : m.lifecycleStatus === 'deprecated'
                       ? ' (Deprecated)'
                       : '';
-                return (
-                  <option key={m.modelId} value={m.modelId}>
-                    {m.displayName}, {formatProviderLabel(m.provider)}
-                    {badge}
-                  </option>
-                );
+                return {
+                  value: m.modelId,
+                  label: `${m.displayName}, ${formatProviderLabel(m.provider)}${badge}`,
+                  searchText: `${m.modelId} ${m.provider}`,
+                };
               })}
-            </select>
+            />
           </div>
           {model ? (
             <p className="mt-1.5 flex flex-wrap justify-between gap-x-3 text-caption text-muted">

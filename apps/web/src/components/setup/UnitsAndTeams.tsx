@@ -3,6 +3,7 @@ import { cn } from '../../utils/cn';
 import { formatDisplayCurrency } from '../../utils/format';
 import { colorFor } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { Field, MoneyFrame, TextField } from './parts';
 import { isExplicitZeroCap, type EditableBuRow, type EditableTeamRow, type PendingNewTeamRow } from './types';
 import type { BudgetStep } from './useBudgetStep';
@@ -158,19 +159,22 @@ export function NewTeamForm({ budgets, managerPlaceholder }: { budgets: BudgetSt
           autoFocus
         />
         <Field id="onboarding-new-team-bu" label="Business unit">
-          <select
+          <SearchableSelect
             id="onboarding-new-team-bu"
-            data-testid="onboarding-new-team-bu"
+            testId="onboarding-new-team-bu"
+            ariaLabel="Business unit"
             value={draft.buId || units[0]?.buId || ''}
-            onChange={(e) => changeDraft({ buId: e.target.value })}
-            className="ledger-input"
-          >
-            {units.map((u) => (
-              <option key={u.buId} value={u.buId}>
-                {u.name}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => changeDraft({ buId: next })}
+            options={units.map((u) => ({
+              value: u.buId,
+              label: u.name,
+              searchText: `${u.name} ${u.buId}`,
+            }))}
+            placeholder="Select a business unit…"
+            searchPlaceholder="Search business units…"
+            emptyText="No business units yet."
+            disabled={units.length === 0}
+          />
         </Field>
         <TextField
           id="onboarding-new-team-limit"

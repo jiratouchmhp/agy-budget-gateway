@@ -287,7 +287,7 @@ export function MyGauges({
             ) : null}
             <span className="text-caption text-muted">
               {hasMonthlyCeiling
-                ? `${format.percent(monthRawPct)} of optional monthly ceiling used`
+                ? tp.monthlyCeilingUsed(format.percent(monthRawPct))
                 : gc.dailyOnlyNote}
             </span>
           </div>

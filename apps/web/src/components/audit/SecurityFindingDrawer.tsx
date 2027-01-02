@@ -1,8 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { describeSecurityFinding, type ModelCatalogEntry, type SocAuditEvent, type SocCaseTriage, type SocTriageStatus } from '@agy/shared';
+import {
+  describeSecurityFinding,
+  formatClientSurfaceLabel,
+  normalizeClientSurface,
+  type ModelCatalogEntry,
+  type SocAuditEvent,
+  type SocCaseTriage,
+  type SocTriageStatus,
+} from '@agy/shared';
 import { ExternalLink } from 'lucide-react';
 import { getSocLogDetail, updateSocTriage, type SocAuditLookupHints } from '../../api/client';
 import { useSession } from '../../session';
+import { EXTERNAL_LINK_REL, safeHttpUrl } from '../../utils/url';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { ModelArmorVerdictTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
@@ -69,23 +78,42 @@ export function SecurityFindingDrawer({
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const hintsRef = useRef<SocAuditLookupHints | undefined>(hints);
   hintsRef.current = hints;
+  const lastAuditIdRef = useRef<string | null>(auditId);
   const canTriage = can.canTriageSocAudit;
   const modelNames = buildModelNameMap(models);
 
   // Every reading of a finding is recorded by the server, so it is only asked for when it is opened.
   useEffect(() => {
+    const switchedFinding = lastAuditIdRef.current !== auditId;
+    lastAuditIdRef.current = auditId;
+
     if (!auditId) {
       setDetail(null);
       setDetailError(null);
       setDetailLoading(false);
+      setSelectedTraceId(null);
+      setDraftStatus('open');
+      setDraftAssignee('');
+      setDraftTicketUrl('');
+      setDraftNote('');
       return;
     }
-    let active = true;
+
+    if (switchedFinding) {
+      setDetail(null);
+      setSelectedTraceId(null);
+      setDraftStatus('open');
+      setDraftAssignee('');
+      setDraftTicketUrl('');
+      setDraftNote('');
+    }
+
+    const ctrl = new AbortController();
     setDetailLoading(true);
     setDetailError(null);
-    getSocLogDetail(auditId, hintsRef.current)
+    getSocLogDetail(auditId, hintsRef.current, { signal: ctrl.signal })
       .then((full) => {
-        if (!active) return;
+        if (ctrl.signal.aborted) return;
         setDetail(full);
         setDraftStatus(full.triage?.triageStatus ?? 'open');
         setDraftAssignee(full.triage?.assigneeEmail ?? '');
@@ -93,15 +121,15 @@ export function SecurityFindingDrawer({
         setDraftNote(full.triage?.resolutionNote ?? '');
       })
       .catch((err) => {
-        if (!active) return;
+        if (ctrl.signal.aborted) return;
         setDetail(null);
         setDetailError(err instanceof Error ? err.message : 'Unable to load finding details.');
       })
       .finally(() => {
-        if (active) setDetailLoading(false);
+        if (!ctrl.signal.aborted) setDetailLoading(false);
       });
     return () => {
-      active = false;
+      ctrl.abort();
     };
   }, [auditId, round]);
 
@@ -142,56 +170,69 @@ export function SecurityFindingDrawer({
     }
   }
 
-  const detailHeadline = detail ? describeFindingEvent(detail) : null;
-  const originBadges = detail ? auditOriginBadges(detail) : [];
+  const visibleDetail = detail && detail.auditId === auditId ? detail : null;
+  const detailHeadline = visibleDetail ? describeFindingEvent(visibleDetail) : null;
+  const originBadges = visibleDetail ? auditOriginBadges(visibleDetail) : [];
+  const rawSurface = (visibleDetail as (SocAuditEvent & { clientSurface?: string | null }) | null)
+    ?.clientSurface;
+  const clientSurfaceLabel = rawSurface?.trim()
+    ? normalizeClientSurface(rawSurface) === 'codex-vscode'
+      ? 'Codex (VS Code)'
+      : formatClientSurfaceLabel(rawSurface)
+    : null;
+  const safeTicketUrl = safeHttpUrl(visibleDetail?.triage?.ticketUrl);
 
   return (
     <>
       <SlideOverDrawer
         open={auditId !== null}
-        onClose={onClose}
+        onClose={() => {
+          setSelectedTraceId(null);
+          onClose();
+        }}
         title={detailHeadline ? detailHeadline.title : 'Security finding'}
         subtitle={
-          detail
-            ? `${detail.userName ?? detail.userEmail} · ${formatHumanDateTime(detail.eventTs, timeZone)}`
+          visibleDetail
+            ? `${visibleDetail.userName ?? visibleDetail.userEmail} · ${formatHumanDateTime(visibleDetail.eventTs, timeZone)}`
             : 'Loading masked record…'
         }
         widthClass="max-w-2xl"
         testId="audit-finding-detail-drawer"
       >
-        {detailLoading && !detail ? (
+        {(detailLoading || (auditId !== null && !visibleDetail && !detailError)) && !visibleDetail ? (
           <div className="space-y-4" aria-busy="true">
             <Skeleton className="h-24 w-full" />
             <Skeleton className="h-44 w-full" />
             <Skeleton className="h-40 w-full" />
           </div>
-        ) : detailError && !detail ? (
+        ) : detailError && !visibleDetail ? (
           <LoadError
             what="Finding details"
             detail={detailError}
             onRetry={() => setRound((n) => n + 1)}
           />
-        ) : detail && detailHeadline ? (
+        ) : visibleDetail && detailHeadline ? (
           <div className="space-y-6">
-            <SecurityFindingOriginNotice item={detail} />
+            <SecurityFindingOriginNotice item={visibleDetail} />
 
             <p className="text-body text-mid">{detailHeadline.explanation}</p>
 
             <FactList
               items={[
-                { label: 'User', value: <span title={detail.userEmail}>{detail.userName ?? detail.userEmail}</span> },
-                ...(detail.userName ? [{ label: 'Email', value: detail.userEmail }] : []),
+                { label: 'User', value: <span title={visibleDetail.userEmail}>{visibleDetail.userName ?? visibleDetail.userEmail}</span> },
+                ...(visibleDetail.userName ? [{ label: 'Email', value: visibleDetail.userEmail }] : []),
+                ...(clientSurfaceLabel ? [{ label: 'App', value: clientSurfaceLabel }] : []),
                 ...(originBadges.length > 0
                   ? [{ label: 'Call type', value: originBadges.map((badge) => badge.label).join(', ') }]
                   : []),
-                { label: 'Model', value: resolveFriendlyModelName(detail.servedModel, modelNames) },
-                { label: 'Outcome', value: <ModelArmorVerdictTag verdict={detail.modelArmorVerdict} /> },
-                { label: 'Time', value: formatHumanDateTime(detail.eventTs, timeZone) },
-                ...(detail.detectedFindings.length > 0
+                { label: 'Model', value: resolveFriendlyModelName(visibleDetail.servedModel, modelNames) },
+                { label: 'Outcome', value: <ModelArmorVerdictTag verdict={visibleDetail.modelArmorVerdict} /> },
+                { label: 'Time', value: formatHumanDateTime(visibleDetail.eventTs, timeZone) },
+                ...(visibleDetail.detectedFindings.length > 0
                   ? [
                       {
                         label: 'Detected types',
-                        value: detail.detectedFindings
+                        value: visibleDetail.detectedFindings
                           .map((code) => describeSecurityFinding(code).shortLabel)
                           .join(', '),
                       },
@@ -200,11 +241,11 @@ export function SecurityFindingDrawer({
               ]}
             />
 
-            {detail.traceId ? (
+            {visibleDetail.traceId ? (
               <div>
                 <button
                   type="button"
-                  onClick={() => setSelectedTraceId(detail.traceId)}
+                  onClick={() => setSelectedTraceId(visibleDetail.traceId)}
                   className="ledger-btn-secondary h-9"
                 >
                   View request timeline
@@ -217,13 +258,13 @@ export function SecurityFindingDrawer({
               <div>
                 <h3 className="text-small font-semibold text-ink">Masked prompt</h3>
                 <div className="mt-1.5 max-h-60 overflow-auto rounded-lg border border-line bg-paper p-3 font-code text-caption leading-relaxed text-ink whitespace-pre-wrap">
-                  <HighlightedRedactedText text={detail.redactedPromptJson} />
+                  <HighlightedRedactedText text={visibleDetail.redactedPromptJson} />
                 </div>
               </div>
               <div>
                 <h3 className="text-small font-semibold text-ink">Masked response</h3>
                 <div className="mt-1.5 max-h-52 overflow-auto rounded-lg border border-line bg-paper p-3 font-code text-caption leading-relaxed text-ink whitespace-pre-wrap">
-                  <HighlightedRedactedText text={detail.redactedResponseText} />
+                  <HighlightedRedactedText text={visibleDetail.redactedResponseText} />
                 </div>
               </div>
             </div>
@@ -232,11 +273,11 @@ export function SecurityFindingDrawer({
             <div className="space-y-4 border-t border-line pt-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-body font-semibold text-ink">Review status and case notes</h3>
-                {detail.triage?.ticketUrl ? (
+                {safeTicketUrl ? (
                   <a
-                    href={detail.triage.ticketUrl}
+                    href={safeTicketUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel={EXTERNAL_LINK_REL}
                     className="inline-flex items-center gap-1 text-small font-medium text-plot hover:underline"
                   >
                     Open ticket
@@ -254,7 +295,7 @@ export function SecurityFindingDrawer({
                       </label>
                       <select
                         id="finding-triage-status"
-                        data-testid={`soc-triage-select-${detail.auditId}`}
+                        data-testid={`soc-triage-select-${visibleDetail.auditId}`}
                         value={draftStatus}
                         onChange={(e) => setDraftStatus(e.target.value as SocTriageStatus)}
                         className="ledger-input"
@@ -311,10 +352,10 @@ export function SecurityFindingDrawer({
                   </div>
 
                   <div className="flex items-center justify-between gap-3">
-                    {detail.triage ? (
+                    {visibleDetail.triage ? (
                       <p className="text-caption text-muted">
-                        Last updated {formatHumanDateTime(detail.triage.updatedAt, timeZone)} by{' '}
-                        {detail.triage.updatedBy}
+                        Last updated {formatHumanDateTime(visibleDetail.triage.updatedAt, timeZone)} by{' '}
+                        {visibleDetail.triage.updatedBy}
                       </p>
                     ) : (
                       <span />
@@ -330,15 +371,18 @@ export function SecurityFindingDrawer({
                 </form>
               ) : (
                 <p className="text-small text-muted">
-                  Current status: {triageLabel(detail.triage?.triageStatus ?? 'open').label}.
-                  {detail.triage?.resolutionNote ? ` Note: ${detail.triage.resolutionNote}` : ''}
+                  Current status: {triageLabel(visibleDetail.triage?.triageStatus ?? 'open').label}.
+                  {visibleDetail.triage?.resolutionNote ? ` Note: ${visibleDetail.triage.resolutionNote}` : ''}
                 </p>
               )}
             </div>
           </div>
         ) : null}
       </SlideOverDrawer>
-      <TraceWaterfallDrawer traceId={selectedTraceId} onClose={() => setSelectedTraceId(null)} />
+      <TraceWaterfallDrawer
+        traceId={visibleDetail ? selectedTraceId : null}
+        onClose={() => setSelectedTraceId(null)}
+      />
     </>
   );
 }

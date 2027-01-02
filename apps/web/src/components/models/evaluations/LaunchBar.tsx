@@ -1,7 +1,8 @@
 import { useId, useRef } from 'react';
 import { Play } from 'lucide-react';
+import { useDisplayCurrency } from '../../../session';
 import { cn } from '../../../utils/cn';
-import { pluralize } from '../../../utils/format';
+import { formatDisplayCurrency, formatUsdSubtitle, pluralize } from '../../../utils/format';
 import { Callout } from '../../ui/Callout';
 import { CountUp } from '../../ui/CountUp';
 import { usdShort } from './evalModel';
@@ -60,6 +61,8 @@ export function LaunchBar({
   onAllowPartial?: (next: boolean) => void;
   onStart: () => void;
 }) {
+  const { currency } = useDisplayCurrency();
+  const isLocalCurrency = currency !== 'USD';
   const noteId = useId();
   const partialNoteId = useId();
   const bar = useRef<HTMLDivElement>(null);
@@ -68,7 +71,11 @@ export function LaunchBar({
   const { cost: costText, over } = costAgainstLimit(hasPriced ? cost.usd : 0, limitOk ? limitUsd : Number.POSITIVE_INFINITY);
   const prefix = cost.unpriced > 0 ? 'At least' : 'About';
   const unknown = attempts > 0 && cost.priced === 0 && cost.unpriced > 0;
-  const finalCost = hasPriced ? `${prefix} ${costText}` : unknown ? `Up to ${roughUsd(mostUsd)}` : '$0';
+  const finalCost = hasPriced
+    ? `${prefix} ${costText}`
+    : unknown
+      ? `Up to ${roughUsd(mostUsd)}`
+      : formatDisplayCurrency(0, { decimals: 0 });
 
   return (
     <div className="w-full space-y-3" data-testid="eval-launch-bar">
@@ -135,7 +142,10 @@ export function LaunchBar({
         </div>
         <div data-testid="eval-cost-estimate" className="shrink-0">
           <p className="text-caption text-muted">{unknown ? 'Cost' : 'Likely cost'}</p>
-          <p className={cn(FIGURE, over ? 'text-bad' : 'text-secondary-ink')}>
+          <p
+            title={hasPriced ? (formatUsdSubtitle(cost.usd) ?? undefined) : undefined}
+            className={cn(FIGURE, over ? 'text-bad' : 'text-secondary-ink')}
+          >
             {hasPriced ? (
               <CountUp value={cost.usd} format={(n) => `${prefix} ${roughUsd(n)}`} display={finalCost} />
             ) : (
@@ -147,7 +157,9 @@ export function LaunchBar({
           className="block shrink-0"
           title="No new attempts start once this limit is reached. Attempts already running can finish within their own cap."
         >
-          <span className="block text-caption text-muted">Your limit</span>
+          <span className="block text-caption text-muted">
+            {isLocalCurrency ? 'Your limit (USD)' : 'Your limit'}
+          </span>
           <span
             className={cn(
               'flex h-9 w-[78px] items-center rounded-lg border bg-card px-2 text-body font-semibold text-secondary-ink transition-[border-color,box-shadow] duration-150 sm:h-7',

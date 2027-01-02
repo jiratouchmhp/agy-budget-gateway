@@ -40,6 +40,7 @@ import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
 import { VendorMark } from '../ui/Face';
 import { LoadError, Skeleton } from '../ui/Page';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { Table, Th } from '../ui/Table';
 import { shortRate, wireProtocolOf } from './catalog/modelText';
 
@@ -87,12 +88,159 @@ export const ANTIGRAVITY_REQUEST_PROTOCOL: ModelWireProtocol = 'genai';
 /** Copy shown when a routing target cannot be used for Antigravity calls. */
 export const NOT_USED_FOR_ANTIGRAVITY_LABEL = 'Not used for Antigravity calls';
 
-/** Built-in gateway failover chains from `gateway/config.yaml` when neither custom nor global backups are set. */
+/** Built-in gateway failover chains used only when the API or catalog does not supply them. */
 export const BUILTIN_FALLBACK_CHAINS: Readonly<Record<string, readonly string[]>> = {
   'gemini-4-argon': ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'],
   'gemini-4-carbon': ['gemini-4-neon', 'gemini-4-hydrogen'],
   'gemini-4-neon': ['gemini-4-hydrogen'],
 };
+
+export type RoutingRulesWithBuiltIns = ModelRoutingRulesResponse & {
+  builtinFallbackChains?: Readonly<Record<string, readonly string[]>> | null;
+  builtInFallbackChains?: Readonly<Record<string, readonly string[]>> | null;
+  defaultFallbackChains?: Readonly<Record<string, readonly string[]>> | null;
+};
+
+type RoutingItemWithBuiltIns = ModelRoutingRulesResponse['items'][number] & {
+  builtinFallbackModelIds?: readonly string[] | null;
+  builtInFallbackModelIds?: readonly string[] | null;
+};
+
+type CatalogModelWithBuiltIns = ModelCatalogEntry & {
+  builtinFallbackModelIds?: readonly string[] | null;
+  builtInFallbackModelIds?: readonly string[] | null;
+  defaultFallbackModelIds?: readonly string[] | null;
+};
+
+function normalizeChainMap(
+  raw: Readonly<Record<string, readonly string[]>> | null | undefined,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [modelId, chain] of Object.entries(raw)) {
+    if (!Array.isArray(chain)) continue;
+    const cleaned = chain
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && id !== modelId)
+      .map((id) => id.trim());
+    out[modelId] = [...new Set(cleaned)];
+  }
+  return out;
+}
+
+/**
+ * Resolves built-in failover chains from the routing API response or catalog metadata when present,
+ * falling back to `BUILTIN_FALLBACK_CHAINS` only when the server does not return them.
+ */
+export function resolveBuiltInFallbackChains(
+  rules: RoutingRulesWithBuiltIns | null | undefined,
+  catalogModels: readonly ModelCatalogEntry[] = [],
+): Readonly<Record<string, readonly string[]>> {
+  const apiMap =
+    rules?.builtinFallbackChains ?? rules?.builtInFallbackChains ?? rules?.defaultFallbackChains;
+  if (apiMap && typeof apiMap === 'object') {
+    return normalizeChainMap(apiMap);
+  }
+
+  const derived: Record<string, string[]> = {};
+  let hasDerived = false;
+  const hasGlobal = (rules?.defaultFallbackModelIds?.length ?? 0) > 0;
+
+  for (const rawItem of rules?.items ?? []) {
+    const item = rawItem as RoutingItemWithBuiltIns;
+    const explicit = item.builtinFallbackModelIds ?? item.builtInFallbackModelIds;
+    const inferred =
+      !hasGlobal && (item.fallbackModelIds?.length ?? 0) === 0
+        ? item.effectiveFallbackModelIds
+        : undefined;
+    const candidate = Array.isArray(explicit)
+      ? explicit
+      : Array.isArray(inferred) && inferred.length > 0
+        ? inferred
+        : null;
+    if (candidate) {
+      hasDerived = true;
+      derived[item.modelId] = [
+        ...new Set(candidate.filter((id) => typeof id === 'string' && id.trim() && id !== item.modelId)),
+      ];
+    }
+  }
+
+  for (const rawModel of catalogModels) {
+    const m = rawModel as CatalogModelWithBuiltIns;
+    if (derived[m.modelId]) continue;
+    const candidate =
+      m.builtinFallbackModelIds ?? m.builtInFallbackModelIds ?? m.defaultFallbackModelIds;
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      hasDerived = true;
+      derived[m.modelId] = [
+        ...new Set(candidate.filter((id) => typeof id === 'string' && id.trim() && id !== m.modelId)),
+      ];
+    }
+  }
+
+  return hasDerived ? derived : BUILTIN_FALLBACK_CHAINS;
+}
+
+export interface EnabledToolProtocols {
+  copilotEnabled?: boolean;
+  claudeCodeEnabled?: boolean;
+  codexEnabled?: boolean;
+}
+
+export interface ProtocolCompatibilityChip {
+  protocol: ModelWireProtocol;
+  label: string;
+  compatible: boolean;
+}
+
+/**
+ * Returns per-protocol compatibility indicators for a target model or failover chain,
+ * covering Antigravity (GenAI) plus enabled Claude Code (Anthropic) and Codex/Copilot (OpenAI) tools.
+ */
+export function buildProtocolCompatibilityChips(
+  targets: readonly (Pick<RoutingModelInfo, 'wireProtocol'> | null | undefined)[],
+  enabled: EnabledToolProtocols = {},
+): ProtocolCompatibilityChip[] {
+  const validTargets = targets.filter(
+    (t): t is Pick<RoutingModelInfo, 'wireProtocol'> => Boolean(t),
+  );
+  const supports = (reqProto: ModelWireProtocol) =>
+    validTargets.some((t) => isWireProtocolCompatible(reqProto, t.wireProtocol));
+  const chips: ProtocolCompatibilityChip[] = [
+    { protocol: 'genai', label: 'Antigravity / GenAI', compatible: supports('genai') },
+  ];
+  if (enabled.claudeCodeEnabled === true) {
+    chips.push({
+      protocol: 'anthropic',
+      label: 'Claude Code / Anthropic',
+      compatible: supports('anthropic'),
+    });
+  }
+  const hasCopilot = enabled.copilotEnabled !== false;
+  const hasCodex = enabled.codexEnabled === true;
+  if (hasCopilot || hasCodex) {
+    const label =
+      hasCodex && hasCopilot
+        ? 'Codex & Copilot / OpenAI'
+        : hasCodex
+          ? 'Codex / OpenAI'
+          : 'Copilot / OpenAI';
+    chips.push({ protocol: 'openai', label, compatible: supports('openai') });
+  }
+  return chips;
+}
+
+function formatCompatibleProtocolsHint(
+  target: Pick<RoutingModelInfo, 'wireProtocol'>,
+  enabled: EnabledToolProtocols,
+): string {
+  const supported = buildProtocolCompatibilityChips([target], enabled)
+    .filter((c) => c.compatible)
+    .map((c) => c.label);
+  if (supported.length === 0) return NOT_USED_FOR_ANTIGRAVITY_LABEL;
+  if (isUsableForAntigravity(target)) return `Works with ${supported.join(', ')}`;
+  return `${NOT_USED_FOR_ANTIGRAVITY_LABEL} · Works with ${supported.join(', ')}`;
+}
 
 const TIER_RANK_CHEAPEST: Record<ModelTier, number> = {
   flash_lite: 0,
@@ -357,6 +505,7 @@ export function resolveEffectiveFailoverForRow(
   model: RoutingModelInfo,
   draft: RoutingDraft,
   modelById?: ReadonlyMap<string, RoutingModelInfo>,
+  builtInChains: Readonly<Record<string, readonly string[]>> = BUILTIN_FALLBACK_CHAINS,
 ): EffectiveFailoverResolution {
   const custom = (draft.overrides[model.modelId]?.fallbackModelIds ?? []).filter(
     (id) => id !== model.modelId,
@@ -370,7 +519,7 @@ export function resolveEffectiveFailoverForRow(
       isCustom: false,
     };
   }
-  const builtIn = (BUILTIN_FALLBACK_CHAINS[model.modelId] ?? []).filter(
+  const builtIn = (builtInChains[model.modelId] ?? []).filter(
     (id) => id !== model.modelId && (!modelById || Boolean(modelById.get(id)?.selectable)),
   );
   if (builtIn.length > 0) {
@@ -766,6 +915,13 @@ export function ModelRoutingView({
     return <LoadError what="Routing & fallbacks" detail={error} onRetry={() => void load()} />;
   }
 
+  const enabledProtocols: EnabledToolProtocols = {
+    copilotEnabled: capabilities.copilotEnabled,
+    claudeCodeEnabled: capabilities.claudeCodeEnabled,
+    codexEnabled: capabilities.codexEnabled,
+  };
+  const builtInFallbackChains = resolveBuiltInFallbackChains(rules, catalogModels);
+
   const orderedGlobalChoices = [...routableModels].sort(
     (a, b) => Number(isUsableForAntigravity(b)) - Number(isUsableForAntigravity(a)),
   );
@@ -777,14 +933,55 @@ export function ModelRoutingView({
       selectedGlobalDowngrade &&
       !isUsableForAntigravity(selectedGlobalDowngrade),
   );
+  const globalDowngradeProtocolChips = selectedGlobalDowngrade
+    ? buildProtocolCompatibilityChips([selectedGlobalDowngrade], enabledProtocols)
+    : [];
   const globalFailoverHasUsable = draft.defaultFallbackModelIds.some((id) =>
     isUsableForAntigravity(modelById.get(id)),
   );
-  const hasAnyBuiltInFallback = routableModels.some((m) =>
-    (BUILTIN_FALLBACK_CHAINS[m.modelId] ?? []).some(
+  const globalFailoverProtocolChips =
+    draft.defaultFallbackModelIds.length > 0
+      ? buildProtocolCompatibilityChips(
+          draft.defaultFallbackModelIds.map((id) => modelById.get(id)),
+          enabledProtocols,
+        )
+      : [];
+  const resolvedBuiltInTargets = routableModels.flatMap((m) =>
+    (builtInFallbackChains[m.modelId] ?? []).filter(
       (id) => id !== m.modelId && Boolean(modelById.get(id)?.selectable),
     ),
   );
+  const hasAnyBuiltInFallback = resolvedBuiltInTargets.length > 0;
+  const builtInAllGemini =
+    hasAnyBuiltInFallback &&
+    resolvedBuiltInTargets.every((id) => isUsableForAntigravity(modelById.get(id)));
+  const globalDowngradeOptions = [
+    { value: '', label: 'Cheapest economy (auto)' },
+    ...(draft.defaultDowngradeModelId &&
+    !routableModels.some((m) => m.modelId === draft.defaultDowngradeModelId)
+      ? [
+          {
+            value: draft.defaultDowngradeModelId,
+            label:
+              modelById.get(draft.defaultDowngradeModelId)?.displayName ??
+              draft.defaultDowngradeModelId,
+            searchText: draft.defaultDowngradeModelId,
+          },
+        ]
+      : []),
+    ...orderedGlobalChoices.map((m) => ({
+      value: m.modelId,
+      label: `${m.displayName} · ${formatTierLabel(m.tier)} · ${modelPriceSummary(m)}`,
+      hint: formatCompatibleProtocolsHint(m, enabledProtocols),
+      searchText: `${m.modelId} ${m.provider}`,
+    })),
+  ];
+  const globalFailoverOptions = availableGlobalFailoverChoices.map((m) => ({
+    value: m.modelId,
+    label: `${m.displayName} · ${formatTierLabel(m.tier)} · ${modelPriceSummary(m)}`,
+    hint: formatCompatibleProtocolsHint(m, enabledProtocols),
+    searchText: `${m.modelId} ${m.provider}`,
+  }));
 
   return (
     <div className="space-y-[18px] pb-6" data-testid="model-routing-view">
@@ -951,34 +1148,23 @@ export function ModelRoutingView({
                 Global economy target
               </label>
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <SearchableSelect
                   id="routing-global-downgrade-select"
-                  data-testid="routing-global-downgrade-select"
+                  testId="routing-global-downgrade-select"
+                  ariaLabel="Global economy target"
                   disabled={!canEdit || !draft.autoDowngradeEnabled}
                   value={draft.defaultDowngradeModelId ?? ''}
-                  onChange={(e) =>
+                  options={globalDowngradeOptions}
+                  onChange={(nextId) =>
                     setDraft((prev) => ({
                       ...prev,
-                      defaultDowngradeModelId: e.target.value || null,
+                      defaultDowngradeModelId: nextId || null,
                     }))
                   }
-                  className="ledger-input min-w-[180px] flex-1"
-                >
-                  <option value="">Cheapest economy (auto)</option>
-                  {draft.defaultDowngradeModelId &&
-                  !routableModels.some((m) => m.modelId === draft.defaultDowngradeModelId) ? (
-                    <option value={draft.defaultDowngradeModelId}>
-                      {modelById.get(draft.defaultDowngradeModelId)?.displayName ??
-                        draft.defaultDowngradeModelId}
-                    </option>
-                  ) : null}
-                  {orderedGlobalChoices.map((m) => (
-                    <option key={m.modelId} value={m.modelId}>
-                      {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
-                      {isUsableForAntigravity(m) ? '' : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
-                    </option>
-                  ))}
-                </select>
+                  placeholder="Cheapest economy (auto)"
+                  searchPlaceholder="Search models..."
+                  className="min-w-[180px] flex-1"
+                />
                 {canEdit ? (
                   <button
                     type="button"
@@ -992,6 +1178,21 @@ export function ModelRoutingView({
                   </button>
                 ) : null}
               </div>
+              {draft.autoDowngradeEnabled && globalDowngradeProtocolChips.length > 0 ? (
+                <div
+                  data-testid="routing-global-downgrade-protocols"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {globalDowngradeProtocolChips.map((chip) => (
+                    <Chip
+                      key={chip.protocol}
+                      tone={chip.compatible ? 'good' : 'plain'}
+                    >
+                      {chip.label}
+                    </Chip>
+                  ))}
+                </div>
+              ) : null}
               {globalDowngradeUnusable ? (
                 <p data-testid="routing-global-downgrade-warning" className="text-caption text-warn">
                   {NOT_USED_FOR_ANTIGRAVITY_LABEL}. Choose a Gemini target for Antigravity.
@@ -1070,7 +1271,11 @@ export function ModelRoutingView({
                 <>
                   <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
                   <span className="text-small text-muted">
-                    {hasAnyBuiltInFallback ? 'Using built-in Gemini backups' : 'No global backup models set'}
+                    {hasAnyBuiltInFallback
+                      ? builtInAllGemini
+                        ? 'Using built-in Gemini backups'
+                        : 'Using built-in backups'
+                      : 'No global backup models set'}
                   </span>
                 </>
               )}
@@ -1161,13 +1366,16 @@ export function ModelRoutingView({
             {/* Add backup model dropdown + hint */}
             <div className="space-y-1.5">
               {canEdit && draft.defaultFallbackModelIds.length < 16 ? (
-                <select
+                <SearchableSelect
                   id="routing-add-global-fallback"
-                  data-testid="routing-add-global-fallback"
-                  aria-label="Add backup model"
+                  testId="routing-add-global-fallback"
+                  ariaLabel="Add backup model"
                   value=""
-                  onChange={(e) => {
-                    const nextId = e.target.value;
+                  options={globalFailoverOptions}
+                  placeholder="+ Add backup model..."
+                  searchPlaceholder="Search backup models..."
+                  emptyText="No matching backup models."
+                  onChange={(nextId) => {
                     if (nextId && !draft.defaultFallbackModelIds.includes(nextId)) {
                       setDraft((prev) => ({
                         ...prev,
@@ -1175,16 +1383,22 @@ export function ModelRoutingView({
                       }));
                     }
                   }}
-                  className="ledger-input"
+                />
+              ) : null}
+              {globalFailoverProtocolChips.length > 0 ? (
+                <div
+                  data-testid="routing-global-failover-protocols"
+                  className="flex flex-wrap items-center gap-1.5"
                 >
-                  <option value="">+ Add backup model…</option>
-                  {availableGlobalFailoverChoices.map((m) => (
-                    <option key={m.modelId} value={m.modelId}>
-                      {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
-                      {isUsableForAntigravity(m) ? '' : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
-                    </option>
+                  {globalFailoverProtocolChips.map((chip) => (
+                    <Chip
+                      key={chip.protocol}
+                      tone={chip.compatible ? 'good' : 'plain'}
+                    >
+                      {chip.label}
+                    </Chip>
                   ))}
-                </select>
+                </div>
               ) : null}
               {draft.defaultFallbackModelIds.length > 0 && !globalFailoverHasUsable ? (
                 <p data-testid="routing-global-failover-warning" className="text-caption text-warn">
@@ -1192,7 +1406,7 @@ export function ModelRoutingView({
                 </p>
               ) : null}
               <p className="text-caption text-muted">
-                Tried automatically in order when any model hits a rate limit or upstream error. Antigravity calls only use Gemini backups.
+                Tried automatically in order when any model hits a rate limit or upstream error. Antigravity calls use Gemini backups, Claude Code calls use Anthropic backups, and Codex or Copilot calls can use any compatible target.
               </p>
             </div>
           </div>
@@ -1251,7 +1465,12 @@ export function ModelRoutingView({
                   fallbackModelIds: [],
                 };
                 const effectiveDg = resolveEffectiveDowngradeForRow(m, draft, modelById);
-                const effectiveFb = resolveEffectiveFailoverForRow(m, draft, modelById);
+                const effectiveFb = resolveEffectiveFailoverForRow(
+                  m,
+                  draft,
+                  modelById,
+                  builtInFallbackChains,
+                );
                 const usableFailoverCount = effectiveFb.chain.filter((id) =>
                   isUsableForAntigravity(modelById.get(id)),
                 ).length;
@@ -1265,10 +1484,46 @@ export function ModelRoutingView({
                   currentCustomDg && !compatible.some((c) => c.modelId === currentCustomDg)
                     ? currentCustomDg
                     : null;
+                const rowDowngradeOptions = [
+                  { value: '', label: `Global default (${globalDowngradeLabel})` },
+                  { value: NO_DOWNGRADE_SENTINEL, label: 'Never downgrade' },
+                  ...(missingCustomDg
+                    ? [
+                        {
+                          value: missingCustomDg,
+                          label: `${modelById.get(missingCustomDg)?.displayName ?? missingCustomDg}${
+                            isUsableForAntigravity(modelById.get(missingCustomDg))
+                              ? ''
+                              : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`
+                          }`,
+                          hint: modelById.get(missingCustomDg)
+                            ? formatCompatibleProtocolsHint(modelById.get(missingCustomDg)!, enabledProtocols)
+                            : undefined,
+                          searchText: missingCustomDg,
+                        },
+                      ]
+                    : []),
+                  ...compatible.map((candidate) => {
+                    const pct = computeCostSavingsPct(m, candidate);
+                    return {
+                      value: candidate.modelId,
+                      label: `${candidate.displayName}${pct !== null ? ` · Saves ${pct}%` : ''}`,
+                      hint: formatCompatibleProtocolsHint(candidate, enabledProtocols),
+                      searchText: `${candidate.modelId} ${candidate.provider}`,
+                    };
+                  }),
+                ];
                 const isEditingFailover = editingFailoverId === m.modelId;
                 const availableRowBackups = compatible.filter(
                   (c) => !ov.fallbackModelIds.includes(c.modelId),
                 );
+                const rowBackupOptions = availableRowBackups.map((candidate) => ({
+                  value: candidate.modelId,
+                  label: `${candidate.displayName} · ${formatTierLabel(candidate.tier)} · ${modelPriceSummary(candidate)}`,
+                  hint: formatCompatibleProtocolsHint(candidate, enabledProtocols),
+                  searchText: `${candidate.modelId} ${candidate.provider}`,
+                }));
+                const rowProtocolChips = buildProtocolCompatibilityChips([m], enabledProtocols);
 
                 const moveRowFallback = (from: number, to: number) => {
                   const next = [...ov.fallbackModelIds];
@@ -1296,6 +1551,18 @@ export function ModelRoutingView({
                                 {shortRate(m.outputUsdPer1m)}/1M out
                               </span>
                             </p>
+                            <div
+                              data-testid={`row-protocols-${m.modelId}`}
+                              className="mt-1 flex flex-wrap items-center gap-1"
+                            >
+                              {rowProtocolChips
+                                .filter((c) => c.compatible)
+                                .map((c) => (
+                                  <Chip key={c.protocol} tone="blue">
+                                    {c.label}
+                                  </Chip>
+                                ))}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -1304,39 +1571,19 @@ export function ModelRoutingView({
                       <td className="align-top">
                         <div className="space-y-1.5">
                           {canEdit ? (
-                            <select
-                              aria-label={`Budget downgrade for ${m.displayName}`}
-                              data-testid={`row-downgrade-select-${m.modelId}`}
+                            <SearchableSelect
+                              ariaLabel={`Budget downgrade for ${m.displayName}`}
+                              testId={`row-downgrade-select-${m.modelId}`}
                               value={ov.downgradeTargetModelId ?? ''}
-                              onChange={(e) =>
+                              options={rowDowngradeOptions}
+                              onChange={(nextId) =>
                                 updateOverride(m.modelId, {
-                                  downgradeTargetModelId: e.target.value || null,
+                                  downgradeTargetModelId: nextId || null,
                                 })
                               }
-                              className="ledger-input w-full min-w-[220px] max-w-[295px]"
-                            >
-                              <option value="">
-                                Global default ({globalDowngradeLabel})
-                              </option>
-                              <option value={NO_DOWNGRADE_SENTINEL}>Never downgrade</option>
-                              {missingCustomDg ? (
-                                <option value={missingCustomDg}>
-                                  {modelById.get(missingCustomDg)?.displayName ?? missingCustomDg}
-                                  {isUsableForAntigravity(modelById.get(missingCustomDg))
-                                    ? ''
-                                    : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
-                                </option>
-                              ) : null}
-                              {compatible.map((candidate) => {
-                                const pct = computeCostSavingsPct(m, candidate);
-                                return (
-                                  <option key={candidate.modelId} value={candidate.modelId}>
-                                    {candidate.displayName}
-                                    {pct !== null ? ` · Saves ${pct}%` : ''}
-                                  </option>
-                                );
-                              })}
-                            </select>
+                              searchPlaceholder="Search models..."
+                              className="w-full min-w-[220px] max-w-[295px]"
+                            />
                           ) : (
                             <p className="text-small font-medium text-ink">
                               {ov.downgradeTargetModelId === NO_DOWNGRADE_SENTINEL
@@ -1619,28 +1866,23 @@ export function ModelRoutingView({
                             )}
 
                             {ov.fallbackModelIds.length < 16 ? (
-                              <select
-                                aria-label={`Add backup model for ${m.displayName}`}
-                                data-testid={`row-add-failover-select-${m.modelId}`}
+                              <SearchableSelect
+                                ariaLabel={`Add backup model for ${m.displayName}`}
+                                testId={`row-add-failover-select-${m.modelId}`}
                                 value=""
-                                onChange={(e) => {
-                                  const nextId = e.target.value;
+                                options={rowBackupOptions}
+                                placeholder="+ Add backup model..."
+                                searchPlaceholder="Search backup models..."
+                                emptyText="No matching backup models."
+                                onChange={(nextId) => {
                                   if (nextId && !ov.fallbackModelIds.includes(nextId)) {
                                     updateOverride(m.modelId, {
                                       fallbackModelIds: [...ov.fallbackModelIds, nextId],
                                     });
                                   }
                                 }}
-                                className="ledger-input max-w-md"
-                              >
-                                <option value="">+ Add backup model…</option>
-                                {availableRowBackups.map((candidate) => (
-                                  <option key={candidate.modelId} value={candidate.modelId}>
-                                    {candidate.displayName} · {formatTierLabel(candidate.tier)} ·{' '}
-                                    {modelPriceSummary(candidate)}
-                                  </option>
-                                ))}
-                              </select>
+                                className="max-w-md"
+                              />
                             ) : null}
                           </div>
                         </td>

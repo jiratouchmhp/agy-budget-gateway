@@ -167,6 +167,7 @@ export const TH_COPY: PortalCopy = {
     statusNearCap: 'ใกล้เต็มวงเงิน',
     scopeNameUserDaily: 'วงเงินรายวันของคุณ',
     scopeNameUserMonthly: 'วงเงินรายเดือนของคุณ',
+    monthlyCeilingUsed: (pct: string) => `ใช้ไปแล้ว ${pct} ของเพดานรายเดือนเสริม`,
     scopeNameTeamMonthly: 'วงเงินของทีม',
     scopeNameBuMonthly: 'วงเงินของหน่วยงาน',
     reachesCapAround: 'อาจถึงวงเงินราววันที่',

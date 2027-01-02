@@ -88,7 +88,7 @@ import {
 } from '../components/models/evaluations/useEvaluations';
 import { ToastProvider } from '../components/ToastProvider';
 import { RouterProvider } from '../router';
-import { SessionContext, type Session } from '../session';
+import { DisplayCurrencyContext, SessionContext, type Session } from '../session';
 
 const originalFetch = globalThis.fetch;
 const originalWindow = (globalThis as { window?: unknown }).window;
@@ -427,11 +427,15 @@ function mountHook<P, R>(fn: (props: P) => R, initialProps: P, pushToast = vi.fn
       useLayoutEffect(create: () => void | (() => void), deps?: readonly unknown[]) {
         dispatcher.useEffect(create, deps);
       },
-      useContext() {
+      useContext(ctx?: unknown) {
+        if (ctx === DisplayCurrencyContext) return null;
         return { pushToast };
       },
       useId() {
         return `id-${cursor++}`;
+      },
+      useSyncExternalStore<T>(_subscribe: unknown, getSnapshot: () => T) {
+        return getSnapshot();
       },
     };
     const prev = internals.H;

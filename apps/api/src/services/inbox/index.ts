@@ -1,4 +1,5 @@
 import {
+  INBOX_KINDS,
   type InboxCounts,
   type InboxItem,
   type InboxItemDetail,
@@ -8,12 +9,25 @@ import {
   type User,
 } from '@agy/shared';
 import type { AppServices } from '../../routes/context.js';
-import { InboxHttpError, loadSharedContext, type InboxListOptions } from './context.js';
+import {
+  InboxHttpError,
+  loadSharedContext,
+  type InboxListOptions as BaseInboxListOptions,
+} from './context.js';
 import { getRequestItemDetail, listRequestItems } from './requests.js';
 import { getBudgetItemDetail, listBudgetItems } from './budgets.js';
 import { getSpendItemDetail, listSpendItems } from './spend.js';
 import { getSecurityItemDetail, listSecurityItems } from './security.js';
 import { getAccessItemDetail, listAccessItems } from './access.js';
+
+export interface InboxListOptions extends BaseInboxListOptions {
+  search?: string;
+  modelGardenMaasOnly?: boolean;
+}
+
+const INBOX_KIND_LABEL: Record<InboxKind, string> = Object.fromEntries(
+  INBOX_KINDS.map((k) => [k.id, k.label]),
+) as Record<InboxKind, string>;
 
 function sortInboxItems(items: InboxItem[]): InboxItem[] {
   return [...items].sort((a, b) => {
@@ -32,6 +46,8 @@ export async function listInbox(
   const now = options.now ?? new Date();
   const page = Math.max(1, Math.floor(options.page ?? 1));
   const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize ?? 25)));
+  const search = options.search?.trim().toLowerCase() ?? '';
+  const maasOnly = options.modelGardenMaasOnly === true;
   const ctx = await loadSharedContext(services, now);
 
   const unavailable: InboxKind[] = [];
@@ -61,27 +77,49 @@ export async function listInbox(
     runSource('access', () => listAccessItems(services, ctx, options.authUser)),
   ]);
 
-  const counts: InboxCounts = {
-    request: requestItems.length,
-    budget: budgetItems.length,
-    spend: spendItems.length,
-    security: securityItems.length,
-    access: accessItems.length,
-    all:
-      requestItems.length +
-      budgetItems.length +
-      spendItems.length +
-      securityItems.length +
-      accessItems.length,
-  };
-
-  const allItems = sortInboxItems([
+  const combinedItems = [
     ...requestItems,
     ...budgetItems,
     ...spendItems,
     ...securityItems,
     ...accessItems,
-  ]);
+  ];
+  const matchedAllKinds =
+    search || maasOnly
+      ? combinedItems.filter((item) => {
+          if (maasOnly && item.id.startsWith('access:credential:')) {
+            return false;
+          }
+          if (!search) return true;
+          const haystack = [
+            item.title,
+            item.detail,
+            item.scopeName ?? '',
+            item.note ?? '',
+            INBOX_KIND_LABEL[item.kind] ?? item.kind,
+            item.kind,
+          ]
+            .join(' ')
+            .toLowerCase();
+          return haystack.includes(search);
+        })
+      : combinedItems;
+
+  const counts: InboxCounts = {
+    request: 0,
+    budget: 0,
+    spend: 0,
+    security: 0,
+    access: 0,
+    all: matchedAllKinds.length,
+  };
+  let urgent = 0;
+  for (const item of matchedAllKinds) {
+    counts[item.kind] += 1;
+    if (item.urgent) urgent += 1;
+  }
+
+  const allItems = sortInboxItems(matchedAllKinds);
   const filtered = options.kind
     ? allItems.filter((item) => item.kind === options.kind)
     : allItems;
@@ -96,7 +134,7 @@ export async function listInbox(
     pageSize,
     total,
     totalPages,
-    urgent: allItems.filter((item) => item.urgent).length,
+    urgent,
     routine,
     unavailable,
     generatedAt: now.toISOString(),

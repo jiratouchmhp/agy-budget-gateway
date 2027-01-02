@@ -57,6 +57,7 @@ export function AuthShell({
   return (
     <div
       data-testid={testId}
+      lang={locale}
       className="flex min-h-screen flex-col bg-canvas bg-[radial-gradient(56rem_26rem_at_50%_-6rem,var(--accent-subtle),transparent)] text-ink"
     >
       <header className="mx-auto flex h-[58px] w-full max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-7">

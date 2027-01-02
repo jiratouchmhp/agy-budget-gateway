@@ -6,6 +6,7 @@ import { routeHref } from '../../../routes';
 import { formatTierLabel } from '../../../utils/format';
 import { VendorMark } from '../../ui/Face';
 import { linkClass } from '../../ui/Page';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { DrawerSection } from './DrawerSection';
 
 const iconButton =
@@ -139,27 +140,26 @@ export function FallbackEditor({
         </div>
       )}
       {value.length < 16 ? (
-        <select
+        <SearchableSelect
           id="model-add-fallback-select"
-          data-testid="model-add-fallback-select"
-          aria-label="Add a failover model"
+          testId="model-add-fallback-select"
+          ariaLabel="Add a failover model"
           value=""
-          onChange={(e) => {
-            if (e.target.value && !value.includes(e.target.value)) onChange([...value, e.target.value]);
+          placeholder={
+            value.length === 0 ? 'Add custom backup for this model...' : 'Add another backup model...'
+          }
+          searchPlaceholder="Search backup models..."
+          onChange={(nextId) => {
+            if (nextId && !value.includes(nextId)) onChange([...value, nextId]);
           }}
-          className="ledger-input"
-        >
-          <option value="">
-            {value.length === 0 ? 'Add custom backup for this model…' : 'Add another backup model…'}
-          </option>
-          {models
+          options={models
             .filter((m) => m.modelId !== model.modelId && !value.includes(m.modelId) && isModelSelectableForRouting(m))
-            .map((m) => (
-              <option key={m.modelId} value={m.modelId}>
-                {m.displayName} ({formatTierLabel(m.tier)})
-              </option>
-            ))}
-        </select>
+            .map((m) => ({
+              value: m.modelId,
+              label: `${m.displayName} (${formatTierLabel(m.tier)})`,
+              searchText: `${m.modelId} ${m.provider}`,
+            }))}
+        />
       ) : null}
     </DrawerSection>
   );

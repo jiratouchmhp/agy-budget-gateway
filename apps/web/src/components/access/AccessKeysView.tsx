@@ -108,7 +108,6 @@ export function AccessKeysView() {
   const { pushToast } = useToast();
   const when = useWhen();
   const summary = useAccessSummary();
-  const elevatedRoles = useElevatedRoleLookup(role);
   const canSeeDevices = allowedViews('access', access).some((v) => v.id === 'devices');
   const canSeeWorkstations =
     canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'workstations');
@@ -123,6 +122,14 @@ export function AccessKeysView() {
   const page = place.of === filters ? place.page : 1;
   const [tick, setTick] = useState(0);
   const [data, setData] = useState<PaginatedKeysResponse | null>(null);
+  const needsElevatedRoleLookup = Boolean(
+    data?.items.some((item) => {
+      if (item.status !== 'active' && item.status !== 'expiring_soon') return false;
+      const withRole = item as AdminKeyRecord & { targetUserRole?: UserRole | null; userRole?: UserRole | null };
+      return !withRole.targetUserRole && !withRole.userRole;
+    }),
+  );
+  const elevatedRoles = useElevatedRoleLookup(role, needsElevatedRoleLookup);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toRevoke, setToRevoke] = useState<AdminKeyRecord | null>(null);
@@ -291,8 +298,13 @@ export function AccessKeysView() {
               </thead>
               <tbody>
                 {data.items.map((item) => {
+                  const itemWithRole = item as AdminKeyRecord & {
+                    targetUserRole?: UserRole | null;
+                    userRole?: UserRole | null;
+                  };
                   const targetRole =
-                    (item as AdminKeyRecord & { userRole?: UserRole }).userRole ??
+                    itemWithRole.targetUserRole ??
+                    itemWithRole.userRole ??
                     elevatedRoles.get(item.userId);
                   const canRevokeRow =
                     (item.status === 'active' || item.status === 'expiring_soon') &&

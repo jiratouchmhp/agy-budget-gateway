@@ -340,26 +340,30 @@ export function canRevokeForTargetRole(
 /**
  * Looks up higher-privileged user roles in scope so bu_admin and team_manager
  * never see dead Revoke buttons on org_admin / bu_admin rows.
+ * Pass `enabled = false` whenever rows already carry inline `targetUserRole` / `userRole`.
  */
-export function useElevatedRoleLookup(role: UserRole | null): ReadonlyMap<string, UserRole> {
+export function useElevatedRoleLookup(
+  role: UserRole | null,
+  enabled = true,
+): ReadonlyMap<string, UserRole> {
   const [map, setMap] = useState<Map<string, UserRole>>(() => new Map());
 
   useEffect(() => {
-    if (role !== 'bu_admin' && role !== 'team_manager') {
+    if (!enabled || (role !== 'bu_admin' && role !== 'team_manager')) {
       setMap(new Map());
       return;
     }
-    let active = true;
+    const ctrl = new AbortController();
     const rolesToFetch: UserRole[] =
       role === 'bu_admin' ? ['org_admin'] : ['org_admin', 'bu_admin'];
     Promise.all(
       rolesToFetch.map((r) =>
-        getPaginatedUsers({ role: r, page: 1, pageSize: 200 })
+        getPaginatedUsers({ role: r, page: 1, pageSize: 200 }, { signal: ctrl.signal })
           .then((res) => res.items)
           .catch(() => []),
       ),
     ).then((groups) => {
-      if (!active) return;
+      if (ctrl.signal.aborted) return;
       const next = new Map<string, UserRole>();
       for (const list of groups) {
         for (const u of list) next.set(u.userId, u.role);
@@ -367,9 +371,9 @@ export function useElevatedRoleLookup(role: UserRole | null): ReadonlyMap<string
       setMap(next);
     });
     return () => {
-      active = false;
+      ctrl.abort();
     };
-  }, [role]);
+  }, [role, enabled]);
 
   return map;
 }

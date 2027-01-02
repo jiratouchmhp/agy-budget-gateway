@@ -62,6 +62,7 @@ import { Chip } from '../../ui/Chip';
 import { colorFor } from '../../ui/colors';
 import { Dialog } from '../../ui/Dialog';
 import { linkClass } from '../../ui/Page';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import {
   EnableModelGardenDialog,
   detectModelGardenEnablementAction,
@@ -1219,12 +1220,13 @@ export function ModelEditForm({
                   {!isKeyless ? (
                     <div className="sm:col-span-2">
                       <Field id="model-credential-select" label="Provider key">
-                        <select
+                        <SearchableSelect
                           id="model-credential-select"
-                          data-testid="model-credential-select"
+                          testId="model-credential-select"
+                          ariaLabel="Provider key"
                           value={form.credentialId}
-                          onChange={(e) => {
-                            const nextId = e.target.value;
+                          searchPlaceholder="Search provider keys..."
+                          onChange={(nextId) => {
                             const chosen = credentials.find((c) => c.credentialId === nextId);
                             set({
                               credentialId: nextId,
@@ -1235,21 +1237,20 @@ export function ModelEditForm({
                                 : {}),
                             });
                           }}
-                          className="ledger-input"
-                        >
-                          <option value="">None</option>
-                          {selectableCredentials.map((c) => {
-                            const expired = isCredentialExpired(c);
-                            const disabled = c.status === 'disabled';
-                            const suffix = expired ? ' · expired' : disabled ? ' · disabled' : '';
-                            return (
-                              <option key={c.credentialId} value={c.credentialId}>
-                                {c.name} ({formatProviderLabel(c.provider)}
-                                {suffix})
-                              </option>
-                            );
-                          })}
-                        </select>
+                          options={[
+                            { value: '', label: 'None' },
+                            ...selectableCredentials.map((c) => {
+                              const expired = isCredentialExpired(c);
+                              const disabled = c.status === 'disabled';
+                              const suffix = expired ? ' · expired' : disabled ? ' · disabled' : '';
+                              return {
+                                value: c.credentialId,
+                                label: `${c.name} (${formatProviderLabel(c.provider)}${suffix})`,
+                                searchText: `${c.credentialId} ${c.provider}`,
+                              };
+                            }),
+                          ]}
+                        />
                       </Field>
                     </div>
                   ) : null}
@@ -1658,30 +1659,37 @@ export function ModelEditForm({
           info="When a user reaches the downgrade threshold, requests route to the global economy target unless customized or disabled here."
         >
           <Field id="model-downgrade-target" label="Downgrade target">
-            <select
+            <SearchableSelect
               id="model-downgrade-target"
-              data-testid="model-downgrade-target"
+              testId="model-downgrade-target"
+              ariaLabel="Downgrade target"
               value={form.cheaper}
-              onChange={(e) => set({ cheaper: e.target.value })}
-              className="ledger-input"
-            >
-              <option value="">
-                {globalDowngradeName
-                  ? `Follow global default (${globalDowngradeName})`
-                  : 'Follow global default'}
-              </option>
-              <option value={NO_DOWNGRADE_SENTINEL}>Never downgrade</option>
-              {currentCheaperEntry ? (
-                <option value={currentCheaperEntry.modelId}>
-                  {currentCheaperEntry.displayName} ({formatTierLabel(currentCheaperEntry.tier)}, currently unavailable)
-                </option>
-              ) : null}
-              {routableOthers.map((m) => (
-                <option key={m.modelId} value={m.modelId}>
-                  {m.displayName} ({formatTierLabel(m.tier)})
-                </option>
-              ))}
-            </select>
+              onChange={(cheaper) => set({ cheaper })}
+              searchPlaceholder="Search models..."
+              options={[
+                {
+                  value: '',
+                  label: globalDowngradeName
+                    ? `Follow global default (${globalDowngradeName})`
+                    : 'Follow global default',
+                },
+                { value: NO_DOWNGRADE_SENTINEL, label: 'Never downgrade' },
+                ...(currentCheaperEntry
+                  ? [
+                      {
+                        value: currentCheaperEntry.modelId,
+                        label: `${currentCheaperEntry.displayName} (${formatTierLabel(currentCheaperEntry.tier)}, currently unavailable)`,
+                        searchText: currentCheaperEntry.modelId,
+                      },
+                    ]
+                  : []),
+                ...routableOthers.map((m) => ({
+                  value: m.modelId,
+                  label: `${m.displayName} (${formatTierLabel(m.tier)})`,
+                  searchText: `${m.modelId} ${m.provider}`,
+                })),
+              ]}
+            />
           </Field>
           <p className="mt-2 text-caption text-muted">
             <SafeRoutingDefaultsLink>
@@ -1737,24 +1745,30 @@ export function ModelEditForm({
                     />
                   </Field>
                   <Field id="model-replacement-select" label="Recommended replacement">
-                    <select
+                    <SearchableSelect
                       id="model-replacement-select"
+                      ariaLabel="Recommended replacement"
                       value={form.replacement}
-                      onChange={(e) => set({ replacement: e.target.value })}
-                      className="ledger-input"
-                    >
-                      <option value="">None</option>
-                      {currentReplacementEntry ? (
-                        <option value={currentReplacementEntry.modelId}>
-                          {currentReplacementEntry.displayName} (currently unavailable)
-                        </option>
-                      ) : null}
-                      {routableOthers.map((m) => (
-                        <option key={m.modelId} value={m.modelId}>
-                          {m.displayName}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(replacement) => set({ replacement })}
+                      searchPlaceholder="Search models..."
+                      options={[
+                        { value: '', label: 'None' },
+                        ...(currentReplacementEntry
+                          ? [
+                              {
+                                value: currentReplacementEntry.modelId,
+                                label: `${currentReplacementEntry.displayName} (currently unavailable)`,
+                                searchText: currentReplacementEntry.modelId,
+                              },
+                            ]
+                          : []),
+                        ...routableOthers.map((m) => ({
+                          value: m.modelId,
+                          label: m.displayName,
+                          searchText: `${m.modelId} ${m.provider}`,
+                        })),
+                      ]}
+                    />
                   </Field>
                 </div>
               ) : null}

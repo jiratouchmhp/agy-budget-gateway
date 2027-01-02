@@ -18,7 +18,6 @@ import {
   SettingsWorkstationsView,
   evaluateWorkstationPosture,
 } from '../components/settings/SettingsWorkstationsView';
-import { StaticKeysCard } from '../components/settings/StaticKeysCard';
 import { SettingsProvider } from '../components/settings/settingsStore';
 import { ThemeProvider } from '../components/ThemeProvider';
 import { ToastProvider } from '../components/ToastProvider';
@@ -403,31 +402,8 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(legacyHtml).toContain('Enforce hardened posture');
   });
 
-  it('prevents re-enabling static keys in StaticKeysCard and renders Refresh token lifetime on SettingsWorkstationsView', () => {
+  it('renders Refresh token lifetime on SettingsWorkstationsView', () => {
     stubBrowserLocation('/settings/workstations');
-    // Hardened state: green Zero static API keys badge, zero toggle
-    const zeroHtml = renderWithSettings(
-      createElement(StaticKeysCard),
-      makeSettings({ allowPhase1StaticKeys: false }),
-      { allowPhase1StaticKeys: false, activePhase1KeyCount: 0 },
-    );
-    expect(zeroHtml).toContain('Zero static API keys');
-    expect(zeroHtml).toContain('static-keys-zero-badge');
-    expect(zeroHtml).not.toContain('ops-allow-phase1-toggle');
-    expect(zeroHtml).not.toContain('btn-revoke-phase1-keys');
-
-    // Upgraded legacy state: red warning card with single Revoke all & disable permanently button
-    const activeLegacyHtml = renderWithSettings(
-      createElement(StaticKeysCard),
-      makeSettings({ allowPhase1StaticKeys: true }),
-      { allowPhase1StaticKeys: true, activePhase1KeyCount: 3 },
-    );
-    expect(activeLegacyHtml).toContain('Legacy static keys');
-    expect(activeLegacyHtml).toContain('Action needed');
-    expect(activeLegacyHtml).toContain('btn-revoke-phase1-keys');
-    expect(activeLegacyHtml).toContain('Revoke all &amp; disable permanently');
-    expect(activeLegacyHtml).not.toContain('ops-allow-phase1-toggle');
-
     // SettingsWorkstationsView renders Refresh token lifetime alongside Access token lifetime, without profile switcher
     const wsHtml = renderWithSettings(
       createElement(SettingsWorkstationsView),

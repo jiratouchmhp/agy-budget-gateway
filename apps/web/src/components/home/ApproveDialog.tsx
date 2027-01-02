@@ -10,7 +10,7 @@ import { Chip } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
 import { FactList, Skeleton } from '../ui/Page';
 import { formatMoney } from '../viz';
-import { useLoad } from './useLoad';
+import { useLoad } from '../ui/useLoad';
 
 /** Shows what an approval would do before it is given. */
 export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; onClose: () => void; onDecided: () => void }) {

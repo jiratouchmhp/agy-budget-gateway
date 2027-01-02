@@ -19,6 +19,7 @@ import type {
 } from '@agy/shared';
 import { fill, type PortalCopy } from '../../../i18n/portalCopy';
 import { cn } from '../../../utils/cn';
+import { EXTERNAL_LINK_REL, isSafeRelativePath, safeHttpUrl } from '../../../utils/url';
 import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import { Segmented } from '../../ui/KpiTabs';
@@ -56,6 +57,15 @@ function detectTerminalTarget(): TerminalTarget {
   const ua = (navigator.userAgent || '').toLowerCase();
   if (ua.includes('x86_64') || ua.includes('x64')) return 'macos-amd64';
   return 'macos-arm64';
+}
+
+function isLoopbackHttp(url: string): boolean {
+  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url.trim());
+}
+
+function safeDownloadHref(url: string | null | undefined): string | null {
+  if (isSafeRelativePath(url)) return url.trim();
+  return safeHttpUrl(url, { allowHttp: typeof url === 'string' && isLoopbackHttp(url) });
 }
 
 function isExternalDownloadUrl(url: string): boolean {
@@ -114,7 +124,9 @@ function TerminalAgentPanel({
   const filename = primary?.filename ?? meta.defaultFilename;
   const sha256 = primary?.sha256?.trim() || null;
   const verifyCmd = checksumVerifyCommand(meta.os, filename);
-  const external = primary ? isExternalDownloadUrl(primary.downloadUrl) : false;
+  const safePrimaryUrl = primary ? safeDownloadHref(primary.downloadUrl) : null;
+  const safeChecksumsUrl = safeDownloadHref(connection.checksumsUrl);
+  const external = safePrimaryUrl ? isExternalDownloadUrl(safePrimaryUrl) : false;
 
   return (
     <div data-testid="connect-terminal-agent-panel" className="space-y-5">
@@ -147,24 +159,26 @@ function TerminalAgentPanel({
             },
           ]}
         />
-        <a
-          href={connection.checksumsUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`${linkClass} text-small`}
-        >
-          checksums.txt
-        </a>
+        {safeChecksumsUrl ? (
+          <a
+            href={safeChecksumsUrl}
+            target="_blank"
+            rel={EXTERNAL_LINK_REL}
+            className={`${linkClass} text-small`}
+          >
+            checksums.txt
+          </a>
+        ) : null}
       </div>
 
       <div className="grid grid-cols-1 gap-x-8 gap-y-6 lg:grid-cols-2">
         <Step number={1} title={tp.terminalAgentStep1Title}>
           <p className="text-small text-mid">{tp.terminalAgentStep1Desc}</p>
           <div className="flex flex-wrap items-center gap-2">
-            {primary ? (
+            {primary && safePrimaryUrl ? (
               <a
-                href={primary.downloadUrl}
-                {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { download: primary.filename })}
+                href={safePrimaryUrl}
+                {...(external ? { target: '_blank', rel: EXTERNAL_LINK_REL } : { download: primary.filename })}
                 data-testid="btn-download-terminal-agent"
                 className="ledger-btn-primary"
               >
@@ -195,12 +209,14 @@ function TerminalAgentPanel({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted">
               <span>{tp.terminalAgentOtherArchLabel}</span>
               {alternates.map((alt) => {
-                const altExternal = isExternalDownloadUrl(alt.downloadUrl);
+                const safeAltUrl = safeDownloadHref(alt.downloadUrl);
+                if (!safeAltUrl) return null;
+                const altExternal = isExternalDownloadUrl(safeAltUrl);
                 return (
                   <a
                     key={alt.id}
-                    href={alt.downloadUrl}
-                    {...(altExternal ? { target: '_blank', rel: 'noopener noreferrer' } : { download: alt.filename })}
+                    href={safeAltUrl}
+                    {...(altExternal ? { target: '_blank', rel: EXTERNAL_LINK_REL } : { download: alt.filename })}
                     className={linkClass}
                   >
                     {artifactName(alt)}

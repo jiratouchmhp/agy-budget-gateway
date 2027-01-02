@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useMemo, useRef, useState } from 'react';
 import {
   describeFirstCap,
   type BudgetRunwayRow,
@@ -11,22 +11,30 @@ import {
 } from '@agy/shared';
 import { Archive, ArrowRight, Building2, CircleCheck, OctagonX, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
 import { getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
-import { AuditRequestsView } from '../components/audit/AuditRequestsView';
 import { ActiveCapsMonitorCard } from '../components/budgets/ActiveCapsMonitorCard';
 import { scopeKey, toCap, useBudgetForecasts, type BudgetNode } from '../components/budgets/budgetForecast';
 import { BudgetMapCard, type BudgetRoot } from '../components/budgets/BudgetMapCard';
-import { BudgetPoliciesView } from '../components/budgets/BudgetPoliciesView';
 import { MonthPaceCard } from '../components/budgets/MonthPaceCard';
 import { BudgetRunwayCard } from '../components/budgets/BudgetRunwayCard';
 import { BudgetTable } from '../components/budgets/BudgetTable';
-import { BudgetUserCapsView } from '../components/budgets/BudgetUserCapsView';
 import { buildAncestorAllowedModels, formatCapMoney, type DirectoryPerson } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
 import { DeveloperDefaultsCard } from '../components/budgets/DeveloperDefaultsCard';
 import { RebalanceBudgetDialog } from '../components/budgets/RebalanceBudgetDialog';
 import { useBudgetMenus } from '../components/budgets/useBudgetMenus';
 import { parseBudgetStatusFilter, useBudgetRows, useBudgetUnits, type BudgetStatusFilter } from '../components/budgets/useBudgetTree';
+import { PageErrorBoundary } from '../components/PageState';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
+
+const AuditRequestsView = lazy(() =>
+  import('../components/audit/AuditRequestsView').then((m) => ({ default: m.AuditRequestsView })),
+);
+const BudgetPoliciesView = lazy(() =>
+  import('../components/budgets/BudgetPoliciesView').then((m) => ({ default: m.BudgetPoliciesView })),
+);
+const BudgetUserCapsView = lazy(() =>
+  import('../components/budgets/BudgetUserCapsView').then((m) => ({ default: m.BudgetUserCapsView })),
+);
 import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
 import { Card, Grid, Outlook } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
@@ -42,9 +50,82 @@ import { allowedViews, canOpenPage, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 const OUTLOOK_ICONS: Partial<Record<Tone, LucideIcon>> = { good: CircleCheck, warn: TriangleAlert, bad: OctagonX };
+const RUNWAY_LOOKUP_PAGE_SIZE = 200;
+const RUNWAY_LOOKUP_MAX_PAGES = 5;
 
-function clock(iso: string, timeZone: string): string {
-  return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
+export function clock(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return date.toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: timeZone || 'UTC',
+    });
+  } catch {
+    return date.toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+    });
+  }
+}
+
+export type RunwayRowWithIdentity = BudgetRunwayRow & {
+  email?: string | null;
+  role?: UserRole | null;
+};
+
+/**
+ * Looks up a user referenced by a runway row across larger teams without truncating at 50 rows.
+ * Prefers an exact email query when supplied by the API, then searches by display name, then pages through the team.
+ */
+export async function findRunwayUserInDirectory<T extends { userId: string }>(
+  row: RunwayRowWithIdentity,
+  fetchPage: (params: {
+    q?: string;
+    teamId?: string;
+    page: number;
+    pageSize: number;
+  }) => Promise<{ items: readonly T[]; total?: number }>,
+  isCurrent: () => boolean = () => true,
+): Promise<T | null> {
+  const email = row.email?.trim();
+  const teamId = row.parentId ?? undefined;
+  if (email) {
+    const byEmail = await fetchPage({ q: email, teamId, page: 1, pageSize: 10 });
+    if (!isCurrent()) return null;
+    const exact = byEmail.items.find((u) => u.userId === row.scopeId);
+    if (exact) return exact;
+  }
+  const byName = await fetchPage({ q: row.scopeName, teamId, page: 1, pageSize: 50 });
+  if (!isCurrent()) return null;
+  const fromName = byName.items.find((u) => u.userId === row.scopeId);
+  if (fromName) return fromName;
+
+  if (!teamId) return null;
+  for (let page = 1; page <= RUNWAY_LOOKUP_MAX_PAGES; page += 1) {
+    const teamRes = await fetchPage({ teamId, page, pageSize: RUNWAY_LOOKUP_PAGE_SIZE });
+    if (!isCurrent()) return null;
+    const match = teamRes.items.find((u) => u.userId === row.scopeId);
+    if (match) return match;
+    if (
+      teamRes.items.length < RUNWAY_LOOKUP_PAGE_SIZE ||
+      (typeof teamRes.total === 'number' && page * RUNWAY_LOOKUP_PAGE_SIZE >= teamRes.total)
+    ) {
+      break;
+    }
+  }
+  return null;
+}
+
+function BudgetsTabFallback() {
+  return (
+    <div className="space-y-[18px]" aria-busy="true" data-testid="budgets-tab-loading">
+      <Skeleton className="h-[140px] w-full rounded-2xl" />
+      <Skeleton className="h-[360px] w-full rounded-2xl" />
+    </div>
+  );
 }
 
 interface BulkModalState {
@@ -408,29 +489,51 @@ export function BudgetsPage() {
           return;
         }
 
+        const openUserCapsFallback = (searchHint?: string | null) => {
+          navigate({
+            page: 'budgets',
+            view: 'users',
+            params: { q: searchHint?.trim() || row.scopeName },
+          });
+        };
+        const rowWithIdentity = row as RunwayRowWithIdentity;
+        const rowEmail = rowWithIdentity.email?.trim() || null;
+        const rowRole = rowWithIdentity.role ?? undefined;
+
+        const handleUnmatchedUser = () => {
+          if (isOrgAdmin) {
+            openUserTopUp(rowRole);
+            return;
+          }
+          if (rowRole) {
+            if (isBuAdmin && rowRole === 'org_admin') return;
+            if (isTeamManager && (rowRole === 'org_admin' || rowRole === 'bu_admin')) return;
+            if (!can.canEditMemberCaps) {
+              openUserTopUp(rowRole);
+              return;
+            }
+          }
+          // Do not open a top-up drawer without a verified target role for non-org-admins,
+          // and do not silently ignore the click; open User caps filtered to the person instead.
+          openUserCapsFallback(rowEmail);
+        };
+
         setLoadingRunwayScopeId(row.scopeId);
         try {
-          const res = await getPaginatedUsers({
-            q: row.scopeName,
-            teamId: row.parentId ?? undefined,
-            page: 1,
-            pageSize: 25,
-          });
+          const matched = await findRunwayUserInDirectory(
+            rowWithIdentity,
+            getPaginatedUsers,
+            () => runwayLookupSeq.current === seq,
+          );
           if (runwayLookupSeq.current !== seq) return;
-          let matched = res.items.find((u) => u.userId === row.scopeId);
-          if (!matched && row.parentId) {
-            const teamRes = await getPaginatedUsers({ teamId: row.parentId, page: 1, pageSize: 50 });
-            if (runwayLookupSeq.current !== seq) return;
-            matched = teamRes.items.find((u) => u.userId === row.scopeId);
-          }
           if (matched) {
             handleMatchedPerson(matched);
-          } else if (!isBuAdmin) {
-            openUserTopUp();
+          } else {
+            handleUnmatchedUser();
           }
         } catch {
-          if (runwayLookupSeq.current === seq && !isBuAdmin) {
-            openUserTopUp();
+          if (runwayLookupSeq.current === seq) {
+            handleUnmatchedUser();
           }
         } finally {
           if (runwayLookupSeq.current === seq) {
@@ -503,7 +606,11 @@ export function BudgetsPage() {
       <ViewTabs page="budgets" views={views} active={effectiveView} />
 
       {effectiveView === 'requests' ? (
-        <AuditRequestsView />
+        <PageErrorBoundary resetKey="budgets:requests">
+          <Suspense fallback={<BudgetsTabFallback />}>
+            <AuditRequestsView />
+          </Suspense>
+        </PageErrorBoundary>
       ) : !tree && treeError ? (
         <LoadError what="Budgets" detail={treeError} onRetry={() => void reloadTree()} />
       ) : !tree ? (
@@ -517,43 +624,51 @@ export function BudgetsPage() {
           <EmptyArt scene="list" title="No organization yet" detail="Budgets appear here once setup is finished." />
         </Card>
       ) : effectiveView === 'users' ? (
-        <BudgetUserCapsView
-          units={units}
-          teams={teams}
-          version={version}
-          onEditCap={(person) => openPersonPolicy(person)}
-          onTopUp={(person, mode) => {
-            if (mode === 'emergency' && isBuAdmin && person.role === 'org_admin') return;
-            setTopUpTarget({
-              mode,
-              scopeType: 'user',
-              scopeId: person.userId,
-              scopeName: person.displayName,
-              targetUserRole: person.role,
-              requesterUserId: userId ?? undefined,
-              dailySpendUsd: person.dailySpendUsd,
-              dailyLimitUsd: person.dailyLimitUsd,
-              targetPeriod: 'daily',
-              isOrgAdmin,
-              monthlySpendUsd: person.monthlySpendUsd,
-              effectiveLimitUsd: person.effectiveLimitUsd,
-              monthlyUncapped: Boolean(person.monthlyUncapped || person.policy.monthlyUncapped),
-              activeTopupUsd: person.activeTopupUsd,
-              status: person.effectiveStatus ?? person.status,
-            });
-          }}
-          onBulkCaps={({ selectedUsers, unitId, teamId: tId, resetToInherited }) =>
-            setBulkState({
-              open: true,
-              selectedUsers,
-              unitId,
-              teamId: tId,
-              resetToInherited,
-            })
-          }
-        />
+        <PageErrorBoundary resetKey="budgets:users">
+          <Suspense fallback={<BudgetsTabFallback />}>
+            <BudgetUserCapsView
+              units={units}
+              teams={teams}
+              version={version}
+              onEditCap={(person) => openPersonPolicy(person)}
+              onTopUp={(person, mode) => {
+                if (mode === 'emergency' && isBuAdmin && person.role === 'org_admin') return;
+                setTopUpTarget({
+                  mode,
+                  scopeType: 'user',
+                  scopeId: person.userId,
+                  scopeName: person.displayName,
+                  targetUserRole: person.role,
+                  requesterUserId: userId ?? undefined,
+                  dailySpendUsd: person.dailySpendUsd,
+                  dailyLimitUsd: person.dailyLimitUsd,
+                  targetPeriod: 'daily',
+                  isOrgAdmin,
+                  monthlySpendUsd: person.monthlySpendUsd,
+                  effectiveLimitUsd: person.effectiveLimitUsd,
+                  monthlyUncapped: Boolean(person.monthlyUncapped || person.policy.monthlyUncapped),
+                  activeTopupUsd: person.activeTopupUsd,
+                  status: person.effectiveStatus ?? person.status,
+                });
+              }}
+              onBulkCaps={({ selectedUsers, unitId, teamId: tId, resetToInherited }) =>
+                setBulkState({
+                  open: true,
+                  selectedUsers,
+                  unitId,
+                  teamId: tId,
+                  resetToInherited,
+                })
+              }
+            />
+          </Suspense>
+        </PageErrorBoundary>
       ) : effectiveView === 'policies' ? (
-        <BudgetPoliciesView org={org} onChanged={afterChange} />
+        <PageErrorBoundary resetKey="budgets:policies">
+          <Suspense fallback={<BudgetsTabFallback />}>
+            <BudgetPoliciesView org={org} onChanged={afterChange} />
+          </Suspense>
+        </PageErrorBoundary>
       ) : (
         <div className="space-y-[18px]" data-testid="hierarchy-page">
           {treeError ? <LoadError what="Latest budget figures" detail={treeError} onRetry={() => void reloadTree()} /> : null}

@@ -2,6 +2,7 @@ import type { IdpProvider } from '@agy/shared';
 import { Plus, RefreshCw, Trash2, UsersRound } from 'lucide-react';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { Field, TeamSelect, TextField } from './parts';
 import { RoleSelect } from './RoleSelect';
 import type { EditableMappingRow, SetupTeam } from './types';
@@ -62,18 +63,22 @@ export function GroupRules({
 
       {groups.length > 0 ? (
         <div data-testid="onboarding-discovered-quickpick" className="mb-3 flex flex-wrap gap-2 rounded-xl bg-accent-subtle p-3">
-          <select
-            aria-label="Groups found in your directory"
+          <SearchableSelect
+            ariaLabel="Groups found in your directory"
+            testId="onboarding-discovered-group-select"
             value={roles.groupId || groups[0].groupId}
-            onChange={(e) => roles.setGroupId(e.target.value)}
-            className="ledger-input flex-1 basis-56"
-          >
-            {groups.map((g) => (
-              <option key={g.groupId} value={g.groupId}>
-                {g.displayName} ({g.groupId})
-              </option>
-            ))}
-          </select>
+            onChange={(next) => roles.setGroupId(next)}
+            options={groups.map((g) => ({
+              value: g.groupId,
+              label: g.displayName,
+              hint: g.groupId,
+              searchText: `${g.displayName} ${g.groupId}`,
+            }))}
+            placeholder="Select a directory group…"
+            searchPlaceholder="Search directory groups…"
+            emptyText="No matching directory groups."
+            className="min-w-0 flex-1 basis-56"
+          />
           <button
             type="button"
             id="btn-onboarding-add-discovered-group"

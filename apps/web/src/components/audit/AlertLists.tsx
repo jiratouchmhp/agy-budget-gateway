@@ -219,6 +219,7 @@ export function AnomalyList({
   anomalies,
   timeZone,
   filterKey,
+  serverPagination,
   canManage,
   busyId,
   onUpdate,
@@ -227,12 +228,20 @@ export function AnomalyList({
   anomalies: readonly FinOpsAnomaly[];
   timeZone: string;
   filterKey: string;
+  serverPagination?: ServerPaginationProps;
   canManage: boolean;
   busyId: string | null;
   onUpdate: (anomaly: FinOpsAnomaly, next: FinOpsAnomalyStatus) => void;
 }) {
   return (
-    <ListFrame load={load} what="Unusual spend" items={anomalies} filterKey={filterKey} itemLabel="events">
+    <ListFrame
+      load={load}
+      what="Unusual spend"
+      items={anomalies}
+      filterKey={filterKey}
+      itemLabel="events"
+      serverPagination={serverPagination}
+    >
       {(page) => (
         <Timeline label="Unusual spend" items={page} dayFor={(a) => anomalyDay(a, timeZone)} timeZone={timeZone}>
           {(anomaly) => {

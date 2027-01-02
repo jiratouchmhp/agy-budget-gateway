@@ -1,4 +1,4 @@
-import {
+import React, {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -10,9 +10,10 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import { ChartNoAxesColumn, Table2 } from 'lucide-react';
+import { ChartNoAxesColumn, RotateCw, Table2 } from 'lucide-react';
 import { Link } from '../../router';
 import type { RouteInput } from '../../routes';
+import { useDisplayCurrency } from '../../session';
 import { cn } from '../../utils/cn';
 import { useColorVersion } from '../ui/colors';
 import { useUiWords } from '../ui/words';
@@ -90,8 +91,113 @@ const KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home',
 const say = (p: HoverPoint) =>
   [p.title, ...p.rows.map((r) => `${r.label} ${r.value}`), p.note].filter(Boolean).join(', ');
 
+export type VizFrameProps = VizBaseProps & {
+  name: string;
+  /** Nothing to draw at all. */
+  empty?: boolean;
+  draw: (width: number, height: number) => VizDrawing;
+};
+
+interface VizErrorBoundaryProps {
+  label: string;
+  height: number;
+  className?: string;
+  children: ReactNode;
+}
+
+interface VizErrorBoundaryState {
+  hasError: boolean;
+}
+
+interface VizErrorBoundaryInstance
+  extends React.Component<VizErrorBoundaryProps, VizErrorBoundaryState> {
+  state: VizErrorBoundaryState;
+}
+
+interface VizErrorBoundaryConstructor {
+  new (props: VizErrorBoundaryProps): VizErrorBoundaryInstance;
+  (props: VizErrorBoundaryProps): ReactNode;
+  prototype: VizErrorBoundaryInstance;
+  getDerivedStateFromError: () => VizErrorBoundaryState;
+}
+
+/**
+ * Isolates unexpected chart rendering errors so the rest of the page stays usable.
+ * Implemented as a callable `React.Component` constructor so React instantiates it with `new`
+ * as a real error boundary while lightweight function-only test harnesses can still traverse it.
+ */
+function VizErrorBoundaryImpl(
+  this: VizErrorBoundaryInstance | undefined,
+  props: VizErrorBoundaryProps,
+  context?: unknown,
+): ReactNode {
+  if (!new.target) {
+    return props.children;
+  }
+  React.Component.call(this, props, context);
+  this!.state = { hasError: false };
+  return undefined;
+}
+
+VizErrorBoundaryImpl.prototype = Object.create(React.Component.prototype) as VizErrorBoundaryInstance;
+VizErrorBoundaryImpl.prototype.constructor = VizErrorBoundaryImpl;
+
+VizErrorBoundaryImpl.getDerivedStateFromError = (): VizErrorBoundaryState => ({ hasError: true });
+
+VizErrorBoundaryImpl.prototype.componentDidCatch = function componentDidCatch(
+  error: Error,
+  info: React.ErrorInfo,
+): void {
+  if (typeof console !== 'undefined' && typeof console.error === 'function') {
+    console.error('[VizErrorBoundary]', error, info.componentStack);
+  }
+};
+
+VizErrorBoundaryImpl.prototype.render = function render(this: VizErrorBoundaryInstance) {
+  if (!this.state.hasError) return this.props.children;
+  return (
+    <div
+      role="alert"
+      data-testid="viz-error-boundary"
+      aria-label={this.props.label}
+      className={cn(
+        'flex w-full min-w-0 flex-col items-center justify-center rounded-xl border border-line bg-well/60 px-4 py-6 text-center',
+        this.props.className,
+      )}
+      style={{ minHeight: Math.min(this.props.height, 180) }}
+    >
+      <p className="text-body font-medium text-ink">This chart could not be displayed.</p>
+      <p className="mt-1 max-w-[46ch] text-small text-muted">
+        Nothing was changed. Try again or reload the page if the problem continues.
+      </p>
+      <button
+        type="button"
+        onClick={() => this.setState({ hasError: false })}
+        className="ledger-btn-secondary ledger-btn-sm mt-3"
+      >
+        <RotateCw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        Try again
+      </button>
+    </div>
+  );
+};
+
+export const VizErrorBoundary = VizErrorBoundaryImpl as unknown as VizErrorBoundaryConstructor;
+
 /** Measures itself, draws, shows the hover card, listens to the arrow keys and swaps to the table. */
-export function VizFrame({
+export function VizFrame(props: VizFrameProps) {
+  return (
+    <VizErrorBoundary
+      label={props.label}
+      height={props.height ?? 240}
+      className={props.className}
+    >
+      <VizFrameInner {...props} />
+    </VizErrorBoundary>
+  );
+}
+
+function VizFrameInner({
   name,
   label,
   height = 240,
@@ -101,14 +207,10 @@ export function VizFrame({
   testId,
   empty = false,
   draw,
-}: VizBaseProps & {
-  name: string;
-  /** Nothing to draw at all. */
-  empty?: boolean;
-  draw: (width: number, height: number) => VizDrawing;
-}) {
+}: VizFrameProps) {
   const words = useUiWords();
   const colorVersion = useColorVersion();
+  const displayCurrency = useDisplayCurrency();
   const plot = useRef<HTMLDivElement>(null);
   const controls = useRef(new Map<number, HTMLElement>());
   const [width, setWidth] = useState(0);
@@ -137,10 +239,10 @@ export function VizFrame({
     return () => clearTimeout(timer);
   }, [visible]);
 
-  // `fonts` and `colorVersion` trigger a redraw when webfonts or unit colours finish loading.
+  // `fonts`, `colorVersion`, and `displayCurrency` trigger a redraw when fonts, colors, or currency change.
   const drawing = useMemo(
     () => (width > 0 && !empty ? draw(width, height) : null),
-    [draw, empty, width, height, fonts, colorVersion],
+    [draw, empty, width, height, fonts, colorVersion, displayCurrency.currency, displayCurrency.rate],
   );
   const active = reading && drawing && reading.i < drawing.count ? reading : null;
   const point = active && drawing ? drawing.point(active.i) : null;

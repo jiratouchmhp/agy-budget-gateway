@@ -571,7 +571,10 @@ describe('C2: PolicyMoreLimits MCP and tool hints', () => {
     const target = { scopeType: 'team', scopeId: 'team-1', scopeName: 'Core' } as unknown as PolicyTarget;
 
     const html = renderToStaticMarkup(inApp(createElement(PolicyMoreLimits, { form, target, defaultOpen: true })));
-    expect(html).toContain('Antigravity (mcp_server_tool) and Copilot (server-tool)');
+    expect(html).toContain('Antigravity (mcp_server_tool)');
+    expect(html).toContain('Copilot (server-tool)');
+    expect(html).toContain('Claude Code (mcp__server__tool)');
+    expect(html).toContain('Codex MCP server names');
     expect(html).toContain('placeholder="e.g. run_command, bash, jira-*"');
     expect(html).toContain('run_command and bash');
   });

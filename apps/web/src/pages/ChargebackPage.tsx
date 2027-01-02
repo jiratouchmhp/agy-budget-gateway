@@ -57,7 +57,7 @@ type OpenDialog = 'close' | 'commitment' | 'rate-card' | null;
 
 export function ChargebackPage() {
   const { route, setParams } = useRoute();
-  const { access, tree, role, buId, teamId, can, capabilities } = useSession();
+  const { access, tree, treeError, reloadTree, role, buId, teamId, can, capabilities } = useSession();
   const colorVersion = useColorVersion();
   const scope = useScope();
   const period = usePeriod();
@@ -100,11 +100,13 @@ export function ChargebackPage() {
   const digest = useRequest(isClose || isHistory ? key : null, (signal) =>
     getFinOpsDigestPreview(query, { signal }),
   );
-  const locks = useRequest(orgKey, () => listPeriodLocks());
+  const locks = useRequest(orgKey, (signal) => listPeriodLocks({ signal }));
   const commitments = useRequest(isContracts ? orgKey : null, (signal) =>
     listCommitments(undefined, { signal }),
   );
-  const rateCards = useRequest(isContracts ? orgKey : null, () => listRateCards());
+  const rateCards = useRequest(isContracts ? orgKey : null, (signal) =>
+    listRateCards(undefined, { signal }),
+  );
 
   const [dialog, setDialog] = useState<OpenDialog>(null);
   const [removing, setRemoving] = useState<EnrichedCommitmentPool | null>(null);
@@ -249,7 +251,9 @@ export function ChargebackPage() {
         />
       ) : null}
 
-      {report.error && !data ? (
+      {!target && treeError ? (
+        <LoadError what="Organization hierarchy" detail={treeError} onRetry={() => void reloadTree()} />
+      ) : report.error && !data ? (
         <LoadError what="Chargeback" detail={report.error} onRetry={report.reload} />
       ) : !data || !target ? (
         <>
@@ -263,7 +267,18 @@ export function ChargebackPage() {
           </Grid>
         </>
       ) : (
-        <div aria-busy={report.loading} className={report.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
+        <div className="space-y-[18px]">
+          {report.error ? (
+            <LoadError what="Latest chargeback figures" detail={report.error} onRetry={report.reload} />
+          ) : null}
+          <div
+            aria-busy={report.loading}
+            className={
+              report.loading || report.error
+                ? 'space-y-[18px] opacity-60 transition-opacity'
+                : 'space-y-[18px] transition-opacity'
+            }
+          >
           {isClose ? (
             reportHealth.unavailable ? (
               <UsageUnavailableBanner
@@ -424,6 +439,7 @@ export function ChargebackPage() {
               />
             </Grid>
           )}
+          </div>
         </div>
       )}
 

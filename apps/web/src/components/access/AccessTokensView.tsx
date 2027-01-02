@@ -3,7 +3,7 @@ import { describeTokenExpiry, type AdminApiToken, type AdminApiTokenStatus } fro
 import { Activity, Check, Clock, Copy, KeyRound, ShieldAlert, ShieldOff, X } from 'lucide-react';
 import { listAdminApiTokensPage, revokeAdminApiToken, type PaginatedAdminApiTokensResponse } from '../../api/client';
 import { useRoute } from '../../router';
-import { useSession } from '../../session';
+import { hasAdminRole, useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { formatRoleLabel } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
@@ -224,7 +224,7 @@ export function AccessTokensView({
   const { role, capabilities, tree } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
-  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
+  const canManage = hasAdminRole(role, capabilities?.authMode);
   const iapProtected = capabilities?.iapProtected === true;
 
   const [localQuery, setLocalQuery] = useState('');

@@ -8,7 +8,7 @@ import { parseAuditTimeRange, type AuditTimeRange } from './auditUtils';
 export function useAuditFilters(defaultRange: AuditTimeRange) {
   const { route, setParams } = useRoute();
   const { role, tree, treeError } = useSession();
-  const { q = '', kind = '', status = '', day, scopeType, scopeId } = route.params;
+  const { q = '', kind = '', status = '', app = '', day, scopeType, scopeId } = route.params;
   const range = parseAuditTimeRange(route.params.range, defaultRange);
   const mayChooseUnit =
     !role || role === 'org_admin' || role === 'finops_viewer' || role === 'security_auditor';
@@ -24,6 +24,7 @@ export function useAuditFilters(defaultRange: AuditTimeRange) {
     q,
     kind,
     status,
+    app,
     range,
     unitId,
     fromDate,
@@ -35,7 +36,7 @@ export function useAuditFilters(defaultRange: AuditTimeRange) {
     /** False until the time zone is known, so that nothing is asked for twice. */
     ready: tree !== null || treeError !== null,
     timeZone: tree?.organizations[0]?.policy.resetTimezone || 'UTC',
-    hasFilters: Boolean(q || kind || status || unitId || day || fromDate || toDate),
+    hasFilters: Boolean(q || kind || status || app || unitId || day || fromDate || toDate),
     set,
     setRange: (next: AuditTimeRange) => {
       clearDates();
@@ -44,7 +45,7 @@ export function useAuditFilters(defaultRange: AuditTimeRange) {
     setDay: (next: string | null) => set({ day: next ?? undefined }),
     clear: (patch: RouteParams = {}) => {
       clearDates();
-      set({ q: undefined, kind: undefined, status: undefined, scopeType: undefined, scopeId: undefined, day: undefined, ...patch });
+      set({ q: undefined, kind: undefined, status: undefined, app: undefined, scopeType: undefined, scopeId: undefined, day: undefined, ...patch });
     },
   };
 }

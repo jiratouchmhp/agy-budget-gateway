@@ -1,3 +1,4 @@
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import type { EntityDrawerState, EntityForm } from './useEntityForm';
 
 /** Where a team or person belongs. */
@@ -18,18 +19,18 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
               <label htmlFor="entity-org" className="ledger-label">
                 Organization
               </label>
-              <select
+              <SearchableSelect
                 id="entity-org"
+                ariaLabel="Organization"
                 value={orgId}
-                onChange={(e) => setOrgId(e.target.value)}
-                className="ledger-input"
-              >
-                {organizations.map((org) => (
-                  <option key={org.orgId} value={org.orgId}>
-                    {org.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setOrgId}
+                searchPlaceholder="Search organizations..."
+                options={organizations.map((org) => ({
+                  value: org.orgId,
+                  label: org.name,
+                  searchText: org.orgId,
+                }))}
+              />
             </div>
           ) : null}
 
@@ -46,25 +47,21 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
                   <span className="text-caption text-muted">Synced</span>
                 ) : null}
               </div>
-              <select
+              <SearchableSelect
                 id="entity-bu"
-                data-testid="entity-bu-select"
+                testId="entity-bu-select"
+                ariaLabel="Business unit"
                 value={buId}
-                onChange={(e) => setBuId(e.target.value)}
-                required
-                className="ledger-input"
-              >
-                {availableUnits.map((unit) => (
-                  <option
-                    key={unit.buId}
-                    value={unit.buId}
-                    disabled={!unit.active && unit.buId !== buId}
-                  >
-                    {unit.name}
-                    {!unit.active ? ' (archived)' : ''}
-                  </option>
-                ))}
-              </select>
+                onChange={setBuId}
+                placeholder="Choose a business unit..."
+                searchPlaceholder="Search business units..."
+                options={availableUnits.map((unit) => ({
+                  value: unit.buId,
+                  label: `${unit.name}${!unit.active ? ' (archived)' : ''}`,
+                  searchText: unit.buId,
+                  disabled: !unit.active && unit.buId !== buId,
+                }))}
+              />
               {state.kind === 'edit-team' ? (
                 <>
                   <p className="ledger-hint">
@@ -90,25 +87,21 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
                   <span className="text-caption text-muted">Synced</span>
                 ) : null}
               </div>
-              <select
+              <SearchableSelect
                 id="entity-team"
-                data-testid="entity-team-select"
+                testId="entity-team-select"
+                ariaLabel="Primary home team"
                 value={teamId}
-                onChange={(e) => setTeamId(e.target.value)}
-                required
-                className="ledger-input"
-              >
-                {availableTeams.map((team) => (
-                  <option
-                    key={team.teamId}
-                    value={team.teamId}
-                    disabled={!team.active && team.teamId !== teamId}
-                  >
-                    {team.name}
-                    {!team.active ? ' (archived)' : ''}
-                  </option>
-                ))}
-              </select>
+                onChange={setTeamId}
+                placeholder="Choose a team..."
+                searchPlaceholder="Search teams..."
+                options={availableTeams.map((team) => ({
+                  value: team.teamId,
+                  label: `${team.name}${!team.active ? ' (archived)' : ''}`,
+                  searchText: team.teamId,
+                  disabled: !team.active && team.teamId !== teamId,
+                }))}
+              />
             </div>
           ) : null}
         </section>

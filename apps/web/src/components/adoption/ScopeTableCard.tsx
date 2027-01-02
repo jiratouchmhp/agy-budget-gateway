@@ -1,10 +1,11 @@
 import { useMemo } from 'react';
-import { describeScopes, formatClientSurfaceLabel, type ScopeType } from '@agy/shared';
+import { describeScopes, type ScopeType } from '@agy/shared';
 import { Building2, X } from 'lucide-react';
 import type { ExtendedTokenUsageAnalyticsResponse, UsageAnalyticsParams } from '../../api/client';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
 import { formatUsdSubtitle } from '../../utils/format';
+import { formatClientSurfaceLabel } from '../costs/costsUtils';
 import { sanitizePlainText } from '../finops/finopsFormat';
 import { SearchField } from '../finops/SearchField';
 import { PaginationBar } from '../PaginationBar';

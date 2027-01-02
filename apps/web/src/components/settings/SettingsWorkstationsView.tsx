@@ -33,6 +33,7 @@ import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
+import { EXTERNAL_LINK_REL, isSafeRelativePath, safeHttpUrl } from '../../utils/url';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Card, Grid } from '../ui/Card';
@@ -596,20 +597,39 @@ function ExtensionPackageCard({
 
         {extension ? (
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line pt-2.5">
-            <a
-              href={extension.downloadUrl}
-              {...(externalDownload ? { target: '_blank', rel: 'noopener noreferrer' } : { download: true })}
-              data-testid="btn-settings-download-vsix"
-              className="flex min-w-0 items-center gap-2 text-small font-semibold text-plot hover:underline"
-            >
-              <Download className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              <span className="break-all">{extension.filename}</span>
-              {extension.sizeBytes ? (
-                <span className="font-mono-tabular text-caption font-normal text-muted">
-                  ({formatSize(extension.sizeBytes)})
-                </span>
-              ) : null}
-            </a>
+            {(() => {
+              const trimmedExtUrl = extension.downloadUrl.trim();
+              const allowLoopbackHttp = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(
+                trimmedExtUrl,
+              );
+              const safeExtUrl = isSafeRelativePath(trimmedExtUrl)
+                ? trimmedExtUrl
+                : safeHttpUrl(trimmedExtUrl, { allowHttp: allowLoopbackHttp });
+              if (!safeExtUrl) {
+                return (
+                  <span className="flex min-w-0 items-center gap-2 text-small font-medium text-muted">
+                    <Download className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="break-all">{extension.filename}</span>
+                  </span>
+                );
+              }
+              return (
+                <a
+                  href={safeExtUrl}
+                  {...(externalDownload ? { target: '_blank', rel: EXTERNAL_LINK_REL } : { download: true })}
+                  data-testid="btn-settings-download-vsix"
+                  className="flex min-w-0 items-center gap-2 text-small font-semibold text-plot hover:underline"
+                >
+                  <Download className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span className="break-all">{extension.filename}</span>
+                  {extension.sizeBytes ? (
+                    <span className="font-mono-tabular text-caption font-normal text-muted">
+                      ({formatSize(extension.sizeBytes)})
+                    </span>
+                  ) : null}
+                </a>
+              );
+            })()}
             {sha256 ? (
               <div className="flex flex-wrap items-center gap-2">
                 <span title={sha256} className="font-mono-tabular text-caption text-muted">

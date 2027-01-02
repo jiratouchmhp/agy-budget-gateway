@@ -10,6 +10,7 @@ import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
 import { Segmented } from '../../ui/KpiTabs';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { priceOf } from './logic';
 import { Field, StepTitle } from './parts';
 import type { WizardForm } from './types';
@@ -212,21 +213,22 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
       </div>
       <div className="grid grid-cols-1 gap-x-4 gap-y-3.5 sm:grid-cols-2">
         <Field id="wiz-downgrade-target" label="Fallback model" className="sm:col-span-2">
-          <select
+          <SearchableSelect
             id="wiz-downgrade-target"
-            data-testid="wiz-downgrade-target"
+            testId="wiz-downgrade-target"
+            ariaLabel="Fallback model"
             value={form.downgradeTarget}
-            onChange={(e) => setForm({ downgradeTarget: e.target.value })}
-            className="ledger-input"
-          >
-            <option value="">None selected</option>
-            {candidates.map((m) => (
-              <option key={m.modelId} value={m.modelId}>
-                {m.displayName} ({formatTierLabel(m.tier)}
-                {m.enabled ? '' : ', off'})
-              </option>
-            ))}
-          </select>
+            onChange={(downgradeTarget) => setForm({ downgradeTarget })}
+            searchPlaceholder="Search models..."
+            options={[
+              { value: '', label: 'None selected' },
+              ...candidates.map((m) => ({
+                value: m.modelId,
+                label: `${m.displayName} (${formatTierLabel(m.tier)}${m.enabled ? '' : ', off'})`,
+                searchText: `${m.modelId} ${m.provider}`,
+              })),
+            ]}
+          />
         </Field>
         <Field id="wiz-long-threshold" label="Long-context threshold (tokens)">
           <input

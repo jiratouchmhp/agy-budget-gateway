@@ -36,6 +36,13 @@ const ListAccessReviewsQuerySchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
 });
 
+const GetAccessReviewQuerySchema = z.object({
+  includeItems: z
+    .enum(['true', 'false', '1', '0'])
+    .transform((v) => v === 'true' || v === '1')
+    .optional(),
+});
+
 // Accepts both canonical DB/Zod verbs (`certify` | `downgrade` | `revoke`) and
 // past-tense aliases (`certified` | `demoted` | `revoked`) for API ergonomics.
 const FlexibleDecideAccessReviewItemSchema = z.object({
@@ -361,12 +368,50 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
     return reply.code(201).send(enriched);
   });
 
-  // Get single campaign with its snapshotted review items
+  // Get single campaign with its snapshotted review items (or summary-only with `?includeItems=false`)
   app.get<{ Params: { reviewId: string } }>(
     '/api/v1/access-reviews/:reviewId',
     async (req, reply) => {
       const auth = assertReadAccess(req, reply);
       if (!auth.allowed) return;
+
+      const query = parseOrReply(GetAccessReviewQuerySchema, req.query ?? {}, reply);
+      if (!query) return;
+      const includeItems = query.includeItems ?? true;
+
+      if (!includeItems) {
+        const campaign = await services.repo.getAccessReviewCampaign(req.params.reviewId);
+        if (!campaign) {
+          return reply.code(404).send({
+            error: `Access review campaign '${req.params.reviewId}' not found`,
+            code: 'NOT_FOUND',
+          });
+        }
+
+        if (auth.authUser?.role === 'bu_admin') {
+          if (campaign.scopeType === 'bu' && campaign.scopeId !== auth.authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins cannot inspect access reviews outside their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (campaign.scopeType === 'team') {
+            const team = await services.repo.getTeam(campaign.scopeId);
+            if (!team || team.buId !== auth.authUser.buId) {
+              return reply.code(403).send({
+                error: 'BU admins cannot inspect access reviews outside their own business unit',
+                code: 'FORBIDDEN_BU_SCOPE',
+              });
+            }
+          }
+        }
+
+        const summary: EnrichedAccessReviewWithItems = {
+          ...campaign,
+          items: [],
+        };
+        return summary;
+      }
 
       const review = await services.repo.getAccessReviewWithItems(req.params.reviewId);
       if (!review) {
@@ -385,7 +430,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         }
         if (review.scopeType === 'team') {
           const team = await services.repo.getTeam(review.scopeId);
-          if (team && team.buId !== auth.authUser.buId) {
+          if (!team || team.buId !== auth.authUser.buId) {
             return reply.code(403).send({
               error: 'BU admins cannot inspect access reviews outside their own business unit',
               code: 'FORBIDDEN_BU_SCOPE',

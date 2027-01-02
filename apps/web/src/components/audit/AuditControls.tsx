@@ -29,6 +29,7 @@ export function FilterSelect({
   options,
   onChange,
   className,
+  testId,
 }: {
   label: string;
   value: string;
@@ -36,6 +37,7 @@ export function FilterSelect({
   options: ReadonlyArray<{ value: string; label: string }>;
   onChange: (next: string | undefined) => void;
   className?: string;
+  testId?: string;
 }) {
   return (
     <UiFilterSelect
@@ -44,6 +46,7 @@ export function FilterSelect({
       options={options}
       onChange={(next) => onChange(next || undefined)}
       className={className}
+      testId={testId}
       selectClassName="truncate"
     />
   );

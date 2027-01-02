@@ -239,7 +239,7 @@ function AuditorProtectionSummaryCard({ canSimulate }: { canSimulate: boolean })
 
 export function GuardrailsPage() {
   const { route } = useRoute();
-  const { access, can, capabilities, role, tree } = useSession();
+  const { access, can, capabilities, role, tree, treeError, reloadTree } = useSession();
 
   const views = useMemo(() => allowedViews('guardrails', access), [access]);
   const effectiveView = resolveActiveView(route, views, 'protection');
@@ -345,7 +345,15 @@ export function GuardrailsPage() {
         </div>
       ) : effectiveView === 'tools' ? (
         <div className="space-y-[18px]">
-          <GuardrailsToolsView org={org} canEdit={canEdit} />
+          {treeError && !org ? (
+            <LoadError
+              what="Organization policy"
+              detail={treeError}
+              onRetry={() => void reloadTree()}
+            />
+          ) : (
+            <GuardrailsToolsView org={org} canEdit={canEdit} />
+          )}
           {canLoadOpsSettings ? (
             <Grid>
               {settings ? (

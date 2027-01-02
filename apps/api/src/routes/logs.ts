@@ -8,6 +8,7 @@ import {
   coalesceToolUsageEvents,
   getRoleCapabilities,
   type BudgetAlertEvent,
+  type FinOpsAnomaly,
   type FinOpsEvent,
   type SocAuditEvent,
   type SocTriageStatus,
@@ -121,6 +122,13 @@ const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   page: z.coerce.number().int().min(1).max(MAX_LOG_OFFSET).optional(),
   offset: z.coerce.number().int().min(0).max(MAX_LOG_OFFSET).optional(),
+  buId: z
+    .string()
+    .trim()
+    .max(128)
+    .transform((v) => (v.length > 0 ? v : undefined))
+    .optional(),
+  kind: z.enum(['all', 'budget', 'alerts', 'spend', 'anomalies']).optional(),
   acknowledged: z
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
@@ -498,6 +506,146 @@ function matchesAlertSearchAndDates(
   return true;
 }
 
+async function filterAlertsByBu(
+  services: AppServices,
+  alerts: BudgetAlertEvent[],
+  buId: string,
+): Promise<BudgetAlertEvent[]> {
+  if (alerts.length === 0) return [];
+  const userIds = Array.from(
+    new Set(
+      alerts
+        .filter((a) => a.scopeType === 'user_monthly' || a.scopeType === 'user_daily')
+        .map((a) => a.scopeId)
+        .filter((id) => id.length > 0),
+    ),
+  );
+  const emails = Array.from(
+    new Set(
+      alerts
+        .map((a) => a.userEmail?.trim().toLowerCase() ?? '')
+        .filter((e) => e.length > 0),
+    ),
+  );
+  const [users, teams] = await Promise.all([
+    userIds.length > 0 || emails.length > 0
+      ? services.repo.listUsersByIdsOrEmails({ userIds, emails })
+      : Promise.resolve([]),
+    services.repo.listTeams(),
+  ]);
+  const buTeamIds = new Set(teams.filter((t) => t.buId === buId).map((t) => t.teamId));
+  const buUserIds = new Set(users.filter((u) => u.buId === buId).map((u) => u.userId));
+  const buEmails = new Set(
+    users.filter((u) => u.buId === buId).map((u) => u.email.toLowerCase()),
+  );
+  return alerts.filter((a) => {
+    if (a.scopeType === 'bu_monthly') return a.scopeId === buId;
+    if (a.scopeType === 'team_monthly') return buTeamIds.has(a.scopeId);
+    if (a.scopeType === 'user_monthly' || a.scopeType === 'user_daily') {
+      return (
+        buUserIds.has(a.scopeId) ||
+        (a.userEmail !== null && buEmails.has(a.userEmail.toLowerCase()))
+      );
+    }
+    return false;
+  });
+}
+
+function isAnomalyKind(kind?: string): boolean {
+  return kind === 'anomalies' || kind === 'spend';
+}
+
+async function listScopedSpendAnomalies(
+  services: AppServices,
+  filter: {
+    authUser?: User;
+    buId?: string;
+    acknowledged?: boolean;
+    search?: string;
+    fromIso?: string;
+    toIso?: string;
+  },
+): Promise<{ anomalies: FinOpsAnomaly[]; truncated: boolean }> {
+  const requestedBuId = filter.buId?.trim() || undefined;
+  const authUser = filter.authUser;
+  if (
+    requestedBuId &&
+    authUser &&
+    (authUser.role === 'team_manager' || authUser.role === 'bu_admin') &&
+    authUser.buId !== requestedBuId
+  ) {
+    return { anomalies: [], truncated: false };
+  }
+
+  const fetched = await services.repo.listFinOpsAnomalies({ limit: MAX_LOG_EXPORT_ROWS + 1 });
+  const truncated = fetched.length > MAX_LOG_EXPORT_ROWS;
+  const raw = truncated ? fetched.slice(0, MAX_LOG_EXPORT_ROWS) : fetched;
+  const effectiveBuId =
+    authUser?.role === 'bu_admin'
+      ? authUser.buId
+      : authUser?.role === 'team_manager'
+        ? undefined
+        : requestedBuId;
+  const teamId = authUser?.role === 'team_manager' ? authUser.teamId : undefined;
+
+  let scoped = raw;
+  if (effectiveBuId || teamId) {
+    const userIds = Array.from(
+      new Set(
+        raw
+          .filter((a) => a.scopeType === 'user')
+          .map((a) => a.scopeId)
+          .filter((id) => id.length > 0),
+      ),
+    );
+    const [users, teams] = await Promise.all([
+      userIds.length > 0
+        ? services.repo.listUsersByIdsOrEmails({ userIds })
+        : Promise.resolve([]),
+      effectiveBuId ? services.repo.listTeams() : Promise.resolve([]),
+    ]);
+    if (teamId) {
+      const teamUserIds = new Set(users.filter((u) => u.teamId === teamId).map((u) => u.userId));
+      scoped = raw.filter(
+        (a) =>
+          (a.scopeType === 'team' && a.scopeId === teamId) ||
+          (a.scopeType === 'user' && teamUserIds.has(a.scopeId)),
+      );
+    } else if (effectiveBuId) {
+      const buTeamIds = new Set(teams.filter((t) => t.buId === effectiveBuId).map((t) => t.teamId));
+      const buUserIds = new Set(users.filter((u) => u.buId === effectiveBuId).map((u) => u.userId));
+      scoped = raw.filter(
+        (a) =>
+          (a.scopeType === 'bu' && a.scopeId === effectiveBuId) ||
+          (a.scopeType === 'team' && buTeamIds.has(a.scopeId)) ||
+          (a.scopeType === 'user' && buUserIds.has(a.scopeId)),
+      );
+    }
+  }
+
+  const fromMs = filter.fromIso ? Date.parse(filter.fromIso) : NaN;
+  const toMs = filter.toIso ? Date.parse(filter.toIso) : NaN;
+  const needle = filter.search?.trim().toLowerCase() ?? '';
+
+  const matched = scoped.filter((a) => {
+    if (filter.acknowledged !== undefined) {
+      const isOpen = a.status === 'open' || a.status === 'acked';
+      if (filter.acknowledged ? isOpen : !isOpen) return false;
+    }
+    const evMs = Date.parse(a.detectedAt);
+    if (Number.isFinite(fromMs) && Number.isFinite(evMs) && evMs < fromMs) return false;
+    if (Number.isFinite(toMs) && Number.isFinite(evMs) && evMs > toMs) return false;
+    if (needle) {
+      const hay = `${a.scopeName} ${a.scopeId} ${a.anomalyType} ${a.severity} ${a.status} ${a.anomalyId}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  matched.sort((a, b) => Date.parse(b.detectedAt) - Date.parse(a.detectedAt));
+  return { anomalies: matched, truncated };
+}
+
 /**
  * Merges SQL budget alerts (RBAC-filtered in SQL BEFORE `LIMIT`) with real live Gateway alerts
  * stored in Redis `agy:alerts:recent`, deduplicated by `alertId` and sorted newest-first.
@@ -507,6 +655,7 @@ export async function listMergedBudgetAlerts(
   filter?: {
     limit?: number;
     offset?: number;
+    buId?: string;
     acknowledged?: boolean;
     search?: string;
     fromIso?: string;
@@ -516,12 +665,23 @@ export async function listMergedBudgetAlerts(
 ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
   const limit = Math.min(MAX_LOG_EXPORT_ROWS, Math.max(1, Math.floor(filter?.limit ?? 50)));
   const offset = Math.min(MAX_LOG_OFFSET, Math.max(0, Math.floor(filter?.offset ?? 0)));
+  const requestedBuId = filter?.buId?.trim() || undefined;
+  if (
+    requestedBuId &&
+    filter?.authUser &&
+    (filter.authUser.role === 'team_manager' || filter.authUser.role === 'bu_admin') &&
+    filter.authUser.buId !== requestedBuId
+  ) {
+    return { alerts: [], total: 0 };
+  }
   const rbacScope =
     filter?.authUser?.role === 'team_manager'
       ? ({ role: 'team_manager', teamId: filter.authUser.teamId } as const)
       : filter?.authUser?.role === 'bu_admin'
         ? ({ role: 'bu_admin', buId: filter.authUser.buId } as const)
-        : undefined;
+        : requestedBuId
+          ? ({ role: 'bu_admin', buId: requestedBuId } as const)
+          : undefined;
 
   const sqlFetchLimit = offset + limit;
   const [sqlRes, rawRedisAlerts] = await Promise.all([
@@ -540,6 +700,14 @@ export async function listMergedBudgetAlerts(
   let scopedRedisAlerts = rawRedisAlerts;
   if (scopedRedisAlerts.length > 0 && filter?.authUser) {
     scopedRedisAlerts = await filterAlertsForUser(services, scopedRedisAlerts, filter.authUser);
+  }
+  if (
+    scopedRedisAlerts.length > 0 &&
+    requestedBuId &&
+    (!filter?.authUser ||
+      (filter.authUser.role !== 'team_manager' && filter.authUser.role !== 'bu_admin'))
+  ) {
+    scopedRedisAlerts = await filterAlertsByBu(services, scopedRedisAlerts, requestedBuId);
   }
 
   // Merge ack updates from Redis onto matching SQL rows, and add Redis-only live alerts
@@ -1525,18 +1693,40 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         code: 'OFFSET_OUT_OF_RANGE',
       });
     }
+    const authUser = getAuthenticatedUser(req);
+    const page = query.page ?? Math.floor(offset / query.limit) + 1;
+    if (isAnomalyKind(query.kind)) {
+      const { anomalies, truncated } = await listScopedSpendAnomalies(services, {
+        authUser,
+        buId: query.buId,
+        acknowledged: query.acknowledged,
+        search: query.search,
+        fromIso: query.from,
+        toIso: query.to,
+      });
+      reply.header('X-AGY-Truncated', truncated ? 'true' : 'false');
+      return {
+        alerts: [] as BudgetAlertEvent[],
+        anomalies: anomalies.slice(offset, offset + query.limit),
+        total: anomalies.length,
+        truncated,
+        page,
+        limit: query.limit,
+      };
+    }
     const res = await listMergedBudgetAlerts(services, {
       limit: query.limit,
       offset,
+      buId: query.buId,
       acknowledged: query.acknowledged,
       search: query.search,
       fromIso: query.from,
       toIso: query.to,
-      authUser: getAuthenticatedUser(req),
+      authUser,
     });
     return {
       ...res,
-      page: query.page ?? Math.floor(offset / query.limit) + 1,
+      page,
       limit: query.limit,
     };
   });
@@ -1546,9 +1736,83 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const query = parseOrReply(AlertsQuerySchema, req.query ?? {}, reply);
     if (!query) return;
     const authUser = getAuthenticatedUser(req);
+    if (isAnomalyKind(query.kind)) {
+      const { anomalies, truncated } = await listScopedSpendAnomalies(services, {
+        authUser,
+        buId: query.buId,
+        acknowledged: query.acknowledged,
+        search: query.search,
+        fromIso: query.from,
+        toIso: query.to,
+      });
+      const rows = anomalies;
+      const header = [
+        'anomaly_id',
+        'detected_at',
+        'scope_type',
+        'scope_id',
+        'scope_name',
+        'anomaly_type',
+        'severity',
+        'observed_usd',
+        'baseline_usd',
+        'z_score',
+        'status',
+        'updated_by',
+        'updated_at',
+      ];
+      const lines = [header.join(',')];
+      for (const a of rows) {
+        lines.push(
+          [
+            a.anomalyId,
+            a.detectedAt,
+            a.scopeType,
+            a.scopeId,
+            a.scopeName,
+            a.anomalyType,
+            a.severity,
+            a.observedUsd.toFixed(4),
+            a.baselineUsd.toFixed(4),
+            a.zScore.toFixed(2),
+            a.status,
+            a.updatedBy ?? '',
+            a.updatedAt,
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        );
+      }
+      await recordAdminAudit(services, req, {
+        action: 'logs.export',
+        targetType: 'spend_anomalies_csv',
+        targetId:
+          authUser?.role === 'team_manager'
+            ? authUser.teamId
+            : authUser?.role === 'bu_admin'
+              ? authUser.buId
+              : (query.buId ?? 'org'),
+        buId: authUser?.role === 'bu_admin' ? authUser.buId : (query.buId ?? null),
+        summary: `Exported spend anomalies CSV (${rows.length} rows)`,
+        after: {
+          rows: rows.length,
+          buId: query.buId ?? null,
+          acknowledged: query.acknowledged ?? null,
+          search: query.search ?? null,
+          from: query.from ?? null,
+          to: query.to ?? null,
+        },
+      });
+      return reply
+        .header('Content-Type', 'text/csv; charset=utf-8')
+        .header('Content-Disposition', 'attachment; filename="agy-spend-anomalies.csv"')
+        .header('X-AGY-Truncated', truncated ? 'true' : 'false')
+        .send(`${lines.join('\n')}\n`);
+    }
     const res = await listMergedBudgetAlerts(services, {
       limit: MAX_LOG_EXPORT_ROWS,
       offset: 0,
+      buId: query.buId,
       acknowledged: query.acknowledged,
       search: query.search,
       fromIso: query.from,
@@ -1602,11 +1866,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
           ? authUser.teamId
           : authUser?.role === 'bu_admin'
             ? authUser.buId
-            : 'org',
-      buId: authUser?.role === 'bu_admin' ? authUser.buId : null,
+            : (query.buId ?? 'org'),
+      buId: authUser?.role === 'bu_admin' ? authUser.buId : (query.buId ?? null),
       summary: `Exported budget alerts CSV (${res.alerts.length} rows)`,
       after: {
         rows: res.alerts.length,
+        buId: query.buId ?? null,
         acknowledged: query.acknowledged ?? null,
         search: query.search ?? null,
         from: query.from ?? null,

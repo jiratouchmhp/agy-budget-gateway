@@ -12,6 +12,7 @@ import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Segmented } from '../ui/KpiTabs';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { StepsChart, TrendChart, formatMoney } from '../viz';
 import { ApplyPolicyDialog } from './ApplyPolicyDialog';
 import { CommitmentBreakevenPanel } from './CommitmentBreakevenPanel';
@@ -166,18 +167,19 @@ export function SavingsPlannerView({
             >
               <span className="flex items-center gap-2">
                 <label htmlFor="plan-target-model">to</label>
-                <select
+                <SearchableSelect
                   id="plan-target-model"
+                  ariaLabel="Target economy model"
                   value={plan.targetModelId}
-                  onChange={(e) => set({ targetModelId: e.target.value })}
-                  className="ledger-input !w-auto max-w-[210px] !py-1"
-                >
-                  {baseline.targetEconomyModels.map((m) => (
-                    <option key={m.modelId} value={m.modelId}>
-                      {m.displayName}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(targetModelId) => set({ targetModelId })}
+                  searchPlaceholder="Search models..."
+                  className="w-[210px]"
+                  options={baseline.targetEconomyModels.map((m) => ({
+                    value: m.modelId,
+                    label: m.displayName,
+                    searchText: m.modelId,
+                  }))}
+                />
               </span>
             </Lever>
             <Lever

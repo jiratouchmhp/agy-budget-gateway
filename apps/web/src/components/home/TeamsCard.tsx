@@ -8,7 +8,7 @@ import { NEUTRAL_COLOR, colorFor, useColorVersion } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import { TileMap, TrendChart, formatCount, formatMoney, type Tile, type TileGroup, type VizTable } from '../viz';
-import type { Loaded } from './useLoad';
+import type { Loaded } from '../ui/useLoad';
 import { placeColor, shortDay } from './days';
 import { FEW_DAYS } from './SpendCard';
 

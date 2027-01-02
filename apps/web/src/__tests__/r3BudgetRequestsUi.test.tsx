@@ -905,9 +905,7 @@ describe('Release 3 B2: Project and secondary team targeting', () => {
     });
     const teamSelect = byTestId(mounted.result(), 'topup-team-select');
     expect(teamSelect.props.value).toBe('tm-rewrite');
-    (teamSelect.props.onChange as (e: { target: { value: string } }) => void)({
-      target: { value: 'tm-core' },
-    });
+    (teamSelect.props.onChange as (value: string) => void)('tm-core');
     mounted.flush();
     expect(byTestId(mounted.result(), 'topup-team-select').props.value).toBe('tm-core');
     mounted.unmount();

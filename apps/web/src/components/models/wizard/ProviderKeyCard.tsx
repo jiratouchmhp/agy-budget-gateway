@@ -4,6 +4,7 @@ import { formatLatency, formatProviderLabel } from '../../../utils/format';
 import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
+import { SearchableSelect } from '../../ui/SearchableSelect';
 import { EXTERNAL_PROVIDERS } from './constants';
 import { isCredentialSelectable } from './logic';
 import { ChoiceGroup, Field, Notice, PickMark, SecretInput, VendorPicker, pickable } from './parts';
@@ -219,31 +220,31 @@ export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
                 info="Only active, unexpired keys for the selected provider are shown. Manage all keys under Models, Provider keys."
                 className="min-w-[220px] flex-1"
               >
-                <select
+                <SearchableSelect
                   id="wiz-ext-credential"
-                  data-testid="wiz-ext-credential"
+                  testId="wiz-ext-credential"
+                  ariaLabel={`${formatProviderLabel(form.provider)} key`}
                   disabled={loadingCredentials}
                   value={form.credentialId}
-                  onChange={(e) => chooseCredential(e.target.value)}
-                  className="ledger-input"
-                >
-                  <option value="">
-                    {loadingCredentials
-                      ? 'Loading keys…'
+                  onChange={chooseCredential}
+                  placeholder={
+                    loadingCredentials
+                      ? 'Loading keys...'
                       : selectable.length === 0
                         ? `No active ${formatProviderLabel(form.provider)} keys yet`
-                        : 'Choose a key'}
-                  </option>
-                  {selectable.map((c) => (
-                    <option key={c.credentialId} value={c.credentialId}>
-                      {c.name} (
-                      {c.storageMode === 'gcp_secret_manager'
+                        : 'Choose a key'
+                  }
+                  searchPlaceholder="Search provider keys..."
+                  options={selectable.map((c) => ({
+                    value: c.credentialId,
+                    label: `${c.name} (${
+                      c.storageMode === 'gcp_secret_manager'
                         ? 'Secret Manager'
-                        : (c.maskedKeyPreview ?? 'encrypted vault')}
-                      )
-                    </option>
-                  ))}
-                </select>
+                        : (c.maskedKeyPreview ?? 'encrypted vault')
+                    })`,
+                    searchText: c.credentialId,
+                  }))}
+                />
               </Field>
               <button
                 type="button"

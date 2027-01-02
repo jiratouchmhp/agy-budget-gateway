@@ -4,6 +4,7 @@ import { cn } from '../../utils/cn';
 import { InfoButton } from '../ui/Card';
 import { IconTile } from '../ui/Chip';
 import { linkClass } from '../ui/Page';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type { SetupTeam } from './types';
 
 /** Label, control, and one line below it. A problem takes the place of the hint. */
@@ -144,21 +145,23 @@ export function TeamSelect({
 }) {
   return (
     <Field id={id} label={label} info={info} hint={teams.length ? hint : 'Add a team in the Budgets step first.'} className={className}>
-      <select
+      <SearchableSelect
         id={id}
-        data-testid={testId}
+        testId={testId}
+        ariaLabel={label}
         value={value || teams[0]?.teamId || ''}
         disabled={teams.length === 0}
-        onChange={(e) => onChange(e.target.value)}
-        className="ledger-input"
-      >
-        {teams.length === 0 ? <option value="">No teams yet</option> : null}
-        {teams.map((t) => (
-          <option key={t.teamId} value={t.teamId}>
-            {t.name} ({t.buName})
-          </option>
-        ))}
-      </select>
+        onChange={onChange}
+        options={teams.map((t) => ({
+          value: t.teamId,
+          label: t.name,
+          hint: t.buName,
+          searchText: `${t.name} ${t.buName} ${t.teamId}`,
+        }))}
+        placeholder={teams.length === 0 ? 'No teams yet' : 'Select a team…'}
+        searchPlaceholder="Search teams or units…"
+        emptyText="No matching teams."
+      />
     </Field>
   );
 }

@@ -19,8 +19,15 @@ import {
   type WorkCell,
   type WorkRow,
 } from '@agy/shared';
+import { useDisplayCurrency } from '../../../session';
 import { cn } from '../../../utils/cn';
-import { pluralize } from '../../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatUsdSubtitle,
+  getActiveDisplayCurrency,
+  isLocalDisplayCurrencyActive,
+  pluralize,
+} from '../../../utils/format';
 import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { Pips } from '../../viz';
@@ -74,11 +81,31 @@ export function listWork(jobs: readonly EvalJobType[]): string {
   return all.length === 1 ? all[0] : `${all.slice(0, -1).join(', ')}, and ${all[all.length - 1]}`;
 }
 
-const twoDecimals = (v: number) => `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const twoDecimals = (v: number) =>
+  isLocalDisplayCurrencyActive()
+    ? v * getActiveDisplayCurrency().rate < 100
+      ? formatDisplayCurrency(v, { decimals: 2 })
+      : formatDisplayCurrency(v)
+    : formatDisplayCurrency(v, { decimals: 2 });
 
-/** Consistent 2-decimal prices inside the Best pick column, keeping a third decimal only to break a visible tie below $0.10. */
+/** Consistent 2-decimal prices inside the Best pick column, keeping a third decimal only to break a visible tie below 0.10. */
 export function formatPickUsd(v: number, peers: readonly number[]): string {
-  if (!Number.isFinite(v) || v <= 0) return '$0.00';
+  if (!Number.isFinite(v) || v <= 0) return usd(0);
+  if (isLocalDisplayCurrencyActive()) {
+    const local = v * getActiveDisplayCurrency().rate;
+    if (local < 0.01) return usd(v);
+    const rounded = twoDecimals(v);
+    const ties =
+      local < 0.1 &&
+      peers.some(
+        (o) =>
+          o !== v &&
+          o * getActiveDisplayCurrency().rate >= 0.01 &&
+          Math.abs(o - v) >= 0.0005 / getActiveDisplayCurrency().rate &&
+          twoDecimals(o) === rounded,
+      );
+    return ties ? usd(v) : rounded;
+  }
   if (v < 0.01) return usd(v);
   const rounded = twoDecimals(v);
   const ties =
@@ -105,6 +132,7 @@ const noneSolved = (row: WorkRow) => row.cells.some((c) => c.attempts > 0) && ro
 
 /** Which setting for which job: every try as a small mark, and the one to use. */
 export function WorkCard({ view, onOpen }: { view: EvalView; onOpen: (start: AuditStart) => void }) {
+  useDisplayCurrency();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [showAllCols, setShowAllCols] = useState(false);
   const rows = useMemo(() => {
@@ -647,7 +675,14 @@ function PickPill({
         </span>
       ) : null}
       {costUsd != null ? (
-        <span title={`${usd(costUsd)} per solved task`} className="shrink-0 font-mono-tabular font-medium whitespace-nowrap text-muted">
+        <span
+          title={
+            formatUsdSubtitle(costUsd)
+              ? `${usd(costUsd)} (${formatUsdSubtitle(costUsd)}) per solved task`
+              : `${usd(costUsd)} per solved task`
+          }
+          className="shrink-0 font-mono-tabular font-medium whitespace-nowrap text-muted"
+        >
           {costText ?? usd(costUsd)}
         </span>
       ) : null}
