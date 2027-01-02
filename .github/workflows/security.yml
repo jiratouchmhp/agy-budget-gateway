@@ -38,7 +38,7 @@ jobs:
 
       - name: Set up Go for CodeQL manual build
         if: matrix.language == 'go'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.25"
           cache-dependency-path: client/agy-connect/go.mod
@@ -113,7 +113,7 @@ jobs:
       - name: Run pnpm audit (--audit-level=high)
         run: pnpm audit --audit-level=high
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.25"
           cache: false
