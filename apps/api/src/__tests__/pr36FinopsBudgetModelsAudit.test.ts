@@ -821,6 +821,9 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
       reason: 'unsafe_webhook_dns',
     });
 
+    // Reset DNS-rebind stub before testing Google Cloud API metadata checks
+    setDnsLookupForTests(null);
+
     // 5d. checkModelGardenModelStatus detects needs_data_sharing for non-'fable' Anthropic preview model via metadata
     const status = await checkModelGardenModelStatus(
       built.services,

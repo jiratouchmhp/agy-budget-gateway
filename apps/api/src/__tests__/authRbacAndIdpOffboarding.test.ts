@@ -1198,10 +1198,14 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         expect(revokeUserRedisSpy).toHaveBeenCalledWith(
           carol1!.userId,
           expect.arrayContaining([carolDevice.deviceId]),
+          undefined,
+          { throwOnError: true },
         );
         expect(revokeUserRedisSpy).toHaveBeenCalledWith(
           bob1!.userId,
           expect.arrayContaining([bobDevice.deviceId]),
+          undefined,
+          { throwOnError: true },
         );
         expect(kv.get(`agy:revoked:user:${carol1!.userId}`)).toBe('1');
         expect(kv.get(`agy:revoked:user:${bob1!.userId}`)).toBe('1');

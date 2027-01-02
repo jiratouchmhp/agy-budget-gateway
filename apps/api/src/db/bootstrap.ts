@@ -11,8 +11,8 @@ import {
   type UserRole,
 } from '@agy/shared';
 import { DEFAULT_GEMINI_CACHE_WRITE_PRICING } from '@agy/shared/pricing';
-import { isLocalAuthMode, type AppConfig } from '../config.js';
-import { hashPassword } from '../services/sessionAuth.js';
+import { isLocalAuthMode, isStandaloneIdpProvider, type AppConfig } from '../config.js';
+import { hashPasswordAsync } from '../services/sessionAuth.js';
 import type { ControlPlaneRepository } from './repository.js';
 
 export const DEFAULT_STARTER_BOOTSTRAP_CONFIG: BootstrapConfig = {
@@ -613,17 +613,28 @@ export async function bootstrapProductionData(
       }
 
       const adminEmailsEnsured: string[] = [];
+      const persistedIdpConfig = await repo.getIdpConfig();
+      const bootstrapAdminRetired = Boolean(persistedIdpConfig.bootstrapAdminRetired);
 
       if (firstActiveTeam) {
         for (const admin of adminSpecs.values()) {
+          const isExplicitBootstrapEmail =
+            Boolean(effectiveBootstrapAdminEmail) &&
+            admin.email === effectiveBootstrapAdminEmail;
+          if (bootstrapAdminRetired && isExplicitBootstrapEmail) {
+            // Never recreate, re-enable, or reset password for a retired bootstrap admin.
+            continue;
+          }
+
           const targetTeam =
             (admin.teamId ? allTeams.find((t) => t.teamId === admin.teamId && t.active) : null) ??
             firstActiveTeam;
 
           let user = await repo.getUserByEmail(admin.email);
           const isInitialBootstrapPasswordTarget =
+            !bootstrapAdminRetired &&
             Boolean(effectiveBootstrapAdminPassword) &&
-            (!effectiveBootstrapAdminEmail || admin.email === effectiveBootstrapAdminEmail);
+            (!effectiveBootstrapAdminEmail || isExplicitBootstrapEmail);
           const shouldForcePasswordChange =
             isInitialBootstrapPasswordTarget &&
             config.bootstrapForcePasswordChange === true &&
@@ -658,6 +669,9 @@ export async function bootstrapProductionData(
               downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
               updatedBy: 'system-bootstrap',
             });
+          } else if (user.status !== 'active') {
+            // Preserve suspended/offboarded state on restart; never re-enable or attach a password.
+            continue;
           } else if (!(await repo.getBudgetPolicy('user', user.userId))) {
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
@@ -670,12 +684,15 @@ export async function bootstrapProductionData(
             });
           }
 
-          if (isInitialBootstrapPasswordTarget) {
+          const isLinkedExternalSsoUser =
+            !isStandaloneIdpProvider(user.idpProvider) &&
+            !user.idpSubject.includes(':bootstrap:');
+          if (isInitialBootstrapPasswordTarget && !isLinkedExternalSsoUser) {
             const existingHash = await repo.getUserPasswordHashByEmail(admin.email);
             if (!existingHash) {
               await repo.setUserPasswordHash(
                 user.userId,
-                hashPassword(effectiveBootstrapAdminPassword),
+                await hashPasswordAsync(effectiveBootstrapAdminPassword),
               );
               if (shouldForcePasswordChange && !user.mustChangePassword) {
                 await repo.setUserMustChangePassword(user.userId, true);

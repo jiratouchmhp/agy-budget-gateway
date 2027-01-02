@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { SignJWT, decodeProtectedHeader, importJWK, jwtVerify, type JWTPayload } from 'jose';
 import type { EcP256PublicJwk, User } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import { sanitizeSecretValue, type AppConfig } from '../config.js';
 
 export const BROKER_TOKEN_PREFIX = 'agy_bt_';
 export const BROKER_TOKEN_ISSUER = 'agy-control-plane';
@@ -10,6 +10,8 @@ export const DEFAULT_BROKER_ACCESS_TOKEN_TTL_SECONDS = 900;
 export const MAX_BROKER_ACCESS_TOKEN_TTL_SECONDS = 3600;
 export const MIN_BROKER_ACCESS_TOKEN_TTL_SECONDS = 60;
 export const DEFAULT_DPOP_CLOCK_SKEW_SECONDS = 120;
+/** Must exceed 2 * DEFAULT_DPOP_CLOCK_SKEW_SECONDS (240s) to prevent replay across the iat window. */
+export const DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS = 300;
 
 const BASE64URL_REGEX = /^[A-Za-z0-9_-]+$/;
 const USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -80,6 +82,10 @@ export interface VerifyDpopProofInput {
   dpopHeader: string;
   expectedMethod: string;
   expectedUrl: string;
+  /** Allowed `scheme://host[:port]` origins for direct `/api/v1/broker/*` DPoP `htu` URIs. */
+  allowedOrigins?: readonly string[];
+  /** Allowed `scheme://host[:port]` origins for relayed `/agy-broker/*` DPoP `htu` URIs. */
+  allowedRelayOrigins?: readonly string[];
   expectedJwkThumbprint?: string;
   expectedAccessToken?: string;
   replayChecker?: (jti: string) => Promise<boolean> | boolean;
@@ -351,10 +357,11 @@ export class BrokerCryptoService {
     const seenByKid = new Map<string, LoadedBrokerSigningKey>();
     const seenByThumbprint = new Map<string, LoadedBrokerSigningKey>();
 
-    const configuredKeysJson =
+    const configuredKeysJson = sanitizeSecretValue(
       config.brokerSigningKeysJson !== undefined
-        ? config.brokerSigningKeysJson.trim()
-        : (process.env.BROKER_SIGNING_KEYS_JSON?.trim() ?? '');
+        ? config.brokerSigningKeysJson
+        : process.env.BROKER_SIGNING_KEYS_JSON,
+    );
 
     if (configuredKeysJson) {
       let parsed: unknown;
@@ -414,7 +421,7 @@ export class BrokerCryptoService {
       }
     }
 
-    const configuredPem = (config.brokerSigningPrivateKeyPem ?? '').trim();
+    const configuredPem = sanitizeSecretValue(config.brokerSigningPrivateKeyPem);
     if (configuredPem) {
       const singleKey = loadEcP256SigningKey(
         configuredPem,
@@ -430,6 +437,13 @@ export class BrokerCryptoService {
     }
 
     if (loaded.length === 0) {
+      if (config.nodeEnv === 'production') {
+        throw new BrokerCryptoError(
+          'BROKER_SIGNING_PRIVATE_KEY_PEM or BROKER_SIGNING_KEYS_JSON (valid non-placeholder EC P-256 key) is required in production; refusing to generate an ephemeral broker signing keypair.',
+          'MISSING_BROKER_SIGNING_KEY',
+          500,
+        );
+      }
       const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const exported = pair.publicKey.export({ format: 'jwk' });
       const baseJwk = validateP256PublicJwk({
@@ -756,6 +770,9 @@ export class BrokerCryptoService {
     if (parsedHtu.protocol !== 'http:' && parsedHtu.protocol !== 'https:') {
       throw new BrokerCryptoError('DPoP htu must use http or https', 'INVALID_DPOP_HTU', 401);
     }
+    if (parsedHtu.username !== '' || parsedHtu.password !== '') {
+      throw new BrokerCryptoError('DPoP htu must not contain userinfo', 'INVALID_DPOP_HTU', 401);
+    }
 
     const htuPath = normalizePath(parsedHtu.pathname);
     const expectedPath = extractExpectedPathname(input.expectedUrl);
@@ -766,6 +783,45 @@ export class BrokerCryptoService {
       throw new BrokerCryptoError(
         `DPoP htu path "${htuPath}" does not match expected path "${expectedPath}"`,
         'DPOP_HTU_MISMATCH',
+        401,
+      );
+    }
+
+    const toOriginSet = (entries: readonly string[] | undefined): Set<string> => {
+      const out = new Set<string>();
+      for (const raw of entries ?? []) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            out.add(parsed.origin);
+          }
+        } catch {
+          // Ignore malformed candidate origin
+        }
+      }
+      return out;
+    };
+    const isRelayHtuPath = htuPath.startsWith('/agy-broker/');
+    const expectedAbsoluteOrigin = /^https?:\/\//i.test(input.expectedUrl.trim())
+      ? new URL(input.expectedUrl.trim()).origin
+      : null;
+    const directOrigins = toOriginSet(input.allowedOrigins);
+    const relayOrigins = toOriginSet(input.allowedRelayOrigins);
+    if (expectedAbsoluteOrigin) {
+      directOrigins.add(expectedAbsoluteOrigin);
+    }
+    const candidateOrigins =
+      isRelayHtuPath && relayOrigins.size > 0
+        ? relayOrigins
+        : isRelayHtuPath
+          ? directOrigins
+          : directOrigins;
+    if (candidateOrigins.size > 0 && !candidateOrigins.has(parsedHtu.origin)) {
+      throw new BrokerCryptoError(
+        `DPoP htu origin "${parsedHtu.origin}" does not match allowed broker origin`,
+        'DPOP_HTU_ORIGIN_MISMATCH',
         401,
       );
     }

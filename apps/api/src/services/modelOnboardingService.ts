@@ -59,6 +59,63 @@ import type {
   LiteLlmPricingHintsMap,
   LiteLlmRegisterModelPayload,
 } from './litellmClient.js';
+import {
+  safeFetchPublicHttps,
+  setSsrfDnsLookupForTests,
+} from './ssrfGuard.js';
+
+const NATIVE_FETCH: typeof fetch | undefined =
+  typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
+
+const MAX_DISCOVERY_CACHE_ENTRIES = 64;
+
+/** Credential & identity-assertion headers forbidden in plaintext `model_catalog.extra_headers_json`. */
+export const FORBIDDEN_CREDENTIAL_EXTRA_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'api-key',
+  'x-goog-api-key',
+  'x-agy-relay-secret',
+  'x-goog-iap-jwt-assertion',
+]);
+
+function resolveOptionalTestFetch(explicit?: FetchImpl): FetchImpl | undefined {
+  if (explicit) return explicit;
+  if (
+    process.env.NODE_ENV === 'test' &&
+    typeof globalThis.fetch === 'function' &&
+    globalThis.fetch !== NATIVE_FETCH
+  ) {
+    return (u, init) => globalThis.fetch(u, init);
+  }
+  return undefined;
+}
+
+function createSafeGoogleApiFetch(
+  services: AppServices,
+  explicitFetch?: FetchImpl,
+): FetchImpl {
+  const testOrInjected = explicitFetch ?? services.oidcFetchImpl ?? resolveOptionalTestFetch();
+  const isTestEnv = services.config.nodeEnv === 'test';
+  return (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('http://metadata.google.internal/')) {
+      const base = testOrInjected ?? ((u, i) => fetch(u, i));
+      return base(input, init);
+    }
+    return safeFetchPublicHttps(urlStr, init, {
+      label: 'Google Cloud API',
+      redirect: 'error',
+      maxBytes: 10 * 1024 * 1024,
+      timeoutMs: EXTERNAL_PROBE_TIMEOUT_MS,
+      skipDnsLookup: isTestEnv,
+      fetchImpl: testOrInjected,
+    });
+  };
+}
 
 const GCE_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -123,6 +180,7 @@ let dnsLookupOverride: DnsLookupAllFn | null = null;
  */
 export function setDnsLookupForTests(fn: DnsLookupAllFn | null): void {
   dnsLookupOverride = fn;
+  setSsrfDnsLookupForTests(fn);
 }
 
 export function isCredentialExpired(
@@ -1564,7 +1622,7 @@ function assertInjectionSafeField(label: string, val: string | null | undefined)
   }
 }
 
-function validateAndNormalizeExtraHeaders(
+export function validateAndNormalizeExtraHeaders(
   headers: Record<string, string> | null | undefined,
 ): Record<string, string> | null {
   if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return null;
@@ -1577,11 +1635,19 @@ function validateAndNormalizeExtraHeaders(
   for (const [rawKey, rawValue] of entries) {
     const key = rawKey.trim();
     const val = String(rawValue);
+    const lower = key.toLowerCase();
     if (!key || !SAFE_HTTP_HEADER_NAME_REGEX.test(key)) {
       throw new Error(`Invalid custom HTTP header name '${rawKey}'.`);
     }
-    if (isForbiddenCustomHeaderName(key)) {
-      throw new Error(`Custom HTTP header '${key}' is forbidden.`);
+    if (
+      isForbiddenCustomHeaderName(key) ||
+      FORBIDDEN_CREDENTIAL_EXTRA_HEADERS.has(lower) ||
+      lower.startsWith('x-agy-') ||
+      lower.startsWith('x-goog-iap-')
+    ) {
+      throw new Error(
+        `Custom HTTP header '${key}' is forbidden in extraHeaders; store secrets in provider credentials instead.`,
+      );
     }
     assertInjectionSafeField(`extraHeaders.${key}`, val);
     normalized[key] = val;
@@ -2656,10 +2722,20 @@ export async function discoverModelGardenCatalog(
   opts: DiscoverModelGardenOptions = {},
 ): Promise<ModelGardenDiscoveryResponse> {
   const rawProject = normalizeNullableString(opts.projectId);
+  const deploymentProject = resolveDeploymentGcpProjectId(services);
+  if (deploymentProject && rawProject && rawProject !== deploymentProject) {
+    throw new Error(
+      `Model Garden discovery projectId must match deployment project '${deploymentProject}'.`,
+    );
+  }
+  if (!deploymentProject && rawProject && services.config.nodeEnv === 'production') {
+    throw new Error(
+      'Deployment Google Cloud project ID is not configured; arbitrary projectId is not allowed.',
+    );
+  }
   const projectId =
-    rawProject && GCP_PROJECT_ID_REGEX.test(rawProject)
-      ? rawProject
-      : resolveDeploymentGcpProjectId(services);
+    deploymentProject ??
+    (rawProject && GCP_PROJECT_ID_REGEX.test(rawProject) ? rawProject : null);
 
   const rawLocation = normalizeNullableString(opts.location);
   const configuredRegion = resolveDefaultGcpRegion();
@@ -2731,7 +2807,7 @@ export async function discoverModelGardenCatalog(
     return fallbackResponse;
   }
 
-  const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+  const fetchFn: FetchImpl = createSafeGoogleApiFetch(services, opts.fetchImpl);
   const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
   if (!tokenRes.token) {
     const sortedFallbackPresets = sortModelGardenPresets(presets, 'newest');
@@ -3217,6 +3293,11 @@ export async function discoverModelGardenCatalog(
       svcCache = new Map();
       discoveryCacheByServices.set(services, svcCache);
     }
+    if (svcCache.size >= MAX_DISCOVERY_CACHE_ENTRIES && !svcCache.has(cacheKey)) {
+      const oldestKey = svcCache.keys().next().value;
+      if (oldestKey !== undefined) svcCache.delete(oldestKey);
+    }
+    svcCache.delete(cacheKey);
     svcCache.set(cacheKey, {
       epoch: discoveryCacheEpoch,
       expiresAtMs: Date.now() + DISCOVERY_CACHE_TTL_MS,
@@ -3434,9 +3515,23 @@ export async function checkModelGardenModelStatus(
       'Invalid publisher, modelSlug, or location for Vertex AI Model Garden status check.',
     );
   }
+  const deploymentProject = resolveDeploymentGcpProjectId(services);
+  const requestedStatusProject = normalizeNullableString(query.projectId);
+  if (deploymentProject && requestedStatusProject && requestedStatusProject !== deploymentProject) {
+    throw new Error(
+      `Model Garden status projectId must match deployment project '${deploymentProject}'.`,
+    );
+  }
+  if (!deploymentProject && requestedStatusProject && services.config.nodeEnv === 'production') {
+    throw new Error(
+      'Deployment Google Cloud project ID is not configured; arbitrary projectId is not allowed.',
+    );
+  }
   const projectId =
-    (query.projectId && GCP_PROJECT_ID_REGEX.test(query.projectId) ? query.projectId : null) ??
-    resolveDeploymentGcpProjectId(services);
+    deploymentProject ??
+    (requestedStatusProject && GCP_PROJECT_ID_REGEX.test(requestedStatusProject)
+      ? requestedStatusProject
+      : null);
   const canEnableInApp = Boolean(services.config.enableModelGardenManagement && projectId);
   let consoleEnableUrl = buildModelGardenConsoleUrl(publisher, modelSlug, projectId);
   let partnerServiceName: string | null = isValidPartnerServiceName(query.partnerServiceName)
@@ -3487,7 +3582,7 @@ export async function checkModelGardenModelStatus(
     };
   }
 
-  const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+  const fetchFn: FetchImpl = createSafeGoogleApiFetch(services, opts.fetchImpl);
   const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
   if (!tokenRes.token) {
     return {
@@ -3747,9 +3842,23 @@ export async function enableModelGardenModel(
       message: 'Partner service name must match *.cloudpartnerservices.goog.',
     };
   }
+  const deploymentProject = resolveDeploymentGcpProjectId(services);
+  const requestedEnableProject = normalizeNullableString(input.projectId);
+  if (deploymentProject && requestedEnableProject && requestedEnableProject !== deploymentProject) {
+    throw new Error(
+      `Model Garden enablement projectId must match deployment project '${deploymentProject}'.`,
+    );
+  }
+  if (!deploymentProject && requestedEnableProject && services.config.nodeEnv === 'production') {
+    throw new Error(
+      'Deployment Google Cloud project ID is not configured; arbitrary projectId is not allowed.',
+    );
+  }
   const projectId =
-    (input.projectId && GCP_PROJECT_ID_REGEX.test(input.projectId) ? input.projectId : null) ??
-    resolveDeploymentGcpProjectId(services);
+    deploymentProject ??
+    (requestedEnableProject && GCP_PROJECT_ID_REGEX.test(requestedEnableProject)
+      ? requestedEnableProject
+      : null);
   let partnerServiceName: string | null = rawPartnerSvc ? rawPartnerSvc.toLowerCase() : null;
   let consoleEnableUrl = buildModelGardenConsoleUrl(publisher, modelSlug, projectId);
 
@@ -3823,7 +3932,7 @@ export async function enableModelGardenModel(
     };
   }
 
-  const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+  const fetchFn: FetchImpl = createSafeGoogleApiFetch(services, opts.fetchImpl);
   const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
   if (!tokenRes.token) {
     return {
@@ -4661,18 +4770,26 @@ export async function testProviderCredentialLive(
       });
     }
 
-    const fetchFn: FetchImpl = services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
     const smUrl = `https://secretmanager.googleapis.com/v1/${refValidation.secretMetadataPath}`;
     try {
-      const res = await fetchFn(smUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${tokenRes.token}`,
-          Accept: 'application/json',
+      const res = await safeFetchPublicHttps(
+        smUrl,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${tokenRes.token}`,
+            Accept: 'application/json',
+          },
         },
-        redirect: 'error',
-        signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
-      });
+        {
+          label: 'Secret Manager metadata',
+          redirect: 'error',
+          timeoutMs: EXTERNAL_PROBE_TIMEOUT_MS,
+          maxBytes: 2 * 1024 * 1024,
+          skipDnsLookup: services.config.nodeEnv === 'test',
+          fetchImpl: services.oidcFetchImpl ?? resolveOptionalTestFetch(),
+        },
+      );
       const latencyMs = Math.max(1, Date.now() - startedMs);
       if (res.ok) {
         return finalize({
@@ -4870,14 +4987,31 @@ export async function testProviderCredentialLive(
     });
   }
 
+  const allowPrivateVpc = Boolean(opsSettings.allowPrivateVpcEndpoints);
   const fetchFn: FetchImpl = services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
   try {
-    const res = await fetchFn(probeUrl, {
-      method: 'GET',
-      headers: probeHeaders,
-      redirect: 'error',
-      signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
-    });
+    const res = allowPrivateVpc
+      ? await fetchFn(probeUrl, {
+          method: 'GET',
+          headers: probeHeaders,
+          redirect: 'error',
+          signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
+        })
+      : await safeFetchPublicHttps(
+          probeUrl,
+          {
+            method: 'GET',
+            headers: probeHeaders,
+          },
+          {
+            label: `${provider} credential probe`,
+            redirect: 'error',
+            timeoutMs: EXTERNAL_PROBE_TIMEOUT_MS,
+            maxBytes: 5 * 1024 * 1024,
+            skipDnsLookup: services.config.nodeEnv === 'test',
+            fetchImpl: services.oidcFetchImpl ?? resolveOptionalTestFetch(),
+          },
+        );
     const latencyMs = Math.max(1, Date.now() - startedMs);
     const rawText = await res.text().catch(() => '');
 
@@ -5245,6 +5379,8 @@ async function runDirectExternalInferenceProbe(params: {
   authHeaderPrefix?: string | null;
   prompt: string;
   maxOutputTokens: number;
+  allowPrivateVpc?: boolean;
+  skipDnsLookup?: boolean;
   fetchImpl: FetchImpl;
 }): Promise<{
   ok: boolean;
@@ -5333,13 +5469,30 @@ async function runDirectExternalInferenceProbe(params: {
   }
 
   try {
-    const res = await params.fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
-    });
+    const res = params.allowPrivateVpc
+      ? await params.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
+        })
+      : await safeFetchPublicHttps(
+          url,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+          },
+          {
+            label: `${params.provider} inference probe`,
+            redirect: 'error',
+            timeoutMs: EXTERNAL_PROBE_TIMEOUT_MS,
+            maxBytes: 5 * 1024 * 1024,
+            skipDnsLookup: params.skipDnsLookup,
+            fetchImpl: params.fetchImpl,
+          },
+        );
     const latencyMs = Math.max(1, Date.now() - startedMs);
     const rawText = await res.text().catch(() => '');
     let parsed: Record<string, unknown> = {};
@@ -6303,6 +6456,8 @@ export async function runModelCandidateLiveTest(
         authHeaderPrefix: input.authHeaderPrefix ?? null,
         prompt: probePrompt,
         maxOutputTokens,
+        allowPrivateVpc,
+        skipDnsLookup: services.config.nodeEnv === 'test',
         fetchImpl: services.oidcFetchImpl,
       });
 

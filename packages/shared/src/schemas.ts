@@ -1334,6 +1334,48 @@ function hostMatchesPrivateAllowlistEntry(
  * cloud metadata servers, loopback addresses, or RFC1918 / link-local / internal hosts (SSRF guard).
  * Normalizes trailing DNS dots and unwraps IPv4-mapped / NAT64 / translated IPv6 literals.
  */
+function isNonPublicSpecialIpv6(hextets: number[]): boolean {
+  // ::/96 IPv4-compatible (covers :: and ::1 as well)
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0
+  ) {
+    return true;
+  }
+  // 64:ff9b::/96 well-known NAT64
+  if (
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0
+  ) {
+    return true;
+  }
+  // 64:ff9b:1::/48 local-use NAT64
+  if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets[2] === 0x0001) return true;
+  // 100::/64 discard-only
+  if (hextets[0] === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) return true;
+  // 2001::/32 Teredo
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) return true;
+  // 2001:2::/48 benchmarking
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0002 && hextets[2] === 0x0000) return true;
+  // 2001:20::/28 ORCHIDv2
+  if (hextets[0] === 0x2001 && (hextets[1] & 0xfff0) === 0x0020) return true;
+  // 2001:db8::/32 documentation
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) return true;
+  // 2002::/16 6to4
+  if (hextets[0] === 0x2002) return true;
+  // fec0::/10 deprecated site-local
+  if ((hextets[0] & 0xffc0) === 0xfec0) return true;
+  return false;
+}
+
 export function isSafeHttpsIssuerUrl(raw: string): boolean {
   if (!raw || /[\r\n\0]/.test(raw)) return false;
   let parsed: URL;
@@ -1353,7 +1395,9 @@ export function isSafeHttpsIssuerUrl(raw: string): boolean {
   if (host.includes(':')) {
     const hextets = parseIpv6ToHextets(host);
     if (!hextets) return false;
-    if (isAlwaysBlockedIpv6(hextets) || isPrivateVpcIpv6(hextets)) return false;
+    if (isAlwaysBlockedIpv6(hextets) || isPrivateVpcIpv6(hextets) || isNonPublicSpecialIpv6(hextets)) {
+      return false;
+    }
     if (unwrapIpv4FromIpv6(hextets) !== null) return false;
     return true;
   }
@@ -2313,6 +2357,7 @@ export const TopUpGrantSchema = z.object({
   requestId: z.string().optional(),
   amountUsd: z.number().min(0),
   expiresAt: z.string(),
+  targetPeriod: TopUpTargetPeriodSchema.nullable().optional(),
 });
 
 export const BudgetPolicySchema = z.object({
@@ -3470,8 +3515,8 @@ export const UpdateOpsSettingsInputSchema = z.object({
     .optional(),
   modelArmorToolResultPiAction: ModelArmorToolResultPiActionSchema.optional(),
   failClosedOnRedisError: z.boolean().optional(),
-  slackWebhookUrl: OptionalNullableUrlSchema.optional(),
-  teamsWebhookUrl: OptionalNullableUrlSchema.optional(),
+  slackWebhookUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  teamsWebhookUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   alertEmailRecipients: z.array(z.string().trim().email()).max(50).optional(),
   defaultResetTimezone: z.string().trim().min(1).max(64).optional(),
   gatewayPublicHost: z.string().trim().min(1).max(256).optional(),
@@ -3649,7 +3694,8 @@ export const MtlsMdmQuerySchema = z.object({
 
 export const TopUpRequestSchema = z.object({
   requestId: z.string().min(1),
-  requesterUserId: z.string().min(1),
+  requesterUserId: z.string().min(1).nullable(),
+  submittedByUserId: z.string().min(1).nullable().optional(),
   requesterEmail: z.string().email(),
   requesterName: z.string(),
   scopeType: TopUpScopeTypeSchema,
@@ -6545,6 +6591,11 @@ export const AdminApiTokenSchema = z.object({
   createdAt: z.string(),
 });
 
+/** Recommended default PAT TTL in days when callers omit an explicit expiry. */
+export const DEFAULT_PAT_MAX_TTL_DAYS = 90;
+/** Hard upper bound for PAT lifetime in days. */
+export const MAX_PAT_TTL_DAYS = 365;
+
 export const CreateAdminApiTokenInputSchema = z.object({
   name: z.string().trim().min(2).max(120),
   role: UserRoleSchema,
@@ -6562,7 +6613,7 @@ export const CreateAdminApiTokenInputSchema = z.object({
     .transform((arr) => Array.from(new Set(arr)))
     .optional()
     .default([]),
-  expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+  expiresInDays: z.number().int().min(1).max(MAX_PAT_TTL_DAYS).nullable().optional(),
   expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
 });
 

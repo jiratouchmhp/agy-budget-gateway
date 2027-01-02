@@ -11,6 +11,8 @@ import {
   CreateTeamInputSchema,
   CreateUserInputSchema,
   DEFAULT_DOWNGRADE_MAP,
+  DEFAULT_USER_DAILY_USD_LIMIT,
+  DEFAULT_USER_MONTHLY_USD_LIMIT,
   DeleteBuInputSchema,
   DeleteTeamInputSchema,
   ScopeTypeSchema,
@@ -89,6 +91,7 @@ import {
   getAuthenticatedUser,
   isBuAdminAllowedRole,
   isOrgWideRole,
+  isSameActorOrOwner,
   makeFallbackPolicy,
   parseOrReply,
   recordAdminAudit,
@@ -1473,6 +1476,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       const existingUserByEmail = new Map(
         existingUsersList.map((u) => [u.email.toLowerCase(), u]),
       );
+      const activeOrgAdminIds = new Set(
+        (await services.repo.listUsers({ status: 'active' }))
+          .filter((u) => u.role === 'org_admin')
+          .map((u) => u.userId),
+      );
 
       for (let i = 0; i < dataRows.length; i += 1) {
         const cols = dataRows[i];
@@ -1584,7 +1592,17 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
                 row: rowNumber,
                 email,
                 code: 'FORBIDDEN_BU_SCOPE',
-                message: `BU admin cannot modify user '${email}' belonging to BU '${existingUser.buId}'`,
+                message: `BU admin cannot modify user '${email}' outside their business unit`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+            if (existingUser.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, existingUser.userId)) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_ROLE_ESCALATION',
+                message: 'BU admins cannot modify peer BU administrator accounts',
               });
               skippedCount += 1;
               continue;
@@ -1623,23 +1641,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
                 row: rowNumber,
                 email,
                 code: 'FORBIDDEN_BU_SCOPE',
-                message: `BU admin cannot reassign user '${email}' to team '${rawTeamId}' in BU '${targetTeam.buId}'`,
+                message: `BU admin cannot reassign user '${email}' to team '${rawTeamId}' outside their business unit`,
               });
               skippedCount += 1;
               continue;
             }
           }
 
-          if (
-            parsedRole &&
-            parsedRole !== existingUser.role &&
-            (await wouldLeaveZeroActiveOrgAdmins(
-              services,
-              existingUser.userId,
-              parsedRole,
-              existingUser.status,
-            ))
-          ) {
+          const demotesTrackedOrgAdmin =
+            Boolean(parsedRole) &&
+            parsedRole !== 'org_admin' &&
+            existingUser.status === 'active' &&
+            activeOrgAdminIds.has(existingUser.userId);
+          if (demotesTrackedOrgAdmin && activeOrgAdminIds.size <= 1) {
             errors.push({
               row: rowNumber,
               email,
@@ -1648,6 +1662,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             });
             skippedCount += 1;
             continue;
+          }
+          if (demotesTrackedOrgAdmin) {
+            activeOrgAdminIds.delete(existingUser.userId);
           }
 
           actions.push({
@@ -1692,7 +1709,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
                 row: rowNumber,
                 email,
                 code: 'FORBIDDEN_BU_SCOPE',
-                message: `BU admin cannot create user '${email}' in team '${rawTeamId}' (BU '${targetTeam.buId}')`,
+                message: `BU admin cannot create user '${email}' in team '${rawTeamId}' outside their business unit`,
               });
               skippedCount += 1;
               continue;
@@ -1795,6 +1812,26 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             policiesToSync.push(policy);
             usersToSync.push(createdUser);
           } else if (act.kind === 'update' && act.existingUser) {
+            if (
+              act.role &&
+              act.role !== act.existingUser.role &&
+              (await wouldLeaveZeroActiveOrgAdmins(
+                services,
+                act.existingUser.userId,
+                act.role,
+                act.existingUser.status,
+              ))
+            ) {
+              errors.push({
+                row: act.rowNumber,
+                email: act.email,
+                code: 'LAST_ORG_ADMIN_PROTECTED',
+                message: 'Cannot demote the last active organization administrator',
+              });
+              updatedCount = Math.max(0, updatedCount - 1);
+              skippedCount += 1;
+              continue;
+            }
             const patch: UpdateUserInput = {};
             if (act.displayName !== undefined) patch.displayName = act.displayName;
             if (act.role !== undefined) patch.role = act.role;
@@ -2314,6 +2351,79 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       targetBu = await services.repo.getBusinessUnit(input.buId);
       if (!targetBu) {
         return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
+      }
+    }
+    if (before.active && input.active === false) {
+      const [allTeams, primaryMembers, memberships, allActiveUsers] = await Promise.all([
+        services.repo.listTeams(),
+        services.repo.listUsers({ teamId: before.teamId }),
+        services.repo.listTeamMemberships(before.teamId),
+        services.repo.listUsers({ status: 'active' }),
+      ]);
+      const activeTeamsInOrg = allTeams.filter((t) => t.orgId === before.orgId && t.active);
+      if (activeTeamsInOrg.length <= 1) {
+        return reply.code(409).send({
+          error: 'Cannot deactivate the last remaining active team in this organization.',
+          code: 'LAST_TEAM_PROTECTED',
+        });
+      }
+      if (authUser?.role === 'bu_admin') {
+        const activeTeamsInBu = allTeams.filter(
+          (t) => t.orgId === before.orgId && t.buId === authUser.buId && t.active,
+        );
+        if (activeTeamsInBu.length <= 1) {
+          return reply.code(409).send({
+            error: 'Cannot deactivate the last remaining active team in your business unit.',
+            code: 'LAST_TEAM_PROTECTED',
+          });
+        }
+      }
+      const actorUserId = req.authContext?.ownerUserId ?? authUser?.userId;
+      if (actorUserId && primaryMembers.some((u) => u.userId === actorUserId)) {
+        return reply.code(409).send({
+          error: 'Administrators cannot deactivate their own primary team.',
+          code: 'SELF_OFFBOARD_FORBIDDEN',
+        });
+      }
+      const memberIds = new Set<string>([
+        ...primaryMembers.map((u) => u.userId),
+        ...memberships.map((m) => m.userId),
+      ]);
+      const activePrimaryIds = new Set(
+        primaryMembers.filter((u) => u.status === 'active').map((u) => u.userId),
+      );
+      const activeOrgAdminsInTeam = allActiveUsers.filter(
+        (u) => u.role === 'org_admin' && memberIds.has(u.userId),
+      );
+      if (authUser?.role === 'bu_admin') {
+        if (activeOrgAdminsInTeam.length > 0) {
+          return reply.code(403).send({
+            error:
+              'BU admins cannot deactivate a team that holds an active organization administrator.',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        const activeOrgWidePrimary = allActiveUsers.some(
+          (u) => isOrgWideRole(u.role) && activePrimaryIds.has(u.userId),
+        );
+        if (activeOrgWidePrimary) {
+          return reply.code(403).send({
+            error:
+              'BU admins cannot deactivate a team that is the primary team of an active org-wide account.',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      const allActiveOrgAdmins = allActiveUsers.filter((u) => u.role === 'org_admin');
+      if (
+        allActiveOrgAdmins.length > 0 &&
+        allActiveOrgAdmins.every((u) => activePrimaryIds.has(u.userId))
+      ) {
+        return reply.code(409).send({
+          error:
+            'Cannot deactivate a team containing the last active organization administrator.',
+          code: 'LAST_ORG_ADMIN_PROTECTED',
+        });
       }
     }
     const updated = await services.repo.updateTeam(req.params.teamId, input);
@@ -2867,11 +2977,6 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         });
       }
 
-      const target = await services.repo.getUser(req.params.userId);
-      if (!target) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-      }
-
       const authUser = getAuthenticatedUser(req);
       if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
         return reply.code(403).send({
@@ -2879,11 +2984,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           code: 'FORBIDDEN_ROLE',
         });
       }
+
+      const target = await services.repo.getUser(req.params.userId);
       if (authUser?.role === 'bu_admin') {
-        if (target.buId !== authUser.buId) {
+        if (!target || target.buId !== authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins can only reset passwords for users within their own business unit',
-            code: 'BU_SCOPE_FORBIDDEN',
+            error: 'User not found or outside your business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
           });
         }
         if (isOrgWideRole(target.role)) {
@@ -2892,6 +2999,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_ROLE',
           });
         }
+        if (target.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, target.userId)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot reset passwords for peer BU administrators',
+            code: 'FORBIDDEN_ROLE',
+          });
+        }
+      }
+      if (!target) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
       }
 
       const idpConfig = await services.repo.getIdpConfig();
@@ -3002,18 +3118,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const input = parseOrReply(UpdateUserInputSchema, req.body, reply);
     if (!input) return;
 
-    const existing = await services.repo.getUser(req.params.userId);
-    if (!existing) {
-      return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-    }
-
     const authUser = getAuthenticatedUser(req);
+    const existing = await services.repo.getUser(req.params.userId);
     const authEnforced = services.config.authMode !== 'dev_open' || Boolean(authUser);
     const isOrgAdmin = !authEnforced || authUser?.role === 'org_admin';
     if (authUser?.role === 'bu_admin') {
-      if (existing.buId !== authUser.buId) {
+      if (!existing || existing.buId !== authUser.buId) {
         return reply.code(403).send({
-          error: 'BU admins can only modify users within their own business unit',
+          error: 'User not found or outside your business unit',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
@@ -3024,6 +3136,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
+      if (existing.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, existing.userId)) {
+        return reply.code(403).send({
+          error: 'BU admins cannot modify peer BU administrator accounts',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+    }
+    if (!existing) {
+      return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
 
     const rawBody =
@@ -3057,7 +3178,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
     if (
       authUser &&
-      authUser.userId === existing.userId &&
+      isSameActorOrOwner(req, authUser, existing.userId) &&
       (input.status === 'offboarded' || input.status === 'suspended')
     ) {
       return reply.code(409).send({
@@ -3280,22 +3401,28 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         });
       }
       const user = await services.repo.getUser(req.params.userId);
-      if (!user) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-      }
       if (authUser?.role === 'bu_admin') {
-        if (user.buId !== authUser.buId) {
+        if (!user || user.buId !== authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins can only inspect users within their own business unit',
+            error: 'User not found or outside your business unit',
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        if (user.role === 'org_admin') {
+        if (isOrgWideRole(user.role)) {
           return reply.code(403).send({
-            error: 'BU admins cannot offboard organization administrators',
+            error: 'BU admins cannot offboard org-wide accounts',
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
+        if (user.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, user.userId)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot inspect offboarding impact for peer BU administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
       }
       const impact = await services.repo.getUserOffboardImpact(user.userId);
       if (!impact) {
@@ -3321,6 +3448,32 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (!input) return;
 
       const user = await services.repo.getUser(req.params.userId);
+      if (authUser?.role === 'bu_admin') {
+        if (!user || user.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'User not found or outside your business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (isOrgWideRole(user.role)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot modify team memberships for org-wide accounts',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        if (user.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, user.userId)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot modify team memberships for peer BU administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        if (input.scopeRole && !isBuAdminAllowedRole(input.scopeRole)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot assign org-wide scope roles on team memberships',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
       if (!user) {
         return reply.code(404).send({ error: 'User not found', code: 'USER_NOT_FOUND' });
       }
@@ -3340,27 +3493,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       const membershipType = input.membershipType ?? 'secondary';
-      if (authUser?.role === 'bu_admin') {
-        if (targetTeam.buId !== authUser.buId) {
-          return reply.code(403).send({
-            error: 'BU admins can only add team memberships for teams within their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-        }
-        if (membershipType === 'primary') {
-          if (user.buId !== authUser.buId) {
-            return reply.code(403).send({
-              error: 'BU admins cannot change the primary home team of a user in another business unit',
-              code: 'FORBIDDEN_BU_SCOPE',
-            });
-          }
-          if (user.role === 'org_admin') {
-            return reply.code(403).send({
-              error: 'BU admins cannot modify primary team assignment for organization administrators',
-              code: 'FORBIDDEN_ROLE_ESCALATION',
-            });
-          }
-        }
+      if (authUser?.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only add team memberships for teams within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
       }
 
       if (membershipType === 'secondary' && targetTeam.teamId === user.teamId) {
@@ -3451,25 +3588,29 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       const user = await services.repo.getUser(req.params.userId);
+      const targetTeamId = req.params.teamId;
+      if (authUser?.role === 'bu_admin') {
+        const targetTeam = await services.repo.getTeam(targetTeamId);
+        if (
+          !user ||
+          (targetTeam
+            ? targetTeam.buId !== authUser.buId && user.buId !== authUser.buId
+            : user.buId !== authUser.buId)
+        ) {
+          return reply.code(403).send({
+            error: 'User not found or outside your business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
       if (!user) {
         return reply.code(404).send({ error: 'User not found', code: 'USER_NOT_FOUND' });
       }
-
-      const targetTeamId = req.params.teamId;
       if (authUser?.role === 'team_manager' && targetTeamId !== authUser.teamId) {
         return reply.code(403).send({
           error: 'Team managers can only remove secondary members from their own team',
           code: 'FORBIDDEN_TEAM_SCOPE',
         });
-      }
-      if (authUser?.role === 'bu_admin') {
-        const targetTeam = await services.repo.getTeam(targetTeamId);
-        if (targetTeam && targetTeam.buId !== authUser.buId && user.buId !== authUser.buId) {
-          return reply.code(403).send({
-            error: 'BU admins can only remove secondary memberships within their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-        }
       }
 
       const removal = await services.repo.removeUserSecondaryMembership(
@@ -3532,14 +3673,10 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       const existing = await services.repo.getUser(req.params.userId);
-      if (!existing) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-      }
-
       if (authUser?.role === 'bu_admin') {
-        if (existing.buId !== authUser.buId) {
+        if (!existing || existing.buId !== authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins can only delete users within their own business unit',
+            error: 'User not found or outside your business unit',
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
@@ -3549,9 +3686,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
+        if (existing.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, existing.userId)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot delete peer BU administrator accounts',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      if (!existing) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
       }
 
-      if (authUser && authUser.userId === existing.userId) {
+      if (authUser && isSameActorOrOwner(req, authUser, existing.userId)) {
         return reply.code(409).send({
           error: 'Administrators cannot delete their own account.',
           code: 'SELF_DELETE_FORBIDDEN',
@@ -3701,7 +3847,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
       if (
         authUser &&
-        authUser.userId === user.userId &&
+        isSameActorOrOwner(req, authUser, user.userId) &&
         (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded')
       ) {
         skippedReasons.push({
@@ -3972,14 +4118,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (
         input.userIds &&
         input.userIds.length > 0 &&
-        input.userIds.every((id) => id === authUser.userId)
+        input.userIds.every((id) => isSameActorOrOwner(req, authUser, id))
       ) {
         return reply.code(403).send({
           error: 'Managers and BU admins cannot edit their own personal budget cap (segregation of duties).',
           code: 'SELF_CAP_EDIT_FORBIDDEN',
         });
       }
-      targetUsers = targetUsers.filter((u) => u.userId !== authUser.userId);
+      targetUsers = targetUsers.filter((u) => !isSameActorOrOwner(req, authUser, u.userId));
     }
 
     const resolveNextDaily = (existingDaily: number | null | undefined): number | null => {
@@ -4079,8 +4225,12 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     };
 
     if (input.dryRun === true) {
-      const defaultMonthly = opsSettings.defaultUserMonthlyUsdLimit ?? 100;
-      const defaultDaily = opsSettings.defaultUserDailyUsdLimit ?? null;
+      const defaultMonthly =
+        opsSettings.defaultUserMonthlyUsdLimit ?? DEFAULT_USER_MONTHLY_USD_LIMIT;
+      const defaultDaily =
+        opsSettings.defaultUserDailyUsdLimit === undefined
+          ? DEFAULT_USER_DAILY_USD_LIMIT
+          : opsSettings.defaultUserDailyUsdLimit;
       let customCapsOverriddenCount = 0;
       let skippedLowerCount = 0;
       const skippedUsers: SkippedLowerUser[] = [];
@@ -4381,7 +4531,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'SELF_CAP_EDIT_FORBIDDEN',
           });
         }
-        if (scopeParsed === 'user' && scopeId === authUser.userId) {
+        if (scopeParsed === 'user' && isSameActorOrOwner(req, authUser, scopeId)) {
           return reply.code(403).send({
             error:
               'Team managers cannot edit their own personal budget cap (segregation of duties). Request a top-up instead.',
@@ -4409,7 +4559,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'SELF_CAP_EDIT_FORBIDDEN',
           });
         }
-        if (scopeParsed === 'user' && scopeId === authUser.userId) {
+        if (scopeParsed === 'user' && isSameActorOrOwner(req, authUser, scopeId)) {
           return reply.code(403).send({
             error:
               'BU admins cannot edit their own personal budget cap (segregation of duties). Request a top-up instead.',

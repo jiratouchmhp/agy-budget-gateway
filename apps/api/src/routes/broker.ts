@@ -44,7 +44,10 @@ import {
 import type { EnrolledDeviceRecord } from '../db/repository.js';
 import {
   isExternalIdpProvider,
+  isPlaceholderControlPlaneHost,
+  isPlaceholderGatewayHost,
   resolveEffectiveExtensionPublisherId,
+  type AppConfig,
 } from '../config.js';
 import { EMPTY_PORTAL_TELEMETRY_HEALTH } from '../services/bigqueryTelemetry.js';
 import {
@@ -52,6 +55,7 @@ import {
   BROKER_TOKEN_ISSUER,
   BROKER_TOKEN_PREFIX,
   BrokerCryptoError,
+  DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS,
   generateOpaqueToken,
   generateUserCode,
   type BrokerAccessTokenClaims,
@@ -77,11 +81,16 @@ import {
   getAppRateLimiter,
   sendRateLimitedReply,
 } from '../services/rateLimiter.js';
-import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
+import {
+  SsrfGuardError,
+  assertSafePublicHttpsUrlWithDns,
+  safeFetchPublicHttps,
+} from '../services/ssrfGuard.js';
 import {
   buildEnrollmentDeepLinks,
   getAuthenticatedUser,
   getIapIdentity,
+  isAuthenticatedBrokerRelay,
   isCohortExpired,
   parseOrReply,
   recordAdminAudit,
@@ -92,6 +101,7 @@ import {
   setAuthenticatedUser,
   type AppServices,
 } from './context.js';
+import { isValidWifSubjectPattern } from './serviceAccounts.js';
 import {
   computeAutoApproveExpiresAt,
   computeAutoApproveTotalUsd,
@@ -107,6 +117,21 @@ const MAX_APPROVAL_USER_CODE_ATTEMPTS = 5;
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const WIF_OIDC_FETCH_TIMEOUT_MS = 8_000;
 const WIF_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const REFRESH_PREV_GRACE_WINDOW_MS = 60_000; // 60s grace TTL for rotated previous refresh token
+const WIF_ALLOWED_JWT_ALGORITHMS = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'EdDSA',
+];
+const NATIVE_FETCH: typeof fetch | undefined =
+  typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
 
 const BrokerWorkloadExchangeInputSchema = z.object({
   saId: z.string().trim().min(1).max(128),
@@ -221,6 +246,9 @@ export function matchesWifSubjectPattern(subject: string, pattern: string): bool
   if (!pat.includes('*') && !pat.includes('?')) {
     return sub === pat;
   }
+  if (!isValidWifSubjectPattern(pat)) {
+    return false;
+  }
   // Collapse consecutive wildcards to avoid backtracking
   const normalizedPat = pat.replace(/\*+/g, '*');
   const escaped = normalizedPat
@@ -297,14 +325,32 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
     );
   }
 
+  const customFetchImpl =
+    params.fetchImpl && params.fetchImpl !== NATIVE_FETCH ? params.fetchImpl : undefined;
   const nowMs = Date.now();
   let cached = wifJwksCache.get(expectedIssuer);
   if (!cached || cached.expiresAtMs <= nowMs) {
     const discoveryUrl = `${expectedIssuer}/.well-known/openid-configuration`;
-    const discRes = await params.fetchImpl(discoveryUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(WIF_OIDC_FETCH_TIMEOUT_MS),
-    });
+    let discRes: Response;
+    try {
+      discRes = await safeFetchPublicHttps(
+        discoveryUrl,
+        { method: 'GET' },
+        {
+          fetchImpl: customFetchImpl,
+          skipDnsLookup: params.skipDnsLookup,
+          timeoutMs: WIF_OIDC_FETCH_TIMEOUT_MS,
+          maxBytes: 1024 * 1024,
+          redirect: 'error',
+          label: 'WIF OIDC discovery URL',
+        },
+      );
+    } catch (err) {
+      if (err instanceof SsrfGuardError) {
+        throw new BrokerCryptoError(err.message, 'WIF_DISCOVERY_INVALID', 401);
+      }
+      throw err;
+    }
     if (!discRes.ok) {
       throw new BrokerCryptoError(
         `WIF OIDC discovery failed with HTTP ${discRes.status}`,
@@ -313,6 +359,14 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
       );
     }
     const discDoc = (await discRes.json()) as { issuer?: string; jwks_uri?: string };
+    const discIssuer = typeof discDoc.issuer === 'string' ? normalizeIssuerUrl(discDoc.issuer) : '';
+    if (!discIssuer || discIssuer !== expectedIssuer) {
+      throw new BrokerCryptoError(
+        'WIF OIDC discovery document issuer does not match configured wifIssuer',
+        'WIF_DISCOVERY_INVALID',
+        401,
+      );
+    }
     const jwksUri = discDoc.jwks_uri?.trim() ?? '';
     const jwksCheck = await assertSafePublicHttpsUrlWithDns(jwksUri, {
       skipDnsLookup: params.skipDnsLookup,
@@ -327,10 +381,26 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
         401,
       );
     }
-    const jwksRes = await params.fetchImpl(jwksUri, {
-      method: 'GET',
-      signal: AbortSignal.timeout(WIF_OIDC_FETCH_TIMEOUT_MS),
-    });
+    let jwksRes: Response;
+    try {
+      jwksRes = await safeFetchPublicHttps(
+        jwksUri,
+        { method: 'GET' },
+        {
+          fetchImpl: customFetchImpl,
+          skipDnsLookup: params.skipDnsLookup,
+          timeoutMs: WIF_OIDC_FETCH_TIMEOUT_MS,
+          maxBytes: 1024 * 1024,
+          redirect: 'error',
+          label: 'WIF JWKS URL',
+        },
+      );
+    } catch (err) {
+      if (err instanceof SsrfGuardError) {
+        throw new BrokerCryptoError(err.message, 'WIF_DISCOVERY_INVALID', 401);
+      }
+      throw err;
+    }
     if (!jwksRes.ok) {
       throw new BrokerCryptoError(
         `WIF OIDC JWKS fetch failed with HTTP ${jwksRes.status}`,
@@ -342,13 +412,14 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
     const jwks = createLocalJWKSet(jwksDoc);
     cached = {
       jwks,
-      issuer: normalizeIssuerUrl(discDoc.issuer || expectedIssuer),
+      issuer: discIssuer,
       expiresAtMs: nowMs + WIF_JWKS_CACHE_TTL_MS,
     };
     wifJwksCache.set(expectedIssuer, cached);
   }
 
   const { payload } = await jwtVerify(params.oidcToken, cached.jwks, {
+    algorithms: WIF_ALLOWED_JWT_ALGORITHMS,
     issuer: [expectedIssuer, `${expectedIssuer}/`, cached.issuer],
     audience: params.expectedAudience,
   });
@@ -394,7 +465,13 @@ async function signWorkloadBrokerToken(params: {
     );
   }
 
-  const iat = Math.floor(Date.now() / 1000);
+  let iat = Math.floor(Date.now() / 1000);
+  if (sa.revokedBefore) {
+    const revokedBeforeMs = Date.parse(sa.revokedBefore);
+    if (Number.isFinite(revokedBeforeMs)) {
+      iat = Math.max(iat, Math.floor(revokedBeforeMs / 1000));
+    }
+  }
   const exp = iat + ttlSeconds;
   const jti = crypto.randomUUID();
   const cohortExpSec =
@@ -562,10 +639,44 @@ function extractBearerToken(req: FastifyRequest): string {
   return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
 }
 
-function isRelayRequest(req: FastifyRequest): boolean {
-  const raw = req.headers['x-agy-broker-relay'];
-  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
-  return val === '1' || val === 'true';
+function collectCandidateOrigins(
+  rawHosts: readonly (string | null | undefined)[],
+  isPlaceholder: (raw: string | null | undefined) => boolean,
+): string[] {
+  const nonPlaceholder = new Set<string>();
+  const fallback = new Set<string>();
+  for (const raw of rawHosts) {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) continue;
+    try {
+      const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const parsed = new URL(withScheme);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      if (isPlaceholder(trimmed)) {
+        fallback.add(parsed.origin);
+      } else {
+        nonPlaceholder.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed host
+    }
+  }
+  return Array.from(nonPlaceholder.size > 0 ? nonPlaceholder : fallback);
+}
+
+function resolveAllowedDpopOrigins(
+  opsSettings: Pick<OpsSettings, 'controlPlaneHost' | 'gatewayPublicHost'>,
+  config: Pick<AppConfig, 'controlPlaneHost' | 'gatewayPublicHost'>,
+): { allowedOrigins: string[]; allowedRelayOrigins: string[] } {
+  const allowedOrigins = collectCandidateOrigins(
+    [opsSettings.controlPlaneHost, config.controlPlaneHost],
+    isPlaceholderControlPlaneHost,
+  );
+  const allowedRelayOrigins = collectCandidateOrigins(
+    [opsSettings.gatewayPublicHost, config.gatewayPublicHost],
+    isPlaceholderGatewayHost,
+  );
+  return { allowedOrigins, allowedRelayOrigins };
 }
 
 function stripAuthSchemePrefix(raw: string): string {
@@ -576,8 +687,11 @@ function stripAuthSchemePrefix(raw: string): string {
   return trimmed;
 }
 
-function extractBrokerAccessToken(req: FastifyRequest): string {
-  if (isRelayRequest(req)) {
+async function extractBrokerAccessToken(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<string> {
+  if (await isAuthenticatedBrokerRelay(req, services)) {
     const rawRelayToken = req.headers['x-agy-broker-access-token'];
     const relayToken = stripAuthSchemePrefix(
       (Array.isArray(rawRelayToken) ? rawRelayToken[0] : rawRelayToken) ?? '',
@@ -936,7 +1050,8 @@ async function enrollDeviceAndMintTokens(params: {
     },
   });
 
-  const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+  const isRelay = await isAuthenticatedBrokerRelay(req, services);
+  const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
   return {
     deviceId: device.deviceId,
     accessToken,
@@ -1070,7 +1185,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     const verificationUrl = `${endpoints.controlPlaneHost}/?mode=approve-device&enrollmentId=${encodeURIComponent(enrollment.enrollmentId)}`;
 
     return {
@@ -1444,12 +1560,19 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     try {
+      const { allowedOrigins, allowedRelayOrigins } = resolveAllowedDpopOrigins(
+        opsSettings,
+        services.config,
+      );
       await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
         expectedMethod: 'POST',
         expectedUrl: '/api/v1/broker/device/complete',
+        allowedOrigins,
+        allowedRelayOrigins,
         expectedJwkThumbprint: enrollment.jwkThumbprint,
-        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+        replayChecker: (jti) =>
+          services.budgetEngine.checkAndStoreDpopJti(jti, DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS),
       });
     } catch (err) {
       return replyBrokerCryptoError(reply, err);
@@ -1520,7 +1643,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       expiresAt,
     });
 
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     const deepLinks = buildEnrollmentDeepLinks({
       bootstrapCode,
       brokerUrl: endpoints.brokerPublicUrl,
@@ -1572,12 +1696,19 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     let jwkThumbprint: string;
     try {
       jwkThumbprint = services.brokerCrypto.computeJwkThumbprint(input.publicJwk);
+      const { allowedOrigins, allowedRelayOrigins } = resolveAllowedDpopOrigins(
+        opsSettings,
+        services.config,
+      );
       await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
         expectedMethod: 'POST',
         expectedUrl,
+        allowedOrigins,
+        allowedRelayOrigins,
         expectedJwkThumbprint: jwkThumbprint,
-        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+        replayChecker: (jti) =>
+          services.budgetEngine.checkAndStoreDpopJti(jti, DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS),
       });
     } catch (err) {
       return replyBrokerCryptoError(reply, err);
@@ -1647,6 +1778,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
   // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token,
   // Same-Device DPoP Retry Until Successor Is Used, Reuse Family Revocation, and Live Allowed Models (GW-07)
   const revokeFamilyAndReplyReuse = async (
+    req: FastifyRequest,
     targetDevice: EnrolledDeviceRecord,
     reason: string,
     reply: FastifyReply,
@@ -1663,10 +1795,35 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
       }
     }
+    await recordAdminAudit(services, req, {
+      action: 'broker.refresh_token_reuse_detected',
+      targetType: 'enrolled_device',
+      targetId: targetDevice.deviceId,
+      buId: targetDevice.buId ?? null,
+      summary: `Revoked refresh token family for device '${targetDevice.deviceId}' (${reason}; ${revokedFamily.length} device(s) revoked)`,
+      after: {
+        deviceId: targetDevice.deviceId,
+        userId: targetDevice.userId,
+        refreshFamilyId: targetDevice.refreshFamilyId,
+        reason,
+        revokedCount: revokedFamily.length,
+        revokedAt,
+      },
+    });
     return reply.code(401).send({
       error: 'Refresh token reuse detected. Entire device session family has been revoked.',
       code: 'TOKEN_REUSE_DETECTED',
     });
+  };
+
+  const isWithinPrevRefreshGrace = (
+    targetDevice: EnrolledDeviceRecord,
+    nowMs: number,
+  ): boolean => {
+    if (!targetDevice.prevRefreshRotatedAt) return false;
+    const rotatedMs = Date.parse(targetDevice.prevRefreshRotatedAt);
+    if (!Number.isFinite(rotatedMs)) return false;
+    return nowMs - rotatedMs <= REFRESH_PREV_GRACE_WINDOW_MS;
   };
 
   const matchesConsumedRefreshHash = (
@@ -1676,6 +1833,31 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     (targetDevice.consumedRefreshTokenHashes ?? []).some((hash) =>
       services.brokerCrypto.timingSafeEqual(presentedHash, hash),
     );
+
+  // Per-device in-process single-flight serializer so two concurrent IDE windows refreshing
+  // the same R1 execute sequentially, keeping R2 valid in `prevRefreshTokenHash` within grace.
+  const deviceRefreshChains = new Map<string, Promise<void>>();
+  const withDeviceRefreshLock = async <T>(
+    deviceId: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const previous = deviceRefreshChains.get(deviceId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.catch(() => {}).then(() => current);
+    deviceRefreshChains.set(deviceId, tail);
+    await previous.catch(() => {});
+    try {
+      return await work();
+    } finally {
+      release();
+      if (deviceRefreshChains.get(deviceId) === tail) {
+        deviceRefreshChains.delete(deviceId);
+      }
+    }
+  };
 
   const handleTokenRefresh = async (
     req: FastifyRequest,
@@ -1701,25 +1883,33 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    let verifiedDpopThumbprint: string;
+    try {
+      const { allowedOrigins, allowedRelayOrigins } = resolveAllowedDpopOrigins(
+        opsSettings,
+        services.config,
+      );
+      const verifiedDpop = await services.brokerCrypto.verifyDpopProof({
+        dpopHeader,
+        expectedMethod: 'POST',
+        expectedUrl,
+        allowedOrigins,
+        allowedRelayOrigins,
+        replayChecker: (jti) =>
+          services.budgetEngine.checkAndStoreDpopJti(jti, DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS),
+      });
+      verifiedDpopThumbprint = verifiedDpop.jwkThumbprint;
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    return withDeviceRefreshLock(input.deviceId, async () => {
     const device = await services.repo.getEnrolledDevice(input.deviceId);
     if (!device) {
       return reply.code(401).send({
         error: 'Enrolled device not found',
         code: 'DEVICE_NOT_FOUND',
       });
-    }
-
-    let verifiedDpopThumbprint: string;
-    try {
-      const verifiedDpop = await services.brokerCrypto.verifyDpopProof({
-        dpopHeader,
-        expectedMethod: 'POST',
-        expectedUrl,
-        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
-      });
-      verifiedDpopThumbprint = verifiedDpop.jwkThumbprint;
-    } catch (err) {
-      return replyBrokerCryptoError(reply, err);
     }
 
     const sameDeviceKey = services.brokerCrypto.timingSafeEqual(
@@ -1737,9 +1927,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const matchesConsumed = matchesConsumedRefreshHash(device, presentedHash);
 
     if (!sameDeviceKey) {
-      // Wrong device key presenting a rotated or consumed refresh token triggers strict family revocation.
-      if ((matchesPrev || matchesConsumed) && device.status === 'active') {
-        return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_wrong_device_key', reply);
+      // Wrong device key presenting a current, rotated, or consumed refresh token triggers strict family revocation.
+      if ((matchesCurrent || matchesPrev || matchesConsumed) && device.status === 'active') {
+        return revokeFamilyAndReplyReuse(req, device, 'refresh_token_reuse_wrong_device_key', reply);
       }
       return reply.code(401).send({
         error: 'DPoP proof JWK thumbprint does not match bound device key',
@@ -1752,7 +1942,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       90,
       Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14),
     );
-    const refreshExpired = Date.parse(device.refreshExpiresAt) <= Date.now();
+    const nowMs = Date.now();
+    const refreshExpired = Date.parse(device.refreshExpiresAt) <= nowMs;
     if (device.status !== 'active' || refreshExpired) {
       if (device.revokeReason === 'idp_only_cutover') {
         return reply.code(403).send({
@@ -1775,15 +1966,22 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     let expectedHashForRotation = presentedHash;
-    let keepPrevRefreshTokenHash = false;
     if (!matchesCurrent) {
       if (matchesPrev) {
-        // Keep accepting the immediately previous refresh token from the same DPoP-verified
-        // device until its successor is used once, so a dropped reply does not revoke the session.
+        if (!isWithinPrevRefreshGrace(device, nowMs)) {
+          return revokeFamilyAndReplyReuse(
+            req,
+            device,
+            'refresh_token_reuse_grace_expired',
+            reply,
+          );
+        }
+        // Within the 60s grace window for the same DPoP-verified device: rotate from current (R2)
+        // to R3 with keepPrevRefreshTokenHash=false so R2 shifts into prevRefreshTokenHash
+        // (staying valid for the winning caller) and R1 retires into consumedRefreshTokenHashes.
         expectedHashForRotation = device.refreshTokenHash;
-        keepPrevRefreshTokenHash = true;
       } else if (matchesConsumed) {
-        return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_detected', reply);
+        return revokeFamilyAndReplyReuse(req, device, 'refresh_token_reuse_detected', reply);
       } else {
         return reply.code(401).send({
           error: 'Invalid refresh token',
@@ -1817,7 +2015,6 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     // External providers without directory sync or SCIM require a fresh sign-in after 30 days.
-    const nowMs = Date.now();
     const createdMs = Date.parse(device.createdAt);
     let maxEnrollmentExpiresAtMs: number | null = null;
     if (
@@ -1876,26 +2073,35 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       expectedRefreshTokenHash: expectedHashForRotation,
       newRefreshTokenHash,
       newRefreshExpiresAt,
-      keepPrevRefreshTokenHash,
+      keepPrevRefreshTokenHash: false,
       ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
     });
     if (!rotated) {
-      // Handle concurrent same-device refresh race while the previous token is still unconsumed.
+      // Handle cross-replica concurrent same-device refresh race while prev token is within 60s grace.
       const latest = await services.repo.getEnrolledDevice(device.deviceId);
       if (latest && latest.status === 'active') {
         if (
           latest.prevRefreshTokenHash &&
           services.brokerCrypto.timingSafeEqual(presentedHash, latest.prevRefreshTokenHash)
         ) {
+          if (!isWithinPrevRefreshGrace(latest, Date.now())) {
+            return revokeFamilyAndReplyReuse(
+              req,
+              latest,
+              'refresh_token_reuse_grace_expired',
+              reply,
+            );
+          }
+          // Shift winning R2 into prevRefreshTokenHash instead of discarding it.
           rotated = await services.repo.rotateDeviceRefreshToken(latest.deviceId, {
             expectedRefreshTokenHash: latest.refreshTokenHash,
             newRefreshTokenHash,
             newRefreshExpiresAt,
-            keepPrevRefreshTokenHash: true,
+            keepPrevRefreshTokenHash: false,
             ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
           });
         } else if (matchesConsumedRefreshHash(latest, presentedHash)) {
-          return revokeFamilyAndReplyReuse(latest, 'refresh_token_reuse_detected', reply);
+          return revokeFamilyAndReplyReuse(req, latest, 'refresh_token_reuse_detected', reply);
         }
       }
       if (!rotated) {
@@ -1927,7 +2133,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       computeEffectiveAllowedModelsForUser(services, validated.user),
     ]);
 
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     return {
       deviceId: device.deviceId,
       accessToken,
@@ -1940,6 +2147,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       claudeCodeSettings: buildBrokerClaudeCodeSettings(opsSettings),
       codexSettings: buildBrokerCodexSettings(opsSettings),
     };
+    });
   };
 
   app.post('/api/v1/broker/token', async (req, reply) =>
@@ -2044,8 +2252,26 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    if (sa.revokedBefore) {
+      const revokedBeforeMs = Date.parse(sa.revokedBefore);
+      if (Number.isFinite(revokedBeforeMs)) {
+        const revokedBeforeSec = Math.floor(revokedBeforeMs / 1000);
+        const tokenIatSec =
+          typeof claims.iat === 'number' && Number.isFinite(claims.iat) ? claims.iat : null;
+        if (tokenIatSec === null || tokenIatSec < revokedBeforeSec) {
+          return reply.code(401).send({
+            error:
+              'Upstream WIF OIDC token was issued before the service account revocation timestamp; mint a fresh OIDC token and retry.',
+            code: 'WIF_TOKEN_REVOKED_BEFORE',
+          });
+        }
+      }
+    }
+
     await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
-    await services.budgetEngine.clearRevokedServiceAccountInRedis(sa.saId);
+    // Do NOT clear `agy:revoked:sa:<saId>` here: after policy narrowing, clearing the boolean
+    // tombstone on a fresh exchange would immediately un-revoke still-unexpired stale workload JWTs
+    // carrying old wider claims. `syncServiceAccountIdentityToRedis` publishes `revoked_before`.
     await services.budgetEngine.syncServiceAccountIdentityToRedis(sa).catch(() => {});
 
     const ttlSeconds = Math.min(
@@ -2089,7 +2315,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       },
     });
 
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = await isAuthenticatedBrokerRelay(req, services);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     reply.header('Cache-Control', 'no-store');
     return {
       accessToken,
@@ -2123,12 +2350,20 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     let actorUser: User | null = null;
     if (dpopHeader) {
       try {
+        const opsSettings = await services.repo.getOpsSettings();
+        const { allowedOrigins, allowedRelayOrigins } = resolveAllowedDpopOrigins(
+          opsSettings,
+          services.config,
+        );
         await services.brokerCrypto.verifyDpopProof({
           dpopHeader,
           expectedMethod: 'POST',
           expectedUrl: '/api/v1/broker/revoke',
+          allowedOrigins,
+          allowedRelayOrigins,
           expectedJwkThumbprint: device.jwkThumbprint,
-          replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+          replayChecker: (jti) =>
+            services.budgetEngine.checkAndStoreDpopJti(jti, DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS),
         });
       } catch (err) {
         return replyBrokerCryptoError(reply, err);
@@ -2224,7 +2459,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       return null;
     }
 
-    const brokerToken = extractBrokerAccessToken(req);
+    const brokerToken = await extractBrokerAccessToken(req, services);
     if (!brokerToken) {
       reply.code(401).send({
         error: 'Broker access token (agy_bt_...) is required',
@@ -2265,13 +2500,20 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
     let verifiedDpop: VerifiedDpopProof;
     try {
+      const { allowedOrigins, allowedRelayOrigins } = resolveAllowedDpopOrigins(
+        opsSettings,
+        services.config,
+      );
       verifiedDpop = await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
         expectedMethod: opts.expectedMethod,
         expectedUrl: opts.expectedUrl,
+        allowedOrigins,
+        allowedRelayOrigins,
         expectedJwkThumbprint: verifiedToken.cnf.jkt,
         expectedAccessToken: brokerToken,
-        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+        replayChecker: (jti) =>
+          services.budgetEngine.checkAndStoreDpopJti(jti, DEFAULT_DPOP_JTI_REPLAY_TTL_SECONDS),
       });
     } catch (err) {
       replyBrokerCryptoError(reply, err);
@@ -2336,8 +2578,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         queryValue: req.query.teamId,
       });
 
+      const isRelay = await isAuthenticatedBrokerRelay(req, services);
       const usagePromise = buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
-        isRelay: isRelayRequest(req),
+        isRelay,
         includeDetails,
         requestedTeamId,
       });

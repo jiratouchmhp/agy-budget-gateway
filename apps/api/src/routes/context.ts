@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { z, type ZodType } from 'zod';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
@@ -33,7 +34,7 @@ import {
   type UserTeamMembership,
   type BudgetStatus,
 } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import { isPlaceholderControlPlaneHost, type AppConfig } from '../config.js';
 import type {
   ControlPlaneRepository,
   ScopeAggregate,
@@ -197,6 +198,102 @@ export function resolvePublicEndpoints(
     externalReleaseBaseUrl,
     otlpEndpoint,
   };
+}
+
+export interface DeriveControlPlaneOriginOptions {
+  /** Runtime environment (`config.nodeEnv`). Defaults to `process.env.NODE_ENV ?? 'development'`. */
+  nodeEnv?: string;
+  /** Optional fallback host (e.g. `config.controlPlaneHost`) when `configuredControlPlaneHost` is blank or placeholder. */
+  fallbackControlPlaneHost?: string;
+  /** Optional predicate identifying placeholder hosts (defaults to `isPlaceholderControlPlaneHost`). */
+  isPlaceholderHost?: (raw: string | null | undefined) => boolean;
+}
+
+/**
+ * Resolves the canonical Control Plane origin (`https://host[:port]`) for OIDC redirects,
+ * SAML EntityID/ACS/Destination/Recipient validation, SCIM resource URLs, and IdP live tests.
+ *
+ * - Prefers an explicit, valid, non-placeholder `configuredControlPlaneHost` (or fallback).
+ * - In `NODE_ENV=production`, never trusts `X-Forwarded-Host` or `Host` headers; throws when
+ *   no valid non-placeholder `CONTROL_PLANE_HOST` is configured.
+ * - Outside production, falls back to `X-Forwarded-Host` / `Host` (excluding `localhost:80`),
+ *   then the configured host URL, then `http://localhost:8080`.
+ */
+export function deriveControlPlaneOrigin(
+  req: FastifyRequest | undefined,
+  configuredControlPlaneHost: string,
+  options: DeriveControlPlaneOriginOptions = {},
+): string {
+  const isPlaceholder = options.isPlaceholderHost ?? isPlaceholderControlPlaneHost;
+  const candidates = [configuredControlPlaneHost, options.fallbackControlPlaneHost ?? ''];
+  for (const raw of candidates) {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed || isPlaceholder(trimmed)) continue;
+    try {
+      const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const parsed = new URL(withScheme);
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        parsed.username === '' &&
+        parsed.password === ''
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  if (nodeEnv === 'production') {
+    throw new Error(
+      'CONTROL_PLANE_HOST must be configured to a valid non-placeholder origin in production; refusing to trust X-Forwarded-Host or Host headers.',
+    );
+  }
+
+  if (req) {
+    const rawFwdHost = req.headers['x-forwarded-host'];
+    const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)?.split(',')[0]?.trim();
+    const rawHost = req.headers.host;
+    const headerHost = fwdHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim() || '';
+
+    const rawProto = req.headers['x-forwarded-proto'];
+    const proto = (
+      (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
+      req.protocol ||
+      'https'
+    ).toLowerCase();
+
+    if (headerHost && headerHost !== 'localhost:80' && (proto === 'http' || proto === 'https')) {
+      try {
+        const parsed = new URL(`${proto}://${headerHost}`);
+        if (parsed.username === '' && parsed.password === '' && parsed.host) {
+          return parsed.origin;
+        }
+      } catch {
+        // Fall through to configured host
+      }
+    }
+  }
+
+  for (const raw of candidates) {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) continue;
+    try {
+      const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const parsed = new URL(withScheme);
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        parsed.username === '' &&
+        parsed.password === ''
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed candidate
+    }
+  }
+  return 'http://localhost:8080';
 }
 
 /**
@@ -891,8 +988,39 @@ function extractBuIdFromPayload(val: unknown): string | null {
   return null;
 }
 
-async function inferAuditBuId(
-  services: AppServices,
+const GLOBAL_AUDIT_TARGET_TYPES: ReadonlySet<string> = new Set([
+  'org',
+  'organization',
+  'system',
+  'ops_settings',
+  'tenant_config',
+  'onboarding',
+  'maintenance',
+  'idp',
+  'idp_config',
+  'idp_source',
+  'idp_mapping',
+  'partner_federation',
+  'model',
+  'model_garden',
+  'provider_credential',
+  'phase1_keys',
+  'rate_card',
+  'commitment_pool',
+  'billing_period',
+  'budget_rebalance',
+  'finops_digest',
+]);
+
+const GLOBAL_AUDIT_TARGET_IDS: ReadonlySet<string> = new Set([
+  'org',
+  'global',
+  'system',
+  'default',
+]);
+
+export async function inferAuditBuId(
+  services: Pick<AppServices, 'repo'>,
   entry: {
     targetType: string;
     targetId: string;
@@ -906,13 +1034,21 @@ async function inferAuditBuId(
     const trimmed = entry.buId?.trim() ?? '';
     return trimmed && trimmed !== 'system' ? trimmed : null;
   }
+
+  const targetType = entry.targetType.trim().toLowerCase();
+  const targetId = entry.targetId.trim();
+  if (
+    GLOBAL_AUDIT_TARGET_TYPES.has(targetType) ||
+    GLOBAL_AUDIT_TARGET_IDS.has(targetId.toLowerCase())
+  ) {
+    return null;
+  }
+
   const fromAfter = extractBuIdFromPayload(entry.after);
   if (fromAfter) return fromAfter;
   const fromBefore = extractBuIdFromPayload(entry.before);
   if (fromBefore) return fromBefore;
 
-  const targetType = entry.targetType.trim().toLowerCase();
-  const targetId = entry.targetId.trim();
   if (targetType === 'bu' && targetId && targetId !== 'org' && targetId !== 'system') {
     return targetId;
   }
@@ -927,7 +1063,12 @@ async function inferAuditBuId(
     if (sa?.buId) return sa.buId;
   }
 
-  if (authUser?.buId && authUser.buId !== 'system') {
+  if (
+    authUser &&
+    !isOrgWideRole(authUser.role) &&
+    authUser.buId &&
+    authUser.buId !== 'system'
+  ) {
     return authUser.buId;
   }
   return null;
@@ -1064,9 +1205,224 @@ export function getAuthenticatedSource(req: FastifyRequest): PortalAuthSource | 
   return authenticatedSources.get(req);
 }
 
+/**
+ * Returns true when `targetUserId` matches the authenticated actor's own `userId` or,
+ * for a Personal Access Token (PAT) caller, its underlying `ownerUserId`.
+ */
+export function isSameActorOrOwner(
+  req: FastifyRequest,
+  authUser: User | undefined,
+  targetUserId: string,
+): boolean {
+  if (!authUser || !targetUserId) return false;
+  if (targetUserId === authUser.userId) return true;
+  const ownerId =
+    req.authContext?.ownerUserId?.trim() ||
+    (authUser as User & { ownerUserId?: string | null }).ownerUserId?.trim() ||
+    '';
+  return Boolean(ownerId) && targetUserId === ownerId;
+}
+
 export interface IapIdentity {
   email: string;
   subject?: string;
+}
+
+export const GOOGLE_IAP_JWKS_URL = 'https://www.gstatic.com/iap/verify/public_key-jwk';
+export const GOOGLE_IAP_JWT_ISSUER = 'https://cloud.google.com/iap';
+const IAP_JWT_CLOCK_TOLERANCE_SECONDS = 30;
+
+let cachedIapJwks: JWTVerifyGetKey | null = null;
+let iapJwksOverrideForTests: JWTVerifyGetKey | null = null;
+let warnedMissingIapAudience = false;
+
+/** Replaces the cached Google IAP JWKS resolver so unit tests can sign ES256 assertions locally. */
+export function setIapJwksForTests(jwks: JWTVerifyGetKey | null): void {
+  iapJwksOverrideForTests = jwks;
+  warnedMissingIapAudience = false;
+}
+
+function stripIapIdentityPrefix(raw: string): string {
+  return raw.replace(/^(?:accounts\.google\.com|google):/i, '').trim();
+}
+
+export function extractIapIdentity(req: FastifyRequest): IapIdentity | null {
+  const rawEmailHeader = req.headers['x-goog-authenticated-user-email'];
+  const rawEmail = (Array.isArray(rawEmailHeader) ? rawEmailHeader[0] : rawEmailHeader)?.trim();
+  if (!rawEmail) return null;
+  const email = stripIapIdentityPrefix(rawEmail).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+
+  const rawIdHeader = req.headers['x-goog-authenticated-user-id'];
+  const rawId = (Array.isArray(rawIdHeader) ? rawIdHeader[0] : rawIdHeader)?.trim();
+  const subject = rawId ? stripIapIdentityPrefix(rawId) : undefined;
+  return subject ? { email, subject } : { email };
+}
+
+export interface VerifyIapJwtAssertionOptions {
+  iapJwksOverride?: JWTVerifyGetKey;
+  headerIdentity?: IapIdentity | null;
+}
+
+export type IapJwtVerificationResult =
+  | {
+      ok: true;
+      identity: IapIdentity;
+      verified: boolean;
+      audienceChecked: boolean;
+    }
+  | {
+      ok: false;
+      reason:
+        | 'missing_assertion'
+        | 'invalid_assertion'
+        | 'missing_email'
+        | 'email_mismatch'
+        | 'subject_mismatch';
+      error: string;
+    };
+
+/**
+ * Verifies the ES256 `X-Goog-IAP-JWT-Assertion` header against Google's cached IAP JWKS
+ * (`https://www.gstatic.com/iap/verify/public_key-jwk`) and issuer `https://cloud.google.com/iap`.
+ *
+ * - Enforces `aud` strictly whenever `config.iapJwtAudience` is non-empty. When empty in
+ *   production, accepts after verifying signature, `iss`, `exp`/`iat`, and identity header match,
+ *   emitting a once-per-process warning.
+ * - Always verifies when `X-Goog-IAP-JWT-Assertion` is present. When absent, rejects if
+ *   `config.requireIapJwtAssertion` is true; otherwise returns the parsed IAP header identity
+ *   with `verified: false` (or `missing_assertion` if no IAP header is present).
+ */
+export async function verifyIapJwtAssertion(
+  req: FastifyRequest,
+  services: {
+    config: Pick<
+      AppConfig,
+      'nodeEnv' | 'trustIapHeaders' | 'iapJwtAudience' | 'requireIapJwtAssertion'
+    >;
+  },
+  options: VerifyIapJwtAssertionOptions = {},
+): Promise<IapJwtVerificationResult> {
+  const { config } = services;
+  const rawAssertionHeader = req.headers['x-goog-iap-jwt-assertion'];
+  const rawAssertion = (
+    Array.isArray(rawAssertionHeader) ? rawAssertionHeader[0] : rawAssertionHeader
+  )?.trim();
+  const rawEmailHeader = req.headers['x-goog-authenticated-user-email'];
+  const hasRawEmailHeader = Boolean(
+    (Array.isArray(rawEmailHeader) ? rawEmailHeader[0] : rawEmailHeader)?.trim(),
+  );
+  const headerIdentity =
+    options.headerIdentity !== undefined ? options.headerIdentity : extractIapIdentity(req);
+
+  if (!rawAssertion) {
+    if (!config.requireIapJwtAssertion && headerIdentity) {
+      return {
+        ok: true,
+        identity: headerIdentity,
+        verified: false,
+        audienceChecked: false,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'missing_assertion',
+      error: 'Missing X-Goog-IAP-JWT-Assertion header',
+    };
+  }
+
+  const jwks =
+    options.iapJwksOverride ??
+    iapJwksOverrideForTests ??
+    (cachedIapJwks ??= createRemoteJWKSet(new URL(GOOGLE_IAP_JWKS_URL)));
+
+  const allowedAudiences = (config.iapJwtAudience ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
+  let payload: Awaited<ReturnType<typeof jwtVerify>>['payload'];
+  try {
+    const verified = await jwtVerify(rawAssertion, jwks, {
+      issuer: GOOGLE_IAP_JWT_ISSUER,
+      algorithms: ['ES256'],
+      clockTolerance: IAP_JWT_CLOCK_TOLERANCE_SECONDS,
+      requiredClaims: ['exp', 'iat', 'sub'],
+      ...(allowedAudiences.length > 0 ? { audience: allowedAudiences } : {}),
+    });
+    payload = verified.payload;
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'invalid_assertion',
+      error: `Invalid IAP JWT assertion: ${err instanceof Error ? err.message : 'verification failed'}`,
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + IAP_JWT_CLOCK_TOLERANCE_SECONDS) {
+    return {
+      ok: false,
+      reason: 'invalid_assertion',
+      error: 'Invalid IAP JWT assertion: iat claim is missing or in the future',
+    };
+  }
+
+  const rawClaimEmail = typeof payload.email === 'string' ? payload.email : '';
+  const claimEmail = stripIapIdentityPrefix(rawClaimEmail).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(claimEmail)) {
+    return {
+      ok: false,
+      reason: 'missing_email',
+      error: 'IAP JWT assertion is missing a valid email claim',
+    };
+  }
+
+  const rawClaimSub = typeof payload.sub === 'string' ? payload.sub : '';
+  const claimSub = stripIapIdentityPrefix(rawClaimSub);
+  if (!claimSub) {
+    return {
+      ok: false,
+      reason: 'invalid_assertion',
+      error: 'IAP JWT assertion is missing a valid sub claim',
+    };
+  }
+
+  if (
+    (hasRawEmailHeader || headerIdentity !== null) &&
+    (!headerIdentity || headerIdentity.email !== claimEmail)
+  ) {
+    return {
+      ok: false,
+      reason: 'email_mismatch',
+      error: 'IAP JWT assertion email does not match X-Goog-Authenticated-User-Email',
+    };
+  }
+
+  if (headerIdentity?.subject && headerIdentity.subject !== claimSub) {
+    return {
+      ok: false,
+      reason: 'subject_mismatch',
+      error: 'IAP JWT assertion subject does not match X-Goog-Authenticated-User-Id',
+    };
+  }
+
+  if (
+    allowedAudiences.length === 0 &&
+    config.nodeEnv === 'production' &&
+    !warnedMissingIapAudience
+  ) {
+    warnedMissingIapAudience = true;
+    console.warn(
+      '[IAP] IAP_JWT_AUDIENCE is not configured in production; verified X-Goog-IAP-JWT-Assertion signature, issuer, timestamps, and email without audience pinning. Set IAP_JWT_AUDIENCE to enforce strict audience validation.',
+    );
+  }
+
+  return {
+    ok: true,
+    identity: { email: claimEmail, subject: claimSub },
+    verified: true,
+    audienceChecked: allowedAudiences.length > 0,
+  };
 }
 
 const iapIdentities = new WeakMap<FastifyRequest, IapIdentity>();
@@ -1394,13 +1750,26 @@ export function buildMetrics(params: {
   };
 }
 
-function redactSpendMetrics(metrics: ScopeBudgetMetrics): ScopeBudgetMetrics {
+export function redactSpendMetrics(metrics: ScopeBudgetMetrics): ScopeBudgetMetrics {
   return {
     ...metrics,
+    policy: {
+      ...metrics.policy,
+      monthlyUsdLimit: 0,
+      dailyUsdLimit: null,
+      tempTopupUsd: 0,
+      tempTopupExpiresAt: null,
+      activeTopupGrants: [],
+    },
     monthlySpendUsd: 0,
     monthlySpendMicroUsd: 0,
     inflightUsd: 0,
+    baseLimitUsd: 0,
+    activeTopupUsd: 0,
+    effectiveLimitUsd: 0,
+    topupExpiresAt: null,
     dailySpendUsd: 0,
+    dailyLimitUsd: null,
     utilizationPct: 0,
     dailyUtilizationPct: null,
     requestCount: 0,

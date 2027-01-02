@@ -47,6 +47,7 @@ import {
   type AppServices,
 } from './context.js';
 import { listMergedBudgetAlerts } from './logs.js';
+import { isInternalPreFlightProbe } from './analytics.js';
 
 function inferModelProvider(
   modelId: string,
@@ -465,6 +466,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     let archivedTeamsSpendUsd = 0;
 
     for (const b of usageBuckets) {
+      if (isInternalPreFlightProbe(b)) continue;
       const cost = computeUsageCost(b, catalogById);
       if (cost.hasFallbackPricing) {
         hasFallbackPricing = true;

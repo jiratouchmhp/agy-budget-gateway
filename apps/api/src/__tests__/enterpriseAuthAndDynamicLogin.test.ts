@@ -225,11 +225,25 @@ function buildExcC14nSamlResponse(params: {
     ? `<saml:Attribute Name="groups">${groupAttrs}</saml:Attribute>`
     : '';
 
+  const subjConfDataAttrs = [
+    ...(params.inResponseTo ? [`InResponseTo="${params.inResponseTo}"`] : []),
+    `NotOnOrAfter="${notOnOrAfter}"`,
+    ...(params.destination ? [`Recipient="${params.destination}"`] : []),
+  ].join(' ');
+  const subjectConfirmationRaw =
+    `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
+    `<saml:SubjectConfirmationData ${subjConfDataAttrs}/>` +
+    `</saml:SubjectConfirmation>`;
+  const subjectConfirmationCanonical =
+    `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
+    `<saml:SubjectConfirmationData ${subjConfDataAttrs}></saml:SubjectConfirmationData>` +
+    `</saml:SubjectConfirmation>`;
+
   // Deliberately unsorted attributes (Version before ID before IssueInstant) + Exc-C14N canonical digest
   const unsignedAssertion =
     `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Version="2.0" ID="${assertionId}" IssueInstant="${issueInstant}">` +
     `<saml:Issuer>${params.issuer}</saml:Issuer>` +
-    `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID></saml:Subject>` +
+    `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID>${subjectConfirmationRaw}</saml:Subject>` +
     `<saml:Conditions NotOnOrAfter="${notOnOrAfter}" NotBefore="${notBefore}">` +
     `<saml:AudienceRestriction><saml:Audience>${params.audience}</saml:Audience></saml:AudienceRestriction>` +
     `</saml:Conditions>` +
@@ -244,7 +258,7 @@ function buildExcC14nSamlResponse(params: {
   const canonicalUnsignedAssertion =
     `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${assertionId}" IssueInstant="${issueInstant}" Version="2.0">` +
     `<saml:Issuer>${params.issuer}</saml:Issuer>` +
-    `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID></saml:Subject>` +
+    `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID>${subjectConfirmationCanonical}</saml:Subject>` +
     `<saml:Conditions NotBefore="${notBefore}" NotOnOrAfter="${notOnOrAfter}">` +
     `<saml:AudienceRestriction><saml:Audience>${params.audience}</saml:Audience></saml:AudienceRestriction>` +
     `</saml:Conditions>` +
@@ -573,7 +587,9 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
     expect(mfaEnabled).toBe(true);
     expect(recoveryCodes).toHaveLength(8);
     expect(new Set(recoveryCodes).size).toBe(8);
-    expect(recoveryCodes[0]).toMatch(/^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
+    expect(recoveryCodes[0]).toMatch(
+      /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/,
+    );
 
     // Stored DB recovery codes are hashed only (never plaintext)
     const mfaState = await built.services.repo.getUserMfaState(devUser.userId);
@@ -1001,6 +1017,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
     });
     expect(testStart.statusCode).toBe(302);
     const testStartInfo = extractSamlStartRequestIdAndRelay(String(testStart.headers.location));
+    const testStateCookie = extractCookieByName(testStart.headers['set-cookie'], 'agy_saml_state');
     const testSamlResp = buildExcC14nSamlResponse({
       issuer: 'https://idp.corp.example/saml/metadata',
       audience: spEntityId,
@@ -1016,6 +1033,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: {
         host: 'cp.corp.example',
         'x-forwarded-proto': 'https',
+        cookie: `${adminCookie}; ${testStateCookie}`,
         'content-type': 'application/x-www-form-urlencoded',
       },
       payload: `SAMLResponse=${encodeURIComponent(testSamlResp.base64)}&RelayState=${encodeURIComponent(testStartInfo.relayState)}`,
@@ -1038,6 +1056,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
     });
     expect(loginStart.statusCode).toBe(302);
     const loginInfo = extractSamlStartRequestIdAndRelay(String(loginStart.headers.location));
+    const loginStateCookie = extractCookieByName(loginStart.headers['set-cookie'], 'agy_saml_state');
 
     const validLoginResp = buildExcC14nSamlResponse({
       issuer: 'https://idp.corp.example/saml/metadata',
@@ -1055,6 +1074,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: {
         host: 'cp.corp.example',
         'x-forwarded-proto': 'https',
+        cookie: loginStateCookie,
         'content-type': 'application/x-www-form-urlencoded',
       },
       payload: `SAMLResponse=${encodeURIComponent(validLoginResp.base64)}&RelayState=${encodeURIComponent(loginInfo.relayState)}`,
@@ -1079,6 +1099,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: {
         host: 'cp.corp.example',
         'x-forwarded-proto': 'https',
+        cookie: loginStateCookie,
         'content-type': 'application/x-www-form-urlencoded',
       },
       payload: `SAMLResponse=${encodeURIComponent(validLoginResp.base64)}&RelayState=${encodeURIComponent(loginInfo.relayState)}`,
@@ -1099,6 +1120,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
         headers: { host: 'cp.corp.example', 'x-forwarded-proto': 'https' },
       });
       const xswInfo = extractSamlStartRequestIdAndRelay(String(xswStart.headers.location));
+      const xswStateCookie = extractCookieByName(xswStart.headers['set-cookie'], 'agy_saml_state');
       const xswPayload = buildExcC14nSamlResponse({
         issuer: 'https://idp.corp.example/saml/metadata',
         audience: spEntityId,
@@ -1116,6 +1138,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
         headers: {
           host: 'cp.corp.example',
           'x-forwarded-proto': 'https',
+          cookie: xswStateCookie,
           accept: 'application/json',
           'content-type': 'application/x-www-form-urlencoded',
         },
@@ -1130,6 +1153,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
         headers: {
           host: 'cp.corp.example',
           'x-forwarded-proto': 'https',
+          cookie: xswStateCookie,
           'content-type': 'application/x-www-form-urlencoded',
         },
         payload: `SAMLResponse=${encodeURIComponent(xswPayload.base64)}&RelayState=${encodeURIComponent(xswInfo.relayState)}`,
@@ -1147,6 +1171,10 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: { host: 'cp.corp.example', 'x-forwarded-proto': 'https' },
     });
     const wrongIrtInfo = extractSamlStartRequestIdAndRelay(String(wrongIrtStart.headers.location));
+    const wrongIrtStateCookie = extractCookieByName(
+      wrongIrtStart.headers['set-cookie'],
+      'agy_saml_state',
+    );
     const wrongIrtPayload = buildExcC14nSamlResponse({
       issuer: 'https://idp.corp.example/saml/metadata',
       audience: spEntityId,
@@ -1162,6 +1190,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: {
         host: 'cp.corp.example',
         'x-forwarded-proto': 'https',
+        cookie: wrongIrtStateCookie,
         'content-type': 'application/x-www-form-urlencoded',
       },
       payload: `SAMLResponse=${encodeURIComponent(wrongIrtPayload.base64)}&RelayState=${encodeURIComponent(wrongIrtInfo.relayState)}`,
@@ -1179,6 +1208,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       seedMode: 'bootstrap',
       authMode: 'local_pilot',
       idpProvider: 'standalone_local',
+      controlPlaneHost: 'https://cp.corp.example',
       bootstrapAdminEmail: 'boss@corp.example',
       bootstrapAdminPassword: 'BossInitialPassword2026!',
       bootstrapForcePasswordChange: false,
@@ -1280,20 +1310,33 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
     expect(blockConfig.json().code).toBe('SSO_ADMIN_UNVERIFIED');
 
     // Hole #3: POST /ops/import-config CANNOT bypass SSO verification!
+    // Without applySecuritySettings=true, security-sensitive idpConfig fields are ignored;
+    // with applySecuritySettings=true, posture safety rejects with 409 SSO_ADMIN_UNVERIFIED.
+    const importPayloadConfig = {
+      schemaVersion: '1.0',
+      organizations: [],
+      businessUnits: [],
+      teams: [],
+      budgetPolicies: [],
+      models: [],
+      idpConfig: { bootstrapAdminRetired: true, localAuthEnabled: false },
+    };
+    const ignoredImport = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/ops/import-config',
+      headers: { cookie: bossCookie },
+      payload: { config: importPayloadConfig },
+    });
+    expect(ignoredImport.statusCode).toBe(200);
+    expect((await built.services.repo.getIdpConfig()).bootstrapAdminRetired).toBe(false);
+
     const blockImport = await built.app.inject({
       method: 'POST',
       url: '/api/v1/ops/import-config',
       headers: { cookie: bossCookie },
       payload: {
-        config: {
-          schemaVersion: '1.0',
-          organizations: [],
-          businessUnits: [],
-          teams: [],
-          budgetPolicies: [],
-          models: [],
-          idpConfig: { bootstrapAdminRetired: true, localAuthEnabled: false },
-        },
+        applySecuritySettings: true,
+        config: importPayloadConfig,
       },
     });
     expect(blockImport.statusCode).toBe(409);
@@ -1849,6 +1892,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: { cookie: adminCookie },
       payload: {
         dryRun: false,
+        applySecuritySettings: true,
         config: {
           ...exportedConfig,
           idpConfig: {
@@ -1892,6 +1936,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       headers: { cookie: ssoAdminCookie },
       payload: {
         dryRun: false,
+        applySecuritySettings: true,
         config: {
           ...exportedConfig,
           idpConfig: {

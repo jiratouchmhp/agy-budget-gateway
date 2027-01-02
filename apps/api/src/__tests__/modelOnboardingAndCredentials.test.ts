@@ -3830,7 +3830,7 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
         const dpopProof = await new SignJWT({
           jti: crypto.randomUUID(),
           htm: 'POST',
-          htu: 'http://localhost/api/v1/broker/bootstrap/complete',
+          htu: `${services.config.controlPlaneHost}/api/v1/broker/bootstrap/complete`,
           iat: Math.floor(Date.now() / 1000),
         })
           .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: publicJwk })

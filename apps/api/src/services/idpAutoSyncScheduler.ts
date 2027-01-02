@@ -213,6 +213,7 @@ export async function runScheduledIdpSyncTick(
   const lock = await services.budgetEngine.acquireDistributedLock(
     IDP_AUTO_SYNC_LOCK_JOB,
     IDP_AUTO_SYNC_LOCK_TTL_SECONDS,
+    { failClosed: true },
   );
   if (!lock.acquired) {
     return null;
@@ -226,7 +227,7 @@ export async function runScheduledIdpSyncTick(
       services.budgetEngine,
       services.config,
       services.idpDirectorySync,
-      { syncAllSources: true },
+      { syncAllSources: true, lockAlreadyHeld: true },
     );
   } finally {
     await services.budgetEngine.releaseDistributedLock(IDP_AUTO_SYNC_LOCK_JOB, lock.token);

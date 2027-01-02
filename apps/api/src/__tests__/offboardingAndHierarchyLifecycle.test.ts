@@ -212,7 +212,7 @@ async function enrollDevice(
   const dpop = await createDpopProof({
     keyPair,
     method: 'POST',
-    url: 'http://localhost/api/v1/broker/device/complete',
+    url: `${built.services.config.controlPlaneHost}/api/v1/broker/device/complete`,
   });
   const completeRes = await built.app.inject({
     method: 'POST',
@@ -445,6 +445,7 @@ describe('Enterprise Anti-Fraud, Offboarding Lifecycle, Safe Hierarchy Deletion 
         name: 'Lead Admin Automation PAT',
         role: 'org_admin',
         scopes: ['*'],
+        expiresInDays: 30,
       },
     });
     expect(patRes.statusCode).toBe(201);
@@ -1565,10 +1566,14 @@ describe('Enterprise Anti-Fraud, Offboarding Lifecycle, Safe Hierarchy Deletion 
       payload: { allowedCidrs: ['10.0.0.0/8'] },
     });
     expect(narrowRes.statusCode).toBe(200);
-    expect(redis.kv.get(`agy:revoked:sa:${narrowSaId}`)).toBe('1');
+    // Narrowing an active SA updates revoked_before (invalidating pre-edit JWTs without
+    // setting a boolean agy:revoked:sa tombstone that would block freshly minted tokens).
+    expect(redis.kv.get(`agy:revoked:sa:${narrowSaId}`)).toBeUndefined();
     const saRedisRec = JSON.parse(redis.kv.get(`agy:user_id:sa:${narrowSaId}`)!) as {
       allowed_cidrs: string[];
+      revoked_before: string | null;
     };
+    expect(saRedisRec.revoked_before).toBeTruthy();
     expect(saRedisRec.allowed_cidrs).toEqual(['10.0.0.0/8']);
 
     // Redis error during SA budget policy sync MUST NOT be swallowed (returns 503 fail-closed)

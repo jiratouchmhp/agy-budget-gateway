@@ -146,9 +146,9 @@ async function createTestApp(overrides: Parameters<typeof loadConfig>[0] = {}): 
 
 describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => {
   // -------------------------------------------------------------------------
-  // 1. All 16 Composite DB Indexes (SQLite + PG Parity) & Probe Exclusion
+  // 1. All 15 Composite DB Indexes (SQLite + PG Parity) & Probe Exclusion
   // -------------------------------------------------------------------------
-  it('creates all 16 composite indexes in SQLite and declares matching indexes in PostgreSQL DDL', async () => {
+  it('creates all 15 composite indexes in SQLite and declares matching indexes in PostgreSQL DDL', async () => {
     const repo = new SqliteControlPlaneRepository(':memory:');
     await repo.init();
     cleanups.push(() => repo.close());
@@ -165,7 +165,6 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
       'idx_users_bu_status',
       'idx_users_team_status',
       'idx_users_status',
-      'idx_users_idp_provider_subject',
       'idx_users_lower_email',
       'idx_topups_status_created',
       'idx_topups_scope',
@@ -191,7 +190,6 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
       'idx_pg_users_bu_status',
       'idx_pg_users_team_status',
       'idx_pg_users_status',
-      'idx_pg_users_idp_provider_subject',
       'idx_pg_users_lower_email',
       'idx_pg_topups_status_created',
       'idx_pg_topups_scope',
@@ -210,6 +208,9 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
         `CREATE INDEX IF NOT EXISTS ${idxName}`,
       );
     }
+    // Duplicate non-unique (idp_provider, idp_subject) indexes were intentionally dropped
+    expect(sqliteIndexNames.has('idx_users_idp_provider_subject')).toBe(false);
+    expect(pgSource).toContain('DROP INDEX IF EXISTS idx_pg_users_idp_provider_subject');
   });
 
   it('excludes synthetic __agy_probe_* rows from getRunawayBurstOutliers, getDailySpendSeries, and getModelSpendBreakdown', async () => {
@@ -607,14 +608,14 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { cookie: adminCookie, 'x-agy-csrf': '1' },
-      payload: { name: 'FinOps Export Bot', role: 'org_admin', scopes: ['finops:read'] },
+      payload: { name: 'FinOps Export Bot', role: 'org_admin', scopes: ['finops:read'], expiresInDays: 30 },
     });
     expect(tok1.statusCode).toBe(201);
     const tok2 = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { cookie: adminCookie, 'x-agy-csrf': '1' },
-      payload: { name: 'CI Audit Poller', role: 'org_admin', scopes: ['audit:read'] },
+      payload: { name: 'CI Audit Poller', role: 'org_admin', scopes: ['audit:read'], expiresInDays: 30 },
     });
     expect(tok2.statusCode).toBe(201);
 
@@ -950,7 +951,7 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
       .mockResolvedValueOnce({ acquired: false, token: null });
     const lockedTick = await runScheduledIdpSyncTick(built.services, { force: true });
     expect(lockedTick).toBeNull();
-    expect(lockSpy).toHaveBeenCalledWith('idp_auto_sync', 600);
+    expect(lockSpy).toHaveBeenCalledWith('idp_auto_sync', 600, { failClosed: true });
     expect(syncSpy).not.toHaveBeenCalled();
   });
 

@@ -312,6 +312,7 @@ GATEWAY_URL="$(state_field gatewayUrl)"
 BROKER_URL="$(state_field brokerUrl)"
 SETUP_BASE_URL="$(state_field setupBaseUrl)"
 ADMIN_COOKIE="$(state_field adminCookie)"
+RELAY_SECRET="$(state_field relaySecret)"
 echo "[OK] Local CP=${CP_URL} Gateway=${GATEWAY_URL}"
 
 # ------------------------------------------------------------------------------
@@ -543,6 +544,7 @@ for BMODE in broker mtls direct_paygo; do
   curl -fsSL \
     -H "Cookie: ${ADMIN_COOKIE}" \
     -H "X-AGY-Broker-Relay: 1" \
+    -H "X-AGY-Relay-Secret: ${RELAY_SECRET}" \
     "${CP_URL}/api/v1/ops/mdm-bundle/linux?${QUERY}" \
     -o "${BUNDLE_JSON}"
 

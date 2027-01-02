@@ -645,6 +645,7 @@ describe('Wave 2 Enterprise Capabilities Integration Suite', () => {
         scopeId: dev.userId,
         requestedUsd: 150,
         durationDays: 7,
+        targetPeriod: 'monthly',
         justification: 'Benchmarking workload exceeding team manager ceiling',
       },
     });

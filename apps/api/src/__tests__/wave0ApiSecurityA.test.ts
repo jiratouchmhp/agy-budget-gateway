@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,10 @@ import { createEvalTestOrg, iapHeaders, jsonResponse } from './fixtures/evalOrg.
 const openApps: BuiltApp[] = [];
 const tempDirs: string[] = [];
 const savedEnv = new Map<string, string | undefined>();
+const TEST_BROKER_SIGNING_KEY_PEM = crypto
+  .generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  .privateKey.export({ type: 'pkcs8', format: 'pem' })
+  .toString();
 
 function setEnv(key: string, value: string | undefined): void {
   if (!savedEnv.has(key)) {
@@ -662,8 +667,14 @@ describe('Wave 0 Worker B API Security Hardening', () => {
       expect(loadConfig({ nodeEnv: 'test', authMode: 'gcp_identity' }).enableGatewaySimulator).toBe(
         false,
       );
+      expect(() => loadConfig({ nodeEnv: 'production', authMode: 'dev_open' })).toThrow();
       expect(
-        loadConfig({ nodeEnv: 'production', authMode: 'dev_open' }).enableGatewaySimulator,
+        loadConfig({
+          nodeEnv: 'production',
+          authMode: 'dev_open',
+          allowInsecureDevOpenInProd: true,
+          trustIapHeaders: true,
+        }).enableGatewaySimulator,
       ).toBe(false);
     });
 
@@ -732,6 +743,7 @@ describe('Wave 0 Worker B API Security Hardening', () => {
         sqlitePath: path.join(prodDir, 'p.db'),
         authMode: 'local_pilot',
         sessionSecret: 'wave0-prod-session-secret-0123456789abcdef',
+        brokerSigningPrivateKeyPem: TEST_BROKER_SIGNING_KEY_PEM,
         seedMode: 'bootstrap',
         bootstrapAdminEmail: 'admin@acme.example',
         enableGatewaySimulator: false,
@@ -758,6 +770,7 @@ describe('Wave 0 Worker B API Security Hardening', () => {
         sqlitePath: path.join(prodOnDir, 'p.db'),
         authMode: 'local_pilot',
         sessionSecret: 'wave0-prod-session-secret-0123456789abcdef',
+        brokerSigningPrivateKeyPem: TEST_BROKER_SIGNING_KEY_PEM,
         seedMode: 'bootstrap',
         bootstrapAdminEmail: 'admin@acme.example',
         enableGatewaySimulator: true,

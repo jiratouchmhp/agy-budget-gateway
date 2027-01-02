@@ -684,6 +684,8 @@ export interface TopUpGrant {
   requestId?: string;
   amountUsd: number;
   expiresAt: string;
+  /** Whether this grant boosts the daily cap (`'daily'`) or monthly pool/ceiling (`'monthly'`). */
+  targetPeriod?: TopUpTargetPeriod | null;
 }
 
 export interface BudgetPolicy {
@@ -1828,7 +1830,9 @@ export interface UpdateOpsSettingsInput {
 
 export interface TopUpRequest {
   requestId: string;
-  requesterUserId: string;
+  requesterUserId: string | null;
+  /** Immutable actor user ID who originally submitted this request (for SoD enforcement). */
+  submittedByUserId?: string | null;
   requesterEmail: string;
   requesterName: string;
   scopeType: TopUpScopeType;

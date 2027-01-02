@@ -14,12 +14,19 @@ const BASE32_LOOKUP: Record<string, number> = Object.fromEntries(
 
 // Unambiguous 32-character alphabet (no 0/O/1/I) for human-readable recovery codes (exact 5-bit uniform sampling)
 const RECOVERY_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-const RECOVERY_CODE_HASH_PREFIX = 'agy-mfa-recovery-v1:';
+const RECOVERY_CODE_CHAR_LENGTH = 16; // 16 * 5 = 80 bits of entropy (XXXX-XXXX-XXXX-XXXX)
+const RECOVERY_CODE_HASH_PREFIX_V1 = 'agy-mfa-recovery-v1:';
+export const RECOVERY_CODE_HASH_VERSION_V2 = 'v2:';
+const RECOVERY_HKDF_SALT = Buffer.from('agy-mfa-recovery-hmac-salt-v2', 'utf8');
+const RECOVERY_HKDF_INFO = Buffer.from('agy-mfa-recovery-hmac-key-v2', 'utf8');
 
-const TOTP_CIPHER_VERSION = 'v1';
-const TOTP_AAD = Buffer.from('agy-totp-secret-v1', 'utf8');
+const TOTP_CIPHER_VERSION_V1 = 'v1';
+const TOTP_CIPHER_VERSION_V2 = 'v2';
+const TOTP_AAD_V1 = Buffer.from('agy-totp-secret-v1', 'utf8');
 const TOTP_HKDF_SALT = Buffer.from('agy-totp-aes256gcm-salt-v1', 'utf8');
 const TOTP_HKDF_INFO = Buffer.from('agy-totp-mfa-secret-key', 'utf8');
+
+let warnedFallbackMfaKeyInProd = false;
 
 export interface TotpVerifyOptions {
   timestampMs?: number;
@@ -242,18 +249,21 @@ export function verifyTotpCode(
 }
 
 /**
- * Generates `count` (default 8) readable single-use MFA backup recovery codes formatted as `XXXX-XXXX`.
+ * Generates `count` (default 8) readable single-use MFA backup recovery codes formatted as
+ * `XXXX-XXXX-XXXX-XXXX` (16 characters from a 32-char unambiguous alphabet = 80 bits of entropy).
  */
 export function generateRecoveryCodes(count = MFA_RECOVERY_CODE_COUNT): string[] {
   const safeCount = Math.max(1, Math.min(20, Math.floor(count)));
   const codes = new Set<string>();
   while (codes.size < safeCount) {
-    const bytes = crypto.randomBytes(8);
+    const bytes = crypto.randomBytes(RECOVERY_CODE_CHAR_LENGTH);
     let chars = '';
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < RECOVERY_CODE_CHAR_LENGTH; i += 1) {
       chars += RECOVERY_CODE_ALPHABET[bytes[i] & 31];
     }
-    codes.add(`${chars.slice(0, 4)}-${chars.slice(4, 8)}`);
+    codes.add(
+      `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`,
+    );
   }
   return Array.from(codes);
 }
@@ -265,48 +275,120 @@ export function normalizeRecoveryCode(code: string): string {
   return code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+function deriveRecoveryHmacKey(secretKey: string): Buffer {
+  const ikm = Buffer.from(secretKey, 'utf8');
+  if (ikm.length === 0) {
+    throw new Error('Encryption key is required to derive MFA recovery code HMAC key');
+  }
+  return Buffer.from(
+    crypto.hkdfSync('sha256', ikm, RECOVERY_HKDF_SALT, RECOVERY_HKDF_INFO, 32),
+  );
+}
+
 /**
- * Computes a deterministic SHA-256 hex digest of a normalized single-use MFA recovery code
- * suitable for at-rest storage in `users.mfa_recovery_codes_json`.
+ * Computes the legacy unsalted SHA-256 hex digest of a normalized recovery code.
+ * Retained strictly for seamless verification of pre-v2 recovery codes during migration.
  */
-export function hashRecoveryCode(code: string): string {
+export function hashLegacyRecoveryCode(code: string): string {
   const normalized = normalizeRecoveryCode(code);
   if (!normalized) {
     throw new Error('Recovery code cannot be empty');
   }
   return crypto
     .createHash('sha256')
-    .update(`${RECOVERY_CODE_HASH_PREFIX}${normalized}`)
+    .update(`${RECOVERY_CODE_HASH_PREFIX_V1}${normalized}`)
     .digest('hex');
 }
 
 /**
- * Constant-time verification of a single-use MFA recovery code against a list of stored SHA-256
- * hashes. Returns `{ matched: true, matchedHash, remainingHashes }` with the consumed hash removed
- * on match, or `{ matched: false, matchedHash: null, remainingHashes }` on mismatch.
+ * Computes a keyed HMAC-SHA256 digest (`v2:<hex>`) of a normalized single-use MFA recovery code
+ * using an HKDF subkey derived from `hmacKey` (`MFA_ENCRYPTION_KEY` or `SESSION_SECRET`).
+ */
+export function hashRecoveryCodeV2(code: string, hmacKey: string): string {
+  const normalized = normalizeRecoveryCode(code);
+  if (!normalized) {
+    throw new Error('Recovery code cannot be empty');
+  }
+  const derivedKey = deriveRecoveryHmacKey(hmacKey);
+  const digest = crypto.createHmac('sha256', derivedKey).update(normalized, 'utf8').digest('hex');
+  return `${RECOVERY_CODE_HASH_VERSION_V2}${digest}`;
+}
+
+/**
+ * Computes a digest of a normalized single-use MFA recovery code.
+ * When `hmacKey` is supplied, emits the keyed HMAC-SHA256 `v2:<hex>` digest; otherwise emits
+ * the legacy unsalted SHA-256 hex digest for backwards compatibility with legacy callers.
+ */
+export function hashRecoveryCode(code: string, hmacKey?: string): string {
+  if (hmacKey && hmacKey.trim().length > 0) {
+    return hashRecoveryCodeV2(code, hmacKey);
+  }
+  return hashLegacyRecoveryCode(code);
+}
+
+/**
+ * Computes candidate stored recovery-code hashes (`v2:` under primary key, `v2:` under any
+ * fallback rotation key, plus legacy v1 SHA-256) for seamless verification and migration.
+ */
+export function computeCandidateRecoveryCodeHashes(
+  code: string,
+  config: Pick<AppConfig, 'mfaEncryptionKey'> & Partial<Pick<AppConfig, 'nodeEnv'>>,
+  sessionSecret: string,
+): string[] {
+  const normalized = normalizeRecoveryCode(code);
+  if (!normalized) return [];
+  const { primaryKey, fallbackKeys } = resolveMfaEncryptionKeys(config, sessionSecret);
+  const candidates = new Set<string>();
+  if (primaryKey) {
+    candidates.add(hashRecoveryCodeV2(normalized, primaryKey));
+  }
+  for (const fallback of fallbackKeys) {
+    if (fallback) {
+      candidates.add(hashRecoveryCodeV2(normalized, fallback));
+    }
+  }
+  candidates.add(hashLegacyRecoveryCode(normalized));
+  return Array.from(candidates);
+}
+
+/**
+ * Constant-time verification of a single-use MFA recovery code against a list of stored
+ * hashes (supporting keyed `v2:` HMAC-SHA256 digests and legacy unsalted SHA-256 digests).
  */
 export function verifyAndConsumeRecoveryCode(
   code: string,
   hashedList: readonly string[],
+  options?: { hmacKey?: string; fallbackKeys?: readonly string[] },
 ): RecoveryCodeConsumeResult {
   const normalized = normalizeRecoveryCode(code);
   if (!normalized || hashedList.length === 0) {
     return { matched: false, matchedHash: null, remainingHashes: [...hashedList] };
   }
-  const candidateHash = hashRecoveryCode(normalized);
-  const candidateBuf = Buffer.from(candidateHash, 'utf8');
+  const candidateHashes = new Set<string>();
+  if (options?.hmacKey && options.hmacKey.trim().length > 0) {
+    candidateHashes.add(hashRecoveryCodeV2(normalized, options.hmacKey));
+  }
+  for (const fk of options?.fallbackKeys ?? []) {
+    if (fk && fk.trim().length > 0) {
+      candidateHashes.add(hashRecoveryCodeV2(normalized, fk));
+    }
+  }
+  candidateHashes.add(hashLegacyRecoveryCode(normalized));
+  const candidateBufs = Array.from(candidateHashes).map((h) => Buffer.from(h, 'utf8'));
   let matchedIndex = -1;
 
   for (let i = 0; i < hashedList.length; i += 1) {
     const stored = hashedList[i];
     if (typeof stored !== 'string' || stored.length === 0) continue;
     const storedBuf = Buffer.from(stored, 'utf8');
-    if (
-      storedBuf.length === candidateBuf.length &&
-      crypto.timingSafeEqual(storedBuf, candidateBuf) &&
-      matchedIndex === -1
-    ) {
-      matchedIndex = i;
+    for (const candidateBuf of candidateBufs) {
+      if (
+        storedBuf.length === candidateBuf.length &&
+        crypto.timingSafeEqual(storedBuf, candidateBuf) &&
+        matchedIndex === -1
+      ) {
+        matchedIndex = i;
+      }
     }
   }
 
@@ -326,7 +408,7 @@ export function verifyAndConsumeRecoveryCode(
  * (preferred when configured) and `sessionSecret` (dual-key fallback for smooth key rotation).
  */
 export function resolveMfaEncryptionKeys(
-  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  config: Pick<AppConfig, 'mfaEncryptionKey'> & Partial<Pick<AppConfig, 'nodeEnv'>>,
   sessionSecret: string,
 ): { primaryKey: string; fallbackKeys: string[] } {
   const dedicated = sanitizeSecretValue(config.mfaEncryptionKey);
@@ -337,6 +419,12 @@ export function resolveMfaEncryptionKeys(
       fallbackKeys:
         fallbackSession && fallbackSession !== dedicated ? [fallbackSession] : [],
     };
+  }
+  if (config.nodeEnv === 'production' && !warnedFallbackMfaKeyInProd) {
+    warnedFallbackMfaKeyInProd = true;
+    console.warn(
+      '[MFA] MFA_ENCRYPTION_KEY is not configured in production; deriving TOTP/recovery-code keys from SESSION_SECRET. Configure a dedicated MFA_ENCRYPTION_KEY for cryptographic key separation.',
+    );
   }
   return {
     primaryKey: fallbackSession,
@@ -354,33 +442,60 @@ function deriveAes256Key(secretKey: string): Buffer {
   );
 }
 
+function buildTotpAadV2(userId: string): Buffer {
+  return Buffer.from(`agy-totp-secret-v2:${userId.trim()}`, 'utf8');
+}
+
 /**
  * Encrypts a Base32 TOTP secret at rest using AES-256-GCM with an HKDF key derived from
  * `MFA_ENCRYPTION_KEY` (or `SESSION_SECRET` when no dedicated MFA key is set).
+ * When `userId` is provided, emits `v2:` with `userId` bound into the GCM AAD to prevent
+ * cross-account ciphertext transplantation.
  */
-export function encryptTotpSecret(secretBase32: string, encryptionKey: string): string {
+export function encryptTotpSecret(
+  secretBase32: string,
+  encryptionKey: string,
+  userId?: string,
+): string {
   const key = deriveAes256Key(encryptionKey);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(TOTP_AAD);
+  const trimmedUserId = userId?.trim() ?? '';
+  const version = trimmedUserId ? TOTP_CIPHER_VERSION_V2 : TOTP_CIPHER_VERSION_V1;
+  cipher.setAAD(trimmedUserId ? buildTotpAadV2(trimmedUserId) : TOTP_AAD_V1);
   const ciphertext = Buffer.concat([
     cipher.update(secretBase32.trim().toUpperCase(), 'utf8'),
     cipher.final(),
   ]);
   const authTag = cipher.getAuthTag();
   return [
-    TOTP_CIPHER_VERSION,
+    version,
     iv.toString('base64url'),
     authTag.toString('base64url'),
     ciphertext.toString('base64url'),
   ].join(':');
 }
 
-function decryptTotpSecretSingleKey(encrypted: string, encryptionKey: string): string | null {
+function decryptTotpSecretSingleKey(
+  encrypted: string,
+  encryptionKey: string,
+  userId?: string,
+): { plaintext: string; usedLegacyVersion: boolean } | null {
   const trimmed = encrypted.trim();
   if (!trimmed || !encryptionKey.trim()) return null;
   const parts = trimmed.split(':');
-  if (parts.length !== 4 || parts[0] !== TOTP_CIPHER_VERSION) {
+  if (parts.length !== 4) return null;
+  const version = parts[0];
+  let aad: Buffer;
+  let usedLegacyVersion = false;
+  if (version === TOTP_CIPHER_VERSION_V2) {
+    const trimmedUserId = userId?.trim() ?? '';
+    if (!trimmedUserId) return null;
+    aad = buildTotpAadV2(trimmedUserId);
+  } else if (version === TOTP_CIPHER_VERSION_V1) {
+    aad = TOTP_AAD_V1;
+    usedLegacyVersion = true;
+  } else {
     return null;
   }
   try {
@@ -392,12 +507,12 @@ function decryptTotpSecretSingleKey(encrypted: string, encryptionKey: string): s
       return null;
     }
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(TOTP_AAD);
+    decipher.setAAD(aad);
     decipher.setAuthTag(authTag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString(
-      'utf8',
-    );
-    return plaintext.trim() || null;
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
+      .toString('utf8')
+      .trim();
+    return plaintext ? { plaintext, usedLegacyVersion } : null;
   } catch {
     return null;
   }
@@ -406,16 +521,18 @@ function decryptTotpSecretSingleKey(encrypted: string, encryptionKey: string): s
 /**
  * Decrypts a stored AES-256-GCM TOTP secret with optional dual-key fallback (e.g. trying
  * `MFA_ENCRYPTION_KEY` first and falling back to `SESSION_SECRET` during key rotation).
- * Returns `null` if tampered or invalid under all supplied keys.
+ * Supports both `v2:` (userId-bound AAD) and legacy `v1:` ciphertexts.
+ * Returns `null` if tampered, bound to a different user, or invalid under all supplied keys.
  */
 export function decryptTotpSecret(
   encrypted: string,
   primaryKey: string,
   fallbackKeyOrKeys?: string | readonly string[],
+  userId?: string,
 ): string | null {
-  const primaryResult = decryptTotpSecretSingleKey(encrypted, primaryKey);
+  const primaryResult = decryptTotpSecretSingleKey(encrypted, primaryKey, userId);
   if (primaryResult !== null) {
-    return primaryResult;
+    return primaryResult.plaintext;
   }
   const fallbacks =
     typeof fallbackKeyOrKeys === 'string'
@@ -425,9 +542,9 @@ export function decryptTotpSecret(
         : [];
   for (const fallback of fallbacks) {
     if (!fallback || fallback === primaryKey) continue;
-    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback);
+    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback, userId);
     if (decrypted !== null) {
-      return decrypted;
+      return decrypted.plaintext;
     }
   }
   return null;
@@ -435,25 +552,35 @@ export function decryptTotpSecret(
 
 /**
  * Decrypts a TOTP secret using `config.mfaEncryptionKey` with automatic fallback to `sessionSecret`,
- * reporting whether the fallback key was used (so callers can opportunistically re-encrypt).
+ * reporting whether the fallback key or legacy `v1:` envelope was used (so callers can
+ * opportunistically re-encrypt under `v2:` + primary key).
  */
 export function decryptTotpSecretWithConfig(
   encrypted: string,
-  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  config: Pick<AppConfig, 'mfaEncryptionKey'> & Partial<Pick<AppConfig, 'nodeEnv'>>,
   sessionSecret: string,
-): { secretBase32: string | null; usedFallbackKey: boolean } {
+  userId?: string,
+): { secretBase32: string | null; usedFallbackKey: boolean; usedLegacyVersion: boolean } {
   const { primaryKey, fallbackKeys } = resolveMfaEncryptionKeys(config, sessionSecret);
-  const direct = decryptTotpSecretSingleKey(encrypted, primaryKey);
+  const direct = decryptTotpSecretSingleKey(encrypted, primaryKey, userId);
   if (direct !== null) {
-    return { secretBase32: direct, usedFallbackKey: false };
+    return {
+      secretBase32: direct.plaintext,
+      usedFallbackKey: false,
+      usedLegacyVersion: direct.usedLegacyVersion,
+    };
   }
   for (const fallback of fallbackKeys) {
-    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback);
+    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback, userId);
     if (decrypted !== null) {
-      return { secretBase32: decrypted, usedFallbackKey: true };
+      return {
+        secretBase32: decrypted.plaintext,
+        usedFallbackKey: true,
+        usedLegacyVersion: decrypted.usedLegacyVersion,
+      };
     }
   }
-  return { secretBase32: null, usedFallbackKey: false };
+  return { secretBase32: null, usedFallbackKey: false, usedLegacyVersion: false };
 }
 
 /**

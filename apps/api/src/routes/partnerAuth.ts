@@ -22,11 +22,22 @@ import {
 } from '@agy/shared';
 import { resolveEffectiveExtensionPublisherId, type AppConfig } from '../config.js';
 import { BrokerCryptoError, generateOpaqueToken } from '../services/brokerCrypto.js';
-import { runPartnerLiveConnectionTest } from '../services/idpLiveTest.js';
+import {
+  MIN_PARTNER_HMAC_SECRET_BYTES,
+  PARTNER_SECRET_ENV_PREFIXES,
+  isAllowedPartnerSecretEnvVar,
+  isPartnerSecretInJsonMap,
+  resolvePartnerHmacSecretWithSource,
+  runPartnerLiveConnectionTest,
+} from '../services/idpLiveTest.js';
 import { buildSessionCookieHeader, createSessionToken } from '../services/sessionAuth.js';
-import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
+import {
+  assertSafePublicHttpsUrlWithDns,
+  safeFetchPublicHttps,
+} from '../services/ssrfGuard.js';
 import {
   buildEnrollmentDeepLinks,
+  isAuthenticatedBrokerRelay,
   isCohortExpired,
   parseOrReply,
   recordAdminAudit,
@@ -35,6 +46,7 @@ import {
 } from './context.js';
 
 const PARTNER_ASSERTION_MAX_TTL_SECONDS = 300;
+const PARTNER_ASSERTION_CLOCK_SKEW_SECONDS = 60;
 const PARTNER_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PARTNER_SSO_CODE_TTL_MS = 60 * 1000; // 60 seconds single-use browser SSO code
 const PARTNER_JWKS_TIMEOUT_MS = 8_000;
@@ -61,10 +73,10 @@ function getPartnerJwksCache(fetchImpl: PartnerFetchFn): Map<string, CachedPartn
 
 async function getCachedPartnerJwks(
   jwksUrl: string,
-  fetchImpl: PartnerFetchFn,
-  options: { forceRefresh?: boolean } = {},
+  customFetchImpl: PartnerFetchFn | undefined,
+  options: { forceRefresh?: boolean; skipDnsLookup?: boolean } = {},
 ): Promise<{ jwks: ReturnType<typeof createLocalJWKSet>; fromCache: boolean }> {
-  const cache = getPartnerJwksCache(fetchImpl);
+  const cache = getPartnerJwksCache(customFetchImpl ?? fetch);
   const nowMs = Date.now();
   if (!options.forceRefresh) {
     const existing = cache.get(jwksUrl);
@@ -74,10 +86,17 @@ async function getCachedPartnerJwks(
       return { jwks: existing.jwks, fromCache: true };
     }
   }
-  const jwksRes = await fetchImpl(jwksUrl, {
-    method: 'GET',
-    signal: AbortSignal.timeout(PARTNER_JWKS_TIMEOUT_MS),
-  });
+  const jwksRes = await safeFetchPublicHttps(
+    jwksUrl,
+    { method: 'GET' },
+    {
+      fetchImpl: customFetchImpl,
+      skipDnsLookup: options.skipDnsLookup,
+      timeoutMs: PARTNER_JWKS_TIMEOUT_MS,
+      maxBytes: 1024 * 1024,
+      label: 'Partner JWKS URL',
+    },
+  );
   if (!jwksRes.ok) {
     throw new PartnerAuthError(
       `Failed to fetch partner JWKS (HTTP ${jwksRes.status})`,
@@ -146,41 +165,44 @@ function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
   return proto === 'https' || req.protocol === 'https';
 }
 
-function isRelayRequest(req: FastifyRequest): boolean {
-  const raw = req.headers['x-agy-broker-relay'];
-  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
-  return val === '1' || val === 'true';
-}
-
 function extractBearerToken(req: FastifyRequest): string {
   const raw = req.headers.authorization;
   const header = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
   return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
 }
 
-function resolvePartnerHmacSecret(
+function validatePartnerSecretEnvVarForConfig(
   secretEnvVar: string,
   config: Pick<AppConfig, 'partnerHmacSecretsJson'>,
-): string | null {
+): { ok: true } | { ok: false; code: string; message: string } {
   const key = secretEnvVar.trim();
-  if (!key) return null;
-
-  if (config.partnerHmacSecretsJson) {
-    try {
-      const parsed = JSON.parse(config.partnerHmacSecretsJson) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const val = parsed[key];
-        if (typeof val === 'string' && val.trim().length > 0) {
-          return val.trim();
-        }
-      }
-    } catch {
-      // Ignore malformed JSON map and fall back to process.env
-    }
+  if (!key) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'secretEnvVar is required when verificationMethod is hmac_secret',
+    };
   }
-
-  const envVal = process.env[key];
-  return typeof envVal === 'string' && envVal.trim().length > 0 ? envVal.trim() : null;
+  const inJsonMap = isPartnerSecretInJsonMap(key, config.partnerHmacSecretsJson);
+  if (!inJsonMap && !isAllowedPartnerSecretEnvVar(key)) {
+    return {
+      ok: false,
+      code: 'INVALID_SECRET_ENV_VAR',
+      message: `Partner secretEnvVar '${key}' is disallowed; store it in PARTNER_HMAC_SECRETS_JSON or use one of the allowed prefixes: ${PARTNER_SECRET_ENV_PREFIXES.join(', ')}`,
+    };
+  }
+  const resolved = resolvePartnerHmacSecretWithSource(key, config.partnerHmacSecretsJson);
+  if (!resolved.ok && (resolved.reason === 'too_short' || resolved.reason === 'placeholder')) {
+    return {
+      ok: false,
+      code: 'PARTNER_SECRET_WEAK',
+      message:
+        resolved.reason === 'too_short'
+          ? `Partner HMAC secret '${key}' must be at least ${MIN_PARTNER_HMAC_SECRET_BYTES} bytes`
+          : `Partner HMAC secret '${key}' contains a placeholder value`,
+    };
+  }
+  return { ok: true };
 }
 
 function validatePublicKeyPem(pem: string): crypto.KeyObject {
@@ -300,8 +322,10 @@ export async function verifyPartnerAssertion(
           500,
         );
       }
-      const fetchImpl = services.oidcFetchImpl ?? fetch;
-      const fetched = await getCachedPartnerJwks(partner.jwksUrl, fetchImpl);
+      const skipDns = services.config.nodeEnv === 'test';
+      const fetched = await getCachedPartnerJwks(partner.jwksUrl, services.oidcFetchImpl, {
+        skipDnsLookup: skipDns,
+      });
       try {
         const verified = await jwtVerify(token, fetched.jwks, {
           issuer: partner.issuer,
@@ -314,8 +338,9 @@ export async function verifyPartnerAssertion(
           throw verifyErr;
         }
         // Key rotation fallback: force refresh cached JWKS once before failing
-        const refreshed = await getCachedPartnerJwks(partner.jwksUrl, fetchImpl, {
+        const refreshed = await getCachedPartnerJwks(partner.jwksUrl, services.oidcFetchImpl, {
           forceRefresh: true,
+          skipDnsLookup: skipDns,
         });
         const verified = await jwtVerify(token, refreshed.jwks, {
           issuer: partner.issuer,
@@ -341,15 +366,32 @@ export async function verifyPartnerAssertion(
       payload = verified.payload;
     } else {
       const secretRef = partner.secretEnvVar ?? '';
-      const rawSecret = resolvePartnerHmacSecret(secretRef, services.config);
-      if (!rawSecret) {
+      const resolvedSecret = resolvePartnerHmacSecretWithSource(
+        secretRef,
+        services.config.partnerHmacSecretsJson,
+      );
+      if (!resolvedSecret.ok) {
+        if (resolvedSecret.reason === 'disallowed_env_var') {
+          throw new PartnerAuthError(
+            `Partner HMAC secretEnvVar '${secretRef}' is not in an allowed prefix or PARTNER_HMAC_SECRETS_JSON`,
+            'INVALID_SECRET_ENV_VAR',
+            500,
+          );
+        }
+        if (resolvedSecret.reason === 'too_short' || resolvedSecret.reason === 'placeholder') {
+          throw new PartnerAuthError(
+            `Partner HMAC secret '${secretRef}' does not meet the minimum ${MIN_PARTNER_HMAC_SECRET_BYTES}-byte non-placeholder requirement`,
+            'PARTNER_SECRET_WEAK',
+            500,
+          );
+        }
         throw new PartnerAuthError(
           `Partner HMAC secret '${secretRef}' is not configured in environment`,
           'PARTNER_SECRET_MISSING',
           500,
         );
       }
-      const secretKey = new TextEncoder().encode(rawSecret);
+      const secretKey = new TextEncoder().encode(resolvedSecret.secret);
       const verified = await jwtVerify(token, secretKey, {
         issuer: partner.issuer,
         audience: partner.audience,
@@ -385,6 +427,14 @@ export async function verifyPartnerAssertion(
     throw new PartnerAuthError(
       `Partner assertion lifetime (${exp - iat}s) exceeds maximum allowed ${PARTNER_ASSERTION_MAX_TTL_SECONDS}s`,
       'ASSERTION_TTL_EXCEEDED',
+      401,
+    );
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (iat > nowSec + PARTNER_ASSERTION_CLOCK_SKEW_SECONDS) {
+    throw new PartnerAuthError(
+      'Partner assertion iat claim is too far in the future',
+      'ASSERTION_IAT_IN_FUTURE',
       401,
     );
   }
@@ -428,12 +478,19 @@ export async function verifyPartnerAssertion(
     );
   }
 
-  // Extract citizen identifier strictly into an HMAC-SHA256 hash; raw ID is never persisted
+  // Extract citizen identifier strictly into an HMAC-SHA256 hash; raw ID is never persisted.
+  // Domain-separate `sub` by partnerId (`partner:<partnerId>:<sub>`) so colliding subjects across
+  // partners can never resolve to the same citizenIdHash.
   const primaryClaim = partner.citizenIdClaim?.trim() || 'pid';
-  const rawCitizenId =
-    extractNonEmptyClaimString(payload, primaryClaim) ||
-    extractNonEmptyClaimString(payload, 'citizen_id_hash') ||
-    extractNonEmptyClaimString(payload, 'sub');
+  const primaryClaimVal = extractNonEmptyClaimString(payload, primaryClaim);
+  const citizenHashClaimVal = extractNonEmptyClaimString(payload, 'citizen_id_hash');
+  const subClaimVal = extractNonEmptyClaimString(payload, 'sub');
+  const rawCitizenId = primaryClaimVal
+    ? primaryClaim === 'sub'
+      ? `partner:${partner.partnerId}:${primaryClaimVal}`
+      : primaryClaimVal
+    : citizenHashClaimVal ||
+      (subClaimVal ? `partner:${partner.partnerId}:${subClaimVal}` : '');
   if (!rawCitizenId) {
     throw new PartnerAuthError(
       `Partner assertion is missing citizen identity claim '${primaryClaim}'`,
@@ -491,10 +548,28 @@ async function resolveOrProvisionPartnerCitizen(
   let effectiveEmail = verified.email;
 
   // 1. Strict 1-Citizen = 1-Grant lookup by HMAC citizenIdHash BEFORE email.
-  // SEC-01: Never link a partner assertion by email to an org_admin, bu_admin, team_manager,
-  // enterprise staff, or different-partner account. Only link by email when the existing user
-  // is already a developer provisioned by this exact partner (`partner:<partnerId>:*`).
-  let user = await services.repo.getUserByCitizenIdHash(verified.citizenIdHash);
+  // Scope citizenIdHash matches strictly to `role === 'developer'` owned by this exact partner
+  // (`partner:<partnerId>:*`) so a partner assertion can never sign into a privileged user or
+  // another partner's citizen account.
+  let user: User | null = null;
+  const byCitizenHash = await services.repo.getUserByCitizenIdHash(verified.citizenIdHash);
+  if (byCitizenHash) {
+    if (byCitizenHash.role !== 'developer') {
+      throw new PartnerAuthError(
+        'Partner assertion cannot authenticate as a non-developer account',
+        'PARTNER_ACCOUNT_ROLE_FORBIDDEN',
+        403,
+      );
+    }
+    if (!byCitizenHash.idpSubject.startsWith(partnerSubjectPrefix)) {
+      throw new PartnerAuthError(
+        'Citizen identity belongs to a different partner federation',
+        'PARTNER_SUBJECT_SCOPE_MISMATCH',
+        403,
+      );
+    }
+    user = byCitizenHash;
+  }
   if (!user) {
     const byEmail = await services.repo.getUserByEmail(verified.email);
     if (byEmail) {
@@ -559,9 +634,16 @@ async function resolveOrProvisionPartnerCitizen(
   const allowedTeamIds = (verified.partner.allowedTeamIds ?? [])
     .map((id) => id.trim())
     .filter((id) => id.length > 0);
+  if (allowedTeamIds.length === 0 && !verified.partner.defaultTeamId) {
+    throw new PartnerAuthError(
+      `Partner federation '${verified.partner.partnerId}' must configure defaultTeamId or allowedTeamIds before provisioning users`,
+      'PARTNER_TEAM_SCOPE_REQUIRED',
+      403,
+    );
+  }
   const explicitTeamId = verified.claimTeamId || requestedTeamId?.trim() || null;
 
-  let targetTeamId: string | null = null;
+  let targetTeamId: string;
   if (explicitTeamId) {
     if (allowedTeamIds.length > 0) {
       if (!allowedTeamIds.includes(explicitTeamId)) {
@@ -572,7 +654,7 @@ async function resolveOrProvisionPartnerCitizen(
         );
       }
       targetTeamId = explicitTeamId;
-    } else if (verified.partner.defaultTeamId) {
+    } else {
       if (explicitTeamId !== verified.partner.defaultTeamId) {
         throw new PartnerAuthError(
           `Team '${explicitTeamId}' is not allowed for partner '${verified.partner.partnerId}' (locked to defaultTeamId)`,
@@ -580,43 +662,19 @@ async function resolveOrProvisionPartnerCitizen(
           403,
         );
       }
-      targetTeamId = verified.partner.defaultTeamId;
-    } else {
-      targetTeamId = explicitTeamId;
+      targetTeamId = verified.partner.defaultTeamId!;
     }
   } else {
-    targetTeamId =
-      verified.partner.defaultTeamId || (allowedTeamIds.length > 0 ? allowedTeamIds[0] : null);
+    targetTeamId = verified.partner.defaultTeamId || allowedTeamIds[0];
   }
 
-  let targetTeam: Team | null = null;
-  if (targetTeamId) {
-    targetTeam = await services.repo.getTeam(targetTeamId);
-    if (!targetTeam) {
-      throw new PartnerAuthError(
-        `Target cohort team '${targetTeamId}' not found`,
-        'TEAM_NOT_FOUND',
-        404,
-      );
-    }
-  } else {
-    const [idpConfig, teams] = await Promise.all([
-      services.repo.getIdpConfig(),
-      services.repo.listTeams(),
-    ]);
-    targetTeam =
-      (idpConfig.defaultTeamId
-        ? teams.find((t) => t.teamId === idpConfig.defaultTeamId && t.active)
-        : undefined) ??
-      teams.find((t) => t.active && !isCohortExpired(t.expiresAt)) ??
-      null;
-    if (!targetTeam) {
-      throw new PartnerAuthError(
-        'No active cohort team available for citizen provisioning',
-        'NO_ACTIVE_TEAM',
-        400,
-      );
-    }
+  const targetTeam = await services.repo.getTeam(targetTeamId);
+  if (!targetTeam) {
+    throw new PartnerAuthError(
+      `Target cohort team '${targetTeamId}' not found`,
+      'TEAM_NOT_FOUND',
+      404,
+    );
   }
 
   if (!targetTeam.active) {
@@ -653,15 +711,29 @@ async function resolveOrProvisionPartnerCitizen(
   } catch (err) {
     const racedByHash = await services.repo.getUserByCitizenIdHash(verified.citizenIdHash);
     const racedByEmail = racedByHash ? null : await services.repo.getUserByEmail(effectiveEmail);
-    const raced =
-      racedByHash ??
-      (racedByEmail &&
-      racedByEmail.idpSubject.startsWith(partnerSubjectPrefix) &&
-      racedByEmail.role === 'developer'
+    const isScopedDeveloper = (candidate: User | null): candidate is User =>
+      Boolean(
+        candidate &&
+          candidate.role === 'developer' &&
+          candidate.idpSubject.startsWith(partnerSubjectPrefix),
+      );
+    const raced = isScopedDeveloper(racedByHash)
+      ? racedByHash
+      : !racedByHash && isScopedDeveloper(racedByEmail)
         ? racedByEmail
-        : null);
+        : null;
     if (raced) {
-      const racedTeam = (await services.repo.getTeam(raced.teamId)) ?? targetTeam;
+      if (raced.status !== 'active') {
+        throw new PartnerAuthError(
+          `Access denied: citizen account is '${raced.status}'`,
+          'USER_INACTIVE',
+          403,
+        );
+      }
+      const racedTeam = await services.repo.getTeam(raced.teamId);
+      if (!racedTeam || !racedTeam.active) {
+        throw new PartnerAuthError('Assigned program cohort team is inactive', 'TEAM_INACTIVE', 403);
+      }
       if (isCohortExpired(racedTeam.expiresAt)) {
         throw new PartnerAuthError('Program cohort grant has expired', 'COHORT_EXPIRED', 403);
       }
@@ -729,6 +801,23 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
           error: `Allowed team '${allowedTeamId}' not found`,
           code: 'TEAM_NOT_FOUND',
         });
+      }
+    }
+
+    if (input.allowAutoProvision !== false && !input.defaultTeamId && (input.allowedTeamIds ?? []).length === 0) {
+      return reply.code(400).send({
+        error: 'Either defaultTeamId or at least one allowedTeamIds entry is required when allowAutoProvision is enabled',
+        code: 'PARTNER_TEAM_SCOPE_REQUIRED',
+      });
+    }
+
+    if (input.verificationMethod === 'hmac_secret') {
+      const secretCheck = validatePartnerSecretEnvVarForConfig(
+        input.secretEnvVar ?? '',
+        services.config,
+      );
+      if (!secretCheck.ok) {
+        return reply.code(400).send({ error: secretCheck.message, code: secretCheck.code });
       }
     }
 
@@ -819,10 +908,29 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
           return replyPartnerError(reply, err);
         }
       }
-      if (nextMethod === 'hmac_secret' && !nextSecretEnvVar) {
+      if (nextMethod === 'hmac_secret') {
+        const secretCheck = validatePartnerSecretEnvVarForConfig(
+          nextSecretEnvVar ?? '',
+          services.config,
+        );
+        if (!secretCheck.ok) {
+          return reply.code(400).send({ error: secretCheck.message, code: secretCheck.code });
+        }
+      }
+      const nextAllowAutoProvision =
+        input.allowAutoProvision !== undefined
+          ? input.allowAutoProvision
+          : existing.allowAutoProvision;
+      const nextDefaultTeamId =
+        input.defaultTeamId !== undefined ? input.defaultTeamId : existing.defaultTeamId;
+      const nextAllowedTeamIds =
+        input.allowedTeamIds !== undefined
+          ? input.allowedTeamIds
+          : (existing.allowedTeamIds ?? []);
+      if (nextAllowAutoProvision && !nextDefaultTeamId && nextAllowedTeamIds.length === 0) {
         return reply.code(400).send({
-          error: 'secretEnvVar is required when verificationMethod is hmac_secret',
-          code: 'VALIDATION_ERROR',
+          error: 'Either defaultTeamId or at least one allowedTeamIds entry is required when allowAutoProvision is enabled',
+          code: 'PARTNER_TEAM_SCOPE_REQUIRED',
         });
       }
 
@@ -893,6 +1001,22 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
     const input = parseOrReply(PartnerHandoffInputSchema, mergedPayload, reply);
     if (!input) return;
 
+    const recaptchaConfigured = Boolean(
+      services.config.recaptchaProjectId?.trim() || services.config.recaptchaSiteKey?.trim(),
+    );
+    if (recaptchaConfigured) {
+      return reply.code(501).send({
+        error: 'reCAPTCHA Enterprise verification is configured but not supported on this endpoint; failing closed',
+        code: 'RECAPTCHA_NOT_IMPLEMENTED',
+      });
+    }
+    if (input.recaptchaToken) {
+      return reply.code(400).send({
+        error: 'recaptchaToken is not supported on this endpoint; configure verification before submitting tokens',
+        code: 'RECAPTCHA_UNSUPPORTED',
+      });
+    }
+
     const opsSettings = await services.repo.getOpsSettings();
     if (opsSettings.zeroExposureBrokerEnabled === false) {
       return reply.code(403).send({
@@ -938,7 +1062,8 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         expiresAt: ssoExpiresAt,
       });
 
-      const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+      const isRelay = await isAuthenticatedBrokerRelay(req, services);
+      const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
       const encodedCode = encodeURIComponent(bootstrapCode);
       const pipeToShellAllowed = Boolean(opsSettings.allowPipeToShellInstallers);
       const deepLinks = buildEnrollmentDeepLinks({
@@ -1000,7 +1125,20 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
     user: User,
     safeEnrollmentId: string,
   ) => {
-    const sessionToken = await createSessionToken(user, services.sessionSecret);
+    const sessionToken = await createSessionToken(user, services.sessionSecret, {
+      authMethod: 'partner_sso',
+    });
+    await recordAdminAudit(services, req, {
+      action: 'auth.partner_sso_login',
+      targetType: 'user',
+      targetId: user.userId,
+      actorEmail: user.email,
+      actorRole: user.role,
+      authSource: 'partner_sso',
+      buId: user.buId,
+      summary: `User '${user.email}' authenticated via partner SSO`,
+      after: { userId: user.userId, email: user.email, authMethod: 'partner_sso' },
+    });
     const secure = isSecureCookieRequest(req, services.config.nodeEnv);
     reply.header('Set-Cookie', buildSessionCookieHeader(sessionToken, { secure }));
     reply.header('Cache-Control', 'no-store');
@@ -1079,32 +1217,22 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
       return issuePartnerSsoRedirect(req, reply, user, effectiveEnrollmentId);
     }
 
-    // Legacy ?assertion= fallback (kept strictly for backward compatibility with deprecation warning)
+    // Deprecated GET ?assertion= endpoint removed to prevent JWT leakage in URLs/logs/referrers.
     const assertion = req.query.assertion?.trim() ?? '';
-    if (!assertion) {
-      return reply.code(400).send({
-        error: 'code (from /handoff) or assertion query parameter is required',
-        code: 'MISSING_ASSERTION',
+    if (assertion) {
+      reply.header('Cache-Control', 'no-store');
+      reply.header('Referrer-Policy', 'no-referrer');
+      return reply.code(410).send({
+        error:
+          'GET /api/v1/auth/partner/sso?assertion= has been removed; use ?code= from POST /api/v1/auth/partner/handoff or POST /api/v1/auth/partner/sso',
+        code: 'DEPRECATED_GET_ASSERTION',
       });
     }
 
-    req.log.warn(
-      { partnerId: req.query.partnerId ?? null },
-      'DEPRECATED: GET /api/v1/auth/partner/sso?assertion= exposes assertion JWT in URL query; migrate to ?code= from /api/v1/auth/partner/handoff or POST /api/v1/auth/partner/sso',
-    );
-
-    try {
-      const partner = await resolvePartnerConfigForAssertion(
-        assertion,
-        req.query.partnerId,
-        services,
-      );
-      const verified = await verifyPartnerAssertion(assertion, partner, services);
-      const { user } = await resolveOrProvisionPartnerCitizen(verified, undefined, services);
-      return issuePartnerSsoRedirect(req, reply, user, safeEnrollmentId);
-    } catch (err) {
-      return replyPartnerError(reply, err);
-    }
+    return reply.code(400).send({
+      error: 'code (from POST /api/v1/auth/partner/handoff) query parameter is required',
+      code: 'MISSING_SSO_CODE',
+    });
   });
 
   app.post('/api/v1/auth/partner/sso', async (req, reply) => {

@@ -19,6 +19,28 @@ import {
 
 const SA_REVOCATION_REDIS_TTL_SECONDS = 86_400; // 24 hours (> max workload token lifetime)
 
+/**
+ * Validates `wifSubjectPattern` to forbid wildcard-only patterns (`*`, `**`, `*:*`, `?`)
+ * and leading wildcards; requires either an exact subject or a concrete non-wildcard prefix.
+ */
+export function isValidWifSubjectPattern(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (!trimmed.includes('*') && !trimmed.includes('?')) {
+    return true;
+  }
+  if (trimmed.startsWith('*') || trimmed.startsWith('?')) {
+    return false;
+  }
+  const concreteChars = trimmed.replace(/[*?:./_\-\s]+/g, '');
+  if (concreteChars.length < 3) {
+    return false;
+  }
+  const prefix = trimmed.split(/[*?]/, 1)[0] ?? '';
+  const prefixConcrete = prefix.replace(/[:./_\-\s]+/g, '');
+  return prefixConcrete.length >= 2;
+}
+
 const ListServiceAccountsQuerySchema = z.object({
   buId: z.string().trim().max(128).optional(),
   teamId: z.string().trim().max(128).optional(),
@@ -30,7 +52,11 @@ const ListServiceAccountsQuerySchema = z.object({
 });
 
 interface BudgetEngineRedisBridge {
-  revokeServiceAccountInRedis?: (saId: string, ttlSeconds?: number) => Promise<void>;
+  revokeServiceAccountInRedis?: (
+    saId: string,
+    ttlSeconds?: number,
+    options?: { throwOnError?: boolean },
+  ) => Promise<void>;
   clearRevokedServiceAccountInRedis?: (saId: string) => Promise<void>;
   redis?: {
     set?: (key: string, value: string, exFlag: 'EX', ttlSeconds: number) => Promise<unknown>;
@@ -54,25 +80,48 @@ async function markServiceAccountRevokedInRedis(
   const trimmed = saId.trim();
   if (!trimmed) return;
   const bridge = getRedisBridge(services);
+  let failed = false;
+  let errorMsg = '';
   if (typeof bridge.revokeServiceAccountInRedis === 'function') {
-    await bridge.revokeServiceAccountInRedis(trimmed, ttlSeconds);
-    return;
-  }
-  const redis = bridge.redis;
-  if (redis && typeof redis.set === 'function') {
-    try {
-      await redis.set(
-        `agy:revoked:sa:${trimmed}`,
-        '1',
-        'EX',
-        Math.max(60, Math.floor(ttlSeconds)),
-      );
-    } catch (err) {
-      console.error(
-        `[ServiceAccounts] Failed to set agy:revoked:sa:${trimmed} in Redis:`,
-        err instanceof Error ? err.message : String(err),
-      );
+    if (services.budgetEngine.mode === 'redis' && !services.budgetEngine.redisConnected) {
+      failed = true;
+      errorMsg = 'Redis is not connected';
     }
+    try {
+      await bridge.revokeServiceAccountInRedis(trimmed, ttlSeconds, { throwOnError: true });
+    } catch (err) {
+      failed = true;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+  } else {
+    const redis = bridge.redis;
+    if (redis && typeof redis.set === 'function') {
+      try {
+        await redis.set(
+          `agy:revoked:sa:${trimmed}`,
+          '1',
+          'EX',
+          Math.max(60, Math.floor(ttlSeconds)),
+        );
+      } catch (err) {
+        failed = true;
+        errorMsg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[ServiceAccounts] Failed to set agy:revoked:sa:${trimmed} in Redis:`,
+          errorMsg,
+        );
+      }
+    }
+  }
+  if (failed && typeof services.repo.enqueueRevocationOutbox === 'function') {
+    await services.repo
+      .enqueueRevocationOutbox({
+        kind: 'redis_revoke_service_account',
+        targetId: trimmed,
+        payload: { ttlSeconds: Math.max(60, Math.floor(ttlSeconds)) },
+        lastError: errorMsg.slice(0, 1_000),
+      })
+      .catch(() => {});
   }
 }
 
@@ -301,6 +350,14 @@ export function registerServiceAccountRoutes(
     const input = parseOrReply(CreateServiceAccountInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
+    if (!isValidWifSubjectPattern(input.wifSubjectPattern)) {
+      return reply.code(400).send({
+        error:
+          'wifSubjectPattern must be an exact subject or a pattern starting with a concrete non-wildcard prefix (bare "*" or leading wildcards are forbidden)',
+        code: 'INVALID_WIF_SUBJECT_PATTERN',
+      });
+    }
+
     const team = await services.repo.getTeam(input.teamId);
     if (!team) {
       return reply.code(404).send({
@@ -343,9 +400,11 @@ export function registerServiceAccountRoutes(
     const ownerUserId =
       input.ownerUserId !== undefined
         ? input.ownerUserId
-        : auth.authUser && !auth.authUser.userId.startsWith('sa:')
+        : auth.authUser &&
+            !auth.authUser.userId.startsWith('sa:') &&
+            !auth.authUser.userId.startsWith('pat:')
           ? auth.authUser.userId
-          : null;
+          : (req.authContext?.ownerUserId ?? null);
 
     const created = await services.repo.createServiceAccount({
       ...input,
@@ -389,6 +448,17 @@ export function registerServiceAccountRoutes(
     const input = parseOrReply(UpdateServiceAccountInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
+    if (
+      input.wifSubjectPattern !== undefined &&
+      !isValidWifSubjectPattern(input.wifSubjectPattern)
+    ) {
+      return reply.code(400).send({
+        error:
+          'wifSubjectPattern must be an exact subject or a pattern starting with a concrete non-wildcard prefix (bare "*" or leading wildcards are forbidden)',
+        code: 'INVALID_WIF_SUBJECT_PATTERN',
+      });
+    }
+
     const patchDraftIds = await findDraftModelsInAllowlist(services, input.allowedModelIds);
     if (patchDraftIds.length > 0) {
       return reply.code(400).send({
@@ -427,7 +497,46 @@ export function registerServiceAccountRoutes(
       });
     }
 
-    const updated = await services.repo.updateServiceAccount(existing.saId, patch);
+    const cidrsNarrowed =
+      patch.allowedCidrs !== undefined &&
+      didRestrictionListNarrow(existing.allowedCidrs, patch.allowedCidrs);
+    const modelsNarrowed =
+      patch.allowedModelIds !== undefined &&
+      didRestrictionListNarrow(existing.allowedModelIds, patch.allowedModelIds);
+    const teamChanged =
+      (patch.teamId !== undefined && existing.teamId !== patch.teamId) ||
+      (patch.buId !== undefined && existing.buId !== patch.buId);
+    const wifIssuerChanged =
+      patch.wifIssuer !== undefined &&
+      patch.wifIssuer.trim().replace(/\/+$/, '') !==
+        existing.wifIssuer.trim().replace(/\/+$/, '');
+    const wifSubjectChanged =
+      patch.wifSubjectPattern !== undefined &&
+      patch.wifSubjectPattern.trim() !== existing.wifSubjectPattern.trim();
+    const wifAudienceChanged =
+      patch.wifAudience !== undefined &&
+      (patch.wifAudience?.trim() ?? null) !== (existing.wifAudience?.trim() ?? null);
+    const expiresAtChanged =
+      patch.expiresAt !== undefined &&
+      (patch.expiresAt ?? null) !== (existing.expiresAt ?? null);
+    const statusTransitioned =
+      (existing.status !== 'revoked' && patch.status === 'revoked') ||
+      (existing.status === 'revoked' && patch.status === 'active');
+    const securityPolicyChanged =
+      cidrsNarrowed ||
+      modelsNarrowed ||
+      teamChanged ||
+      wifIssuerChanged ||
+      wifSubjectChanged ||
+      wifAudienceChanged ||
+      expiresAtChanged;
+
+    const updated = await services.repo.updateServiceAccount(existing.saId, {
+      ...patch,
+      ...(securityPolicyChanged || statusTransitioned
+        ? { revokedBefore: new Date().toISOString() }
+        : {}),
+    });
     if (!updated) {
       return reply.code(404).send({
         error: `Service account '${req.params.saId}' not found`,
@@ -436,25 +545,17 @@ export function registerServiceAccountRoutes(
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
-    const cidrsNarrowed =
-      patch.allowedCidrs !== undefined &&
-      didRestrictionListNarrow(existing.allowedCidrs, updated.allowedCidrs);
-    const modelsNarrowed =
-      patch.allowedModelIds !== undefined &&
-      didRestrictionListNarrow(existing.allowedModelIds, updated.allowedModelIds);
-    const teamChanged = existing.teamId !== updated.teamId || existing.buId !== updated.buId;
 
-    if (updated.status === 'revoked') {
+    const isHardRevoked = updated.status === 'revoked';
+    if (isHardRevoked) {
       await markServiceAccountRevokedInRedis(services, updated.saId);
-    } else if (existing.status === 'revoked' && updated.status === 'active') {
-      await clearServiceAccountRevocationInRedis(services, updated.saId);
-    } else if (cidrsNarrowed || modelsNarrowed || teamChanged) {
-      // Force active workload JWTs carrying stale allowed_cidrs / allowed_models / team_id to re-exchange
-      const opsSettings = await services.repo.getOpsSettings().catch(() => null);
-      const tokenTtl = Math.max(300, Math.round(opsSettings?.brokerAccessTokenTtlSeconds ?? 900));
-      await markServiceAccountRevokedInRedis(services, updated.saId, tokenTtl);
     }
-
+    // On a security-policy edit while staying `active`, do NOT set the boolean
+    // `agy:revoked:sa:<saId>` tombstone (which would block freshly minted tokens until TTL).
+    // Syncing `revoked_before` to `agy:user_id:sa:<saId>` below invalidates pre-edit JWTs
+    // (`iat < revoked_before`) immediately while post-edit tokens succeed right away.
+    // On reactivation, sync `revoked_before` before clearing the boolean tombstone so
+    // stale pre-revocation JWTs stay blocked without a race window.
     if (
       patch.monthlyUsdLimit !== undefined ||
       patch.allowedModelIds !== undefined
@@ -463,7 +564,10 @@ export function registerServiceAccountRoutes(
     } else {
       await services.budgetEngine.syncServiceAccountIdentityToRedis(updated);
     }
-    if (cidrsNarrowed || modelsNarrowed || teamChanged || updated.status === 'revoked') {
+    if (existing.status === 'revoked' && updated.status === 'active') {
+      await clearServiceAccountRevocationInRedis(services, updated.saId);
+    }
+    if (securityPolicyChanged || updated.status === 'revoked') {
       await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
     }
 

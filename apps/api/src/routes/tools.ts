@@ -521,8 +521,19 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
                 inputTokens: Math.max(0, b.inputTokens - b.cachedInputTokens),
               })),
             )
-            .catch(() =>
-              services.bqTelemetry
+            .catch(() => {
+              const isOrgWideCaller =
+                !authUser ||
+                authUser.role === 'org_admin' ||
+                authUser.role === 'finops_viewer' ||
+                authUser.role === 'security_auditor';
+              const isScopedQuery = Boolean(
+                scopeFilter.buId || scopeFilter.teamId || scopeFilter.userId || scopeType !== 'org',
+              );
+              if (!isOrgWideCaller || isScopedQuery) {
+                return [];
+              }
+              return services.bqTelemetry
                 .getModelSpendBreakdown(win.sinceIso)
                 .then((rows) =>
                   rows.map((r) => ({
@@ -530,8 +541,8 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
                     inputTokens: Math.max(0, r.inputTokens - r.cachedTokens),
                   })),
                 )
-                .catch(() => []),
-            )
+                .catch(() => []);
+            })
         : services.repo
             .getUsageAnalyticsBuckets(
               { ...scopeFilter, sinceIso: win.sinceIso, untilIso: win.untilIso },

@@ -127,8 +127,9 @@ end
 
 local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
   if total_micro > 0 then
-    redis.call("SET", sum_key, total_micro, "EX", key_ttl)
-    redis.call("SET", inflight_key, total_micro, "EX", key_ttl)
+    local formatted = string.format("%.0f", total_micro)
+    redis.call("SET", sum_key, formatted, "EX", key_ttl)
+    redis.call("SET", inflight_key, formatted, "EX", key_ttl)
   else
     redis.call("DEL", sum_key)
     redis.call("DEL", inflight_key)
@@ -230,6 +231,10 @@ if mode == "CHECK_AND_RESERVE" then
 
   local active_scopes = active_scope_positions(3)
   local est_micro = tonumber(ARGV[2]) or 0
+  if est_micro < 0 then
+    est_micro = 0
+  end
+  est_micro = math.floor(est_micro)
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
   local request_id = ARGV[15] or ""
@@ -498,7 +503,7 @@ if mode == "CHECK_AND_RESERVE" then
         local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
         local delta = est_micro - prev_amt
 
-        redis.call("HSET", req_key, req_member, est_micro)
+        redis.call("HSET", req_key, req_member, string.format("%.0f", est_micro))
         redis.call("ZADD", exp_key, expires_at, req_member)
 
         local req_ttl = redis.call("TTL", req_key)
@@ -547,7 +552,15 @@ elseif mode == "SETTLE" then
   -- ARGV[11] = optional positive tpm_delta_tokens (actual_tokens - reserved_est_tokens)
   -- ARGV[12] = optional minute_bucket string matching CHECK_AND_RESERVE TPM bucket
   local reserved = tonumber(ARGV[2]) or 0
+  if reserved < 0 then
+    reserved = 0
+  end
+  reserved = math.floor(reserved)
   local actual = tonumber(ARGV[3]) or 0
+  if actual < 0 then
+    actual = 0
+  end
+  actual = math.floor(actual)
   local request_id = ARGV[9] or ""
   local key_ttl = tonumber(ARGV[10]) or 3900
   if key_ttl < 60 then

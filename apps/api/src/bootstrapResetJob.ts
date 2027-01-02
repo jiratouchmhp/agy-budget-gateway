@@ -145,7 +145,10 @@ export async function runBootstrapResetJob(
   assertBootstrapResetConfirmed(config);
 
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
-    ? new PgControlPlaneRepository(config.databaseUrl)
+    ? new PgControlPlaneRepository(config.databaseUrl, {
+        ...(config.pgCaCert ? { sslCaCert: config.pgCaCert } : {}),
+        ...(config.pgSslMode ? { sslMode: config.pgSslMode } : {}),
+      })
     : new SqliteControlPlaneRepository(config.sqlitePath);
 
   const budgetEngine = new BudgetEngine(repo, config, options.redisClient);

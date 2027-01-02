@@ -57,6 +57,11 @@ const AnomaliesRouteQuerySchema = FinOpsAnomaliesQuerySchema.extend({
   zThreshold: z.coerce.number().min(0.5).max(100).optional(),
 });
 
+const EvaluateAnomaliesInputSchema = z.object({
+  minUsd: z.coerce.number().min(1).max(1_000_000).optional(),
+  zThreshold: z.coerce.number().min(1).max(100).optional(),
+});
+
 /**
  * An alert that waited in the queue for longer than this is stored but not sent. Otherwise the first
  * delivery after a long outage, or after switching collection on, would email days of old news.
@@ -71,11 +76,16 @@ const ChannelHealthQuerySchema = z.object({
 const MAX_ANOMALIES = 10_000;
 
 function extractInternalHeaderToken(req: FastifyRequest): string {
-  const rawHeader = req.headers['x-agy-internal-token'] ?? req.headers['x-pubsub-token'];
-  const headerVal = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
-  if (headerVal) return headerVal;
+  const rawHeader =
+    req.headers['x-agy-relay-secret'] ??
+    req.headers['x-agy-internal-token'] ??
+    req.headers['x-pubsub-token'];
+  return (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
+}
+
+function hasQueryIngestToken(req: FastifyRequest): boolean {
   const query = (req.query ?? {}) as Record<string, unknown>;
-  return typeof query.token === 'string' ? query.token.trim() : '';
+  return typeof query.token === 'string' && query.token.trim().length > 0;
 }
 
 type IngestAuthResult =
@@ -93,6 +103,16 @@ async function authenticateAlertIngestRequest(
   req: FastifyRequest,
   services: AppServices,
 ): Promise<IngestAuthResult> {
+  if (hasQueryIngestToken(req)) {
+    return {
+      ok: false,
+      statusCode: 401,
+      code: 'QUERY_TOKEN_NOT_ALLOWED',
+      error:
+        'Query parameter ?token= is not accepted for alert ingestion. Pass Authorization: Bearer or X-AGY-Relay-Secret / X-AGY-Internal-Token header.',
+    };
+  }
+
   const sharedTokens = [
     process.env.ALERT_INGEST_TOKEN?.trim() ?? '',
     process.env.PUBSUB_PUSH_TOKEN?.trim() ?? '',
@@ -101,8 +121,8 @@ async function authenticateAlertIngestRequest(
   const pushAudience = process.env.PUBSUB_PUSH_AUDIENCE?.trim() ?? '';
 
   const bearerToken = readCallerBearer(req.headers);
-  const headerOrQueryToken = extractInternalHeaderToken(req);
-  const presented = [headerOrQueryToken, bearerToken].filter(Boolean);
+  const headerToken = extractInternalHeaderToken(req);
+  const presented = [headerToken, bearerToken].filter(Boolean);
 
   // 1. Shared token of this installation (constant-time comparison)
   if (
@@ -111,6 +131,17 @@ async function authenticateAlertIngestRequest(
     )
   ) {
     return { ok: true, principal: 'internal_token' };
+  }
+
+  // 1b. Explicit broker relay secret header (only when configured as a non-placeholder value)
+  const explicitRelaySecret = (services.config.brokerRelaySecret ?? '').trim();
+  if (
+    explicitRelaySecret &&
+    !/^placeholder[-_]/i.test(explicitRelaySecret) &&
+    headerToken &&
+    timingSafeEqualStrings(headerToken, explicitRelaySecret)
+  ) {
+    return { ok: true, principal: 'broker_relay' };
   }
 
   // 2. Identity token that Google signed for the Pub/Sub push account. It never goes through the
@@ -671,15 +702,13 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
   });
 
   // -------------------------------------------------------------------------
-  // List Persisted FinOps Spend Anomalies (with optional ?evaluate=true sweep)
+  // List Persisted FinOps Spend Anomalies (read-only; use POST /evaluate to run sweeps)
   // -------------------------------------------------------------------------
   app.get('/api/v1/analytics/anomalies', async (req, reply) => {
     const query = parseOrReply(AnomaliesRouteQuerySchema, req.query ?? {}, reply);
     if (!query) return;
 
     const authUser = getAuthenticatedUser(req);
-    let newlyDetectedCount = 0;
-
     if (query.evaluate) {
       if (authUser && authUser.role !== 'org_admin') {
         return reply.code(403).send({
@@ -687,24 +716,9 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
           code: 'FORBIDDEN_ROLE',
         });
       }
-      try {
-        const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
-          minUsd: query.minUsd,
-          zThreshold: query.zThreshold,
-          log: req.log,
-        });
-        newlyDetectedCount = sweep.newlyPersistedCount;
-      } catch (err) {
-        req.log.error(
-          { err: err instanceof Error ? err.message : String(err) },
-          'The check for unusual spend failed',
-        );
-        return reply.code(502).send({
-          error:
-            'Usage data could not be read, so the check for unusual spend did not run. Try again in a few minutes.',
-          code: 'SPEND_CHECK_FAILED',
-        });
-      }
+      // Never mutate state or dispatch external webhooks on GET (CSRF-safe).
+      // Callers must invoke POST /api/v1/analytics/anomalies/evaluate instead.
+      reply.header('X-AGY-Deprecated-Param', 'evaluate');
     }
 
     const hierarchicalScopeFilter = Boolean(query.scopeType && query.scopeId);
@@ -726,9 +740,64 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
     return {
       anomalies: scoped.slice(query.offset, query.offset + query.limit),
       total: scoped.length,
-      evaluated: Boolean(query.evaluate),
-      newlyDetectedCount,
+      evaluated: false,
+      newlyDetectedCount: 0,
     };
+  });
+
+  // -------------------------------------------------------------------------
+  // Run FinOps Spend Anomaly Evaluation Sweep (org_admin only, POST only)
+  // -------------------------------------------------------------------------
+  app.post('/api/v1/analytics/anomalies/evaluate', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser && services.config.authMode !== 'dev_open') {
+      return reply.code(401).send({
+        error: 'Authentication is required to run spend checks',
+        code: 'UNAUTHORIZED',
+      });
+    }
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization administrators can run spend checks',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const input = parseOrReply(EvaluateAnomaliesInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    try {
+      const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
+        minUsd: input.minUsd,
+        zThreshold: input.zThreshold,
+        log: req.log,
+      });
+      await recordAdminAudit(services, req, {
+        action: 'finops_anomaly.evaluate',
+        targetType: 'finops_anomaly',
+        targetId: 'sweep',
+        buId: null,
+        summary: `Evaluated seasonal spend anomalies (newlyDetected=${sweep.newlyPersistedCount})`,
+        after: {
+          newlyDetectedCount: sweep.newlyPersistedCount,
+          minUsd: input.minUsd ?? null,
+          zThreshold: input.zThreshold ?? null,
+        },
+      });
+      return {
+        evaluated: true,
+        newlyDetectedCount: sweep.newlyPersistedCount,
+      };
+    } catch (err) {
+      req.log.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        'The check for unusual spend failed',
+      );
+      return reply.code(502).send({
+        error:
+          'Usage data could not be read, so the check for unusual spend did not run. Try again in a few minutes.',
+        code: 'SPEND_CHECK_FAILED',
+      });
+    }
   });
 
   // -------------------------------------------------------------------------

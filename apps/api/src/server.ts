@@ -7,8 +7,9 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import type { Redis } from 'ioredis';
-import { BRAND_NAME, type AuthMethod, type User, type UserRole } from '@agy/shared';
+import { BRAND_NAME, type AuthMethod, type IdpConfig, type User, type UserRole } from '@agy/shared';
 import {
+  assertSafeProductionAuthConfig,
   isPostgresUrl,
   loadConfig,
   type AppConfig,
@@ -53,14 +54,17 @@ import {
   getAuthenticatedUser,
   getIapIdentity,
   isAuthenticatedBrokerRelay,
+  recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
   resolveTrustedClientIp,
   resolveVerifiedOidcBearerUser,
   setAuthenticatedUser,
   setIapIdentity,
   tryAutoProvisionIapUser,
+  verifyIapJwtAssertion,
   type AppServices,
   type IapIdentity,
+  type IapJwtVerificationResult,
 } from './routes/context.js';
 import { registerAccessReviewRoutes } from './routes/accessReviews.js';
 import {
@@ -72,7 +76,7 @@ import {
 } from './routes/adminTokens.js';
 import { registerAlertRoutes } from './routes/alerts.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
-import { registerAuthRoutes } from './routes/auth.js';
+import { ADMIN_MFA_ROLES, registerAuthRoutes } from './routes/auth.js';
 import { registerBudgetLimitRoutes } from './routes/budgetLimits.js';
 import { registerBrokerRoutes } from './routes/broker.js';
 import { registerDeepDiveRoutes } from './routes/deepDive.js';
@@ -91,7 +95,7 @@ import { registerInboxRoutes } from './routes/inbox.js';
 import { registerInternalTelemetryRoutes } from './routes/internalTelemetry.js';
 import { registerLiveGatewayRoutes } from './routes/liveGateway.js';
 import { registerLogRoutes } from './routes/logs.js';
-import { registerModelAndOpsRoutes } from './routes/models.js';
+import { isLocalAuthEnabledForDeployment, registerModelAndOpsRoutes } from './routes/models.js';
 import { registerOidcSsoRoutes } from './routes/oidcSso.js';
 import { registerOnboardingRoutes } from './routes/onboarding.js';
 import { registerOverviewRoutes } from './routes/overview.js';
@@ -108,7 +112,9 @@ import { registerTopUpRoutes } from './routes/topups.js';
 export interface RequestAuthContext {
   authType?: 'api_token' | 'session' | 'iap' | 'oidc';
   authMethod: AuthMethod;
+  mfaVerified?: boolean;
   tokenId?: string;
+  tokenExpiresAt?: string | null;
   ownerUserId?: string | null;
   role?: UserRole;
   buId?: string | null;
@@ -418,6 +424,58 @@ function checkMustChangePassword(
   return null;
 }
 
+const ADMIN_MFA_EXEMPT_PATHS = new Set([
+  '/api/v1/auth/mfa/enroll',
+  '/api/v1/auth/mfa/verify',
+  '/api/v1/auth/mfa/disable',
+  '/api/v1/auth/change-password',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/methods',
+  '/api/v1/portal/whoami',
+  '/api/v1/portal/me',
+  '/api/v1/ops/capabilities',
+  '/api/v1/health',
+]);
+
+async function checkRequireAdminMfa(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  pathname: string,
+  authUser: User,
+  config: AppConfig,
+  services: AppServices,
+  preloadedIdpConfig?: IdpConfig,
+): Promise<FastifyReply | null> {
+  if (!pathname.startsWith('/api/v1/')) return null;
+  if (config.authMode === 'dev_open' && !config.oidcEnforce) return null;
+  if (authUser.userId.startsWith('sa:') || authUser.userId.startsWith('pat:')) return null;
+  if (!ADMIN_MFA_ROLES.has(authUser.role)) return null;
+  if (req.authContext?.authType !== 'session') return null;
+  const authMethod = getRequestAuthMethod(req);
+  if (authMethod !== 'password' && authMethod !== 'break_glass') return null;
+  if (ADMIN_MFA_EXEMPT_PATHS.has(pathname)) return null;
+
+  const idpConfig = preloadedIdpConfig ?? (await services.repo.getIdpConfig());
+  if (!idpConfig.requireAdminMfa) return null;
+
+  if (!authUser.mfaEnabled) {
+    return reply.code(403).send({
+      error: 'MFA_ENROLLMENT_REQUIRED',
+      code: 'MFA_ENROLLMENT_REQUIRED',
+      message:
+        'Multi-factor authentication (TOTP) is required for privileged accounts. Enroll and verify MFA before accessing the platform.',
+    });
+  }
+  if (req.authContext?.mfaVerified !== true) {
+    return reply.code(403).send({
+      error: 'MFA_REQUIRED',
+      code: 'MFA_REQUIRED',
+      message: 'MFA verification is required for this privileged session. Please sign in again.',
+    });
+  }
+  return null;
+}
+
 const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/auth/partner/handoff',
   '/api/v1/auth/partner/sso',
@@ -439,7 +497,11 @@ const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
 ]);
 
 function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
-  if (req.headers['x-goog-authenticated-user-email']) {
+  if (
+    req.headers['x-goog-authenticated-user-email'] ||
+    req.headers['x-goog-iap-jwt-assertion'] ||
+    getIapIdentity(req)
+  ) {
     return true;
   }
   const cookies = parseCookieHeader(req.headers.cookie);
@@ -453,6 +515,15 @@ function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
     }
   }
   return false;
+}
+
+function hasDpopRequestAuth(req: FastifyRequest): boolean {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.trim().toLowerCase().startsWith('dpop ')) {
+    return true;
+  }
+  const rawDpop = req.headers.dpop;
+  return Boolean((Array.isArray(rawDpop) ? rawDpop[0] : rawDpop)?.trim());
 }
 
 function getServiceAccountRole(
@@ -554,19 +625,6 @@ function deriveRequestOrigin(req: FastifyRequest): string | null {
   return normalizeOrigin(`${proto}://${host}`);
 }
 
-function extractIapIdentity(req: FastifyRequest): IapIdentity | null {
-  const rawEmailHeader = req.headers['x-goog-authenticated-user-email'];
-  const rawEmail = (Array.isArray(rawEmailHeader) ? rawEmailHeader[0] : rawEmailHeader)?.trim();
-  if (!rawEmail) return null;
-  const email = rawEmail.replace(/^accounts\.google\.com:/i, '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
-
-  const rawIdHeader = req.headers['x-goog-authenticated-user-id'];
-  const rawId = (Array.isArray(rawIdHeader) ? rawIdHeader[0] : rawIdHeader)?.trim();
-  const subject = rawId ? rawId.replace(/^accounts\.google\.com:/i, '').trim() : undefined;
-  return subject ? { email, subject } : { email };
-}
-
 function extractBearerToken(req: FastifyRequest): string {
   const authHeader = req.headers.authorization;
   return typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
@@ -621,12 +679,19 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin'];
   }
-  // Ops guardrail settings (contains webhook URLs) & Identity config/mappings:
-  // Read allowed for org_admin/bu_admin; write restricted strictly to org_admin (matches ROLE_PERMISSIONS_MATRIX).
+  // Identity config/sources/mappings/readiness are strictly org_admin (except BU-scoped
+  // /identity/users/:userId/identities, enforced inside routes/identity.ts). Ops settings read
+  // stays available to org_admin/bu_admin (webhook URLs are redacted by routes/models.ts).
+  if (m === 'GET' && /^\/api\/v1\/identity\/users\/[^/]+\/identities$/.test(pathname)) {
+    return ['org_admin', 'bu_admin'];
+  }
   if (
     m === 'GET' &&
-    (pathname.startsWith('/api/v1/identity') || pathname === '/api/v1/ops/settings')
+    (pathname === '/api/v1/identity' || pathname.startsWith('/api/v1/identity/'))
   ) {
+    return ['org_admin'];
+  }
+  if (m === 'GET' && pathname === '/api/v1/ops/settings') {
     return ['org_admin', 'bu_admin'];
   }
   // Sanitized Tenant Config Export is strictly org_admin
@@ -997,7 +1062,7 @@ function pathnameMatchesPrefix(pathname: string, prefix: string): boolean {
  * Evaluates whether a Personal Access Token's granular `scopes` permit `method` on `pathname`.
  * Supports wildcard scopes (`*`, `admin:*`), action-prefixed (`read:users`, `write:budgets`),
  * and domain-prefixed (`budgets:write`, `finops:read`, `models:*`) formats.
- * An empty `scopes` array inherits the token's RBAC role without additional domain narrowing.
+ * Fails closed when `scopes` is empty.
  */
 export function isRouteAllowedByPatScopes(
   scopes: readonly string[],
@@ -1005,7 +1070,7 @@ export function isRouteAllowedByPatScopes(
   pathname: string,
 ): boolean {
   if (scopes.length === 0) {
-    return true;
+    return false;
   }
   const m = method.toUpperCase();
   const isReadMethod = m === 'GET' || m === 'HEAD';
@@ -1103,8 +1168,9 @@ async function authenticateAdminApiToken(
   }
 
   const nowIso = new Date().toISOString();
-  const syntheticUser: User = {
+  const syntheticUser: User & { ownerUserId: string | null } = {
     userId: `pat:${apiToken.tokenId}`,
+    ownerUserId: apiToken.ownerUserId ?? null,
     idpProvider: 'standalone_local',
     idpSubject: `pat:${apiToken.tokenId}`,
     email: `pat-${apiToken.tokenId}@api-token.local`,
@@ -1123,6 +1189,7 @@ async function authenticateAdminApiToken(
     authType: 'api_token',
     authMethod: 'pat',
     tokenId: apiToken.tokenId,
+    tokenExpiresAt: apiToken.expiresAt ?? null,
     ownerUserId: apiToken.ownerUserId ?? null,
     role: apiToken.role,
     buId: apiToken.buId,
@@ -1202,10 +1269,14 @@ export async function buildApp(
   serviceOverrides: BuildAppServiceOverrides = {},
 ): Promise<BuiltApp> {
   const config = loadConfig(configOverrides);
+  assertSafeProductionAuthConfig(config);
   const sessionSecret = resolveSessionSecret(config);
 
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
-    ? new PgControlPlaneRepository(config.databaseUrl)
+    ? new PgControlPlaneRepository(config.databaseUrl, {
+        ...(config.pgCaCert ? { sslCaCert: config.pgCaCert } : {}),
+        ...(config.pgSslMode ? { sslMode: config.pgSslMode } : {}),
+      })
     : new SqliteControlPlaneRepository(config.sqlitePath);
 
   await repo.withBootstrapLock(async () => {
@@ -1308,9 +1379,62 @@ export async function buildApp(
     defaultJsonParser(req, raw, done);
   });
 
+  const auditedExchangeRequests = new WeakSet<FastifyRequest>();
+
   // Browser Security Headers (LIVE-06) & Zero-Dep Gzip/Brotli Compression (LIVE-09)
   app.addHook('onSend', async (req, reply, payload) => {
     const pathname = (req.url || '').split('?')[0];
+
+    if (
+      req.method.toUpperCase() === 'POST' &&
+      pathname === '/api/v1/auth/exchange' &&
+      !auditedExchangeRequests.has(req) &&
+      (reply.statusCode === 200 || reply.statusCode === 401 || reply.statusCode === 403)
+    ) {
+      auditedExchangeRequests.add(req);
+      let parsedBody: Record<string, unknown> | null = null;
+      if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+        try {
+          const parsed: unknown = JSON.parse(
+            typeof payload === 'string' ? payload : payload.toString('utf8'),
+          );
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            parsedBody = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedBody = null;
+        }
+      }
+      if (reply.statusCode === 200) {
+        const keyId = typeof parsedBody?.keyId === 'string' ? parsedBody.keyId : 'unknown';
+        const targetEmail =
+          typeof parsedBody?.userEmail === 'string'
+            ? parsedBody.userEmail
+            : typeof parsedBody?.email === 'string'
+              ? parsedBody.email
+              : (getAuthenticatedUser(req)?.email ?? 'unknown');
+        await recordAdminAudit(services, req, {
+          action: 'auth.token_exchange',
+          targetType: 'issued_key',
+          targetId: keyId,
+          summary: `Issued ephemeral Phase 2 token-exchange key '${keyId}' for '${targetEmail}'`,
+          after: {
+            keyId,
+            authPhase: 'phase2_broker',
+            ttlSeconds: typeof parsedBody?.ttlSeconds === 'number' ? parsedBody.ttlSeconds : 14_400,
+          },
+        });
+      } else {
+        const denyCode = typeof parsedBody?.code === 'string' ? parsedBody.code : `HTTP_${reply.statusCode}`;
+        await recordAdminAudit(services, req, {
+          action: 'auth.token_exchange_denied',
+          targetType: 'auth_exchange',
+          targetId: getAuthenticatedUser(req)?.userId ?? 'anonymous',
+          summary: `Denied POST /api/v1/auth/exchange (${reply.statusCode} ${denyCode})`,
+          after: { statusCode: reply.statusCode, code: denyCode },
+        });
+      }
+    }
 
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
@@ -1527,6 +1651,66 @@ export async function buildApp(
       return;
     }
 
+    if (pathname === '/api/v1/auth/partner/sso' && (method === 'GET' || method === 'POST')) {
+      const res = await rateLimiter.consume(`partner-sso-ip:${clientIp}`, 60, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many partner SSO requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
+    if (pathname === '/scim/v2' || pathname.startsWith('/scim/v2/')) {
+      const res = await rateLimiter.consume(`scim-ip:${clientIp}`, 300, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many SCIM requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/v1/auth/saml/')) {
+      const res = await rateLimiter.consume(`auth-saml-ip:${clientIp}`, 120, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many SAML authentication requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/v1/auth/oidc/')) {
+      const res = await rateLimiter.consume(`auth-oidc-ip:${clientIp}`, 120, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many OIDC authentication requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/v1/setup/')) {
+      const res = await rateLimiter.consume(`setup-public-ip:${clientIp}`, 300, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many setup requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
     if (method !== 'POST') return;
 
     if (pathname === '/api/v1/auth/login') {
@@ -1572,6 +1756,54 @@ export async function buildApp(
           reply,
           res,
           'Too many sign-in discovery requests from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/register') {
+      const res = await rateLimiter.consume(`auth-register-ip:${clientIp}`, 30, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many registration requests from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/exchange') {
+      const res = await rateLimiter.consume(`auth-exchange-ip:${clientIp}`, 60, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many token exchange requests from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/internal/alerts/ingest') {
+      const res = await rateLimiter.consume(`alerts-ingest-ip:${clientIp}`, 300, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many alert ingest requests from this IP address. Please retry later.',
+        );
+      }
+    } else if (
+      pathname === '/api/v1/broker/device/complete' ||
+      pathname === '/api/v1/broker/device/complete-bootstrap' ||
+      pathname === '/api/v1/broker/bootstrap/complete' ||
+      pathname === '/api/v1/broker/token' ||
+      pathname === '/api/v1/broker/token/refresh' ||
+      pathname === '/api/v1/broker/workload-exchange' ||
+      pathname === '/api/v1/broker/revoke'
+    ) {
+      const isRelay = await isAuthenticatedBrokerRelay(req, services);
+      const brokerIp = await resolveTrustedClientIp(req, services, isRelay);
+      const limit = isRelay ? 600 : 180;
+      const bucketSlug = pathname.slice('/api/v1/broker/'.length).replace(/\//g, '-');
+      const res = await rateLimiter.consume(`broker-${bucketSlug}-ip:${brokerIp}`, limit, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many broker requests from this IP address. Please retry later.',
         );
       }
     } else if (pathname === '/api/v1/auth/partner/handoff') {
@@ -1630,13 +1862,24 @@ export async function buildApp(
   // 401 SESSION_REVOKED while public endpoints (e.g. /portal/whoami) never treat them as active.
   const inactiveSessionUsers = new WeakMap<FastifyRequest, User>();
   const revokedSessionRequests = new WeakMap<FastifyRequest, boolean>();
+  const iapRejectionErrors = new WeakMap<
+    FastifyRequest,
+    Extract<IapJwtVerificationResult, { ok: false }>
+  >();
   app.addHook('onRequest', async (req) => {
     let iapDetected = false;
     if (config.trustIapHeaders) {
-      const iapIdentity = extractIapIdentity(req);
-      if (iapIdentity) {
-        setIapIdentity(req, iapIdentity);
-        iapDetected = true;
+      const hasIapHeader = Boolean(
+        req.headers['x-goog-iap-jwt-assertion'] || req.headers['x-goog-authenticated-user-email'],
+      );
+      if (hasIapHeader) {
+        const iapRes = await verifyIapJwtAssertion(req, services);
+        if (iapRes.ok) {
+          setIapIdentity(req, iapRes.identity);
+          iapDetected = true;
+        } else {
+          iapRejectionErrors.set(req, iapRes);
+        }
       }
     }
 
@@ -1655,6 +1898,12 @@ export async function buildApp(
           } else {
             setAuthenticatedUser(req, user, 'session');
             setRequestAuthMethod(req, claims.am, 'session');
+            if (req.authContext) {
+              req.authContext.mfaVerified =
+                claims.mfaVerified !== undefined
+                  ? claims.mfaVerified
+                  : Boolean(user.mfaEnabled);
+            }
           }
         }
       }
@@ -1665,11 +1914,14 @@ export async function buildApp(
     }
   });
 
-  // Cross-Mode CSRF Protection (SEC-03):
+  // Cross-Mode CSRF Protection (SEC-03 / API-45):
   // Enforces Origin / Referer / Sec-Fetch-Site validation on EVERY non-GET /api/v1/* browser
   // request across ALL auth modes (including gcp_identity IAP and OIDC_ENFORCE=true), exempting
-  // only explicit Authorization: Bearer calls and server-to-server / broker CLI endpoints carrying
-  // no browser session or IAP cookie.
+  // explicit Authorization Bearer/DPoP, authenticated broker relays, SAML ACS POST, and
+  // non-browser / internal webhook paths carrying no browser session or IAP cookie.
+  const requireCsrfOriginHeader =
+    config.nodeEnv !== 'test' ||
+    process.env.CSRF_REQUIRE_ORIGIN?.trim().toLowerCase() === 'true';
   app.addHook('onRequest', async (req, reply) => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
@@ -1679,10 +1931,13 @@ export async function buildApp(
     if (!pathname.startsWith('/api/v1/')) {
       return;
     }
-    if (extractBearerToken(req)) {
+    if (extractBearerToken(req) || hasDpopRequestAuth(req)) {
       return;
     }
     if (isPublicSamlPath(pathname)) {
+      return;
+    }
+    if (await isAuthenticatedBrokerRelay(req, services)) {
       return;
     }
     const hasBrowserAuth = hasBrowserSessionOrIapAuth(req);
@@ -1727,6 +1982,14 @@ export async function buildApp(
         return reply.code(403).send({
           error: 'Cross-site request blocked by CSRF referer policy.',
           code: 'CSRF_ORIGIN_MISMATCH',
+        });
+      }
+    } else if (hasBrowserAuth && fetchSite !== 'same-origin') {
+      if (fetchSite !== '' || requireCsrfOriginHeader) {
+        return reply.code(403).send({
+          error:
+            'Missing Origin, Referer, or Sec-Fetch-Site: same-origin header on authenticated state-changing request.',
+          code: 'CSRF_ORIGIN_MISSING',
         });
       }
     }
@@ -1877,6 +2140,18 @@ export async function buildApp(
               if (iapResolved.kind === 'allow_self_enroll') return;
               if (iapResolved.kind === 'replied') return iapResolved.reply;
               authUser = iapResolved.user;
+            } else {
+              const iapErr = iapRejectionErrors.get(req);
+              if (iapErr) {
+                return reply.code(401).send({
+                  error: iapErr.error,
+                  code:
+                    iapErr.reason === 'missing_assertion'
+                      ? 'MISSING_IAP_JWT_ASSERTION'
+                      : 'INVALID_IAP_JWT_ASSERTION',
+                  reason: iapErr.reason,
+                });
+              }
             }
           }
         }
@@ -1890,6 +2165,15 @@ export async function buildApp(
         }
         const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
         if (mustChangeReply) return mustChangeReply;
+        const mfaReply = await checkRequireAdminMfa(
+          req,
+          reply,
+          pathname,
+          authUser,
+          config,
+          services,
+        );
+        if (mfaReply) return mfaReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
         return;
@@ -1960,6 +2244,15 @@ export async function buildApp(
 
         const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
         if (mustChangeReply) return mustChangeReply;
+        const mfaReply = await checkRequireAdminMfa(
+          req,
+          reply,
+          pathname,
+          authUser,
+          config,
+          services,
+        );
+        if (mfaReply) return mfaReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
         return;
@@ -2006,6 +2299,7 @@ export async function buildApp(
             authUser = sessionUser;
           } else {
             const iapIdentity = config.trustIapHeaders ? getIapIdentity(req) : undefined;
+            const iapErr = config.trustIapHeaders ? iapRejectionErrors.get(req) : undefined;
             if (iapIdentity) {
               const iapResolved = await resolveIapAuthenticatedUser(
                 req,
@@ -2016,6 +2310,15 @@ export async function buildApp(
               if (iapResolved.kind === 'allow_self_enroll') return;
               if (iapResolved.kind === 'replied') return iapResolved.reply;
               authUser = iapResolved.user;
+            } else if (iapErr) {
+              return reply.code(401).send({
+                error: iapErr.error,
+                code:
+                  iapErr.reason === 'missing_assertion'
+                    ? 'MISSING_IAP_JWT_ASSERTION'
+                    : 'INVALID_IAP_JWT_ASSERTION',
+                reason: iapErr.reason,
+              });
             } else if (revokedSessionRequests.has(req)) {
               return reply.code(401).send({
                 error: 'Session has been revoked. Please sign in again.',
@@ -2038,6 +2341,15 @@ export async function buildApp(
 
         const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
         if (mustChangeReply) return mustChangeReply;
+        const mfaReply = await checkRequireAdminMfa(
+          req,
+          reply,
+          pathname,
+          authUser,
+          config,
+          services,
+        );
+        if (mfaReply) return mfaReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
       }
@@ -2089,6 +2401,123 @@ export async function buildApp(
       }
     });
   }
+
+  // API-11 preHandler guard for POST /api/v1/auth/exchange (registered in routes/portal.ts):
+  // enforces policy toggles, canonical resolveVerifiedOidcBearerUser linking, mustChangePassword,
+  // requireAdminMfa, and IAP JWT verification before the route handler mints an ephemeral key.
+  app.addHook('preHandler', async (req, reply) => {
+    if (req.method.toUpperCase() !== 'POST') return;
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname !== '/api/v1/auth/exchange') return;
+
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const rawBodyToken = typeof body?.oidcToken === 'string' ? body.oidcToken.trim() : '';
+    const bearerToken = extractBearerToken(req);
+    const rawOidcToken = rawBodyToken || bearerToken;
+
+    if (rawOidcToken && rawOidcToken.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+      return reply.code(401).send({
+        error: 'Admin API tokens cannot be exchanged via /api/v1/auth/exchange',
+        code: 'INVALID_OIDC_TOKEN',
+      });
+    }
+
+    const [opsSettings, idpConfig] = await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.getIdpConfig(),
+    ]);
+
+    if (opsSettings.deploymentProfile === 'government_citizen') {
+      return reply.code(403).send({
+        error: 'Ephemeral key exchange is disabled for the government_citizen deployment profile.',
+        code: 'EXCHANGE_DISABLED',
+      });
+    }
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Token exchange is disabled because the zero-exposure token broker is disabled by organization policy.',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    if (rawOidcToken) {
+      const resolved = await resolveVerifiedOidcBearerUser(rawOidcToken, services);
+      if (!resolved.user) {
+        return reply.code(resolved.statusCode ?? 401).send({
+          error: resolved.errorMessage ?? 'Invalid OIDC token',
+          code: resolved.errorCode ?? 'INVALID_OIDC_TOKEN',
+        });
+      }
+      if (resolved.user.userId.startsWith('sa:')) {
+        return reply.code(403).send({
+          error: 'Service accounts cannot exchange tokens for user virtual keys',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      setAuthenticatedUser(req, resolved.user, 'oidc');
+      setRequestAuthMethod(req, 'oidc', 'oidc');
+      return;
+    }
+
+    const sessionUser = getAuthenticatedUser(req);
+    if (sessionUser) {
+      if (sessionUser.status !== 'active') {
+        return reply.code(403).send({
+          error: `Access denied: enterprise account is '${sessionUser.status}'`,
+          code: 'USER_INACTIVE',
+        });
+      }
+      const authMethod = getRequestAuthMethod(req);
+      if (authMethod === 'password' && !isLocalAuthEnabledForDeployment(config, idpConfig)) {
+        return reply.code(403).send({
+          error:
+            'Platform password authentication has been disabled. Sign in with your enterprise identity provider.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
+      const mustChangeReply = checkMustChangePassword(req, reply, pathname, sessionUser);
+      if (mustChangeReply) return mustChangeReply;
+      const mfaReply = await checkRequireAdminMfa(
+        req,
+        reply,
+        pathname,
+        sessionUser,
+        config,
+        services,
+        idpConfig,
+      );
+      if (mfaReply) return mfaReply;
+      return;
+    }
+
+    if (revokedSessionRequests.has(req)) {
+      return reply.code(401).send({
+        error: 'Session has been revoked. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
+    }
+    const inactiveUser = inactiveSessionUsers.get(req);
+    if (inactiveUser) {
+      return reply.code(403).send({
+        error: `Access denied: enterprise account is '${inactiveUser.status}'`,
+        code: 'USER_INACTIVE',
+      });
+    }
+    const iapErr = config.trustIapHeaders ? iapRejectionErrors.get(req) : undefined;
+    if (iapErr && !getIapIdentity(req)) {
+      return reply.code(401).send({
+        error: iapErr.error,
+        code:
+          iapErr.reason === 'missing_assertion'
+            ? 'MISSING_IAP_JWT_ASSERTION'
+            : 'INVALID_IAP_JWT_ASSERTION',
+        reason: iapErr.reason,
+      });
+    }
+  });
 
   // Global error handler mapping DB/upstream errors and sanitizing 5xx details in production
   app.setErrorHandler((err, _req, reply) => {

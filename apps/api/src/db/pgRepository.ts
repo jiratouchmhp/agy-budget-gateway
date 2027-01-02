@@ -9,6 +9,8 @@ import {
   TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
+  DEFAULT_MEMBER_DAILY_USD_LIMIT,
+  DEFAULT_MEMBER_MONTHLY_USD_LIMIT,
   EVAL_ABSOLUTE_MAX_BUDGET_USD,
   EVAL_CLIENT_SURFACES,
   EVAL_DEFAULT_MAX_BUDGET_USD,
@@ -187,6 +189,21 @@ import {
   ATTRIBUTION_REPO_LIMIT,
   ATTRIBUTION_WORKFLOW_LIMIT,
   COMPLETED_REQUEST_SQL,
+  DEFAULT_REPO_LIST_LIMIT,
+  DEFAULT_USER_DAILY_USD_FALLBACK,
+  DEFAULT_USER_MONTHLY_USD_FALLBACK,
+  MAX_REPO_LIST_LIMIT,
+  MAX_REPO_LIST_OFFSET,
+  clampRepoLimit,
+  clampRepoOffset,
+  escapeLikePattern,
+  isTeamCohortExpired,
+  type CancelOrRevokeTopUpOptions,
+  type EnqueueRevocationOutboxInput,
+  type PruneExpiredAuthAndTelemetryParams,
+  type PruneExpiredAuthAndTelemetryResult,
+  type RebalanceScopeRef,
+  type RevocationOutboxEntry,
   EVAL_BUILTIN_ENDED_REASON,
   EVAL_SPEND_LIMIT_REASON,
   EVAL_TRIAL_LIGHTWEIGHT_COLUMNS_SQL,
@@ -984,14 +1001,14 @@ function mapOpsRow(r: PgRow): OpsSettings {
     allowedPrivateEndpointHosts: parseJson<string[]>(r.allowed_private_endpoint_hosts_json, []),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
-        ? 100
-        : toNum(r.default_user_monthly_usd_limit, 100),
+        ? DEFAULT_USER_MONTHLY_USD_FALLBACK
+        : toNum(r.default_user_monthly_usd_limit, DEFAULT_USER_MONTHLY_USD_FALLBACK),
     defaultUserDailyUsdLimit:
       r.default_user_daily_usd_limit === undefined
-        ? 25
+        ? DEFAULT_USER_DAILY_USD_FALLBACK
         : r.default_user_daily_usd_limit === null
           ? null
-          : toNum(r.default_user_daily_usd_limit, 25),
+          : toNum(r.default_user_daily_usd_limit, DEFAULT_USER_DAILY_USD_FALLBACK),
     seatBenchmarkUsdPerUser:
       r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
         ? 30
@@ -1776,6 +1793,7 @@ function mapServiceAccountRow(r: PgRow): ServiceAccount {
     status: (String(r.status ?? 'active') === 'revoked' ? 'revoked' : 'active') as ServiceAccountStatus,
     expiresAt: toNullIso(r.expires_at),
     lastUsedAt: toNullIso(r.last_used_at),
+    revokedBefore: toNullStr(r.revoked_before),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
@@ -2172,6 +2190,8 @@ export interface PgPoolOptions {
   sslRequire?: boolean;
   /** Optional inline PEM Server CA certificate (or path via `PGSSLROOTCERT` / `PG_CA_CERT`). */
   sslCaCert?: string;
+  /** Optional libpq SSL mode override (e.g. `disable`, `require`, `verify-ca`, `verify-full`). */
+  sslMode?: string;
 }
 
 function resolvePgSslCaCert(options?: boolean | PgPoolOptions): string {
@@ -2198,19 +2218,30 @@ function resolvePgSslCaCert(options?: boolean | PgPoolOptions): string {
   return '';
 }
 
+let pgSslRequireWithoutCaWarned = false;
+
 export function buildPgPoolConfig(
   databaseUrl: string,
   options?: boolean | PgPoolOptions,
 ): PoolConfig {
   const sslRequireOpt = typeof options === 'boolean' ? options : options?.sslRequire;
+  const sslModeOpt =
+    typeof options === 'object' ? (options?.sslMode?.trim().toLowerCase() ?? '') : '';
   const caCert = resolvePgSslCaCert(options);
   let connectionString = databaseUrl;
   let explicitUrlSslMode = '';
 
-  const shouldStripSslMode = (mode: string): boolean =>
-    Boolean(caCert && sslRequireOpt !== false && mode) ||
-    mode === 'require' ||
-    (sslRequireOpt === true && Boolean(mode));
+  const envSslMode = process.env.PGSSLMODE?.trim().toLowerCase() ?? '';
+  const shouldStripSslMode = (mode: string): boolean => {
+    if (!mode || sslRequireOpt === false) return false;
+    return (
+      mode === 'verify-full' ||
+      mode === 'verify-ca' ||
+      mode === 'require' ||
+      Boolean(caCert) ||
+      sslRequireOpt === true
+    );
+  };
 
   try {
     const parsed = new URL(databaseUrl);
@@ -2236,18 +2267,36 @@ export function buildPgPoolConfig(
     }
   }
 
-  const useSslNoVerify =
-    sslRequireOpt === true ||
-    (sslRequireOpt !== false &&
-      (explicitUrlSslMode === 'require' ||
-        (!explicitUrlSslMode && process.env.PGSSLMODE?.trim().toLowerCase() === 'require')));
-
-  const sslConfig =
-    caCert && sslRequireOpt !== false
-      ? { ca: caCert, rejectUnauthorized: true }
-      : useSslNoVerify
-        ? { rejectUnauthorized: false }
-        : undefined;
+  const effectiveMode = explicitUrlSslMode || sslModeOpt || envSslMode;
+  let sslConfig: PoolConfig['ssl'];
+  if (sslRequireOpt !== false) {
+    if (effectiveMode === 'verify-full') {
+      // Never downgrade verify-full even when sslRequire: true and PG_CA_CERT is unset.
+      sslConfig = caCert
+        ? { ca: caCert, rejectUnauthorized: true }
+        : { rejectUnauthorized: true };
+    } else if (effectiveMode === 'verify-ca') {
+      // Verify server certificate chain against CA, skipping hostname verification (libpq verify-ca).
+      sslConfig = caCert
+        ? { ca: caCert, rejectUnauthorized: true, checkServerIdentity: () => undefined }
+        : { rejectUnauthorized: true, checkServerIdentity: () => undefined };
+    } else if (effectiveMode === 'require' || sslRequireOpt === true) {
+      if (caCert) {
+        sslConfig = { ca: caCert, rejectUnauthorized: true };
+      } else {
+        // libpq `sslmode=require` without a CA encrypts without validating the server certificate.
+        if (process.env.NODE_ENV === 'production' && !pgSslRequireWithoutCaWarned) {
+          pgSslRequireWithoutCaWarned = true;
+          console.warn(
+            '[PgControlPlaneRepository] PostgreSQL TLS is using sslmode=require without PG_CA_CERT/PGSSLROOTCERT (certificate verification disabled). Set PGSSLMODE=verify-ca (or verify-full) and supply PG_CA_CERT for full TLS verification.',
+          );
+        }
+        sslConfig = { rejectUnauthorized: false };
+      }
+    } else if (caCert && effectiveMode !== 'disable') {
+      sslConfig = { ca: caCert, rejectUnauthorized: true };
+    }
+  }
 
   return {
     connectionString,
@@ -2265,6 +2314,8 @@ export function buildPgPoolConfig(
 }
 
 export const PG_SCHEMA_META_TABLE = 'agy_schema_meta';
+/** Bump whenever post-DDL JS backfills in `init()` change so `CURRENT_SCHEMA_VERSION` invalidates. */
+export const PG_SCHEMA_BACKFILL_VERSION = '2027-01-02-wave1-e';
 export const DEFAULT_PG_INIT_LOCK_TIMEOUT_MS = 2_000;
 export const DEFAULT_PG_INIT_RETRY_DELAYS_MS: readonly number[] = [500, 1_000, 2_000, 4_000];
 
@@ -2317,14 +2368,58 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       return fn();
     }
     const client = await this.pool.connect();
+    let unlockFailed: Error | undefined;
     try {
       await client.query("SELECT pg_advisory_lock(hashtext('agy_control_plane_init'))");
       return await this.bootstrapLockClient.run(client, fn);
     } finally {
-      await client
-        .query("SELECT pg_advisory_unlock(hashtext('agy_control_plane_init'))")
-        .catch(() => {});
-      client.release();
+      try {
+        const unlockRes = await client.query<{ unlocked?: boolean }>(
+          "SELECT pg_advisory_unlock(hashtext('agy_control_plane_init')) AS unlocked",
+        );
+        if (unlockRes.rows[0]?.unlocked !== true) {
+          unlockFailed = new Error('pg_advisory_unlock returned false');
+        }
+      } catch (err) {
+        unlockFailed = err instanceof Error ? err : new Error(String(err));
+      }
+      client.release(unlockFailed);
+    }
+  }
+
+  public async tryWithAdvisoryLock<T>(
+    lockKey: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; value?: T }> {
+    const client = await this.pool.connect();
+    let acquired = false;
+    let releaseErr: Error | undefined;
+    try {
+      const res = await client.query<{ locked?: boolean }>(
+        'SELECT pg_try_advisory_lock(2147483100, hashtext($1)) AS locked',
+        [lockKey],
+      );
+      acquired = res.rows[0]?.locked === true;
+      if (!acquired) {
+        return { acquired: false };
+      }
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      if (acquired) {
+        try {
+          const unlockRes = await client.query<{ unlocked?: boolean }>(
+            'SELECT pg_advisory_unlock(2147483100, hashtext($1)) AS unlocked',
+            [lockKey],
+          );
+          if (unlockRes.rows[0]?.unlocked !== true) {
+            releaseErr = new Error(`pg_advisory_unlock returned false for '${lockKey}'`);
+          }
+        } catch (err) {
+          releaseErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      client.release(releaseErr);
     }
   }
 
@@ -2368,7 +2463,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
   }
 
-  private static buildSchemaDdl(): string {
+  public static buildSchemaDdl(): string {
     return `
       CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
@@ -2501,9 +2596,24 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE users ADD CONSTRAINT users_idp_provider_check
-        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')) NOT VALID;
       ALTER TABLE users ADD CONSTRAINT users_role_check
-        CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer', 'security_auditor'));
+        CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer', 'security_auditor')) NOT VALID;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conrelid = 'users'::regclass AND conname = 'users_status_check'
+        ) THEN
+          ALTER TABLE users ADD CONSTRAINT users_status_check
+            CHECK (status IN ('active', 'suspended', 'offboarded')) NOT VALID;
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conrelid = 'users'::regclass AND conname = 'users_status_source_check'
+        ) THEN
+          ALTER TABLE users ADD CONSTRAINT users_status_source_check
+            CHECK (status_source IN ('idp', 'admin')) NOT VALID;
+        END IF;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS idp_config (
         id                             TEXT PRIMARY KEY,
@@ -2606,19 +2716,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_active_provider_check
-        CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
+        CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_unmapped_user_policy_check
-        CHECK (unmapped_user_policy IN ('deny', 'jit_default_team'));
+        CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_last_live_test_status_check
-        CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed'));
+        CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_account_linking_policy_check
-        CHECK (account_linking_policy IN ('verified_email', 'strict_per_source'));
+        CHECK (account_linking_policy IN ('verified_email', 'strict_per_source')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_multi_idp_conflict_policy_check
-        CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review'));
+        CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_cross_source_offboard_policy_check
-        CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent'));
+        CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent')) NOT VALID;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_role_management_mode_check
-        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped'));
+        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')) NOT VALID;
 
       CREATE TABLE IF NOT EXISTS idp_sources (
         source_id                     TEXT PRIMARY KEY,
@@ -2700,9 +2810,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE idp_sources ADD CONSTRAINT idp_sources_provider_check
-        CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
+        CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')) NOT VALID;
       ALTER TABLE idp_sources ADD CONSTRAINT idp_sources_role_management_mode_check
-        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped'));
+        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')) NOT VALID;
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2733,7 +2843,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE idp_group_mappings ADD CONSTRAINT idp_group_mappings_idp_provider_check
-        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')) NOT VALID;
 
       CREATE TABLE IF NOT EXISTS user_identities (
         identity_id      TEXT PRIMARY KEY,
@@ -2764,7 +2874,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE user_identities ADD CONSTRAINT user_identities_idp_provider_check
-        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')) NOT VALID;
 
       CREATE TABLE IF NOT EXISTS budget_policies (
         policy_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2804,6 +2914,37 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS default_member_monthly_usd_limit NUMERIC(12, 4);
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS default_member_monthly_uncapped BOOLEAN;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS allowance_source TEXT NOT NULL DEFAULT 'inherited';
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_scope_type_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_scope_type_check
+            CHECK (scope_type IN ('org', 'bu', 'team', 'user')) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_monthly_usd_limit_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_monthly_usd_limit_check
+            CHECK (monthly_usd_limit >= 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_alert_pct_1_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_alert_pct_1_check
+            CHECK (alert_pct_1 BETWEEN 1 AND 100) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_alert_pct_2_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_alert_pct_2_check
+            CHECK (alert_pct_2 BETWEEN 1 AND 100) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_downgrade_pct_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_downgrade_pct_check
+            CHECK (downgrade_pct BETWEEN 1 AND 100) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_hard_stop_pct_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_hard_stop_pct_check
+            CHECK (hard_stop_pct BETWEEN 1 AND 100) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'budget_policies'::regclass AND conname = 'budget_policies_enforcement_mode_check') THEN
+          ALTER TABLE budget_policies ADD CONSTRAINT budget_policies_enforcement_mode_check
+            CHECK (enforcement_mode IN ('enforce', 'shadow')) NOT VALID;
+        END IF;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS provider_credentials (
         credential_id           TEXT PRIMARY KEY,
@@ -2993,6 +3134,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS topup_org_admin_threshold_usd NUMERIC(12, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS min_client_version TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'ops_settings'::regclass AND conname = 'ops_settings_billing_cycle_start_day_check') THEN
+          ALTER TABLE ops_settings ADD CONSTRAINT ops_settings_billing_cycle_start_day_check
+            CHECK (billing_cycle_start_day BETWEEN 1 AND 28) NOT VALID;
+        END IF;
+      END $$;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_start_day INTEGER;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_effective_at TIMESTAMPTZ;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
@@ -3075,7 +3223,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         SET is_eval_runner = TRUE, auth_phase = 'phase2_broker'
         WHERE auth_phase = 'eval_runner';
       ALTER TABLE issued_keys ADD CONSTRAINT issued_keys_auth_phase_check
-        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'));
+        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop')) NOT VALID;
 
       CREATE TABLE IF NOT EXISTS enrolled_devices (
         device_id                    TEXT PRIMARY KEY,
@@ -3154,6 +3302,23 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         PRIMARY KEY (partner_id, jti)
       );
 
+      CREATE TABLE IF NOT EXISTS saml_assertion_replays (
+        assertion_id TEXT PRIMARY KEY,
+        expires_at   TIMESTAMPTZ NOT NULL,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS revocation_outbox (
+        id            TEXT PRIMARY KEY,
+        kind          TEXT NOT NULL,
+        target_id     TEXT NOT NULL,
+        payload_json  TEXT NOT NULL DEFAULT '{}',
+        attempts      INT NOT NULL DEFAULT 0,
+        last_error    TEXT,
+        next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE TABLE IF NOT EXISTS partner_sso_codes (
         code_hash       TEXT PRIMARY KEY,
         user_id         UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
@@ -3164,9 +3329,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
 
       CREATE TABLE IF NOT EXISTS topup_requests (
-        request_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        requester_user_id  UUID NOT NULL REFERENCES users(user_id),
-        scope_type         TEXT NOT NULL,
+        request_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        requester_user_id    UUID REFERENCES users(user_id) ON DELETE SET NULL,
+        submitted_by_user_id TEXT,
+        scope_type           TEXT NOT NULL,
         scope_id           TEXT NOT NULL,
         requested_usd      NUMERIC(12, 4) NOT NULL,
         duration_days      INT NOT NULL DEFAULT 7,
@@ -3187,6 +3353,56 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS supporter_user_ids_json TEXT NOT NULL DEFAULT '[]';
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS escalation_stage INT NOT NULL DEFAULT 0;
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS last_escalated_at TIMESTAMPTZ;
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS submitted_by_user_id TEXT;
+      ALTER TABLE topup_requests ALTER COLUMN requester_user_id DROP NOT NULL;
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'topup_requests'::regclass
+            AND contype = 'f'
+            AND pg_get_constraintdef(oid) LIKE '%requester_user_id%'
+            AND pg_get_constraintdef(oid) NOT LIKE '%ON DELETE SET NULL%'
+        LOOP
+          EXECUTE format('ALTER TABLE topup_requests DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'topup_requests'::regclass
+            AND contype = 'f'
+            AND pg_get_constraintdef(oid) LIKE '%requester_user_id%'
+            AND pg_get_constraintdef(oid) LIKE '%ON DELETE SET NULL%'
+        ) THEN
+          ALTER TABLE topup_requests
+            ADD CONSTRAINT topup_requests_requester_user_id_fkey
+            FOREIGN KEY (requester_user_id) REFERENCES users(user_id) ON DELETE SET NULL NOT VALID;
+        END IF;
+        IF EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'topup_requests'::regclass
+            AND conname = 'topup_requests_scope_type_check'
+            AND pg_get_constraintdef(oid) NOT LIKE '%''org''%'
+        ) THEN
+          ALTER TABLE topup_requests DROP CONSTRAINT topup_requests_scope_type_check;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'topup_requests'::regclass AND conname = 'topup_requests_scope_type_check') THEN
+          ALTER TABLE topup_requests ADD CONSTRAINT topup_requests_scope_type_check
+            CHECK (scope_type IN ('user', 'team', 'bu', 'org')) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'topup_requests'::regclass AND conname = 'topup_requests_requested_usd_check') THEN
+          ALTER TABLE topup_requests ADD CONSTRAINT topup_requests_requested_usd_check
+            CHECK (requested_usd > 0) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'topup_requests'::regclass AND conname = 'topup_requests_duration_days_check') THEN
+          ALTER TABLE topup_requests ADD CONSTRAINT topup_requests_duration_days_check
+            CHECK (duration_days BETWEEN 1 AND 31) NOT VALID;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'topup_requests'::regclass AND conname = 'topup_requests_status_check') THEN
+          ALTER TABLE topup_requests ADD CONSTRAINT topup_requests_status_check
+            CHECK (status IN ('pending', 'approved', 'rejected', 'expired')) NOT VALID;
+        END IF;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS finops_events (
         event_id             TEXT PRIMARY KEY,
@@ -3405,10 +3621,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
         expires_at             TIMESTAMPTZ,
         last_used_at           TIMESTAMPTZ,
+        revoked_before         TEXT,
         created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE service_accounts ADD COLUMN IF NOT EXISTS wif_audience TEXT;
+      ALTER TABLE service_accounts ADD COLUMN IF NOT EXISTS revoked_before TEXT;
 
       CREATE TABLE IF NOT EXISTS admin_audit_events (
         audit_id     TEXT PRIMARY KEY,
@@ -3430,6 +3648,30 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS client_ip TEXT;
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS user_agent TEXT;
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS auth_source TEXT;
+      CREATE OR REPLACE FUNCTION agy_prevent_admin_audit_mutation()
+      RETURNS TRIGGER AS $audit_trg$
+      BEGIN
+        IF current_setting('app.allow_audit_purge', true) = 'on' THEN
+          IF TG_OP = 'TRUNCATE' THEN
+            RETURN NULL;
+          END IF;
+          IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+          END IF;
+          RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'admin_audit_events is append-only; % is not permitted', TG_OP
+          USING ERRCODE = '42501';
+      END;
+      $audit_trg$ LANGUAGE plpgsql;
+      DROP TRIGGER IF EXISTS trg_admin_audit_events_immutable ON admin_audit_events;
+      CREATE TRIGGER trg_admin_audit_events_immutable
+        BEFORE UPDATE OR DELETE ON admin_audit_events
+        FOR EACH ROW EXECUTE FUNCTION agy_prevent_admin_audit_mutation();
+      DROP TRIGGER IF EXISTS trg_admin_audit_events_no_truncate ON admin_audit_events;
+      CREATE TRIGGER trg_admin_audit_events_no_truncate
+        BEFORE TRUNCATE ON admin_audit_events
+        FOR EACH STATEMENT EXECUTE FUNCTION agy_prevent_admin_audit_mutation();
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS request_id TEXT;
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS bu_id TEXT;
 
@@ -3547,11 +3789,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_user_status ON enrolled_devices (user_id, status);
       CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
       CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_family ON enrolled_devices (refresh_family_id);
-      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_user_code ON broker_enrollments (user_code);
-      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
+      DROP INDEX IF EXISTS idx_pg_broker_enrollments_user_code;
+      DROP INDEX IF EXISTS idx_pg_broker_enrollments_bootstrap;
       CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_upper_user_code ON broker_enrollments (UPPER(user_code)) WHERE user_code IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_approved_user ON broker_enrollments (approved_user_id) WHERE approved_user_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_saml_assertion_replays_exp ON saml_assertion_replays (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_revocation_outbox_due ON revocation_outbox (next_retry_at ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_user_id ON partner_sso_codes (user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_action_ts ON admin_audit_events (action, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_target ON admin_audit_events (target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_actor_email ON admin_audit_events (actor_email);
+      CREATE INDEX IF NOT EXISTS idx_pg_budget_counter_snapshots_updated ON budget_counter_snapshots (updated_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_trace_spans_request_id ON trace_spans (request_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_user_id ON issued_keys (user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_expires_at ON issued_keys (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_eval_runner ON issued_keys (is_eval_runner) WHERE is_eval_runner = TRUE;
+      CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_user_id ON access_review_items (user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_org_id ON users (org_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_teams_org_id ON teams (org_id);
       CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_pg_idp_group_mappings_source ON idp_group_mappings (source_id);
       CREATE INDEX IF NOT EXISTS idx_pg_user_identities_user ON user_identities (user_id);
@@ -3573,14 +3831,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_finops_conv_ts ON finops_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_pg_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_commitment_pools_status ON commitment_pools (status, provider);
-      CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_hash ON admin_api_tokens (token_hash);
+      DROP INDEX IF EXISTS idx_pg_admin_api_tokens_hash;
       CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);
       CREATE INDEX IF NOT EXISTS idx_pg_users_bu_status ON users (bu_id, status);
       CREATE INDEX IF NOT EXISTS idx_pg_users_team_status ON users (team_id, status);
       CREATE INDEX IF NOT EXISTS idx_pg_users_status ON users (status);
-      CREATE INDEX IF NOT EXISTS idx_pg_users_idp_provider_subject ON users (idp_provider, idp_subject);
+      DROP INDEX IF EXISTS idx_pg_users_idp_provider_subject;
       CREATE INDEX IF NOT EXISTS idx_pg_users_lower_email ON users (LOWER(email));
       CREATE INDEX IF NOT EXISTS idx_users_user_id_text ON users ((user_id::text));
       CREATE INDEX IF NOT EXISTS idx_user_identities_user_id_text ON user_identities ((user_id::text));
@@ -3850,7 +4108,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public static readonly CURRENT_SCHEMA_VERSION: string = computePgSchemaVersion(
-    PgControlPlaneRepository.buildSchemaDdl(),
+    `${PgControlPlaneRepository.buildSchemaDdl()}\n-- backfill:${PG_SCHEMA_BACKFILL_VERSION}`,
   );
 
   private async readSchemaState(
@@ -3962,6 +4220,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       if (usersMissingIdentityRes.rows.length > 0) {
         const nowIso = new Date().toISOString();
         const defaultSourceCache = new Map<IdpProvider, string | null>();
+        const identityIds: string[] = [];
+        const userIds: string[] = [];
+        const sourceIds: Array<string | null> = [];
+        const providers: string[] = [];
+        const subjects: string[] = [];
+        const emails: string[] = [];
+        const lastSeenAts: string[] = [];
+        const createdAts: string[] = [];
+        const updatedAts: string[] = [];
         for (const u of usersMissingIdentityRes.rows) {
           const provider = String(u.idp_provider) as IdpProvider;
           let resolvedSourceId = toNullStr(u.authoritative_source_id);
@@ -3974,34 +4241,43 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           const createdAt = toNullIso(u.created_at) ?? nowIso;
           const updatedAt = toNullIso(u.updated_at) ?? createdAt;
           const lastSeenAt = toNullIso(u.last_idp_sync_at) ?? updatedAt;
-          await this.query(
-            `INSERT INTO user_identities (
-               identity_id, user_id, source_id, idp_provider, idp_subject,
-               external_email, email_verified, is_authoritative, status,
-               last_groups_json, last_seen_at, created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5,
-               $6, $7, $8, $9,
-               $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
-             )
-             ON CONFLICT (idp_provider, idp_subject) DO NOTHING`,
-            [
-              crypto.randomUUID(),
-              String(u.user_id),
-              resolvedSourceId,
-              provider,
-              String(u.idp_subject),
-              String(u.email).toLowerCase(),
-              true,
-              true,
-              'active',
-              '[]',
-              lastSeenAt,
-              createdAt,
-              updatedAt,
-            ],
-          );
+          identityIds.push(crypto.randomUUID());
+          userIds.push(String(u.user_id));
+          sourceIds.push(resolvedSourceId);
+          providers.push(provider);
+          subjects.push(String(u.idp_subject));
+          emails.push(String(u.email).toLowerCase());
+          lastSeenAts.push(lastSeenAt);
+          createdAts.push(createdAt);
+          updatedAts.push(updatedAt);
         }
+        await this.query(
+          `INSERT INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           )
+           SELECT
+             t.identity_id, t.user_id, t.source_id, t.idp_provider, t.idp_subject,
+             t.external_email, TRUE, TRUE, 'active',
+             '[]'::jsonb, t.last_seen_at, t.created_at, t.updated_at
+           FROM unnest(
+             $1::text[], $2::uuid[], $3::text[], $4::text[], $5::text[],
+             $6::text[], $7::timestamptz[], $8::timestamptz[], $9::timestamptz[]
+           ) AS t(identity_id, user_id, source_id, idp_provider, idp_subject, external_email, last_seen_at, created_at, updated_at)
+           ON CONFLICT (idp_provider, idp_subject) DO NOTHING`,
+          [
+            identityIds,
+            userIds,
+            sourceIds,
+            providers,
+            subjects,
+            emails,
+            lastSeenAts,
+            createdAts,
+            updatedAts,
+          ],
+        );
       }
 
       // Backfill default primary `user_team_memberships` rows for existing `users` (idempotent)
@@ -4014,39 +4290,49 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
       if (usersMissingPrimaryMemRes.rows.length > 0) {
         const nowIso = new Date().toISOString();
+        const memIds: string[] = [];
+        const userIds: string[] = [];
+        const orgIds: string[] = [];
+        const buIds: string[] = [];
+        const teamIds: string[] = [];
+        const createdAts: string[] = [];
+        const updatedAts: string[] = [];
         for (const u of usersMissingPrimaryMemRes.rows) {
           const createdAt = toNullIso(u.created_at) ?? nowIso;
           const updatedAt = toNullIso(u.updated_at) ?? createdAt;
-          await this.query(
-            `INSERT INTO user_team_memberships (
-               membership_id, user_id, org_id, bu_id, team_id,
-               membership_type, scope_role, source, idp_mapping_id,
-               created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5,
-               'primary', NULL, 'manual', NULL,
-               $6::timestamptz, $7::timestamptz
-             )
-             ON CONFLICT DO NOTHING`,
-            [
-              crypto.randomUUID(),
-              String(u.user_id),
-              String(u.org_id),
-              String(u.bu_id),
-              String(u.team_id),
-              createdAt,
-              updatedAt,
-            ],
-          );
+          memIds.push(crypto.randomUUID());
+          userIds.push(String(u.user_id));
+          orgIds.push(String(u.org_id));
+          buIds.push(String(u.bu_id));
+          teamIds.push(String(u.team_id));
+          createdAts.push(createdAt);
+          updatedAts.push(updatedAt);
         }
+        await this.query(
+          `INSERT INTO user_team_memberships (
+             membership_id, user_id, org_id, bu_id, team_id,
+             membership_type, scope_role, source, idp_mapping_id,
+             created_at, updated_at
+           )
+           SELECT
+             t.membership_id, t.user_id, t.org_id, t.bu_id, t.team_id,
+             'primary', NULL, 'manual', NULL,
+             t.created_at, t.updated_at
+           FROM unnest(
+             $1::text[], $2::uuid[], $3::text[], $4::text[], $5::text[],
+             $6::timestamptz[], $7::timestamptz[]
+           ) AS t(membership_id, user_id, org_id, bu_id, team_id, created_at, updated_at)
+           ON CONFLICT DO NOTHING`,
+          [memIds, userIds, orgIds, buIds, teamIds, createdAts, updatedAts],
+        );
       }
 
       // Safe idempotent startup backfill for cascading developer allowances:
       // 1. Seed org policy default member allowances from ops_settings when all three columns are NULL.
       const opsBackfillRes = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
       const opsForBackfill = opsBackfillRes.rows[0] ? mapOpsRow(opsBackfillRes.rows[0]) : null;
-      const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? 25;
-      const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? 200;
+      const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? DEFAULT_MEMBER_DAILY_USD_LIMIT;
+      const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? DEFAULT_MEMBER_MONTHLY_USD_LIMIT;
       const orgSeedRes = await this.query(
         `UPDATE budget_policies
          SET default_member_daily_usd_limit = $1,
@@ -4071,6 +4357,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         const policyByKey = new Map(
           mappedPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
         );
+        const customPolicyIds: string[] = [];
         for (const u of allUsersRes.rows) {
           const userId = String(u.user_id);
           const userPol = policyByKey.get(`user:${userId}`);
@@ -4092,11 +4379,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
                 userPol.dailyUsdLimit !== undefined &&
                 Math.abs(userPol.dailyUsdLimit - resolved.inheritedDailyUsdLimit) < 1e-6;
           if (!sameMonthly || !sameDaily) {
-            await this.query(
-              "UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id = $1::uuid",
-              [userPol.policyId],
-            );
+            customPolicyIds.push(userPol.policyId);
           }
+        }
+        if (customPolicyIds.length > 0) {
+          await this.query(
+            "UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id = ANY($1::uuid[])",
+            [customPolicyIds],
+          );
         }
       }
 
@@ -4169,9 +4459,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async resetAllControlPlaneTables(): Promise<void> {
     await this.withTransaction(async () => {
+      await this.query("SET LOCAL app.allow_audit_purge = 'on'");
       // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       await this.query(`
         TRUNCATE TABLE
+          eval_trial_turns,
+          eval_trials,
+          eval_runs,
+          eval_cases,
+          eval_suites,
+          saml_assertion_replays,
+          revocation_outbox,
           access_review_items,
           access_reviews,
           admin_api_tokens,
@@ -4695,33 +4993,58 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           'SELECT membership_id, user_id::text AS user_id, membership_type FROM user_team_memberships WHERE team_id = $1',
           [teamId],
         );
-        for (const mem of teamMemRes.rows) {
-          const memId = String(mem.membership_id);
-          const uid = String(mem.user_id);
-          const memType = String(mem.membership_type);
-          const existingTargetRes = await this.query(
-            'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
-            [uid, targetTeam.teamId],
-          );
-          const existingTarget = existingTargetRes.rows[0];
-          if (existingTarget) {
-            if (memType === 'primary' && String(existingTarget.membership_type) !== 'primary') {
-              await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
-                String(existingTarget.membership_id),
-              ]);
-              await this.query(
-                'UPDATE user_team_memberships SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE membership_id = $4',
-                [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, memId],
-              );
-            } else {
-              await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
-                memId,
-              ]);
+        if (teamMemRes.rows.length > 0) {
+          const existingTargetByUser = new Map<
+            string,
+            { membershipId: string; membershipType: string }
+          >();
+          const memUserIds = Array.from(
+            new Set(teamMemRes.rows.map((m) => String(m.user_id))),
+          ).filter(isUuid);
+          if (memUserIds.length > 0) {
+            const targetRows = await this.query(
+              `SELECT membership_id, user_id::text AS user_id, membership_type
+               FROM user_team_memberships
+               WHERE team_id = $1 AND user_id = ANY($2::uuid[])`,
+              [targetTeam.teamId, memUserIds],
+            );
+            for (const tr of targetRows.rows) {
+              existingTargetByUser.set(String(tr.user_id), {
+                membershipId: String(tr.membership_id),
+                membershipType: String(tr.membership_type),
+              });
             }
-          } else {
+          }
+          const deleteIds: string[] = [];
+          const moveIds: string[] = [];
+          for (const mem of teamMemRes.rows) {
+            const memId = String(mem.membership_id);
+            const uid = String(mem.user_id);
+            const memType = String(mem.membership_type);
+            const existingTarget = existingTargetByUser.get(uid);
+            if (existingTarget) {
+              if (memType === 'primary' && existingTarget.membershipType !== 'primary') {
+                deleteIds.push(existingTarget.membershipId);
+                moveIds.push(memId);
+              } else {
+                deleteIds.push(memId);
+              }
+            } else {
+              moveIds.push(memId);
+            }
+          }
+          if (deleteIds.length > 0) {
             await this.query(
-              'UPDATE user_team_memberships SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE membership_id = $4',
-              [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, memId],
+              'DELETE FROM user_team_memberships WHERE membership_id = ANY($1::text[])',
+              [deleteIds],
+            );
+          }
+          if (moveIds.length > 0) {
+            await this.query(
+              `UPDATE user_team_memberships
+               SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW()
+               WHERE membership_id = ANY($4::text[])`,
+              [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, moveIds],
             );
           }
         }
@@ -4922,12 +5245,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
                       offboarded_at DESC NULLS LAST,
                       display_name ASC`
           : 'ORDER BY display_name ASC';
-    const limitSql =
-      typeof filter?.limit === 'number' && filter.limit > 0
-        ? ` LIMIT ${Math.floor(filter.limit)}`
-        : '';
+    const limit = clampRepoLimit(filter?.limit, 20_000, MAX_REPO_LIST_LIMIT);
+    params.push(limit);
     const res = await this.query(
-      `SELECT * FROM users ${where} ${orderBy}${limitSql}`,
+      `SELECT * FROM users ${where} ${orderBy} LIMIT $${params.length}`,
       params,
     );
     return res.rows.map(mapUserRow);
@@ -5116,7 +5437,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async listIdentityConflictUsers(): Promise<User[]> {
     const res = await this.query(
-      'SELECT * FROM users WHERE identity_conflict = TRUE ORDER BY updated_at DESC',
+      'SELECT * FROM users WHERE identity_conflict = TRUE ORDER BY updated_at DESC LIMIT $1',
+      [DEFAULT_REPO_LIST_LIMIT],
     );
     return res.rows.map(mapUserRow);
   }
@@ -5421,6 +5743,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async deleteUser(userId: string): Promise<boolean> {
+    if (!isUuid(userId)) return false;
     return this.withTransaction(async () => {
       await this.query(
         "UPDATE admin_api_tokens SET status = 'revoked' WHERE owner_user_id = $1 AND status = 'active'",
@@ -5430,27 +5753,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         `UPDATE topup_requests
          SET status = 'rejected', approver_email = 'system:user_deleted',
              decision_note = 'Target user permanently deleted', decided_at = NOW()
-         WHERE status = 'pending' AND scope_type = 'user' AND scope_id = $1 AND requester_user_id::text <> $1`,
+         WHERE status = 'pending' AND scope_type = 'user' AND scope_id = $1`,
         [userId],
       );
-      // Remove dependent rows while preserving immutable compliance/telemetry ledgers
-      // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
-      await this.query('DELETE FROM topup_requests WHERE requester_user_id::text = $1', [
+      // Preserve historical top-up records (e.g. approved team/BU boosts) by nulling requester_user_id.
+      await this.query(
+        'UPDATE topup_requests SET requester_user_id = NULL WHERE requester_user_id = $1::uuid',
+        [userId],
+      );
+      await this.query('DELETE FROM partner_sso_codes WHERE user_id = $1::uuid', [userId]);
+      await this.query('DELETE FROM broker_enrollments WHERE approved_user_id = $1::uuid', [
         userId,
       ]);
-      await this.query('DELETE FROM partner_sso_codes WHERE user_id::text = $1', [userId]);
-      await this.query('DELETE FROM broker_enrollments WHERE approved_user_id::text = $1', [
-        userId,
-      ]);
-      await this.query('DELETE FROM enrolled_devices WHERE user_id::text = $1', [userId]);
-      await this.query('DELETE FROM issued_keys WHERE user_id::text = $1', [userId]);
-      await this.query('DELETE FROM user_team_memberships WHERE user_id::text = $1', [userId]);
-      await this.query('DELETE FROM user_identities WHERE user_id::text = $1', [userId]);
+      await this.query('DELETE FROM enrolled_devices WHERE user_id = $1::uuid', [userId]);
+      await this.query('DELETE FROM issued_keys WHERE user_id = $1::uuid', [userId]);
+      await this.query('DELETE FROM user_team_memberships WHERE user_id = $1::uuid', [userId]);
+      await this.query('DELETE FROM user_identities WHERE user_id = $1::uuid', [userId]);
       await this.query(
         "DELETE FROM budget_policies WHERE scope_type = 'user' AND scope_id = $1",
         [userId],
       );
-      const res = await this.query('DELETE FROM users WHERE user_id::text = $1', [userId]);
+      const res = await this.query('DELETE FROM users WHERE user_id = $1::uuid', [userId]);
       return (res.rowCount ?? 0) > 0;
     });
   }
@@ -5663,60 +5986,91 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const filtered = desired.filter((d) => d.teamId && d.teamId !== user.teamId);
       const desiredTeamIds = new Set(filtered.map((d) => d.teamId));
 
+      if (!isUuid(userId)) return;
       const existingRes = await this.query(
-        "SELECT membership_id, team_id FROM user_team_memberships WHERE user_id::text = $1 AND membership_type = 'secondary' AND source = 'idp_group'",
+        "SELECT membership_id, team_id FROM user_team_memberships WHERE user_id = $1::uuid AND membership_type = 'secondary' AND source = 'idp_group'",
         [userId],
       );
-      for (const row of existingRes.rows) {
-        if (!desiredTeamIds.has(String(row.team_id))) {
-          await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
-            String(row.membership_id),
-          ]);
+      const staleIds = existingRes.rows
+        .filter((row) => !desiredTeamIds.has(String(row.team_id)))
+        .map((row) => String(row.membership_id));
+      if (staleIds.length > 0) {
+        await this.query(
+          'DELETE FROM user_team_memberships WHERE membership_id = ANY($1::text[])',
+          [staleIds],
+        );
+      }
+
+      const desiredTeamList = Array.from(desiredTeamIds);
+      const existingByTeam = new Map<string, { membershipId: string; membershipType: string }>();
+      if (desiredTeamList.length > 0) {
+        const existingTeamRes = await this.query(
+          `SELECT membership_id, team_id, membership_type
+           FROM user_team_memberships
+           WHERE user_id = $1::uuid AND team_id = ANY($2::text[])`,
+          [userId, desiredTeamList],
+        );
+        for (const row of existingTeamRes.rows) {
+          existingByTeam.set(String(row.team_id), {
+            membershipId: String(row.membership_id),
+            membershipType: String(row.membership_type),
+          });
         }
       }
 
+      const updIds: string[] = [];
+      const updBuIds: string[] = [];
+      const updScopeRoles: Array<string | null> = [];
+      const updMappingIds: Array<string | null> = [];
+      const insIds: string[] = [];
+      const insBuIds: string[] = [];
+      const insTeamIds: string[] = [];
+      const insScopeRoles: Array<string | null> = [];
+      const insMappingIds: Array<string | null> = [];
+      const seenInsertTeams = new Set<string>();
       for (const item of filtered) {
-        const existingRowRes = await this.query(
-          'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
-          [userId, item.teamId],
-        );
-        const existingRow = existingRowRes.rows[0];
+        const existingRow = existingByTeam.get(item.teamId);
         if (existingRow) {
-          if (String(existingRow.membership_type) === 'primary') continue;
-          await this.query(
-            `UPDATE user_team_memberships
-             SET org_id = $1, bu_id = $2, scope_role = $3, source = 'idp_group', idp_mapping_id = $4, updated_at = NOW()
-             WHERE membership_id = $5`,
-            [
-              orgId,
-              item.buId,
-              item.scopeRole ?? null,
-              item.idpMappingId ?? null,
-              String(existingRow.membership_id),
-            ],
-          );
-        } else {
-          await this.query(
-            `INSERT INTO user_team_memberships (
-               membership_id, user_id, org_id, bu_id, team_id,
-               membership_type, scope_role, source, idp_mapping_id,
-               created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5,
-               'secondary', $6, 'idp_group', $7,
-               NOW(), NOW()
-             )`,
-            [
-              crypto.randomUUID(),
-              userId,
-              orgId,
-              item.buId,
-              item.teamId,
-              item.scopeRole ?? null,
-              item.idpMappingId ?? null,
-            ],
-          );
+          if (existingRow.membershipType === 'primary') continue;
+          updIds.push(existingRow.membershipId);
+          updBuIds.push(item.buId);
+          updScopeRoles.push(item.scopeRole ?? null);
+          updMappingIds.push(item.idpMappingId ?? null);
+        } else if (!seenInsertTeams.has(item.teamId)) {
+          seenInsertTeams.add(item.teamId);
+          insIds.push(crypto.randomUUID());
+          insBuIds.push(item.buId);
+          insTeamIds.push(item.teamId);
+          insScopeRoles.push(item.scopeRole ?? null);
+          insMappingIds.push(item.idpMappingId ?? null);
         }
+      }
+      if (updIds.length > 0) {
+        await this.query(
+          `UPDATE user_team_memberships AS m
+           SET org_id = $5, bu_id = u.bu_id, scope_role = u.scope_role,
+               source = 'idp_group', idp_mapping_id = u.idp_mapping_id, updated_at = NOW()
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+             AS u(membership_id, bu_id, scope_role, idp_mapping_id)
+           WHERE m.membership_id = u.membership_id`,
+          [updIds, updBuIds, updScopeRoles, updMappingIds, orgId],
+        );
+      }
+      if (insIds.length > 0) {
+        await this.query(
+          `INSERT INTO user_team_memberships (
+             membership_id, user_id, org_id, bu_id, team_id,
+             membership_type, scope_role, source, idp_mapping_id,
+             created_at, updated_at
+           )
+           SELECT
+             u.membership_id, $6::uuid, $7, u.bu_id, u.team_id,
+             'secondary', u.scope_role, 'idp_group', u.idp_mapping_id,
+             NOW(), NOW()
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+             AS u(membership_id, bu_id, team_id, scope_role, idp_mapping_id)`,
+          [insIds, insBuIds, insTeamIds, insScopeRoles, insMappingIds, userId, orgId],
+        );
       }
     });
   }
@@ -6156,7 +6510,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // Budget Policies
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
-    const res = await this.query('SELECT * FROM budget_policies');
+    const res = await this.query('SELECT * FROM budget_policies LIMIT $1', [MAX_REPO_LIST_LIMIT]);
     return res.rows.map(mapPolicyRow);
   }
 
@@ -6189,7 +6543,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     scopeId: string,
     input: UpsertBudgetPolicyInput & { policyId?: string },
   ): Promise<BudgetPolicy> {
-    const existing = await this.getBudgetPolicy(scopeType, scopeId);
+    return this.withTransaction(async () => {
+      let existingRes = await this.query(
+        'SELECT * FROM budget_policies WHERE scope_type = $1 AND scope_id = $2 FOR UPDATE',
+        [scopeType, scopeId],
+      );
+      if (!existingRes.rows[0]) {
+        await this.query('SELECT pg_advisory_xact_lock(2147483102, hashtext($1))', [
+          `${scopeType}:${scopeId}`,
+        ]);
+        existingRes = await this.query(
+          'SELECT * FROM budget_policies WHERE scope_type = $1 AND scope_id = $2 FOR UPDATE',
+          [scopeType, scopeId],
+        );
+      }
+      const existing = existingRes.rows[0] ? mapPolicyRow(existingRes.rows[0]) : null;
     const policyId = existing?.policyId ?? input.policyId ?? crypto.randomUUID();
     const monthlyUncapped =
       input.monthlyUncapped !== undefined
@@ -6330,7 +6698,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.updatedBy ?? existing?.updatedBy ?? 'ops-admin',
       ],
     );
-    return mapPolicyRow(res.rows[0]);
+      return mapPolicyRow(res.rows[0]);
+    });
   }
 
   public async bulkUpdateDefaultAllowances(
@@ -6500,6 +6869,57 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
+  public async lockScopePairForRebalance(
+    scopeA: RebalanceScopeRef,
+    scopeB: RebalanceScopeRef,
+  ): Promise<void> {
+    const ordered = [scopeA, scopeB].sort((a, b) => {
+      if (a.scopeType !== b.scopeType) return a.scopeType < b.scopeType ? -1 : 1;
+      if (a.scopeId !== b.scopeId) return a.scopeId < b.scopeId ? -1 : 1;
+      return 0;
+    });
+    let prev: RebalanceScopeRef | null = null;
+    for (const scope of ordered) {
+      if (prev && prev.scopeType === scope.scopeType && prev.scopeId === scope.scopeId) {
+        continue;
+      }
+      prev = scope;
+      await this.lockBudgetPolicyScope(scope.scopeType, scope.scopeId);
+    }
+  }
+
+  public async isUserMemberOfTeam(
+    userId: string,
+    teamId: string,
+    now: Date = new Date(),
+  ): Promise<boolean> {
+    const cleanUserId = userId.trim();
+    const cleanTeamId = teamId.trim();
+    if (!cleanUserId || !cleanTeamId || !isUuid(cleanUserId)) return false;
+    const teamRes = await this.query(
+      'SELECT active, expires_at FROM teams WHERE team_id = $1',
+      [cleanTeamId],
+    );
+    const teamRow = teamRes.rows[0];
+    if (
+      !teamRow ||
+      !toBool(teamRow.active) ||
+      isTeamCohortExpired(toNullIso(teamRow.expires_at), now.getTime())
+    ) {
+      return false;
+    }
+    const primaryRes = await this.query(
+      'SELECT 1 AS ok FROM users WHERE user_id = $1::uuid AND team_id = $2 LIMIT 1',
+      [cleanUserId, cleanTeamId],
+    );
+    if (primaryRes.rows.length > 0) return true;
+    const secondaryRes = await this.query(
+      'SELECT 1 AS ok FROM user_team_memberships WHERE user_id = $1::uuid AND team_id = $2 LIMIT 1',
+      [cleanUserId, cleanTeamId],
+    );
+    return secondaryRes.rows.length > 0;
+  }
+
   public async applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -6507,6 +6927,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     expiresAt: string,
     updatedBy: string,
     requestId?: string,
+    targetPeriod?: TopUpTargetPeriod | null,
   ): Promise<BudgetPolicy | null> {
     return this.withTransaction(async () => {
       const lockedRes = await this.query(
@@ -6535,12 +6956,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               ]
             : [];
 
+      const normalizedTargetPeriod: TopUpTargetPeriod | null =
+        targetPeriod === 'daily' || targetPeriod === 'monthly' ? targetPeriod : null;
       const nextGrants: Array<TopUpGrant & { grantedAt?: string }> = [
         ...priorGrants,
         {
           ...(requestId ? { requestId } : {}),
           amountUsd: Number(amountUsd.toFixed(4)),
           expiresAt,
+          targetPeriod: normalizedTargetPeriod,
           grantedAt: nowIso,
         },
       ];
@@ -7125,8 +7549,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
-    const resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
-    const now = new Date().toISOString();
+    return this.withTransaction(async () => {
+      let resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default' FOR UPDATE");
+      if (!resCur.rows[0]) {
+        await this.query(
+          "SELECT pg_advisory_xact_lock(2147483101, hashtext('ops_settings:default'))",
+        );
+        resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default' FOR UPDATE");
+      }
+      const now = new Date().toISOString();
     const current = resCur.rows[0] ? mapOpsRow(resCur.rows[0]) : makeDefaultOpsSettings(now);
     const resolvedLaptopSafety = resolveLaptopSafetyPolicyUpdate(
       input.laptopSafetyPolicy,
@@ -7179,11 +7610,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
-          : (current.defaultUserMonthlyUsdLimit ?? 100),
+          : (current.defaultUserMonthlyUsdLimit ?? DEFAULT_USER_MONTHLY_USD_FALLBACK),
       defaultUserDailyUsdLimit:
         input.defaultUserDailyUsdLimit !== undefined
           ? input.defaultUserDailyUsdLimit
-          : (current.defaultUserDailyUsdLimit !== undefined ? current.defaultUserDailyUsdLimit : 25),
+          : (current.defaultUserDailyUsdLimit !== undefined
+              ? current.defaultUserDailyUsdLimit
+              : DEFAULT_USER_DAILY_USD_FALLBACK),
       seatBenchmarkUsdPerUser:
         input.seatBenchmarkUsdPerUser !== undefined
           ? input.seatBenchmarkUsdPerUser
@@ -7475,8 +7908,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.allowManagedVaultApiKeys ?? true,
         next.allowPrivateVpcEndpoints ?? false,
         JSON.stringify(next.allowedPrivateEndpointHosts ?? []),
-        next.defaultUserMonthlyUsdLimit ?? 100,
-        next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
+        next.defaultUserMonthlyUsdLimit ?? DEFAULT_USER_MONTHLY_USD_FALLBACK,
+        next.defaultUserDailyUsdLimit !== undefined
+          ? next.defaultUserDailyUsdLimit
+          : DEFAULT_USER_DAILY_USD_FALLBACK,
         next.seatBenchmarkUsdPerUser ?? 30,
         next.seatPriceConfirmed ?? false,
         next.cacheTargetPct ?? 70,
@@ -7534,7 +7969,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.codexReasoningEffort ?? null,
       ],
     );
-    return mapOpsRow(res.rows[0]);
+      return mapOpsRow(res.rows[0]);
+    });
   }
 
   // Onboarding Wizard State
@@ -7657,7 +8093,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           : 'monthly';
     return {
       requestId: String(r.request_id),
-      requesterUserId: String(r.requester_user_id),
+      requesterUserId: toNullStr(r.requester_user_id),
+      submittedByUserId: toNullStr(r.submitted_by_user_id),
       requesterEmail: String(r.requester_email ?? 'unknown@enterprise.local'),
       requesterName: String(r.requester_name ?? 'Unknown User'),
       scopeType,
@@ -7834,7 +8271,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
       const row = res.rows[0];
       if (!row) return null;
-      const requesterId = String(row.requester_user_id);
+      const requesterId = toNullStr(row.requester_user_id);
       let supporters: string[] = [];
       const rawJson = toNullStr(row.supporter_user_ids_json);
       if (rawJson) {
@@ -7918,16 +8355,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
     await this.query(
       `INSERT INTO topup_requests (
-         request_id, requester_user_id, scope_type, scope_id, requested_usd,
+         request_id, requester_user_id, submitted_by_user_id, scope_type, scope_id, requested_usd,
          duration_days, target_period, justification, status, approver_email, decision_note,
          decided_at, expires_at, escalation_stage, last_escalated_at, created_at
        ) VALUES (
-         $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-         $12::timestamptz, $13::timestamptz, $14, $15::timestamptz, COALESCE($16::timestamptz, NOW())
+         $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+         $13::timestamptz, $14::timestamptz, $15, $16::timestamptz, COALESCE($17::timestamptz, NOW())
        )`,
       [
         requestId,
         input.requesterUserId,
+        input.submittedByUserId ?? null,
         input.scopeType,
         input.scopeId,
         input.requestedUsd,
@@ -7958,11 +8396,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       approvedUsd?: number | null;
     },
   ): Promise<TopUpRequest | null> {
+    if (!isUuid(requestId)) return null;
     const res = await this.query(
       `UPDATE topup_requests
        SET status = $1, approver_email = $2, decision_note = $3,
            decided_at = $4::timestamptz, expires_at = $5::timestamptz, approved_usd = $7
-       WHERE request_id::text = $6 AND status = 'pending'
+       WHERE request_id = $6::uuid AND status = 'pending'
        RETURNING request_id`,
       [
         input.status,
@@ -7982,23 +8421,44 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     requestId: string,
     actorEmail: string,
     reason?: string | null,
+    options?: CancelOrRevokeTopUpOptions,
   ): Promise<{
     topup: TopUpRequest;
     policy: BudgetPolicy | null;
     revokedGrantUsd: number;
+    priorStatus?: 'pending' | 'approved';
   } | null> {
+    if (!isUuid(requestId)) return null;
+    const allowed: Array<'pending' | 'approved'> = Array.from(
+      new Set(
+        (options?.allowedStatuses ?? ['pending', 'approved']).filter(
+          (s): s is 'pending' | 'approved' => s === 'pending' || s === 'approved',
+        ),
+      ),
+    );
+    if (allowed.length === 0) return null;
     return this.withTransaction(async () => {
+      const lockRes = await this.query(
+        'SELECT request_id, status, expires_at FROM topup_requests WHERE request_id = $1::uuid FOR UPDATE',
+        [requestId],
+      );
+      if (!lockRes.rows[0]) return null;
       const existing = await this.getTopUpRequest(requestId);
-      if (!existing || (existing.status !== 'pending' && existing.status !== 'approved')) {
+      if (
+        !existing ||
+        (existing.status !== 'pending' && existing.status !== 'approved') ||
+        !allowed.includes(existing.status)
+      ) {
         return null;
       }
+      const priorStatus: 'pending' | 'approved' = existing.status;
 
       const grantedUsd = existing.approvedUsd ?? existing.requestedUsd;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const cleanReason =
         reason?.trim() ||
-        (existing.status === 'approved' ? 'Revoked by administrator' : 'Canceled');
+        (priorStatus === 'approved' ? 'Revoked by administrator' : 'Canceled');
 
       const res = await this.query(
         `UPDATE topup_requests
@@ -8007,14 +8467,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              decision_note = $2,
              decided_at = $3::timestamptz,
              expires_at = $4::timestamptz
-         WHERE request_id::text = $5 AND status IN ('pending', 'approved')
+         WHERE request_id = $5::uuid AND status = ANY($6::text[])
          RETURNING request_id`,
         [
           actorEmail,
           cleanReason,
           nowIso,
-          existing.status === 'approved' ? nowIso : null,
+          priorStatus === 'approved' ? nowIso : null,
           requestId,
+          allowed,
         ],
       );
       if (!res.rowCount) return null;
@@ -8022,7 +8483,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       let updatedPolicy: BudgetPolicy | null = null;
       let revokedGrantUsd = 0;
 
-      if (existing.status === 'approved') {
+      if (priorStatus === 'approved') {
+        await this.lockBudgetPolicyScope(existing.scopeType, existing.scopeId);
         const policy = await this.getBudgetPolicy(existing.scopeType, existing.scopeId);
         if (policy) {
           const priorGrants: TopUpGrant[] =
@@ -8108,6 +8570,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         topup: updatedTopup,
         policy: updatedPolicy,
         revokedGrantUsd: Number(revokedGrantUsd.toFixed(4)),
+        priorStatus,
       };
     });
   }
@@ -8595,7 +9058,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     },
   ): Promise<IdpConfig> {
     return this.withTransaction(async () => {
-      const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
+      let resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default' FOR UPDATE");
+      if (!resCur.rows[0]) {
+        await this.query(
+          "SELECT pg_advisory_xact_lock(2147483103, hashtext('idp_config:default'))",
+        );
+        resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default' FOR UPDATE");
+      }
       const now = new Date().toISOString();
       const existingRow = resCur.rows[0];
       const current = existingRow ? mapIdpConfigRow(existingRow) : makeDefaultIdpConfig(now);
@@ -8823,7 +9292,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     input: RecordIdpSourceSsoVerificationInput,
   ): Promise<IdpSourceConfig | null> {
     return this.withTransaction(async () => {
-      const existing = await this.getIdpSource(sourceId);
+      const existingRes = await this.query(
+        'SELECT * FROM idp_sources WHERE source_id = $1 FOR UPDATE',
+        [sourceId],
+      );
+      const existing = existingRes.rows[0] ? mapIdpSourceRow(existingRes.rows[0]) : null;
       if (!existing) return null;
       const verifiedAt = input.verifiedAt ?? new Date().toISOString();
       const normalizedEmail = input.email.trim().toLowerCase();
@@ -9032,7 +9505,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     patch: UpdateIdpSourcePatch,
   ): Promise<IdpSourceConfig | null> {
     return this.withTransaction(async () => {
-      const existing = await this.getIdpSource(sourceId);
+      const existingRes = await this.query(
+        'SELECT * FROM idp_sources WHERE source_id = $1 FOR UPDATE',
+        [sourceId],
+      );
+      const existing = existingRes.rows[0] ? mapIdpSourceRow(existingRes.rows[0]) : null;
       if (!existing) return null;
       const now = new Date().toISOString();
 
@@ -9380,7 +9857,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT ui.*, s.name AS source_name
        FROM user_identities ui
        LEFT JOIN idp_sources s ON s.source_id = ui.source_id
-       ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+       ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC
+       LIMIT $1`,
+      [20_000],
     );
     return res.rows.map(mapUserIdentityRow);
   }
@@ -9607,12 +10086,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getIdpGroupMapping(mappingId: string): Promise<IdpGroupMapping | null> {
+    if (!isUuid(mappingId)) return null;
     const res = await this.query(
       `SELECT m.*, b.name AS bu_name, t.name AS team_name
        FROM idp_group_mappings m
        LEFT JOIN business_units b ON b.bu_id = m.bu_id
        LEFT JOIN teams t ON t.team_id = m.team_id
-       WHERE m.mapping_id::text = $1`,
+       WHERE m.mapping_id = $1::uuid`,
       [mappingId],
     );
     return res.rows[0] ? mapMappingRow(res.rows[0]) : null;
@@ -9654,10 +10134,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.sourceId !== undefined
         ? (input.sourceId?.trim() || null)
         : (existing.sourceId ?? null);
+    if (!isUuid(mappingId)) return null;
     await this.query(
       `UPDATE idp_group_mappings
        SET source_id = $1, idp_group_name = $2, bu_id = $3, team_id = $4, assigned_role = $5, priority = $6
-       WHERE mapping_id::text = $7`,
+       WHERE mapping_id = $7::uuid`,
       [
         nextSourceId,
         input.idpGroupName ?? existing.idpGroupName,
@@ -9672,8 +10153,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async deleteIdpGroupMapping(mappingId: string): Promise<boolean> {
+    if (!isUuid(mappingId)) return false;
     const res = await this.query(
-      'DELETE FROM idp_group_mappings WHERE mapping_id::text = $1',
+      'DELETE FROM idp_group_mappings WHERE mapping_id = $1::uuid',
       [mappingId],
     );
     return (res.rowCount ?? 0) > 0;
@@ -9693,8 +10175,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.userId) {
+      if (!isUuid(filter.userId)) return [];
       params.push(filter.userId);
-      clauses.push(`k.user_id::text = $${params.length}`);
+      clauses.push(`k.user_id = $${params.length}::uuid`);
     }
     if (filter?.authPhase === 'eval_runner') {
       clauses.push('k.is_eval_runner = TRUE');
@@ -9708,12 +10191,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > NOW()');
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(20_000);
     const res = await this.query(
       `SELECT k.*, u.email AS user_email
        FROM issued_keys k
        LEFT JOIN users u ON u.user_id = k.user_id
        ${where}
-       ORDER BY k.created_at DESC`,
+       ORDER BY k.created_at DESC
+       LIMIT $${params.length}`,
       params,
     );
     return res.rows.map(mapIssuedKeyRow);
@@ -9786,11 +10271,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getIssuedKeyById(keyId: string): Promise<IssuedKey | null> {
+    if (!isUuid(keyId)) return null;
     const res = await this.query(
       `SELECT k.*, u.email AS user_email
        FROM issued_keys k
        LEFT JOIN users u ON u.user_id = k.user_id
-       WHERE k.key_id::text = $1`,
+       WHERE k.key_id = $1::uuid`,
       [keyId],
     );
     return res.rows[0] ? mapIssuedKeyRow(res.rows[0]) : null;
@@ -9841,8 +10327,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     reason: string,
     revokedAt = new Date().toISOString(),
   ): Promise<IssuedKey | null> {
+    if (!isUuid(keyId)) return null;
     const res = await this.query(
-      `UPDATE issued_keys SET revoked_at = $1::timestamptz, revoked_reason = $2 WHERE key_id::text = $3`,
+      `UPDATE issued_keys SET revoked_at = $1::timestamptz, revoked_reason = $2 WHERE key_id = $3::uuid`,
       [revokedAt, reason, keyId],
     );
     if (!res.rowCount) return null;
@@ -9854,10 +10341,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     reason: string,
     revokedAt = new Date().toISOString(),
   ): Promise<IssuedKey[]> {
+    if (!isUuid(userId)) return [];
     const res = await this.query(
       `UPDATE issued_keys
        SET revoked_at = $1::timestamptz, revoked_reason = $2
-       WHERE user_id::text = $3 AND revoked_at IS NULL
+       WHERE user_id = $3::uuid AND revoked_at IS NULL
        RETURNING *`,
       [revokedAt, reason, userId],
     );
@@ -9865,10 +10353,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async deleteIssuedKeysByIds(keyIds: readonly string[]): Promise<number> {
-    const uniqueIds = Array.from(new Set(keyIds.map((id) => id.trim()).filter(Boolean)));
+    const uniqueIds = Array.from(new Set(keyIds.map((id) => id.trim()).filter(isUuid)));
     if (uniqueIds.length === 0) return 0;
     const res = await this.query(
-      'DELETE FROM issued_keys WHERE key_id::text = ANY($1::text[])',
+      'DELETE FROM issued_keys WHERE key_id = ANY($1::uuid[])',
       [uniqueIds],
     );
     return res.rowCount ?? 0;
@@ -10039,10 +10527,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
-      params.push(`%${filter.search.toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(user_email) LIKE $${p} OR LOWER(requested_model) LIKE $${p} OR LOWER(served_model) LIKE $${p} OR LOWER(trace_id) LIKE $${p} OR LOWER(request_id) LIKE $${p} OR LOWER(COALESCE(repo_slug, '')) LIKE $${p} OR LOWER(COALESCE(project_tag, '')) LIKE $${p} OR LOWER(COALESCE(conversation_id, '')) LIKE $${p})`,
+        `(LOWER(user_email) LIKE $${p} ESCAPE '\\' OR LOWER(requested_model) LIKE $${p} ESCAPE '\\' OR LOWER(served_model) LIKE $${p} ESCAPE '\\' OR LOWER(trace_id) LIKE $${p} ESCAPE '\\' OR LOWER(request_id) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(repo_slug, '')) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(project_tag, '')) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(conversation_id, '')) LIKE $${p} ESCAPE '\\')`,
       );
     }
 
@@ -10051,8 +10539,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT COUNT(*)::int AS cnt FROM finops_events ${where}`,
       params,
     );
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rowsRes = await this.query(
       `SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
@@ -10248,7 +10736,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        FROM finops_events
        WHERE ${clauses.join(' AND ')}
        GROUP BY 1, org_id, bu_id, team_id, user_id, user_email, client_surface, requested_model, served_model, budget_action
-       ORDER BY usage_date ASC`,
+       ORDER BY usage_date ASC
+       LIMIT ${addParam(MAX_REPO_LIST_LIMIT)}`,
       args,
     );
 
@@ -10853,10 +11342,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
-      params.push(`%${filter.search.toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(user_email) LIKE $${p} OR LOWER(served_model) LIKE $${p} OR LOWER(redacted_prompt_json) LIKE $${p} OR LOWER(trace_id) LIKE $${p})`,
+        `(LOWER(user_email) LIKE $${p} ESCAPE '\\' OR LOWER(served_model) LIKE $${p} ESCAPE '\\' OR LOWER(redacted_prompt_json) LIKE $${p} ESCAPE '\\' OR LOWER(trace_id) LIKE $${p} ESCAPE '\\')`,
       );
     }
 
@@ -10865,8 +11354,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT COUNT(*)::int AS cnt FROM soc_audit_events ${where}`,
       params,
     );
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rowsRes = await this.query(
       `SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
@@ -10963,11 +11452,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async purgeExpiredSocAuditEvents(retentionDays: number): Promise<number> {
     if (!Number.isFinite(retentionDays) || retentionDays < 1) return 0;
     const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
-    const res = await this.query(
-      'DELETE FROM soc_audit_events WHERE event_ts < $1::timestamptz',
-      [cutoffIso],
-    );
-    return res.rowCount ?? 0;
+    return this.withTransaction(async () => {
+      const res = await this.query(
+        'DELETE FROM soc_audit_events WHERE event_ts < $1::timestamptz RETURNING audit_id',
+        [cutoffIso],
+      );
+      const expiredIds = res.rows.map((r) => String(r.audit_id)).filter(Boolean);
+      if (expiredIds.length > 0) {
+        await this.query('DELETE FROM soc_case_triage WHERE audit_id = ANY($1::text[])', [
+          expiredIds,
+        ]);
+      }
+      return res.rowCount ?? 0;
+    });
   }
 
   public async listSocTriageIds(
@@ -10984,10 +11481,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       args.push(options.untilIso);
       clauses.push(`updated_at <= $${args.length}::timestamptz`);
     }
-    const limitSql =
-      options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
+    const hasExplicitLimit =
+      typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0;
+    const limit = clampRepoLimit(options?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    args.push(limit);
+    const orderSql = hasExplicitLimit ? ' ORDER BY updated_at DESC' : '';
     const res = await this.query(
-      `SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${limitSql}`,
+      `SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${orderSql} LIMIT $${args.length}`,
       args,
     );
     return res.rows.map((r) => String(r.audit_id));
@@ -11147,8 +11647,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`anomaly_type = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const res = await this.query(
       `SELECT * FROM finops_anomalies ${where}
        ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'acked' THEN 1 ELSE 2 END, detected_at DESC
@@ -11389,23 +11889,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`wif_issuer = $${params.length}`);
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(name) LIKE $${p} OR LOWER(sa_id) LIKE $${p} OR LOWER(wif_issuer) LIKE $${p} OR LOWER(wif_subject_pattern) LIKE $${p} OR LOWER(COALESCE(description, '')) LIKE $${p})`,
+        `(LOWER(name) LIKE $${p} ESCAPE '\\' OR LOWER(sa_id) LIKE $${p} ESCAPE '\\' OR LOWER(wif_issuer) LIKE $${p} ESCAPE '\\' OR LOWER(wif_subject_pattern) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(description, '')) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    let paginationSql = '';
-    if (typeof filter?.limit === 'number' && filter.limit > 0) {
-      params.push(Math.floor(filter.limit));
-      const limitP = params.length;
-      params.push(Math.max(0, Math.floor(filter.offset ?? 0)));
-      const offsetP = params.length;
-      paginationSql = ` LIMIT $${limitP} OFFSET $${offsetP}`;
-    }
+    const limit = clampRepoLimit(filter?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
+    params.push(limit);
+    const limitP = params.length;
+    params.push(offset);
+    const offsetP = params.length;
     const res = await this.query(
-      `SELECT * FROM service_accounts ${where} ORDER BY created_at DESC${paginationSql}`,
+      `SELECT * FROM service_accounts ${where} ORDER BY created_at DESC LIMIT $${limitP} OFFSET $${offsetP}`,
       params,
     );
     return res.rows.map(mapServiceAccountRow);
@@ -11442,10 +11940,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`wif_issuer = $${params.length}`);
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(name) LIKE $${p} OR LOWER(sa_id) LIKE $${p} OR LOWER(wif_issuer) LIKE $${p} OR LOWER(wif_subject_pattern) LIKE $${p} OR LOWER(COALESCE(description, '')) LIKE $${p})`,
+        `(LOWER(name) LIKE $${p} ESCAPE '\\' OR LOWER(sa_id) LIKE $${p} ESCAPE '\\' OR LOWER(wif_issuer) LIKE $${p} ESCAPE '\\' OR LOWER(wif_subject_pattern) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(description, '')) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -11516,8 +12014,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        SET name = $1, description = $2, owner_user_id = $3, bu_id = $4, team_id = $5,
            wif_issuer = $6, wif_subject_pattern = $7, wif_audience = $8, allowed_cidrs_json = $9::jsonb,
            allowed_model_ids_json = $10::jsonb, monthly_usd_limit = $11, status = $12,
-           expires_at = $13::timestamptz, updated_at = NOW()
-       WHERE sa_id = $14
+           expires_at = $13::timestamptz, revoked_before = $14, updated_at = NOW()
+       WHERE sa_id = $15
        RETURNING *`,
       [
         input.name !== undefined ? input.name.trim() : existing.name,
@@ -11537,6 +12035,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.monthlyUsdLimit ?? existing.monthlyUsdLimit,
         input.status ?? existing.status,
         input.expiresAt !== undefined ? toTrimmedNull(input.expiresAt) : existing.expiresAt,
+        input.revokedBefore !== undefined
+          ? toTrimmedNull(input.revokedBefore)
+          : (existing.revokedBefore ?? null),
         saId,
       ],
     );
@@ -11544,9 +12045,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async revokeServiceAccount(saId: string): Promise<ServiceAccount | null> {
+    const now = new Date().toISOString();
     const res = await this.query(
-      "UPDATE service_accounts SET status = 'revoked', updated_at = NOW() WHERE sa_id = $1 RETURNING *",
-      [saId],
+      "UPDATE service_accounts SET status = 'revoked', revoked_before = $2, updated_at = $3::timestamptz WHERE sa_id = $1 RETURNING *",
+      [saId, now, now],
     );
     return res.rows[0] ? mapServiceAccountRow(res.rows[0]) : null;
   }
@@ -11675,10 +12177,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
-      params.push(`%${filter.search.toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(actor_email) LIKE $${p} OR LOWER(action) LIKE $${p} OR LOWER(target_id) LIKE $${p} OR LOWER(summary) LIKE $${p})`,
+        `(LOWER(actor_email) LIKE $${p} ESCAPE '\\' OR LOWER(action) LIKE $${p} ESCAPE '\\' OR LOWER(target_id) LIKE $${p} ESCAPE '\\' OR LOWER(summary) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -11686,8 +12188,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT COUNT(*)::int AS cnt FROM admin_audit_events ${where}`,
       params,
     );
-    const limit = filter?.limit ?? 50;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 50, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rowsRes = await this.query(
       `SELECT * FROM admin_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
@@ -11716,26 +12218,32 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // OTel Trace Spans
   public async insertTraceSpans(requestId: string, spans: TraceSpan[]): Promise<void> {
-    for (const s of spans) {
-      await this.query(
-        `INSERT INTO trace_spans (
-           span_id, trace_id, request_id, parent_span_id, name, service,
-           start_offset_ms, duration_ms, status, attributes_json
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
-        [
-          s.spanId,
-          s.traceId,
-          requestId,
-          s.parentSpanId,
-          s.name,
-          s.service,
-          s.startOffsetMs,
-          s.durationMs,
-          s.status,
-          JSON.stringify(s.attributes),
-        ],
-      );
-    }
+    if (spans.length === 0) return;
+    await this.query(
+      `INSERT INTO trace_spans (
+         span_id, trace_id, request_id, parent_span_id, name, service,
+         start_offset_ms, duration_ms, status, attributes_json
+       )
+       SELECT
+         t.span_id, t.trace_id, $10, t.parent_span_id, t.name, t.service,
+         t.start_offset_ms, t.duration_ms, t.status, t.attributes_json
+       FROM unnest(
+         $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+         $6::double precision[], $7::double precision[], $8::text[], $9::jsonb[]
+       ) AS t(span_id, trace_id, parent_span_id, name, service, start_offset_ms, duration_ms, status, attributes_json)`,
+      [
+        spans.map((s) => s.spanId),
+        spans.map((s) => s.traceId),
+        spans.map((s) => s.parentSpanId ?? null),
+        spans.map((s) => s.name),
+        spans.map((s) => s.service),
+        spans.map((s) => s.startOffsetMs),
+        spans.map((s) => s.durationMs),
+        spans.map((s) => s.status),
+        spans.map((s) => JSON.stringify(s.attributes ?? {})),
+        requestId,
+      ],
+    );
   }
 
   public async getTraceById(traceId: string): Promise<{
@@ -11816,10 +12324,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(scope_name) LIKE $${p} OR LOWER(scope_id) LIKE $${p} OR LOWER(COALESCE(user_email, '')) LIKE $${p} OR LOWER(requested_model) LIKE $${p} OR LOWER(action_taken) LIKE $${p} OR LOWER(alert_id) LIKE $${p})`,
+        `(LOWER(scope_name) LIKE $${p} ESCAPE '\\' OR LOWER(scope_id) LIKE $${p} ESCAPE '\\' OR LOWER(COALESCE(user_email, '')) LIKE $${p} ESCAPE '\\' OR LOWER(requested_model) LIKE $${p} ESCAPE '\\' OR LOWER(action_taken) LIKE $${p} ESCAPE '\\' OR LOWER(alert_id) LIKE $${p} ESCAPE '\\')`,
       );
     }
     if (filter?.rbacScope?.role === 'team_manager') {
@@ -11859,8 +12367,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT COUNT(*)::int AS cnt FROM budget_alerts ${where}`,
       params,
     );
-    const limit = filter?.limit ?? 50;
-    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+    const limit = clampRepoLimit(filter?.limit, 50, DEFAULT_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset, MAX_REPO_LIST_OFFSET);
     const rowsRes = await this.query(
       `SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
@@ -11894,8 +12402,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        WHERE scope_type = ANY($1::text[])
          AND digest_sent_at IS NULL
          AND event_ts >= $2::timestamptz
-       ORDER BY event_ts ASC, alert_id ASC`,
-      [[...PERSONAL_ALERT_SCOPE_TYPES], sinceIso],
+       ORDER BY event_ts ASC, alert_id ASC
+       LIMIT $3`,
+      [[...PERSONAL_ALERT_SCOPE_TYPES], sinceIso, DEFAULT_REPO_LIST_LIMIT],
     );
     return res.rows.map(mapAlertRow);
   }
@@ -12199,10 +12708,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.projectTag) add('project_tag =', filter.projectTag);
     if (filter?.workflowType) add('workflow_type =', filter.workflowType);
     if (filter?.search) {
-      params.push(`%${filter.search.toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.toLowerCase())}%`);
       const p = `$${params.length}`;
       clauses.push(
-        `(LOWER(tool_name) LIKE ${p} OR LOWER(COALESCE(mcp_server, '')) LIKE ${p} OR LOWER(user_email) LIKE ${p} OR LOWER(COALESCE(trace_id, '')) LIKE ${p} OR LOWER(COALESCE(error_code, '')) LIKE ${p} OR LOWER(COALESCE(repo_slug, '')) LIKE ${p})`,
+        `(LOWER(tool_name) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(mcp_server, '')) LIKE ${p} ESCAPE '\\' OR LOWER(user_email) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(trace_id, '')) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(error_code, '')) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(repo_slug, '')) LIKE ${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -12210,8 +12719,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT COUNT(*)::int AS cnt FROM tool_usage_events ${where}`,
       params,
     );
-    const limit = Math.min(25_000, Math.max(1, filter?.limit ?? 100));
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, 25_000);
+    const offset = clampRepoOffset(filter?.offset);
     const rowsRes = await this.query(
       `SELECT * FROM tool_usage_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset],
@@ -12484,10 +12993,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`d.user_id::text = $${params.length}`);
     }
     if (filter?.search) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = `$${params.length}`;
       clauses.push(
-        `(LOWER(d.device_name) LIKE ${p} OR LOWER(d.device_id) LIKE ${p} OR LOWER(d.os) LIKE ${p} OR LOWER(d.arch) LIKE ${p} OR LOWER(d.jwk_thumbprint) LIKE ${p} OR LOWER(COALESCE(u.email, '')) LIKE ${p} OR LOWER(COALESCE(u.display_name, '')) LIKE ${p})`,
+        `(LOWER(d.device_name) LIKE ${p} ESCAPE '\\' OR LOWER(d.device_id) LIKE ${p} ESCAPE '\\' OR LOWER(d.os) LIKE ${p} ESCAPE '\\' OR LOWER(d.arch) LIKE ${p} ESCAPE '\\' OR LOWER(d.jwk_thumbprint) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(u.email, '')) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(u.display_name, '')) LIKE ${p} ESCAPE '\\')`,
       );
     }
 
@@ -13237,27 +13746,25 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`t.bu_id = $${params.length}`);
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(t.name) LIKE $${p} OR LOWER(t.token_prefix) LIKE $${p} OR LOWER(t.token_id) LIKE $${p} OR LOWER(t.role) LIKE $${p})`,
+        `(LOWER(t.name) LIKE $${p} ESCAPE '\\' OR LOWER(t.token_prefix) LIKE $${p} ESCAPE '\\' OR LOWER(t.token_id) LIKE $${p} ESCAPE '\\' OR LOWER(t.role) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    let paginationSql = '';
-    if (typeof filter?.limit === 'number' && filter.limit > 0) {
-      params.push(Math.floor(filter.limit));
-      const limitP = params.length;
-      params.push(Math.max(0, Math.floor(filter.offset ?? 0)));
-      const offsetP = params.length;
-      paginationSql = ` LIMIT $${limitP} OFFSET $${offsetP}`;
-    }
+    const limit = clampRepoLimit(filter?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
+    params.push(limit);
+    const limitP = params.length;
+    params.push(offset);
+    const offsetP = params.length;
     const res = await this.query(
       `SELECT t.*, u.email AS owner_email, u.display_name AS owner_display_name
        FROM admin_api_tokens t
        LEFT JOIN users u ON u.user_id::text = t.owner_user_id
        ${where}
-       ORDER BY t.created_at DESC${paginationSql}`,
+       ORDER BY t.created_at DESC LIMIT $${limitP} OFFSET $${offsetP}`,
       params,
     );
     return res.rows.map(mapAdminApiTokenRow);
@@ -13284,10 +13791,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`bu_id = $${params.length}`);
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(name) LIKE $${p} OR LOWER(token_prefix) LIKE $${p} OR LOWER(token_id) LIKE $${p} OR LOWER(role) LIKE $${p})`,
+        `(LOWER(name) LIKE $${p} ESCAPE '\\' OR LOWER(token_prefix) LIKE $${p} ESCAPE '\\' OR LOWER(token_id) LIKE $${p} ESCAPE '\\' OR LOWER(role) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -13502,10 +14009,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       }
     }
     if (filter?.search?.trim()) {
-      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      params.push(`%${escapeLikePattern(filter.search.trim().toLowerCase())}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(user_email) LIKE $${p} OR LOWER(display_name) LIKE $${p} OR LOWER(user_id::text) LIKE $${p})`,
+        `(LOWER(user_email) LIKE $${p} ESCAPE '\\' OR LOWER(display_name) LIKE $${p} ESCAPE '\\' OR LOWER(user_id::text) LIKE $${p} ESCAPE '\\')`,
       );
     }
     const where = `WHERE ${clauses.join(' AND ')}`;
@@ -13669,31 +14176,35 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         });
       }
 
-      for (const s of seeds) {
+      if (seeds.length > 0) {
         await this.query(
           `INSERT INTO access_review_items (
              item_id, review_id, user_id, user_email, display_name,
              bu_id, team_id, user_role, current_status,
              active_key_count, active_device_count, decision,
              new_role, reviewer_email, decision_note, decided_at, created_at
-           ) VALUES (
-             $1, $2, $3, $4, $5,
-             $6, $7, $8, $9,
-             $10, $11, 'pending',
+           )
+           SELECT
+             t.item_id, $11, t.user_id, t.user_email, t.display_name,
+             t.bu_id, t.team_id, t.user_role, t.current_status,
+             t.active_key_count, t.active_device_count, 'pending',
              NULL, NULL, NULL, NULL, NOW()
-           )`,
+           FROM unnest(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+             $6::text[], $7::text[], $8::text[], $9::int[], $10::int[]
+           ) AS t(item_id, user_id, user_email, display_name, bu_id, team_id, user_role, current_status, active_key_count, active_device_count)`,
           [
-            s.itemId?.trim() || `ari-${crypto.randomUUID()}`,
+            seeds.map((s) => s.itemId?.trim() || `ari-${crypto.randomUUID()}`),
+            seeds.map((s) => s.userId),
+            seeds.map((s) => s.userEmail),
+            seeds.map((s) => s.displayName),
+            seeds.map((s) => s.buId),
+            seeds.map((s) => s.teamId),
+            seeds.map((s) => s.currentRole),
+            seeds.map((s) => s.currentStatus),
+            seeds.map((s) => s.activeKeyCount ?? 0),
+            seeds.map((s) => s.activeDeviceCount ?? 0),
             reviewId,
-            s.userId,
-            s.userEmail,
-            s.displayName,
-            s.buId,
-            s.teamId,
-            s.currentRole,
-            s.currentStatus,
-            s.activeKeyCount ?? 0,
-            s.activeDeviceCount ?? 0,
           ],
         );
       }
@@ -14412,8 +14923,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        FROM eval_trials t
        LEFT JOIN eval_cases c ON c.case_id = t.case_id
        WHERE t.run_id = $1
-       ORDER BY COALESCE(c.sort_order, 0) ASC, t.case_id ASC, t.setting_index ASC, t.attempt ASC, t.trial_id ASC`,
-      [runId],
+       ORDER BY COALESCE(c.sort_order, 0) ASC, t.case_id ASC, t.setting_index ASC, t.attempt ASC, t.trial_id ASC
+       LIMIT $2`,
+      [runId, 20_000],
     );
 
     const trials = res.rows.map((r) => {
@@ -15721,6 +16233,216 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [trialId],
     );
     return res.rows.map(mapEvalTrialTurnRow);
+  }
+
+  // SAML Assertion Replay Cache
+  public async recordSamlAssertionReplay(
+    assertionId: string,
+    expiresAtIso: string,
+  ): Promise<boolean> {
+    const cleanId = assertionId.trim();
+    if (!cleanId) return false;
+    const nowIso = new Date().toISOString();
+    const res = await this.query(
+      `INSERT INTO saml_assertion_replays (assertion_id, expires_at, created_at)
+       VALUES ($1, $2::timestamptz, $3::timestamptz)
+       ON CONFLICT (assertion_id) DO UPDATE SET
+         expires_at = EXCLUDED.expires_at,
+         created_at = EXCLUDED.created_at
+       WHERE saml_assertion_replays.expires_at <= $3::timestamptz
+       RETURNING assertion_id`,
+      [cleanId, expiresAtIso, nowIso],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async pruneExpiredSamlAssertionReplays(
+    nowIso = new Date().toISOString(),
+    limit = 5_000,
+  ): Promise<number> {
+    const safeLimit = clampRepoLimit(limit, 5_000, 50_000);
+    const res = await this.query(
+      `DELETE FROM saml_assertion_replays
+       WHERE ctid IN (
+         SELECT ctid FROM saml_assertion_replays WHERE expires_at <= $1::timestamptz LIMIT $2
+       )`,
+      [nowIso, safeLimit],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  // Durable Revocation Outbox
+  public async enqueueRevocationOutbox(
+    input: EnqueueRevocationOutboxInput,
+  ): Promise<RevocationOutboxEntry> {
+    const id = input.id?.trim() || crypto.randomUUID();
+    const kind = input.kind.trim();
+    const targetId = input.targetId.trim();
+    const nowIso = new Date().toISOString();
+    const nextRetryAt = input.nextRetryAt ?? nowIso;
+    const payloadJson =
+      typeof input.payload === 'string'
+        ? input.payload
+        : JSON.stringify(input.payload ?? {});
+    await this.query(
+      `INSERT INTO revocation_outbox (
+         id, kind, target_id, payload_json, attempts, last_error, next_retry_at, created_at
+       ) VALUES ($1, $2, $3, $4, 0, $5, $6::timestamptz, $7::timestamptz)`,
+      [id, kind, targetId, payloadJson, input.lastError ?? null, nextRetryAt, nowIso],
+    );
+    return {
+      id,
+      kind,
+      targetId,
+      payloadJson,
+      attempts: 0,
+      lastError: input.lastError ?? null,
+      nextRetryAt: new Date(nextRetryAt).toISOString(),
+      createdAt: nowIso,
+    };
+  }
+
+  public async listDueRevocationOutbox(
+    nowIso = new Date().toISOString(),
+    limit = 100,
+  ): Promise<RevocationOutboxEntry[]> {
+    const safeLimit = clampRepoLimit(limit, 100, 1_000);
+    const res = await this.query(
+      `SELECT * FROM revocation_outbox
+       WHERE next_retry_at <= $1::timestamptz
+       ORDER BY next_retry_at ASC, created_at ASC
+       LIMIT $2`,
+      [nowIso, safeLimit],
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      kind: String(r.kind),
+      targetId: String(r.target_id),
+      payloadJson: String(r.payload_json ?? '{}'),
+      attempts: Math.max(0, Math.round(toNum(r.attempts, 0))),
+      lastError: toNullStr(r.last_error),
+      nextRetryAt: toIso(r.next_retry_at),
+      createdAt: toIso(r.created_at),
+    }));
+  }
+
+  public async markRevocationOutboxDone(id: string): Promise<boolean> {
+    const res = await this.query('DELETE FROM revocation_outbox WHERE id = $1', [id]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async markRevocationOutboxFailed(
+    id: string,
+    error: string,
+    nextRetryAtIso: string,
+  ): Promise<boolean> {
+    const res = await this.query(
+      `UPDATE revocation_outbox
+       SET attempts = attempts + 1, last_error = $1, next_retry_at = $2::timestamptz
+       WHERE id = $3`,
+      [error.slice(0, 2_000), nextRetryAtIso, id],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  private async pruneTableBatched(
+    sql: string,
+    params: unknown[],
+    batchSize: number,
+    maxBatches: number,
+  ): Promise<number> {
+    let total = 0;
+    for (let i = 0; i < maxBatches; i += 1) {
+      const res = await this.query(sql, [...params, batchSize]);
+      const deleted = res.rowCount ?? 0;
+      total += deleted;
+      if (deleted < batchSize) break;
+    }
+    return total;
+  }
+
+  // Bounded TTL Pruning for Ephemeral Auth & Telemetry Tables
+  public async pruneExpiredAuthAndTelemetry(
+    params: PruneExpiredAuthAndTelemetryParams,
+  ): Promise<PruneExpiredAuthAndTelemetryResult> {
+    const batchSize = clampRepoLimit(params.batchSize, 5_000, 25_000);
+    const maxBatches = clampRepoLimit(params.maxBatchesPerTable, 20, 200);
+    return {
+      samlAssertionReplays: await this.pruneTableBatched(
+        'DELETE FROM saml_assertion_replays WHERE ctid IN (SELECT ctid FROM saml_assertion_replays WHERE expires_at <= $1::timestamptz LIMIT $2)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      partnerAssertionJtis: await this.pruneTableBatched(
+        'DELETE FROM partner_assertion_jtis WHERE ctid IN (SELECT ctid FROM partner_assertion_jtis WHERE expires_at <= $1::timestamptz LIMIT $2)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      partnerSsoCodes: await this.pruneTableBatched(
+        'DELETE FROM partner_sso_codes WHERE ctid IN (SELECT ctid FROM partner_sso_codes WHERE expires_at <= $1::timestamptz LIMIT $2)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      brokerEnrollments: await this.pruneTableBatched(
+        'DELETE FROM broker_enrollments WHERE ctid IN (SELECT ctid FROM broker_enrollments WHERE expires_at <= $1::timestamptz LIMIT $2)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      inactiveIssuedKeys: params.inactiveKeyCutoffIso
+        ? await this.pruneTableBatched(
+            `DELETE FROM issued_keys WHERE ctid IN (
+               SELECT ctid FROM issued_keys
+               WHERE is_eval_runner = FALSE
+                 AND ((revoked_at IS NOT NULL AND revoked_at < $1::timestamptz) OR expires_at < $2::timestamptz)
+               LIMIT $3
+             )`,
+            [params.inactiveKeyCutoffIso, params.inactiveKeyCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      traceSpans: params.traceSpansCutoffIso
+        ? await this.pruneTableBatched(
+            `DELETE FROM trace_spans WHERE span_id IN (
+               SELECT ts.span_id FROM trace_spans ts
+               INNER JOIN finops_events fe ON fe.request_id = ts.request_id
+               WHERE fe.event_ts < $1::timestamptz
+               LIMIT $2
+             )`,
+            [params.traceSpansCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      finopsEvents: params.finopsCutoffIso
+        ? await this.pruneTableBatched(
+            'DELETE FROM finops_events WHERE ctid IN (SELECT ctid FROM finops_events WHERE event_ts < $1::timestamptz LIMIT $2)',
+            [params.finopsCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      toolUsageEvents: params.toolUsageCutoffIso
+        ? await this.pruneTableBatched(
+            'DELETE FROM tool_usage_events WHERE ctid IN (SELECT ctid FROM tool_usage_events WHERE event_ts < $1::timestamptz LIMIT $2)',
+            [params.toolUsageCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      budgetAlerts: params.budgetAlertsCutoffIso
+        ? await this.pruneTableBatched(
+            'DELETE FROM budget_alerts WHERE ctid IN (SELECT ctid FROM budget_alerts WHERE event_ts < $1::timestamptz LIMIT $2)',
+            [params.budgetAlertsCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+    };
   }
 }
 

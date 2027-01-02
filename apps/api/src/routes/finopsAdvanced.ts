@@ -65,10 +65,13 @@ import {
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
+  syncTeamToLiteLlm,
+  syncUserKeyLimitsToLiteLlm,
   type AppServices,
 } from './context.js';
 
 const RATE_CARD_READ_ROLES: readonly UserRole[] = ['org_admin', 'bu_admin', 'finops_viewer'];
+const COMMITMENT_READ_ROLES: readonly UserRole[] = ['org_admin', 'finops_viewer'];
 const PERIOD_LOCK_READ_ROLES: readonly UserRole[] = [
   'org_admin',
   'bu_admin',
@@ -76,6 +79,8 @@ const PERIOD_LOCK_READ_ROLES: readonly UserRole[] = [
   'security_auditor',
 ];
 const ORG_ADMIN_ONLY: readonly UserRole[] = ['org_admin'];
+const MAX_REBALANCE_USER_MONTHLY_LIMIT_USD = 500_000;
+const MAX_REBALANCE_SCOPE_MONTHLY_LIMIT_USD = 10_000_000;
 
 const OptionalQueryDateYmdSchema = z
   .union([
@@ -96,7 +101,7 @@ const OptionalBillingMonthSchema = z
     z
       .string()
       .trim()
-      .regex(/^\d{4}-\d{2}$/, 'Must be YYYY-MM'),
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Must be YYYY-MM'),
   ])
   .transform((val) => (val === '' || val === null ? undefined : val))
   .optional();
@@ -114,7 +119,7 @@ const PeriodLockPostInputSchema = z.object({
   billingMonth: z
     .string()
     .trim()
-    .regex(/^\d{4}-\d{2}$/, 'billingMonth must be YYYY-MM'),
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'billingMonth must be YYYY-MM'),
   status: z.enum(['open', 'locked']).default('locked'),
   frozenCurrency: DisplayCurrencySchema.optional(),
   displayCurrency: DisplayCurrencySchema.optional(),
@@ -309,22 +314,6 @@ class RebalancePreconditionError extends Error {
     this.name = 'RebalancePreconditionError';
     this.statusCode = statusCode;
     this.code = code;
-  }
-}
-
-let rebalanceLockChain: Promise<unknown> = Promise.resolve();
-async function withRebalanceLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = rebalanceLockChain;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  rebalanceLockChain = prev.then(() => gate);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
   }
 }
 
@@ -1385,7 +1374,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
   // 2. CUD / GSU / Enterprise Commitment Pools & Live Utilization
   // -------------------------------------------------------------------------
   app.get('/api/v1/finops/commitments', async (req, reply) => {
-    const auth = enforceRoles(req, reply, RATE_CARD_READ_ROLES);
+    const auth = enforceRoles(req, reply, COMMITMENT_READ_ROLES);
     if (!auth.allowed) return;
 
     const query = parseOrReply(CommitmentsQuerySchema, req.query ?? {}, reply);
@@ -1463,6 +1452,32 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const input = parseOrReply(CreateCommitmentPoolInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
+    const [closures, opsSettings] = await Promise.all([
+      services.repo.listBillingPeriodClosures(),
+      services.repo.getOpsSettings(),
+    ]);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(
+      opsSettings.billingCycleStartDay ?? 1,
+    );
+    const effectiveFromDate = String(input.effectiveFrom ?? '').slice(0, 10);
+    const effectiveToDate = input.effectiveTo ? String(input.effectiveTo).slice(0, 10) : '';
+    const conflictingLock = closures.find((c) => {
+      if (c.status !== 'locked') return false;
+      const { startDate: periodStart, nextStartDate } = getBillingMonthBounds(
+        c.billingMonth,
+        billingCycleStartDay,
+      );
+      const periodEnd = addDaysToDateKey(nextStartDate, -1);
+      return effectiveFromDate <= periodEnd && (!effectiveToDate || effectiveToDate >= periodStart);
+    });
+    if (conflictingLock) {
+      return reply.code(409).send({
+        error: `Cannot create commitment pool covering '${effectiveFromDate}' because billing period '${conflictingLock.billingMonth}' is locked. Unlock the period first.`,
+        code: 'PERIOD_LOCKED',
+        billingMonth: conflictingLock.billingMonth,
+      });
+    }
+
     const created = await services.repo.createCommitmentPool(input);
     bumpFinopsCacheEpoch(services);
     await recordAdminAudit(services, req, {
@@ -1491,6 +1506,34 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
         });
       }
 
+      const [closures, opsSettings] = await Promise.all([
+        services.repo.listBillingPeriodClosures(),
+        services.repo.getOpsSettings(),
+      ]);
+      const billingCycleStartDay = normalizeBillingCycleStartDay(
+        opsSettings.billingCycleStartDay ?? 1,
+      );
+      const effectiveFromDate = String(existing.effectiveFrom ?? '').slice(0, 10);
+      const effectiveToDate = existing.effectiveTo ? String(existing.effectiveTo).slice(0, 10) : '';
+      const conflictingLock = closures.find((c) => {
+        if (c.status !== 'locked') return false;
+        const { startDate: periodStart, nextStartDate } = getBillingMonthBounds(
+          c.billingMonth,
+          billingCycleStartDay,
+        );
+        const periodEnd = addDaysToDateKey(nextStartDate, -1);
+        return (
+          effectiveFromDate <= periodEnd && (!effectiveToDate || effectiveToDate >= periodStart)
+        );
+      });
+      if (conflictingLock) {
+        return reply.code(409).send({
+          error: `Cannot delete commitment pool '${existing.name}' because billing period '${conflictingLock.billingMonth}' is locked. Unlock the period first.`,
+          code: 'PERIOD_LOCKED',
+          billingMonth: conflictingLock.billingMonth,
+        });
+      }
+
       await services.repo.deleteCommitmentPool(commitmentId);
       bumpFinopsCacheEpoch(services);
       await recordAdminAudit(services, req, {
@@ -1512,12 +1555,71 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const auth = enforceRoles(req, reply, PERIOD_LOCK_READ_ROLES);
     if (!auth.allowed) return;
 
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    const requestedBuId = typeof rawQuery.buId === 'string' ? rawQuery.buId.trim() : '';
+    const isBuAdmin = auth.authUser?.role === 'bu_admin';
+    if (isBuAdmin && requestedBuId && requestedBuId !== auth.authUser!.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only view billing period locks for their own business unit',
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
+
     const closures = await services.repo.listBillingPeriodClosures();
-    const mapped = closures.map((c) => ({
-      ...c,
-      displayCurrency: c.frozenCurrency,
-      exchangeRateToUsd: c.frozenFxRate,
-    }));
+    const mapped = closures.map((c) => {
+      if (!isBuAdmin) {
+        return {
+          ...c,
+          displayCurrency: c.frozenCurrency,
+          exchangeRateToUsd: c.frozenFxRate,
+        };
+      }
+      const selected = c.snapshot
+        ? selectClosedSnapshotRowsForScope(c.snapshot, 'bu', auth.authUser!.buId)
+        : null;
+      if (c.snapshot && selected?.eligible) {
+        const buSpendUsd = Number(
+          selected.rows.reduce((sum, r) => sum + (r.actualSpendUsd ?? 0), 0).toFixed(4),
+        );
+        const buBudgetUsd = Number(
+          selected.rows.reduce((sum, r) => sum + (r.effectiveBudgetUsd ?? 0), 0).toFixed(4),
+        );
+        const buAllocatedUsd = Number(
+          selected.rows.reduce((sum, r) => sum + (r.allocatedBudgetUsd ?? 0), 0).toFixed(4),
+        );
+        const buTopUpsUsd = Number(
+          selected.rows.reduce((sum, r) => sum + (r.topUpsGrantedUsd ?? 0), 0).toFixed(4),
+        );
+        return {
+          ...c,
+          totalSpendUsd: buSpendUsd,
+          totalBudgetUsd: buBudgetUsd,
+          disputeNotes: null,
+          exportSha256: null,
+          snapshot: {
+            ...c.snapshot,
+            costCenters: selected.rows,
+            totalSpendUsd: buSpendUsd,
+            totalBudgetUsd: buBudgetUsd,
+            totalAllocatedBudgetUsd: buAllocatedUsd,
+            totalTopUpsGrantedUsd: buTopUpsUsd,
+            unattributedSpendUsd: 0,
+          },
+          displayCurrency: c.frozenCurrency,
+          exchangeRateToUsd: c.frozenFxRate,
+        };
+      }
+      return {
+        ...c,
+        totalSpendUsd: 0,
+        totalBudgetUsd: 0,
+        disputeNotes: null,
+        exportSha256: null,
+        snapshot: null,
+        displayCurrency: c.frozenCurrency,
+        exchangeRateToUsd: c.frozenFxRate,
+      };
+    });
 
     return {
       generatedAt: new Date().toISOString(),
@@ -1579,6 +1681,28 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     let costCentersForChecksum: PeriodChargebackCostCenterRow[] = [];
     let snapshotToSave: BillingPeriodClosureSnapshot | null = null;
     let preserveExistingChecksum = false;
+
+    if (isLocking && existing?.status === 'locked') {
+      const requestedCurrency = input.frozenCurrency ?? input.displayCurrency;
+      const requestedFxRate = input.frozenFxRate ?? input.exchangeRateToUsd;
+      const currencyChanged =
+        requestedCurrency !== undefined && requestedCurrency !== existing.frozenCurrency;
+      const fxChanged =
+        requestedFxRate !== undefined && Math.abs(requestedFxRate - existing.frozenFxRate) > 1e-9;
+      const spendChanged =
+        input.totalSpendUsd !== undefined &&
+        Math.abs(input.totalSpendUsd - existing.totalSpendUsd) > 1e-9;
+      const budgetChanged =
+        input.totalBudgetUsd !== undefined &&
+        Math.abs(input.totalBudgetUsd - existing.totalBudgetUsd) > 1e-9;
+      if (currencyChanged || fxChanged || spendChanged || budgetChanged) {
+        return reply.code(409).send({
+          error: `Billing period '${input.billingMonth}' is already locked. Unlock it first before modifying totals, currency, or FX rate.`,
+          code: 'PERIOD_LOCKED',
+          billingMonth: input.billingMonth,
+        });
+      }
+    }
 
     if (isLocking && existing?.status === 'locked' && existing.snapshot) {
       // Preserve the frozen snapshot when updating an already-locked period (e.g. disputeNotes)
@@ -1719,6 +1843,16 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
         code: 'SAME_SCOPE_REBALANCE',
       });
     }
+    if (input.fromScopeType !== input.toScopeType) {
+      return reply.code(400).send({
+        error: `Cross-tier budget rebalancing (${input.fromScopeType} -> ${input.toScopeType}) is not allowed; source and destination must share the same scope tier.`,
+        code: 'CROSS_TIER_REBALANCE_FORBIDDEN',
+      });
+    }
+    const maxDestMonthlyLimitUsd =
+      input.toScopeType === 'user'
+        ? MAX_REBALANCE_USER_MONTHLY_LIMIT_USD
+        : MAX_REBALANCE_SCOPE_MONTHLY_LIMIT_USD;
 
     const [fromEntity, toEntity, fromPolicy, toPolicy, opsSettings] = await Promise.all([
       resolveScopeDisplayName(services, input.fromScopeType, input.fromScopeId),
@@ -1906,6 +2040,12 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
 
     const fromNewLimitUsd = Number(Math.max(0, fromPolicy.monthlyUsdLimit - input.amountUsd).toFixed(4));
     const toNewLimitUsd = Number((toPolicy.monthlyUsdLimit + input.amountUsd).toFixed(4));
+    if (toNewLimitUsd > maxDestMonthlyLimitUsd) {
+      return reply.code(400).send({
+        error: `Destination scope '${toEntity.name}' monthly limit ($${toNewLimitUsd.toFixed(2)}) would exceed the maximum allowed limit of $${maxDestMonthlyLimitUsd.toFixed(2)}.`,
+        code: 'REBALANCE_CEILING_EXCEEDED',
+      });
+    }
 
     if (input.dryRun) {
       return {
@@ -1952,12 +2092,15 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
       verifiedAvailableHeadroomUsd: number;
     };
     try {
-      txResult = await withRebalanceLock(async () =>
-        services.repo.withTransaction(async () => {
-          const freshFromPolicy = await services.repo.getBudgetPolicy(
-            input.fromScopeType,
-            input.fromScopeId,
-          );
+      txResult = await services.repo.withTransaction(async () => {
+        await services.repo.lockScopePairForRebalance(
+          { scopeType: input.fromScopeType, scopeId: input.fromScopeId },
+          { scopeType: input.toScopeType, scopeId: input.toScopeId },
+        );
+        const freshFromPolicy = await services.repo.getBudgetPolicy(
+          input.fromScopeType,
+          input.fromScopeId,
+        );
           const freshToPolicy = await services.repo.getBudgetPolicy(
             input.toScopeType,
             input.toScopeId,
@@ -2026,6 +2169,13 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
           const txToNewLimitUsd = Number(
             (freshToPolicy.monthlyUsdLimit + input.amountUsd).toFixed(4),
           );
+          if (txToNewLimitUsd > maxDestMonthlyLimitUsd) {
+            throw new RebalancePreconditionError(
+              400,
+              'REBALANCE_CEILING_EXCEEDED',
+              `Destination scope '${toEntity.name}' monthly limit ($${txToNewLimitUsd.toFixed(2)}) would exceed the maximum allowed limit of $${maxDestMonthlyLimitUsd.toFixed(2)}.`,
+            );
+          }
 
           const nextFrom = await services.repo.upsertBudgetPolicy(
             input.fromScopeType,
@@ -2045,8 +2195,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
             verifiedFromSpendUsd,
             verifiedAvailableHeadroomUsd,
           };
-        }),
-      );
+        });
     } catch (err) {
       if (err instanceof RebalanceInsufficientHeadroomError) {
         return reply.code(400).send({
@@ -2080,6 +2229,28 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
       services.budgetEngine.syncPolicyToRedis(updatedFrom),
       services.budgetEngine.syncPolicyToRedis(updatedTo),
     ]);
+    if (updatedFrom.scopeType === 'user') {
+      await Promise.all([
+        syncUserKeyLimitsToLiteLlm(services, updatedFrom.scopeId, updatedFrom),
+        syncUserKeyLimitsToLiteLlm(services, updatedTo.scopeId, updatedTo),
+      ]).catch((err) => {
+        req.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Non-fatal LiteLLM key limit sync failure after rebalance',
+        );
+      });
+    } else if (updatedFrom.scopeType === 'team') {
+      await Promise.all([
+        syncTeamToLiteLlm(services, updatedFrom.scopeId, updatedFrom),
+        syncTeamToLiteLlm(services, updatedTo.scopeId, updatedTo),
+      ]).catch((err) => {
+        req.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Non-fatal LiteLLM team sync failure after rebalance',
+        );
+      });
+    }
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
     bumpFinopsCacheEpoch(services);
 
     await recordAdminAudit(services, req, {

@@ -14,6 +14,8 @@ export interface AppConfig {
   databaseUrl: string;
   /** PostgreSQL SSL mode (e.g. `require` for Cloud SQL ENCRYPTED_ONLY over Private IP). */
   pgSslMode: string;
+  /** Optional PEM Server CA certificate for PostgreSQL TLS verification (`PG_CA_CERT` or `PGSSLROOTCERT`). */
+  pgCaCert: string;
   /** SQLite file path (or `:memory:`) used when `databaseUrl` is not a Postgres URL. */
   sqlitePath: string;
   /** Redis connection URL (Memorystore / Docker). When unset, uses local atomic engine. */
@@ -31,6 +33,8 @@ export interface AppConfig {
   litellmIamAudience: string;
   /** Active authentication mode ('gcp_identity' | 'oidc_sso' | 'local_pilot' | 'self_serve' | 'dev_open') */
   authMode: AuthMode;
+  /** Explicitly allows `AUTH_MODE=dev_open` in production only when paired with `TRUST_IAP_HEADERS=true` (isolated IAP-fronted demos; default false). */
+  allowInsecureDevOpenInProd: boolean;
   /** OIDC / Identity Provider configuration */
   idpProvider: IdpProvider;
   oidcEnforce: boolean;
@@ -53,6 +57,10 @@ export interface AppConfig {
   deployedPromptAuditRetentionDays: number;
   /** Trust Cloud Run / Load Balancer IAP identity headers (`X-Goog-Authenticated-User-Email`) */
   trustIapHeaders: boolean;
+  /** Optional comma-separated allowed `aud` values for `X-Goog-IAP-JWT-Assertion` (`IAP_JWT_AUDIENCE`). */
+  iapJwtAudience: string[];
+  /** Require cryptographic verification of `X-Goog-IAP-JWT-Assertion` (default true when `nodeEnv === 'production' && trustIapHeaders`, else false unless `IAP_REQUIRE_JWT_ASSERTION=true`). */
+  requireIapJwtAssertion: boolean;
   /** Sync `gatewayPublicHost` and `controlPlaneHost` from env vars into `ops_settings` on startup */
   syncPublicHostsFromEnv: boolean;
   /** Public hostnames for MDM config & Developer Portal snippets */
@@ -277,6 +285,79 @@ function parseSeedMode(raw: string | undefined): SeedMode | undefined {
 const PLACEHOLDER_SECRET_EXACT = 'placeholder-oidc-client-secret-replace-me';
 const PLACEHOLDER_SECRET_PREFIX_RE = /^placeholder[-_]/i;
 
+export const PLACEHOLDER_CONTROL_PLANE_HOSTS: ReadonlySet<string> = new Set([
+  'ai-portal.corp.internal',
+  'ai-portal.example.com',
+  'portal.example.com',
+  'agy-gateway.corp.internal',
+]);
+
+export const PLACEHOLDER_GATEWAY_HOSTS: ReadonlySet<string> = new Set([
+  'agy-gateway.corp.internal',
+  'gateway.example.com',
+  'agy-gateway.example.com',
+]);
+
+/**
+ * Returns true when `CONTROL_PLANE_HOST` is blank, malformed, or still set to a default
+ * placeholder hostname (e.g. `ai-portal.corp.internal`, `ai-portal.example.com`,
+ * `portal.example.com`, `agy-gateway.corp.internal`).
+ */
+export function isPlaceholderControlPlaneHost(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return true;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return true;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host) return true;
+    return PLACEHOLDER_CONTROL_PLANE_HOSTS.has(host);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Returns true when `GATEWAY_PUBLIC_HOST` is blank, malformed, or still set to a default
+ * placeholder hostname (e.g. `agy-gateway.corp.internal`, `gateway.example.com`).
+ */
+export function isPlaceholderGatewayHost(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return true;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return true;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host) return true;
+    return PLACEHOLDER_GATEWAY_HOSTS.has(host);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Blocks `AUTH_MODE=dev_open` in production unless BOTH `ALLOW_INSECURE_DEV_OPEN_IN_PROD=true`
+ * AND `TRUST_IAP_HEADERS=true` are explicitly enabled (preserving isolated IAP-fronted demos).
+ */
+export function assertSafeProductionAuthConfig(
+  config: Pick<
+    AppConfig,
+    'nodeEnv' | 'authMode' | 'allowInsecureDevOpenInProd' | 'trustIapHeaders'
+  >,
+): void {
+  if (
+    config.nodeEnv === 'production' &&
+    config.authMode === 'dev_open' &&
+    !(config.allowInsecureDevOpenInProd === true && config.trustIapHeaders === true)
+  ) {
+    throw new Error(
+      'AUTH_MODE=dev_open is blocked in production because it disables authentication and OIDC signature verification. Use AUTH_MODE=gcp_identity, oidc_sso, or local_pilot, or set both ALLOW_INSECURE_DEV_OPEN_IN_PROD=true and TRUST_IAP_HEADERS=true only for isolated IAP-fronted demo deployments.',
+    );
+  }
+}
+
 /**
  * Returns true when a secret value is an unreplaced bootstrap/Terraform placeholder
  * (e.g. `placeholder-oidc-client-secret-replace-me` or any `placeholder-*` / `placeholder_*` token).
@@ -457,6 +538,23 @@ function loadRedisCaCertFromEnv(env: NodeJS.ProcessEnv): string {
   return '';
 }
 
+function loadPgCaCertFromEnv(env: NodeJS.ProcessEnv): string {
+  const inline = normalizeMultilinePem(env.PG_CA_CERT);
+  if (inline) {
+    return inline;
+  }
+  const rootCertEnv = env.PGSSLROOTCERT?.trim();
+  if (rootCertEnv) {
+    if (rootCertEnv.includes('BEGIN CERTIFICATE')) {
+      return normalizeMultilinePem(rootCertEnv);
+    }
+    if (fs.existsSync(rootCertEnv)) {
+      return fs.readFileSync(rootCertEnv, 'utf8').trim();
+    }
+  }
+  return '';
+}
+
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const env = process.env;
   const repoRoot = findRepoRoot();
@@ -464,15 +562,37 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const defaultHost = nodeEnv === 'production' ? '0.0.0.0' : '127.0.0.1';
   const idpProvider = overrides.idpProvider ?? parseIdpProvider(env.IDP_PROVIDER);
   const databaseUrl = buildDatabaseUrlFromEnv(env);
+  const effectiveDatabaseUrl =
+    overrides.databaseUrl !== undefined ? overrides.databaseUrl : databaseUrl;
   const pgSslModeEnv = env.PGSSLMODE?.trim() ?? '';
+  let urlSslMode = '';
+  if (effectiveDatabaseUrl) {
+    try {
+      urlSslMode = new URL(effectiveDatabaseUrl).searchParams.get('sslmode')?.trim() ?? '';
+    } catch {
+      const m = /[?&]sslmode=([^&]+)/i.exec(effectiveDatabaseUrl);
+      urlSslMode = m ? decodeURIComponent(m[1]).trim() : '';
+    }
+  }
   const pgSslMode =
-    pgSslModeEnv ||
-    (env.PGHOST?.trim() || databaseUrl.includes('sslmode=require') ? 'require' : '');
+    overrides.pgSslMode !== undefined
+      ? overrides.pgSslMode.trim()
+      : pgSslModeEnv || urlSslMode || (env.PGHOST?.trim() ? 'require' : '');
+  const pgCaCert =
+    overrides.pgCaCert !== undefined
+      ? normalizeMultilinePem(overrides.pgCaCert)
+      : loadPgCaCertFromEnv(env);
   const hasExplicitPublicHostEnv = Boolean(
     env.GATEWAY_PUBLIC_HOST?.trim() || env.CONTROL_PLANE_HOST?.trim(),
   );
 
   const trustIapHeaders = overrides.trustIapHeaders ?? parseBool(env.TRUST_IAP_HEADERS, false);
+  const iapJwtAudience = (overrides.iapJwtAudience ?? parseCsvList(env.IAP_JWT_AUDIENCE))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const requireIapJwtAssertion =
+    overrides.requireIapJwtAssertion ??
+    parseBool(env.IAP_REQUIRE_JWT_ASSERTION, nodeEnv === 'production' && trustIapHeaders);
   const oidcEnforce = overrides.oidcEnforce ?? parseBool(env.OIDC_ENFORCE, false);
   const seedIfEmpty = overrides.seedIfEmpty ?? parseBool(env.SEED_IF_EMPTY, true);
 
@@ -484,13 +604,21 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       : nodeEnv === 'production'
         ? 'local_pilot'
         : 'dev_open');
+  const allowInsecureDevOpenInProd =
+    overrides.allowInsecureDevOpenInProd ??
+    env.ALLOW_INSECURE_DEV_OPEN_IN_PROD?.trim().toLowerCase() === 'true';
+
+  assertSafeProductionAuthConfig({
+    nodeEnv,
+    authMode,
+    allowInsecureDevOpenInProd,
+    trustIapHeaders,
+  });
 
   const explicitSeedMode = overrides.seedMode ?? parseSeedMode(env.SEED_MODE);
   const seedMode: SeedMode =
     explicitSeedMode ??
     (!seedIfEmpty ? 'none' : nodeEnv === 'production' ? 'bootstrap' : 'demo');
-  const effectiveDatabaseUrl =
-    overrides.databaseUrl !== undefined ? overrides.databaseUrl : databaseUrl;
   const allowDemoSeedInProd =
     overrides.allowDemoSeedInProd ??
     (env.ALLOW_DEMO_SEED_IN_PROD?.trim().toLowerCase() === 'true');
@@ -516,7 +644,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const bootstrapForcePasswordChange =
     overrides.bootstrapForcePasswordChange ??
     parseBool(env.BOOTSTRAP_FORCE_PASSWORD_CHANGE, nodeEnv === 'production');
-  const rawCitizenIdPepper = env.CITIZEN_ID_PEPPER?.trim() ?? '';
+  const rawCitizenIdPepper = sanitizeSecretValue(
+    overrides.citizenIdPepper ?? env.CITIZEN_ID_PEPPER,
+  );
   const citizenIdPepper =
     rawCitizenIdPepper ||
     (nodeEnv !== 'production'
@@ -592,6 +722,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     host: env.HOST?.trim() || defaultHost,
     databaseUrl,
     pgSslMode,
+    pgCaCert,
     sqlitePath: env.SQLITE_PATH?.trim() || path.join(repoRoot, '.data', 'control-plane.db'),
     redisUrl: buildRedisUrlFromEnv(env),
     redisHost: env.REDIS_HOST?.trim() ?? '',
@@ -603,6 +734,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     litellmMasterKey: env.LITELLM_MASTER_KEY?.trim() ?? '',
     litellmIamAudience: env.LITELLM_IAM_AUDIENCE?.trim() ?? '',
     authMode,
+    allowInsecureDevOpenInProd,
     idpProvider,
     oidcEnforce,
     oidcIssuerUrl: env.OIDC_ISSUER_URL?.trim() || '',
@@ -616,6 +748,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     allowBootstrapRecovery: parseBool(env.ALLOW_BOOTSTRAP_RECOVERY, false),
     deployedPromptAuditRetentionDays,
     trustIapHeaders,
+    iapJwtAudience,
+    requireIapJwtAssertion,
     syncPublicHostsFromEnv: parseBool(env.SYNC_PUBLIC_HOSTS_FROM_ENV, hasExplicitPublicHostEnv),
     gatewayPublicHost:
       env.GATEWAY_PUBLIC_HOST?.trim().replace(/\/+$/, '') || 'https://agy-gateway.corp.internal',
@@ -688,10 +822,17 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ...base,
     ...overrides,
     authMode,
+    allowInsecureDevOpenInProd,
+    trustIapHeaders,
+    iapJwtAudience,
+    requireIapJwtAssertion,
+    pgSslMode,
+    pgCaCert,
     allowDemoSeedInProd,
     oidcClientSecret,
     sessionSecret,
     mfaEncryptionKey,
+    citizenIdPepper,
     bootstrapForcePasswordChange,
     clientReleaseBaseUrl,
     clientLatestVersion,

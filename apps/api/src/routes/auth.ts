@@ -15,6 +15,7 @@ import {
   type MfaVerifyResponse,
   type PublicLoginMethodsResponse,
   type PublicTeamOption,
+  type UserRole,
 } from '@agy/shared';
 import {
   isLocalAuthMode,
@@ -30,22 +31,24 @@ import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createSessionToken,
-  hashPassword,
-  verifyPassword,
+  hashPasswordAsync,
+  verifyPasswordConstantTimeAsync,
 } from '../services/sessionAuth.js';
 import {
   buildOtpauthUri,
+  computeCandidateRecoveryCodeHashes,
   decryptTotpSecretWithConfig,
   encryptTotpSecret,
   generateRecoveryCodes,
   generateTotpSecret,
-  hashRecoveryCode,
+  hashRecoveryCodeV2,
   resolveMfaEncryptionKeys,
   validateLocalPasswordStrength,
   verifyTotpCodeWithStep,
 } from '../services/totp.js';
 import {
   getAuthenticatedUser,
+  isCohortExpired,
   parseOrReply,
   recordAdminAudit,
   type AppServices,
@@ -56,6 +59,17 @@ import {
   resolveEnabledSsoLoginProviders,
   toPublicAuthLoginMethodProvider,
 } from './models.js';
+
+export const ADMIN_MFA_ROLES: ReadonlySet<UserRole> = new Set([
+  'org_admin',
+  'bu_admin',
+  'team_manager',
+  'finops_viewer',
+  'security_auditor',
+]);
+
+const MFA_LOCKOUT_MAX_ATTEMPTS = 5;
+const MFA_LOCKOUT_WINDOW_SECONDS = 900;
 
 const MfaVerifyInputSchema = z
   .object({
@@ -216,7 +230,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     ]);
     const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
     const activeTeams: PublicTeamOption[] = teams
-      .filter((t) => t.active)
+      .filter((t) => t.active && !isCohortExpired(t.expiresAt))
       .map((t) => ({
         teamId: t.teamId,
         name: t.name,
@@ -327,6 +341,12 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         code: 'TEAM_INACTIVE',
       });
     }
+    if (isCohortExpired(team.expiresAt)) {
+      return reply.code(400).send({
+        error: `Team '${input.teamId}' cohort registration period has expired`,
+        code: 'COHORT_EXPIRED',
+      });
+    }
 
     const existing = await services.repo.getUserByEmail(input.email);
     if (existing) {
@@ -336,8 +356,8 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    // 4. Create active developer account + scrypt password hash + default budget policy
-    const passwordHash = hashPassword(input.password);
+    // 4. Create active developer account + async scrypt (N=32768) password hash + default budget policy
+    const passwordHash = await hashPasswordAsync(input.password);
     const localProvider =
       idpConfig.activeProvider === 'standalone_local' ? 'standalone_local' : 'self_serve';
     const createdUser = await services.repo.createUser({
@@ -358,6 +378,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
 
     const token = await createSessionToken(createdUser, services.sessionSecret, {
       authMethod: 'password',
+      mfaVerified: false,
     });
     reply.header(
       'Set-Cookie',
@@ -421,21 +442,30 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       services.repo.getUserPasswordHashByEmail(input.email),
     ]);
 
-    if (!user || !storedHash || !verifyPassword(input.password, storedHash)) {
+    // Run constant-time async scrypt even when the user does not exist or is ineligible for
+    // break-glass recovery — and BEFORE checking the per-user MFA lockout bucket — so responses
+    // do not leak email existence, password validity, or MFA enrollment status (429 vs 401).
+    const ineligibleRecoveryUser = Boolean(isRecoveryBypass && user && user.role !== 'org_admin');
+    const passwordValid = await verifyPasswordConstantTimeAsync(
+      input.password,
+      user && storedHash && !ineligibleRecoveryUser ? storedHash : null,
+    );
+
+    if (ineligibleRecoveryUser) {
+      return reply.code(403).send({
+        error:
+          'Break-glass bootstrap recovery login is restricted strictly to organization administrators. Sign in with your enterprise IdP.',
+        code: 'LOCAL_AUTH_DISABLED',
+      });
+    }
+
+    if (!user || !storedHash || !passwordValid) {
       if (rateLimiter) {
         await rateLimiter.recordFailure(emailFailBucket, 5, 900);
       }
       return reply.code(401).send({
         error: 'Invalid email or password',
         code: 'INVALID_CREDENTIALS',
-      });
-    }
-
-    if (isRecoveryBypass && user.role !== 'org_admin') {
-      return reply.code(403).send({
-        error:
-          'Break-glass bootstrap recovery login is restricted strictly to organization administrators. Sign in with your enterprise IdP.',
-        code: 'LOCAL_AUTH_DISABLED',
       });
     }
 
@@ -447,6 +477,18 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     }
 
     // Enforce RFC 6238 TOTP MFA with step-based replay defense & single-use recovery code fallback
+    const mfaFailBucket = `mfa-fail-user:${user.userId}`;
+    const recordMfaLoginFailure = async () => {
+      if (!rateLimiter) return;
+      await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+      if (mfaFailBucket) {
+        await rateLimiter.recordFailure(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
+    };
     if (user.mfaEnabled) {
       const providedTotp = input.totpCode?.trim() ?? '';
       const providedRecovery = input.recoveryCode?.trim() ?? '';
@@ -460,19 +502,41 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
+      if (rateLimiter) {
+        const mfaLockCheck = await rateLimiter.peek(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+        if (!mfaLockCheck.allowed) {
+          return sendRateLimitedReply(
+            reply,
+            mfaLockCheck,
+            'Too many failed MFA verification attempts for this account. Please retry later.',
+          );
+        }
+      }
+
       const mfaState = await services.repo.getUserMfaState(user.userId);
       if (providedRecovery) {
         let consumed = false;
         try {
-          const codeHash = hashRecoveryCode(providedRecovery);
-          consumed = await services.repo.consumeUserMfaRecoveryCode(user.userId, codeHash);
+          const candidates = computeCandidateRecoveryCodeHashes(
+            providedRecovery,
+            services.config,
+            services.sessionSecret,
+          );
+          for (const candidateHash of candidates) {
+            if (await services.repo.consumeUserMfaRecoveryCode(user.userId, candidateHash)) {
+              consumed = true;
+              break;
+            }
+          }
         } catch {
           consumed = false;
         }
         if (!consumed) {
-          if (rateLimiter) {
-            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
-          }
+          await recordMfaLoginFailure();
           return reply.code(401).send({
             authenticated: false,
             mfaRequired: true,
@@ -492,7 +556,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
             afterJson: JSON.stringify({
               userId: user.userId,
               email: user.email,
-              clientIp: extractClientIp(req),
+              clientIp: extractClientIp(req, services.config.trustedProxyHops),
             }),
           });
         } catch {
@@ -500,13 +564,16 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         }
       } else {
         const encSecret = mfaState?.secretEnc ?? null;
-        const { secretBase32, usedFallbackKey } = encSecret
-          ? decryptTotpSecretWithConfig(encSecret, services.config, services.sessionSecret)
-          : { secretBase32: null, usedFallbackKey: false };
+        const { secretBase32, usedFallbackKey, usedLegacyVersion } = encSecret
+          ? decryptTotpSecretWithConfig(
+              encSecret,
+              services.config,
+              services.sessionSecret,
+              user.userId,
+            )
+          : { secretBase32: null, usedFallbackKey: false, usedLegacyVersion: false };
         if (!secretBase32) {
-          if (rateLimiter) {
-            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
-          }
+          await recordMfaLoginFailure();
           return reply.code(401).send({
             authenticated: false,
             mfaRequired: true,
@@ -519,9 +586,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
           lastUsedStep: mfaState?.lastUsedStep ?? null,
         });
         if (verification.replayed) {
-          if (rateLimiter) {
-            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
-          }
+          await recordMfaLoginFailure();
           return reply.code(401).send({
             authenticated: false,
             mfaRequired: true,
@@ -530,9 +595,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
           });
         }
         if (!verification.valid || verification.matchedStep === null) {
-          if (rateLimiter) {
-            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
-          }
+          await recordMfaLoginFailure();
           return reply.code(401).send({
             authenticated: false,
             mfaRequired: true,
@@ -554,14 +617,14 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
           });
         }
 
-        // Opportunistically re-encrypt legacy SESSION_SECRET-encrypted MFA secret under MFA_ENCRYPTION_KEY
-        if (usedFallbackKey) {
+        // Opportunistically re-encrypt legacy v1 or fallback-key MFA secret under v2 (userId-bound AAD) + primary key
+        if (usedFallbackKey || usedLegacyVersion) {
           try {
             const { primaryKey } = resolveMfaEncryptionKeys(
               services.config,
               services.sessionSecret,
             );
-            const reEncrypted = encryptTotpSecret(secretBase32, primaryKey);
+            const reEncrypted = encryptTotpSecret(secretBase32, primaryKey, user.userId);
             await services.repo.updateUserMfa(user.userId, reEncrypted, true);
           } catch {
             // Non-fatal migration
@@ -572,6 +635,9 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
 
     if (rateLimiter) {
       await rateLimiter.reset(emailFailBucket, 900);
+      if (mfaFailBucket) {
+        await rateLimiter.reset(mfaFailBucket, MFA_LOCKOUT_WINDOW_SECONDS);
+      }
     }
 
     const authMethod: AuthMethod = isRecoveryBypass ? 'break_glass' : 'password';
@@ -579,7 +645,11 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     // ONB-01: Emit high-severity admin audit log whenever ALLOW_BOOTSTRAP_RECOVERY=true bypasses local auth disablement
     if (isRecoveryBypass) {
       req.log.warn(
-        { email: user.email, userId: user.userId, clientIp: extractClientIp(req) },
+        {
+          email: user.email,
+          userId: user.userId,
+          clientIp: extractClientIp(req, services.config.trustedProxyHops),
+        },
         'SECURITY ALERT: Emergency bootstrap recovery password login used while ALLOW_BOOTSTRAP_RECOVERY=true',
       );
       try {
@@ -598,7 +668,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
             bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
             authMode: services.config.authMode,
             mfaUsed: Boolean(user.mfaEnabled),
-            clientIp: extractClientIp(req),
+            clientIp: extractClientIp(req, services.config.trustedProxyHops),
           }),
         });
       } catch (err) {
@@ -609,7 +679,11 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       }
     }
 
-    const token = await createSessionToken(user, services.sessionSecret, { authMethod });
+    const mfaVerified = Boolean(user.mfaEnabled);
+    const token = await createSessionToken(user, services.sessionSecret, {
+      authMethod,
+      mfaVerified,
+    });
     reply.header(
       'Set-Cookie',
       buildSessionCookieHeader(token, {
@@ -618,10 +692,17 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     );
 
     const mustChangePassword = Boolean(user.mustChangePassword);
-    const response: AuthSessionResponse & { mustChangePassword: boolean } = {
+    const mfaEnrollmentRequired = Boolean(
+      idpConfig.requireAdminMfa && !user.mfaEnabled && ADMIN_MFA_ROLES.has(user.role),
+    );
+    const response: AuthSessionResponse & {
+      mustChangePassword: boolean;
+      mfaEnrollmentRequired?: boolean;
+    } = {
       authenticated: true,
       user: { ...user, mustChangePassword },
       mustChangePassword,
+      ...(mfaEnrollmentRequired ? { mfaEnrollmentRequired: true } : {}),
       onboardingCompleted: onboardingState.completed,
       authMethod,
     };
@@ -670,6 +751,23 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
+    const rateLimiter = getAppRateLimiter(app);
+    const pwFailBucket = `change-password-fail-user:${authUser.userId}`;
+    if (rateLimiter) {
+      const check = await rateLimiter.peek(
+        pwFailBucket,
+        MFA_LOCKOUT_MAX_ATTEMPTS,
+        MFA_LOCKOUT_WINDOW_SECONDS,
+      );
+      if (!check.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          check,
+          'Too many failed password change attempts for this account. Please retry later.',
+        );
+      }
+    }
+
     const existingHash = await services.repo.getUserPasswordHashByEmail(authUser.email);
     if (!existingHash) {
       return reply.code(400).send({
@@ -679,14 +777,24 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    if (!verifyPassword(input.currentPassword, existingHash)) {
+    if (!(await verifyPasswordConstantTimeAsync(input.currentPassword, existingHash))) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(
+          pwFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
       return reply.code(401).send({
         error: 'Current password is incorrect',
         code: 'INVALID_CURRENT_PASSWORD',
       });
     }
+    if (rateLimiter) {
+      await rateLimiter.reset(pwFailBucket, MFA_LOCKOUT_WINDOW_SECONDS);
+    }
 
-    const newHash = hashPassword(input.newPassword);
+    const newHash = await hashPasswordAsync(input.newPassword);
     await services.repo.setUserPasswordHash(authUser.userId, newHash);
     await services.repo.setUserMustChangePassword(authUser.userId, false);
     const nextSessionVersion = await services.repo.bumpUserSessionVersion(authUser.userId);
@@ -694,7 +802,12 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     const rotatedToken = await createSessionToken(
       { ...authUser, sessionVersion: nextSessionVersion },
       services.sessionSecret,
-      { authMethod: preservedAuthMethod },
+      {
+        authMethod: preservedAuthMethod,
+        ...(req.authContext?.mfaVerified !== undefined
+          ? { mfaVerified: req.authContext.mfaVerified }
+          : {}),
+      },
     );
     reply.header(
       'Set-Cookie',
@@ -760,7 +873,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
 
     const secretBase32 = generateTotpSecret();
     const { primaryKey } = resolveMfaEncryptionKeys(services.config, services.sessionSecret);
-    const secretEnc = encryptTotpSecret(secretBase32, primaryKey);
+    const secretEnc = encryptTotpSecret(secretBase32, primaryKey, authUser.userId);
     await services.repo.updateUserMfa(authUser.userId, secretEnc, false);
 
     const otpauthUri = buildOtpauthUri({
@@ -808,6 +921,23 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     if (!input) return;
     const totpCode = (input.totpCode ?? input.code ?? '').trim();
 
+    const rateLimiter = getAppRateLimiter(app);
+    const mfaFailBucket = `mfa-fail-user:${authUser.userId}`;
+    if (rateLimiter) {
+      const mfaCheck = await rateLimiter.peek(
+        mfaFailBucket,
+        MFA_LOCKOUT_MAX_ATTEMPTS,
+        MFA_LOCKOUT_WINDOW_SECONDS,
+      );
+      if (!mfaCheck.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          mfaCheck,
+          'Too many failed MFA verification attempts for this account. Please retry later.',
+        );
+      }
+    }
+
     const encSecret = mfaState?.secretEnc ?? (await services.repo.getUserMfaSecret(authUser.userId));
     if (!encSecret) {
       return reply.code(400).send({
@@ -815,10 +945,11 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         code: 'MFA_NOT_ENROLLED',
       });
     }
-    const { secretBase32 } = decryptTotpSecretWithConfig(
+    const { secretBase32, usedFallbackKey, usedLegacyVersion } = decryptTotpSecretWithConfig(
       encSecret,
       services.config,
       services.sessionSecret,
+      authUser.userId,
     );
     if (!secretBase32) {
       return reply.code(500).send({
@@ -830,12 +961,26 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       lastUsedStep: mfaState?.lastUsedStep ?? null,
     });
     if (verification.replayed) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
       return reply.code(401).send({
         error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
         code: 'TOTP_CODE_REPLAYED',
       });
     }
     if (!verification.valid || verification.matchedStep === null) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
       return reply.code(401).send({
         error: 'Invalid or expired TOTP verification code',
         code: 'INVALID_TOTP_CODE',
@@ -847,17 +992,47 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       verification.matchedStep,
     );
     if (!stepRecorded) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
       return reply.code(401).send({
         error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
         code: 'TOTP_CODE_REPLAYED',
       });
     }
+    if (rateLimiter) {
+      await rateLimiter.reset(mfaFailBucket, MFA_LOCKOUT_WINDOW_SECONDS);
+    }
 
+    const { primaryKey } = resolveMfaEncryptionKeys(services.config, services.sessionSecret);
+    const finalEncSecret =
+      usedFallbackKey || usedLegacyVersion
+        ? encryptTotpSecret(secretBase32, primaryKey, authUser.userId)
+        : encSecret;
     const recoveryCodes = generateRecoveryCodes();
-    const hashedCodes = recoveryCodes.map((c) => hashRecoveryCode(c));
+    const hashedCodes = recoveryCodes.map((c) => hashRecoveryCodeV2(c, primaryKey));
 
-    await services.repo.updateUserMfa(authUser.userId, encSecret, true);
+    await services.repo.updateUserMfa(authUser.userId, finalEncSecret, true);
     await services.repo.setUserMfaRecoveryCodes(authUser.userId, hashedCodes);
+
+    // Rotate session version & issue a fresh MFA-verified session token (invalidating prior sessions)
+    const nextSessionVersion = await services.repo.bumpUserSessionVersion(authUser.userId);
+    const preservedAuthMethod: AuthMethod = req.authContext?.authMethod ?? 'password';
+    const rotatedToken = await createSessionToken(
+      { ...authUser, sessionVersion: nextSessionVersion },
+      services.sessionSecret,
+      { authMethod: preservedAuthMethod, mfaVerified: true },
+    );
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookieHeader(rotatedToken, {
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
 
     await recordAdminAudit(services, req, {
       action: 'auth.mfa_enabled',
@@ -903,8 +1078,32 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     const totpCode = (input.totpCode ?? input.code ?? '').trim();
     const recoveryCode = (input.recoveryCode ?? '').trim();
 
+    const rateLimiter = getAppRateLimiter(app);
+    const mfaFailBucket = `mfa-fail-user:${authUser.userId}`;
+    if (rateLimiter) {
+      const mfaCheck = await rateLimiter.peek(
+        mfaFailBucket,
+        MFA_LOCKOUT_MAX_ATTEMPTS,
+        MFA_LOCKOUT_WINDOW_SECONDS,
+      );
+      if (!mfaCheck.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          mfaCheck,
+          'Too many failed MFA attempts for this account. Please retry later.',
+        );
+      }
+    }
+
     const existingHash = await services.repo.getUserPasswordHashByEmail(authUser.email);
-    if (!existingHash || !verifyPassword(currentPassword, existingHash)) {
+    if (!existingHash || !(await verifyPasswordConstantTimeAsync(currentPassword, existingHash))) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(
+          mfaFailBucket,
+          MFA_LOCKOUT_MAX_ATTEMPTS,
+          MFA_LOCKOUT_WINDOW_SECONDS,
+        );
+      }
       return reply.code(401).send({
         error: 'Current password is incorrect',
         code: 'INVALID_CURRENT_PASSWORD',
@@ -922,14 +1121,28 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     if (recoveryCode) {
       let consumed = false;
       try {
-        consumed = await services.repo.consumeUserMfaRecoveryCode(
-          authUser.userId,
-          hashRecoveryCode(recoveryCode),
+        const candidates = computeCandidateRecoveryCodeHashes(
+          recoveryCode,
+          services.config,
+          services.sessionSecret,
         );
+        for (const candidateHash of candidates) {
+          if (await services.repo.consumeUserMfaRecoveryCode(authUser.userId, candidateHash)) {
+            consumed = true;
+            break;
+          }
+        }
       } catch {
         consumed = false;
       }
       if (!consumed) {
+        if (rateLimiter) {
+          await rateLimiter.recordFailure(
+            mfaFailBucket,
+            MFA_LOCKOUT_MAX_ATTEMPTS,
+            MFA_LOCKOUT_WINDOW_SECONDS,
+          );
+        }
         return reply.code(401).send({
           error: 'Invalid or already-used MFA recovery code',
           code: 'INVALID_RECOVERY_CODE',
@@ -940,6 +1153,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         mfaState.secretEnc,
         services.config,
         services.sessionSecret,
+        authUser.userId,
       );
       const verification = secretBase32
         ? verifyTotpCodeWithStep(secretBase32, totpCode, {
@@ -947,6 +1161,13 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
           })
         : { valid: false, matchedStep: null, replayed: false };
       if (!verification.valid) {
+        if (rateLimiter) {
+          await rateLimiter.recordFailure(
+            mfaFailBucket,
+            MFA_LOCKOUT_MAX_ATTEMPTS,
+            MFA_LOCKOUT_WINDOW_SECONDS,
+          );
+        }
         return reply.code(401).send({
           error: verification.replayed
             ? 'This TOTP verification code was already used. Wait for the next 30-second code.'
@@ -955,8 +1176,26 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         });
       }
     }
+    if (rateLimiter) {
+      await rateLimiter.reset(mfaFailBucket, MFA_LOCKOUT_WINDOW_SECONDS);
+    }
 
     await services.repo.clearUserMfa(authUser.userId);
+
+    // Rotate session version & issue a fresh session token on MFA disablement
+    const nextSessionVersion = await services.repo.bumpUserSessionVersion(authUser.userId);
+    const preservedAuthMethod: AuthMethod = req.authContext?.authMethod ?? 'password';
+    const rotatedToken = await createSessionToken(
+      { ...authUser, sessionVersion: nextSessionVersion },
+      services.sessionSecret,
+      { authMethod: preservedAuthMethod, mfaVerified: false },
+    );
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookieHeader(rotatedToken, {
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
 
     await recordAdminAudit(services, req, {
       action: 'auth.mfa_disabled',

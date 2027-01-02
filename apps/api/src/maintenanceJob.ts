@@ -8,6 +8,7 @@ import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
 import { BudgetEngine } from './services/budgetEngine.js';
 import { LiteLlmClient } from './services/litellmClient.js';
 import { runMaintenance, type MaintenanceRun } from './services/maintenance.js';
+import { resolveSessionSecret } from './services/sessionAuth.js';
 
 /**
  * Entry point of the hourly Cloud Run job. It checks for unusual spend, removes prompt records past
@@ -19,8 +20,12 @@ export async function runMaintenanceJob(
   configOverrides: Partial<AppConfig> = {},
 ): Promise<MaintenanceRun> {
   const config = loadConfig(configOverrides);
+  const sessionSecret = resolveSessionSecret(config);
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
-    ? new PgControlPlaneRepository(config.databaseUrl)
+    ? new PgControlPlaneRepository(config.databaseUrl, {
+        ...(config.pgCaCert ? { sslCaCert: config.pgCaCert } : {}),
+        ...(config.pgSslMode ? { sslMode: config.pgSslMode } : {}),
+      })
     : new SqliteControlPlaneRepository(config.sqlitePath);
   const litellmClient = new LiteLlmClient(config);
   const bqTelemetry = new BigQueryTelemetryService(config);
@@ -40,6 +45,7 @@ export async function runMaintenanceJob(
       bqTelemetry,
       litellmClient,
       budgetEngine,
+      sessionSecret,
     });
   } finally {
     if (budgetEngine) {
@@ -65,7 +71,7 @@ if (isMainModule()) {
     .then((run) => {
       const line = JSON.stringify({
         severity: run.ok ? 'INFO' : 'ERROR',
-        event: run.ok ? 'maintenance_completed' : 'maintenance_failed',
+        event: run.ok ? (run.skipped ? 'maintenance_skipped' : 'maintenance_completed') : 'maintenance_failed',
         source: 'cloud_run_job',
         ...run,
       });

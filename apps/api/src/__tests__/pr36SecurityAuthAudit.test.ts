@@ -599,6 +599,7 @@ describe('PR36 Security, Auth, RBAC, Multi-IdP, SSRF & DB Parity Hardening', () 
         name: 'Unscoped Manager PAT',
         role: 'team_manager',
         scopes: ['budgets:write'],
+        expiresInDays: 30,
       },
     });
     expect(missingTeamRes.statusCode).toBe(400);
@@ -613,6 +614,7 @@ describe('PR36 Security, Auth, RBAC, Multi-IdP, SSRF & DB Parity Hardening', () 
         role: 'team_manager',
         teamId: SEED_TEAM_IDS.paymentsCore,
         scopes: ['budgets:write'],
+        expiresInDays: 30,
       },
     });
     expect(teamPatRes.statusCode).toBe(201);
@@ -627,6 +629,7 @@ describe('PR36 Security, Auth, RBAC, Multi-IdP, SSRF & DB Parity Hardening', () 
         name: 'Narrow Budget PAT',
         role: 'org_admin',
         scopes: ['budgets:write'],
+        expiresInDays: 30,
       },
     });
     expect(budgetPatRes.statusCode).toBe(201);
@@ -786,11 +789,31 @@ describe('PR36 Security, Auth, RBAC, Multi-IdP, SSRF & DB Parity Hardening', () 
     expect(verify1.statusCode).toBe(200);
     expect(verify1.json().mfaEnabled).toBe(true);
 
-    // Second /mfa/verify must fail with 409 MFA_ALREADY_ENABLED (no passwordless recovery-code overwrite)
-    const verify2 = await built.app.inject({
+    // /mfa/verify rotates the session version & issues a fresh cookie; the pre-MFA cookie is revoked
+    const rawSetCookies = verify1.headers['set-cookie'];
+    const setCookieList = Array.isArray(rawSetCookies)
+      ? rawSetCookies
+      : rawSetCookies
+        ? [rawSetCookies]
+        : [];
+    const rotatedCookie = (
+      setCookieList.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`)) ?? ''
+    ).split(';')[0];
+    expect(rotatedCookie).toContain(`${SESSION_COOKIE_NAME}=`);
+
+    const staleVerify = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/mfa/verify',
       headers: { cookie: userCookie },
+      payload: { totpCode: generateTotpCode(secretBase32, Date.now(), { stepOffset: 1 }) },
+    });
+    expect(staleVerify.statusCode).toBe(401);
+
+    // Second /mfa/verify with the rotated cookie must fail with 409 MFA_ALREADY_ENABLED (no passwordless recovery-code overwrite)
+    const verify2 = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/mfa/verify',
+      headers: { cookie: rotatedCookie },
       payload: { totpCode: generateTotpCode(secretBase32, Date.now(), { stepOffset: 1 }) },
     });
     expect(verify2.statusCode).toBe(409);
@@ -814,6 +837,7 @@ describe('PR36 Security, Auth, RBAC, Multi-IdP, SSRF & DB Parity Hardening', () 
         sqlitePath: ':memory:',
         seedMode: 'demo',
         authMode: 'local_pilot',
+        controlPlaneHost: 'https://portal.example.test',
         sessionSecret: TEST_SESSION_SECRET,
       },
       { redisClient: redis },

@@ -17,6 +17,7 @@ import { finalFiles, isCutOff, lostChanges, parseDiff } from './evalDiff.js';
 import { hideAllKeys, hideSecrets, taskSecretValues } from './evalSecrets.js';
 import {
   EvalRunnerRequiredError,
+  isUnsafeInProcessEvalVmAllowed,
   runDeterministicVerification,
   verifySingleShotTextOutput,
 } from './evalVerifiers.js';
@@ -42,6 +43,8 @@ export interface ScoreAttemptOptions {
   isRecheck?: boolean;
   /** Prior checks from the live attempt, used on re-check to preserve `leaked_secret`. */
   priorChecks?: EvalTrialChecks | null;
+  /** True when the server materialized legacy inline `testCode` as hidden tests for the isolated runner. */
+  legacyTestsRunInRunner?: boolean;
 }
 
 const NOT_SCORED: Omit<EvalScore, 'status' | 'errorCode' | 'failureReason' | 'wasDowngraded'> = {
@@ -462,8 +465,18 @@ async function scoreAnswer(evalCase: EvalCase, result: EvalRunnerResultInput) {
   };
 }
 
-async function scoreProject(evalCase: EvalCase, result: EvalRunnerResultInput) {
+async function scoreProject(
+  evalCase: EvalCase,
+  result: EvalRunnerResultInput,
+  options: ScoreAttemptOptions = {},
+) {
   const hidden = evalCase.hiddenTests.length > 0;
+  const legacyInRunner =
+    !hidden &&
+    !isUnsafeInProcessEvalVmAllowed() &&
+    Boolean(evalCase.testCode?.trim()) &&
+    !isPythonEvalLanguage(evalCase.language) &&
+    (options.legacyTestsRunInRunner === true || result.tests !== null);
   const finished = result.outcome === 'finished';
   const base = {
     initialFiles: evalCase.workspaceFiles,
@@ -473,7 +486,7 @@ async function scoreProject(evalCase: EvalCase, result: EvalRunnerResultInput) {
   const pythonInlineTest =
     !hidden && isPythonEvalLanguage(evalCase.language) && Boolean(evalCase.testCode?.trim());
   const effectiveTestCode =
-    hidden || !finished || pythonInlineTest
+    hidden || legacyInRunner || !finished || pythonInlineTest
       ? null
       : normalizePlainTestCode(evalCase.testCode, {
           language: evalCase.language,
@@ -498,21 +511,26 @@ async function scoreProject(evalCase: EvalCase, result: EvalRunnerResultInput) {
     hallucinations = hallucinations.filter((h) => !known.has(findingKey(h)));
   }
 
-  if (hidden) {
+  if (hidden || legacyInRunner) {
     const passed = result.tests?.passed ?? 0;
     const total = result.tests?.total ?? 0;
     const failed = result.tests?.failedNames ?? [];
+    const countsConsistent =
+      total >= 0 && passed >= 0 && passed <= total && failed.length <= total && passed + failed.length <= total;
     return {
-      solved: total > 0 && passed === total && failed.length === 0,
+      solved: countsConsistent && total > 0 && passed === total && failed.length === 0 && (hidden || check.compilePassed),
       failedByInventedCode: false,
       // The hidden tests decide. The compiler here lacks the runner's type packages.
-      compilePassed: null,
-      testsPassed: passed,
+      compilePassed: hidden ? null : check.compilePassed,
+      testsPassed: countsConsistent ? passed : 0,
       testsTotal: total,
       testsFailedNames: failed,
       hallucinations,
-      failureReason:
-        total > 0 ? `${Math.max(total - passed, failed.length)} of ${total} hidden tests failed.` : 'The hidden tests did not run.',
+      failureReason: !countsConsistent
+        ? 'The test runner returned inconsistent test counts.'
+        : total > 0
+          ? `${Math.max(total - passed, failed.length)} of ${total} hidden tests failed.`
+          : 'The hidden tests did not run.',
     };
   }
 
@@ -587,11 +605,29 @@ export async function scoreAttempt(
   }
 
   const isAnswer = evalCase.executionMode === 'single_shot' && evalCase.hiddenTests.length === 0;
+  if (
+    !isAnswer &&
+    evalCase.hiddenTests.length === 0 &&
+    Boolean(evalCase.testCode?.trim()) &&
+    !isPythonEvalLanguage(evalCase.language) &&
+    result.outcome === 'finished' &&
+    !result.tests &&
+    !isUnsafeInProcessEvalVmAllowed()
+  ) {
+    const err = new EvalRunnerRequiredError();
+    return {
+      ...NOT_SCORED,
+      status: 'error',
+      errorCode: err.code,
+      failureReason: err.message,
+      wasDowngraded: false,
+    };
+  }
   let scoredOutcome;
   try {
     scoredOutcome = isAnswer
       ? await scoreAnswer(evalCase, result)
-      : await scoreProject(evalCase, result);
+      : await scoreProject(evalCase, result, options);
   } catch (err) {
     if (err instanceof EvalRunnerRequiredError) {
       return {

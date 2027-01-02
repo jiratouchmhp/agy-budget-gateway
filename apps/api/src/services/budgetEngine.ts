@@ -169,7 +169,36 @@ export function getLocalMidnightIsoInTz(dateKey: string, tz?: string | null): st
   };
   // Second pass handles DST transition days where the offset at local midnight differs from UTC midnight.
   const firstCandidate = approxUtcMs - offsetAt(approxUtcMs);
-  return new Date(approxUtcMs - offsetAt(firstCandidate)).toISOString();
+  let candidate = approxUtcMs - offsetAt(firstCandidate);
+  // Handle spring-forward-at-midnight DST transitions (e.g. America/Havana, America/Santiago)
+  // where 00:00:00 does not exist and the second pass lands on 23:00:00 of the prior local day.
+  if (getDateKeyInTz(new Date(candidate), safeTz) < dateKey) {
+    let lo = candidate;
+    let hi = candidate + 4 * 3_600_000;
+    while (hi - lo > 60_000) {
+      const mid = lo + Math.floor((hi - lo) / 2 / 60_000) * 60_000;
+      if (getDateKeyInTz(new Date(mid), safeTz) < dateKey) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    candidate = hi;
+  } else {
+    // Handle fall-back-at-midnight DST transitions where 00:00 occurs twice: pick the first instant.
+    const oneHourEarlier = candidate - 3_600_000;
+    if (getDateKeyInTz(new Date(oneHourEarlier), safeTz) === dateKey) {
+      const earlierParts = formatterFor('second', safeTz).formatToParts(new Date(oneHourEarlier));
+      const rawH = Number(earlierParts.find((p) => p.type === 'hour')?.value ?? 99);
+      const eh = rawH === 24 ? 0 : rawH;
+      const em = Number(earlierParts.find((p) => p.type === 'minute')?.value ?? 99);
+      const es = Number(earlierParts.find((p) => p.type === 'second')?.value ?? 99);
+      if (eh === 0 && em === 0 && es === 0) {
+        candidate = oneHourEarlier;
+      }
+    }
+  }
+  return new Date(candidate).toISOString();
 }
 
 /**
@@ -335,11 +364,13 @@ export interface BudgetCheckInput {
   requestedModel: string;
   estReserveMicroUsd: number;
   now?: Date;
+  requestId?: string;
 }
 
 export interface BudgetReservationContext {
   user: User;
   now: Date;
+  requestId?: string;
   reservedMicroUsd: number;
   requestedModel: string;
   servedModel: string;
@@ -384,8 +415,31 @@ function emptyLiveRedisSnapshot(): LiveRedisSpendSnapshot {
 
 export function parseRedisMicroUsd(raw: string | null | undefined): number {
   if (!raw) return 0;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+}
+
+/**
+ * Formats a non-negative integer micro-USD value for Redis without scientific notation.
+ */
+function formatMicroUsdInteger(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  return Math.trunc(value).toFixed(0);
+}
+
+/**
+ * Returns true only when a user/scope policy has neither a monthly cap nor a daily cap.
+ * An explicit `$0/day` limit is a hard freeze, NOT uncapped.
+ */
+export function isPolicyEffectivelyUncapped(
+  policy: Pick<BudgetPolicy, 'monthlyUncapped' | 'dailyUsdLimit'>,
+): boolean {
+  return (
+    Boolean(policy.monthlyUncapped) &&
+    (policy.dailyUsdLimit === null || policy.dailyUsdLimit === undefined)
+  );
 }
 
 export const FALLBACK_LUA_SCRIPT = `-- Atomic Multi-Scope Hierarchical Budget Lua Script (Memorystore Redis 7.2)
@@ -517,8 +571,9 @@ end
 
 local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
   if total_micro > 0 then
-    redis.call("SET", sum_key, total_micro, "EX", key_ttl)
-    redis.call("SET", inflight_key, total_micro, "EX", key_ttl)
+    local formatted = string.format("%.0f", total_micro)
+    redis.call("SET", sum_key, formatted, "EX", key_ttl)
+    redis.call("SET", inflight_key, formatted, "EX", key_ttl)
   else
     redis.call("DEL", sum_key)
     redis.call("DEL", inflight_key)
@@ -620,6 +675,10 @@ if mode == "CHECK_AND_RESERVE" then
 
   local active_scopes = active_scope_positions(3)
   local est_micro = tonumber(ARGV[2]) or 0
+  if est_micro < 0 then
+    est_micro = 0
+  end
+  est_micro = math.floor(est_micro)
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
   local request_id = ARGV[15] or ""
@@ -888,7 +947,7 @@ if mode == "CHECK_AND_RESERVE" then
         local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
         local delta = est_micro - prev_amt
 
-        redis.call("HSET", req_key, req_member, est_micro)
+        redis.call("HSET", req_key, req_member, string.format("%.0f", est_micro))
         redis.call("ZADD", exp_key, expires_at, req_member)
 
         local req_ttl = redis.call("TTL", req_key)
@@ -937,7 +996,15 @@ elseif mode == "SETTLE" then
   -- ARGV[11] = optional positive tpm_delta_tokens (actual_tokens - reserved_est_tokens)
   -- ARGV[12] = optional minute_bucket string matching CHECK_AND_RESERVE TPM bucket
   local reserved = tonumber(ARGV[2]) or 0
+  if reserved < 0 then
+    reserved = 0
+  end
+  reserved = math.floor(reserved)
   local actual = tonumber(ARGV[3]) or 0
+  if actual < 0 then
+    actual = 0
+  end
+  actual = math.floor(actual)
   local request_id = ARGV[9] or ""
   local key_ttl = tonumber(ARGV[10]) or 3900
   if key_ttl < 60 then
@@ -1129,6 +1196,7 @@ export function computeDailyActiveTopup(
     let maxExpSec = 0;
     for (const g of rawGrants) {
       if (!g || g.amountUsd <= 0) continue;
+      if (g.targetPeriod === 'monthly') continue;
       const grantExpMs = Date.parse(g.expiresAt);
       if (!Number.isFinite(grantExpMs) || grantExpMs <= nowMs) continue;
       const expSec = Math.floor(grantExpMs / 1000);
@@ -1228,6 +1296,7 @@ export class BudgetEngine {
   public async acquireDistributedLock(
     jobName: string,
     ttlSeconds = 300,
+    options?: { failClosed?: boolean },
   ): Promise<{ acquired: boolean; token: string | null }> {
     if (!this.redis) {
       return { acquired: true, token: null };
@@ -1240,6 +1309,13 @@ export class BudgetEngine {
       const res = await this.redis.set(key, token, 'EX', ttl, 'NX');
       return { acquired: res === 'OK', token: res === 'OK' ? token : null };
     } catch (err) {
+      if (options?.failClosed) {
+        console.warn(
+          `[BudgetEngine] Failed to acquire distributed lock '${key}' (fail-closed):`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return { acquired: false, token: null };
+      }
       console.warn(
         `[BudgetEngine] Failed to acquire distributed lock '${key}' (failing open to local execution):`,
         err instanceof Error ? err.message : String(err),
@@ -1505,14 +1581,16 @@ export class BudgetEngine {
       .map((g) => ({
         amount_micro_usd: usdToMicroUsd(g.amountUsd),
         expires_epoch: Math.floor(Date.parse(g.expiresAt) / 1000),
+        target_period:
+          g.targetPeriod === 'daily' || g.targetPeriod === 'monthly' ? g.targetPeriod : null,
       }));
     const activeTopupsJson = JSON.stringify(activeGrants);
     const activeTopupSumUsd = computeActiveTopupUsd(policy, new Date(nowMs));
     const baseKey = `agy:policy:${policy.scopeType}:${policy.scopeId}`;
     pipe.hset(baseKey, {
-      limit_micro_usd: String(usdToMicroUsd(policy.monthlyUsdLimit)),
+      limit_micro_usd: formatMicroUsdInteger(usdToMicroUsd(policy.monthlyUsdLimit)),
       monthly_uncapped: policy.monthlyUncapped ? '1' : '0',
-      topup_micro_usd: String(usdToMicroUsd(activeTopupSumUsd)),
+      topup_micro_usd: formatMicroUsdInteger(usdToMicroUsd(activeTopupSumUsd)),
       topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
       active_topups_json: activeTopupsJson,
       alert1_pct: String(policy.alertPct1),
@@ -1531,8 +1609,9 @@ export class BudgetEngine {
       max_parallel_requests:
         policy.maxParallelRequests !== null &&
         policy.maxParallelRequests !== undefined &&
-        policy.maxParallelRequests > 0
-          ? String(policy.maxParallelRequests)
+        Number.isFinite(policy.maxParallelRequests) &&
+        policy.maxParallelRequests >= 0
+          ? String(Math.trunc(policy.maxParallelRequests))
           : '',
       allowed_models_json:
         policy.allowedModelIds && policy.allowedModelIds.length > 0
@@ -1579,9 +1658,9 @@ export class BudgetEngine {
       if (policy.dailyUsdLimit !== null && policy.dailyUsdLimit >= 0) {
         const dailyTopup = computeDailyActiveTopup(policy, nowMs);
         pipe.hset(dailyKey, {
-          limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
+          limit_micro_usd: formatMicroUsdInteger(usdToMicroUsd(policy.dailyUsdLimit)),
           monthly_uncapped: '0',
-          topup_micro_usd: String(usdToMicroUsd(dailyTopup.sumUsd)),
+          topup_micro_usd: formatMicroUsdInteger(usdToMicroUsd(dailyTopup.sumUsd)),
           topup_expires_epoch: String(dailyTopup.maxExpiresEpoch),
           active_topups_json: JSON.stringify(dailyTopup.grants),
           alert1_pct: String(policy.alertPct1),
@@ -1915,8 +1994,12 @@ export class BudgetEngine {
       default_fallback_model_ids: JSON.stringify(settings.defaultFallbackModelIds ?? []),
       allow_phase1_static_keys: settings.allowPhase1StaticKeys ? 'true' : 'false',
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
-      slack_webhook_url: settings.slackWebhookUrl ?? '',
-      teams_webhook_url: settings.teamsWebhookUrl ?? '',
+      slack_webhook_url: settings.slackWebhookUrl?.startsWith('enc:wh:v1:')
+        ? ''
+        : (settings.slackWebhookUrl ?? ''),
+      teams_webhook_url: settings.teamsWebhookUrl?.startsWith('enc:wh:v1:')
+        ? ''
+        : (settings.teamsWebhookUrl ?? ''),
       alert_email_recipients: JSON.stringify(settings.alertEmailRecipients ?? []),
       deployment_profile: settings.deploymentProfile ?? 'enterprise',
       zero_exposure_broker_enabled:
@@ -2178,6 +2261,7 @@ export class BudgetEngine {
   public async revokeServiceAccountInRedis(
     saId: string,
     ttlSeconds = 86_400,
+    options?: { throwOnError?: boolean },
   ): Promise<void> {
     const trimmed = saId.trim();
     if (!trimmed) return;
@@ -2191,6 +2275,7 @@ export class BudgetEngine {
         `[BudgetEngine] revokeServiceAccountInRedis failed for service account '${trimmed}':`,
         err instanceof Error ? err.message : String(err),
       );
+      if (options?.throwOnError) throw err;
     }
   }
 
@@ -2213,7 +2298,11 @@ export class BudgetEngine {
    * Immediately flags a revoked device ID in Redis (`agy:revoked:device:<deviceId>` TTL 3600s)
    * so already-minted short-lived broker access tokens are rejected instantly on the Gateway.
    */
-  public async revokeDeviceInRedis(deviceId: string, ttlSeconds = 3600): Promise<void> {
+  public async revokeDeviceInRedis(
+    deviceId: string,
+    ttlSeconds = 3600,
+    options?: { throwOnError?: boolean },
+  ): Promise<void> {
     const trimmed = deviceId.trim();
     if (!trimmed) return;
     const ttl = Math.max(60, Math.floor(ttlSeconds));
@@ -2226,6 +2315,7 @@ export class BudgetEngine {
         `[BudgetEngine] revokeDeviceInRedis failed for device '${trimmed}':`,
         err instanceof Error ? err.message : String(err),
       );
+      if (options?.throwOnError) throw err;
     }
   }
 
@@ -2367,6 +2457,7 @@ export class BudgetEngine {
     userId: string,
     deviceIdsOrEmail?: string[] | string,
     ttlSeconds = 3600,
+    options?: { throwOnError?: boolean },
   ): Promise<void> {
     const trimmed = userId.trim();
     if (!trimmed) return;
@@ -2381,10 +2472,18 @@ export class BudgetEngine {
         .catch(() => null);
       ids = devicesRes ? devicesRes.items.map((d) => d.deviceId) : [];
     }
+    let firstErr: unknown;
     for (const did of ids) {
-      await this.revokeDeviceInRedis(did, ttl);
+      try {
+        await this.revokeDeviceInRedis(did, ttl, options);
+      } catch (err) {
+        if (firstErr === undefined) firstErr = err;
+      }
     }
-    if (!this.redis) return;
+    if (!this.redis) {
+      if (firstErr !== undefined && options?.throwOnError) throw firstErr;
+      return;
+    }
     try {
       await this.redis.set(`agy:revoked:user:${trimmed}`, '1', 'EX', ttl);
     } catch (err) {
@@ -2392,7 +2491,9 @@ export class BudgetEngine {
         `[BudgetEngine] revokeUserInRedis failed for user '${trimmed}':`,
         err instanceof Error ? err.message : String(err),
       );
+      if (firstErr === undefined) firstErr = err;
     }
+    if (firstErr !== undefined && options?.throwOnError) throw firstErr;
   }
 
   /**
@@ -2421,7 +2522,7 @@ export class BudgetEngine {
    * (`SET agy:dpop:jti:<sha256hex(jti)> 1 EX 180 NX`), falling back to an in-memory
    * TTL map when Redis is absent. Returns `true` if fresh (unused), `false` if replayed.
    */
-  public async checkAndStoreDpopJti(jti: string, ttlSeconds = 180): Promise<boolean> {
+  public async checkAndStoreDpopJti(jti: string, ttlSeconds = 300): Promise<boolean> {
     const trimmed = jti.trim();
     if (!trimmed) return false;
     const ttl = Math.max(30, Math.floor(ttlSeconds));
@@ -2544,7 +2645,10 @@ export class BudgetEngine {
    * (for ES256+DPoP broker tokens & virtual key directory override) so LiteLLM Gateway resolves
    * identities in <1 ms and immediately blocks suspended/offboarded accounts or expired cohorts.
    */
-  public async syncUserIdentityToRedis(user: User): Promise<void> {
+  public async syncUserIdentityToRedis(
+    user: User,
+    options?: { throwOnError?: boolean },
+  ): Promise<void> {
     if (!this.redis) return;
     try {
       const [policy, team, memberships] = await Promise.all([
@@ -2576,6 +2680,13 @@ export class BudgetEngine {
         `[BudgetEngine] Failed to sync user identity '${user.email}' to Redis:`,
         err instanceof Error ? err.message : String(err),
       );
+      if (options?.throwOnError) throw err;
+      const ops = await this.repo.getOpsSettings().catch(() => null);
+      if (ops?.failClosedOnRedisError) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to sync user identity to Redis (fail-closed): ${err instanceof Error ? err.message : 'Redis error'}`,
+        );
+      }
     }
   }
 
@@ -2595,6 +2706,7 @@ export class BudgetEngine {
       status: sa.status,
       team_active: teamActive,
       cohort_expires_at: team?.expiresAt ?? null,
+      revoked_before: sa.revokedBefore ?? null,
       allowed_cidrs: sa.allowedCidrs ?? [],
       allowed_models: sa.allowedModelIds ?? null,
     });
@@ -2605,7 +2717,10 @@ export class BudgetEngine {
    * `gateway/custom_auth.py` immediately enforces narrowed `allowed_cidrs`, `allowed_models`,
    * `team_id`, `team_active`, and `cohort_expires_at` on already-minted workload tokens.
    */
-  public async syncServiceAccountIdentityToRedis(sa: ServiceAccount): Promise<void> {
+  public async syncServiceAccountIdentityToRedis(
+    sa: ServiceAccount,
+    options?: { throwOnError?: boolean },
+  ): Promise<void> {
     if (!this.redis) return;
     const team = await this.repo.getTeam(sa.teamId).catch(() => null);
     const serialized = BudgetEngine.serializeServiceAccountIdentityForRedis(sa, team);
@@ -2618,6 +2733,7 @@ export class BudgetEngine {
         `[BudgetEngine] Failed to sync service account identity '${sa.saId}' to Redis:`,
         errMsg,
       );
+      if (options?.throwOnError) throw err;
       if (await this.isFailClosedOnRedisError()) {
         throw new BudgetServiceUnavailableError(
           `Failed to sync service account '${sa.saId}' to Redis (fail-closed): ${errMsg}`,
@@ -3617,6 +3733,7 @@ export class BudgetEngine {
     return this.runSerialized(async () => {
       const now = input.now ?? new Date();
       const nowIso = now.toISOString();
+      const requestId = input.requestId?.trim() || crypto.randomUUID();
       const resolvedModel = resolveModelAlias(input.requestedModel);
       const estMicro = Math.max(0, Math.round(input.estReserveMicroUsd));
       const [opsSettings, catalog] = await Promise.all([
@@ -3668,11 +3785,12 @@ export class BudgetEngine {
           const [luaRes, redisSpendByScope] = await Promise.all([
             this.evalLua(keys, [
               'CHECK_AND_RESERVE',
-              String(estMicro),
+              formatMicroUsdInteger(estMicro),
               String(Math.floor(now.getTime() / 1000)),
               'agy:alerted',
               ...labels,
               ...tags,
+              requestId,
             ]),
             this.getUserScopeRedisSpend(input.user, now),
           ]);
@@ -3917,6 +4035,7 @@ export class BudgetEngine {
       return {
         user: input.user,
         now,
+        requestId,
         reservedMicroUsd: action === 'BLOCK' ? 0 : estMicro,
         requestedModel: resolvedModel,
         servedModel,
@@ -3969,16 +4088,17 @@ export class BudgetEngine {
           ],
         ];
         const keys = pairs.flat();
+        const settleRequestId = ctx.requestId?.trim() || crypto.randomUUID();
         await this.evalLua(keys, [
           'SETTLE',
-          String(ctx.reservedMicroUsd),
-          String(actualMicro),
+          formatMicroUsdInteger(ctx.reservedMicroUsd),
+          formatMicroUsdInteger(actualMicro),
           '172800',
           '3888000',
           '3888000',
           '3888000',
           '3888000',
-          '',
+          settleRequestId,
           '3900',
         ]).catch((err) => {
           console.error(

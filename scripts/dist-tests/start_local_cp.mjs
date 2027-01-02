@@ -18,6 +18,7 @@
  *   node scripts/dist-tests/start_local_cp.mjs --set-pipe-to-shell <true|false> --state-file <path>
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -136,9 +137,13 @@ async function runMintCode(opts) {
   const headers = {
     Accept: 'application/json',
     Cookie: state.adminCookie,
+    Origin: state.controlPlaneUrl,
   };
   if (opts.relay) {
     headers['X-AGY-Broker-Relay'] = '1';
+    if (state.relaySecret) {
+      headers['X-AGY-Relay-Secret'] = state.relaySecret;
+    }
   }
   const res = await fetch(`${state.controlPlaneUrl}/api/v1/broker/self-bootstrap`, {
     method: 'POST',
@@ -178,6 +183,7 @@ async function runSetPipeToShell(opts) {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       Cookie: state.adminCookie,
+      Origin: state.controlPlaneUrl,
     },
     body: JSON.stringify({ allowPipeToShellInstallers: enabled }),
   });
@@ -249,6 +255,7 @@ function createGatewayShimServer({ getContext }) {
         const bodyBuf = method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req);
         const fwdHeaders = {
           'X-AGY-Broker-Relay': '1',
+          ...(ctx.relaySecret ? { 'X-AGY-Relay-Secret': ctx.relaySecret } : {}),
         };
         for (const [k, v] of Object.entries(req.headers)) {
           if (v === undefined) continue;
@@ -414,9 +421,11 @@ async function startServer(opts) {
     : path.join(tempDir, 'downloads');
   fs.mkdirSync(downloadsDir, { recursive: true });
 
+  const relaySecret = crypto.randomBytes(24).toString('hex');
   let gwCtx = {
     controlPlaneUrl: '',
     gatewayUrl: '',
+    relaySecret,
     services: null,
   };
 
@@ -447,6 +456,7 @@ async function startServer(opts) {
     bootstrapSkipWizard: true,
     sessionSecret: 'local-e2e-dist-test-session-secret-32chars',
     citizenIdPepper: 'local-e2e-dist-test-citizen-pepper-32chars',
+    brokerRelaySecret: relaySecret,
     clientDownloadsDir: downloadsDir,
     gatewayPublicHost: gatewayUrl,
     controlPlaneHost: gatewayUrl, // updated below once CP port is bound
@@ -475,13 +485,18 @@ async function startServer(opts) {
   gwCtx = {
     controlPlaneUrl,
     gatewayUrl,
+    relaySecret,
     services: built.services,
   };
 
   // 3. Sign in as bootstrap admin via real POST /api/v1/auth/login to obtain agy_session cookie.
   const loginRes = await fetch(`${controlPlaneUrl}/api/v1/auth/login`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Origin: controlPlaneUrl,
+    },
     body: JSON.stringify({
       email: opts.adminEmail,
       password: opts.adminPassword,
@@ -508,6 +523,7 @@ async function startServer(opts) {
     directSetupBaseUrl: `${controlPlaneUrl}/api/v1/setup`,
     adminEmail: opts.adminEmail,
     adminCookie,
+    relaySecret,
     downloadsDir,
     sqlitePath,
   };

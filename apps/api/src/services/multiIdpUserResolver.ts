@@ -28,7 +28,42 @@ export const ROLE_PRIVILEGE_RANK: Record<UserRole, number> = {
   org_admin: 6,
 };
 
-const PRIVILEGED_ADMIN_ROLES = new Set<UserRole>(['org_admin', 'bu_admin']);
+const PRIVILEGED_ADMIN_ROLES = new Set<UserRole>([
+  'org_admin',
+  'bu_admin',
+  'security_auditor',
+  'finops_viewer',
+]);
+
+function isSyntheticIdpSubject(
+  subject: string,
+  provider: IdpProvider,
+  email?: string,
+): boolean {
+  const trimmed = subject.trim().toLowerCase();
+  if (!trimmed) return true;
+  const providerLower = provider.toLowerCase();
+  if (
+    trimmed.startsWith('local:') ||
+    trimmed.startsWith('standalone_local:') ||
+    trimmed.startsWith('self_serve:') ||
+    trimmed.startsWith('scim:') ||
+    trimmed.startsWith('jwt:') ||
+    trimmed.startsWith('gcp:') ||
+    trimmed.startsWith('entra:') ||
+    trimmed.startsWith('okta:') ||
+    trimmed.startsWith('bootstrap:') ||
+    trimmed.startsWith('seed:') ||
+    trimmed.startsWith(`${providerLower}:bootstrap:`) ||
+    trimmed.startsWith(`${providerLower}:onboarding:`)
+  ) {
+    return true;
+  }
+  if (email && trimmed === `${providerLower}:${email.trim().toLowerCase()}`) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Converts a specific `IdpSourceConfig` into an `IdpConfig` view compatible with
@@ -63,7 +98,10 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
     defaultTeamId: source.defaultTeamId,
     allowLocalSelfRegistration: source.allowLocalSelfRegistration,
     bootstrapAdminRetired: baseConfig.bootstrapAdminRetired,
-    localAuthEnabled: !baseConfig.bootstrapAdminRetired,
+    localAuthEnabled:
+      typeof baseConfig.localAuthEnabled === 'boolean'
+        ? baseConfig.localAuthEnabled
+        : !baseConfig.bootstrapAdminRetired,
     autoRedirectSso: Boolean(baseConfig.autoRedirectSso),
     requireAdminMfa: Boolean(baseConfig.requireAdminMfa),
     syncIntervalMinutes: source.syncIntervalMinutes,
@@ -246,14 +284,14 @@ function canLinkPrivilegedUser(
   ) {
     return true;
   }
-  // A Day-0 local/bootstrap admin with no external corporate IdP yet may be adopted by a verified
-  // corporate IdP source (Google Workspace, Entra ID, Generic OIDC, SAML 2.0) during Stage-2 onboarding
+  // A Day-0 local/bootstrap privileged user with no external corporate IdP yet may be adopted
+  // ONLY by the primary external corporate IdP source (`isPrimary === true`).
   if (
     isStandaloneIdpProvider(existingUser.idpProvider) &&
     (authoritativeSource === null || isStandaloneIdpProvider(authoritativeSource.provider)) &&
     isExternalIdpProvider(incomingSource.provider)
   ) {
-    return true;
+    return incomingSource.isPrimary === true;
   }
   // Higher priority (strictly smaller integer) source is allowed to supersede lower-priority source
   if (authoritativeSource !== null && incomingSource.priority < authoritativeSource.priority) {
@@ -336,7 +374,7 @@ export async function resolveCanonicalUserForSource(
             };
           }
           if (
-            normalizedEmail &&
+            !normalizedEmail ||
             existingIdentity.externalEmail.trim().toLowerCase() !== normalizedEmail
           ) {
             return {
@@ -345,6 +383,15 @@ export async function resolveCanonicalUserForSource(
               existingUser: linkedUser,
               identity: existingIdentity,
               reason: 'subject_collision_across_sources',
+            };
+          }
+          if (emailVerified !== true) {
+            return {
+              outcome: 'conflict',
+              user: null,
+              existingUser: linkedUser,
+              identity: existingIdentity,
+              reason: 'email_not_verified',
             };
           }
           const [existingIdentities, allSources] = await Promise.all([
@@ -395,7 +442,7 @@ export async function resolveCanonicalUserForSource(
           };
         }
         if (
-          normalizedEmail &&
+          !normalizedEmail ||
           userBySubject.email.trim().toLowerCase() !== normalizedEmail
         ) {
           return {
@@ -404,6 +451,15 @@ export async function resolveCanonicalUserForSource(
             existingUser: userBySubject,
             identity: null,
             reason: 'subject_collision_across_sources',
+          };
+        }
+        if (emailVerified !== true) {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: userBySubject,
+            identity: null,
+            reason: 'email_not_verified',
           };
         }
         const [existingIdentities, allSources] = await Promise.all([
@@ -454,6 +510,54 @@ export async function resolveCanonicalUserForSource(
       existingIdentities.find(
         (id) => id.sourceId === source.sourceId && id.idpProvider === source.provider,
       ) ?? null;
+
+    // Prevent recycled-email account takeover: refuse email-based auto-linking into an offboarded
+    // account or an existing user bound to a distinct non-synthetic idpSubject on the same source.
+    if (!matchedByCitizenHash) {
+      if (candidateUser.status === 'offboarded') {
+        return {
+          outcome: 'conflict',
+          user: null,
+          existingUser: candidateUser,
+          identity: sameSourceIdentity,
+          reason: 'offboarded_account_link_denied',
+        };
+      }
+      if (trimmedSubject) {
+        if (
+          sameSourceIdentity &&
+          sameSourceIdentity.idpSubject.trim() &&
+          sameSourceIdentity.idpSubject.trim() !== trimmedSubject &&
+          !isSyntheticIdpSubject(sameSourceIdentity.idpSubject, source.provider, normalizedEmail)
+        ) {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: candidateUser,
+            identity: sameSourceIdentity,
+            reason: 'subject_mismatch_for_email',
+          };
+        }
+        const sameSourceLegacyOwner =
+          candidateUser.idpProvider === source.provider &&
+          (!candidateUser.authoritativeSourceId ||
+            candidateUser.authoritativeSourceId === source.sourceId);
+        if (
+          sameSourceLegacyOwner &&
+          candidateUser.idpSubject.trim() &&
+          candidateUser.idpSubject.trim() !== trimmedSubject &&
+          !isSyntheticIdpSubject(candidateUser.idpSubject, source.provider, normalizedEmail)
+        ) {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: candidateUser,
+            identity: sameSourceIdentity,
+            reason: 'subject_mismatch_for_email',
+          };
+        }
+      }
+    }
 
     // Day-0 -> Stage 2 Hybrid migration: ALWAYS allow linking an existing unlinked local-only
     // (`standalone_local` / `self_serve`) account to a verified corporate IdP source, even when
@@ -683,15 +787,41 @@ export async function linkLocalUserToExternalIdpSource(
 
 export interface MultiSourceMembershipChangeParams {
   existingUser: User;
-  incomingSource: Pick<IdpSourceConfig, 'sourceId' | 'name' | 'priority'>;
+  incomingSource: Pick<IdpSourceConfig, 'sourceId' | 'name' | 'priority'> & {
+    isPrimary?: boolean;
+  };
   incomingMapping: {
     teamId: string;
     buId: string;
     role: UserRole;
   };
-  authoritativeSource: Pick<IdpSourceConfig, 'sourceId' | 'name' | 'priority'> | null;
+  authoritativeSource:
+    | (Pick<IdpSourceConfig, 'sourceId' | 'name' | 'priority'> & { isPrimary?: boolean })
+    | null;
   conflictPolicy: MultiIdpConflictPolicy;
   isLastOrgAdmin: boolean;
+}
+
+/**
+ * Deterministic total ordering for source authority (prevents equal-priority ping-pong).
+ * Lower `priority` wins; ties break by `isPrimary === true`, then lexicographical `sourceId ASC`.
+ */
+export function doesIncomingSourceSupersedeAuthoritative(
+  incomingSource: Pick<IdpSourceConfig, 'sourceId' | 'priority'> & { isPrimary?: boolean },
+  authoritativeSource: Pick<IdpSourceConfig, 'sourceId' | 'priority'> & { isPrimary?: boolean },
+): boolean {
+  if (incomingSource.sourceId === authoritativeSource.sourceId) {
+    return true;
+  }
+  if (incomingSource.priority !== authoritativeSource.priority) {
+    return incomingSource.priority < authoritativeSource.priority;
+  }
+  const incomingPrimary = incomingSource.isPrimary === true;
+  const authPrimary = authoritativeSource.isPrimary === true;
+  if (incomingPrimary !== authPrimary) {
+    return incomingPrimary;
+  }
+  return incomingSource.sourceId.localeCompare(authoritativeSource.sourceId) < 0;
 }
 
 export interface MultiSourceMembershipChangeResolution {
@@ -735,7 +865,7 @@ export function resolveMultiSourceMembershipChange(
     !existingUser.authoritativeSourceId ||
     authoritativeSource === null ||
     incomingSource.sourceId === existingUser.authoritativeSourceId ||
-    incomingSource.priority <= authoritativeSource.priority;
+    doesIncomingSourceSupersedeAuthoritative(incomingSource, authoritativeSource);
 
   if (incomingIsAuthoritative) {
     const nextRole = protectLastOrgAdmin(incomingMapping.role);
@@ -903,8 +1033,9 @@ export function evaluateCrossSourceOffboarding(
     return Boolean(matchedSource && matchedSource.provider === id.idpProvider);
   });
 
-  // ACC-01: Never touch status of an admin-suspended/offboarded account
-  if (user.statusSource === 'admin') {
+  // ACC-01: Never touch status of an admin-suspended/offboarded account (active users with
+  // statusSource='admin' MUST still be offboarded when terminated in their IdP).
+  if (user.statusSource === 'admin' && user.status !== 'active') {
     return {
       decision: 'preserve_admin_status',
       nextIdentityStatus,

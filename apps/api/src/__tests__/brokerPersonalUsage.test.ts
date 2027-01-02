@@ -596,6 +596,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
 
   it('supports IAP Gateway relay headers (X-AGY-Broker-Relay + X-AGY-Broker-Access-Token + /agy-broker/me/usage htu) and strictly ignores spoofed ?userId / ?email under OIDC_ENFORCE + gcp_identity', async () => {
     const { mockRedis } = createMockRedis();
+    const relaySecret = 'test-broker-relay-secret-usage-1234';
     built = await buildApp(
       {
         sqlitePath: ':memory:',
@@ -605,6 +606,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
         seedMode: 'demo',
         sessionSecret: 'test-session-secret-broker-relay-usage-1234',
         citizenIdPepper: 'test-citizen-pepper-broker-relay-usage-1234',
+        brokerRelaySecret: relaySecret,
         gatewayPublicHost: 'https://gateway.example.test',
         controlPlaneHost: 'https://portal.example.test',
       },
@@ -637,6 +639,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
       headers: {
         authorization: 'Bearer eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6ImdhdGV3YXktc2FAZXhhbXBsZS50ZXN0In0.fake-iap-sa-jwt',
         'x-agy-broker-relay': 'true',
+        'x-agy-relay-secret': relaySecret,
         'x-agy-broker-access-token': enrolled.accessToken,
         'x-goog-authenticated-user-email': `accounts.google.com:${adminUser.email}`,
         dpop: relayDpop,
@@ -656,6 +659,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
       headers: {
         authorization: 'Bearer eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6ImdhdGV3YXktc2FAZXhhbXBsZS50ZXN0In0.fake-iap-sa-jwt',
         'x-agy-broker-relay': 'true',
+        'x-agy-relay-secret': relaySecret,
         dpop: relayDpop,
       },
     });

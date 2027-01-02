@@ -20,13 +20,16 @@ import {
   type StagedIdpGroupMappingInput,
   type Team,
 } from '@agy/shared';
-import { isStandaloneIdpProvider } from '../config.js';
+import { isPlaceholderSecret, isStandaloneIdpProvider, sanitizeSecretValue } from '../config.js';
 import {
+  deriveControlPlaneOrigin,
   getAuthenticatedUser,
   getIapIdentity,
   type AppServices,
 } from '../routes/context.js';
+import { isLocalAuthEnabledForDeployment } from '../routes/models.js';
 import { resolveOidcClientConfig } from '../routes/oidcSso.js';
+import { checkXmlSafetyLimits } from '../routes/samlSso.js';
 import { isDirectorySyncableProvider } from './idpAutoSyncScheduler.js';
 import { type IdpDirectoryConfig } from './idpDirectorySync.js';
 import type { FetchImpl } from './litellmClient.js';
@@ -35,9 +38,98 @@ import {
   isEmailDomainAllowedForSource,
 } from './multiIdpUserResolver.js';
 import { resolveSecretRef } from './secretManager.js';
-import { assertSafePublicHttpsUrlWithDns } from './ssrfGuard.js';
+import { assertSafePublicHttpsUrlWithDns, safeFetchPublicHttps } from './ssrfGuard.js';
 
 const LIVE_TEST_HTTP_TIMEOUT_MS = 5_000;
+const LIVE_TEST_HTTP_MAX_BYTES = 1024 * 1024;
+
+export const PARTNER_SECRET_ENV_PREFIXES: readonly string[] = [
+  'AGY_PARTNER_SECRET_',
+  'PARTNER_SSO_SECRET_',
+  'AGY_PARTNER_HMAC_',
+  'PARTNER_HMAC_SECRET_',
+];
+export const MIN_PARTNER_HMAC_SECRET_BYTES = 32;
+const SAFE_PARTNER_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
+
+export function isAllowedPartnerSecretEnvVar(key: string): boolean {
+  const trimmed = key.trim();
+  if (!SAFE_PARTNER_ENV_NAME_RE.test(trimmed)) return false;
+  return PARTNER_SECRET_ENV_PREFIXES.some(
+    (prefix) => trimmed.startsWith(prefix) && trimmed.length > prefix.length,
+  );
+}
+
+export function isPartnerSecretInJsonMap(
+  key: string,
+  partnerHmacSecretsJson: string,
+): boolean {
+  const trimmed = key.trim();
+  if (!trimmed || !partnerHmacSecretsJson.trim()) return false;
+  try {
+    const parsed = JSON.parse(partnerHmacSecretsJson) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.prototype.hasOwnProperty.call(parsed, trimmed);
+    }
+  } catch {
+    // Ignore malformed JSON map
+  }
+  return false;
+}
+
+export type PartnerHmacSecretResolution =
+  | { ok: true; secret: string; source: 'json_map' | 'env' }
+  | {
+      ok: false;
+      reason: 'empty_ref' | 'disallowed_env_var' | 'missing' | 'placeholder' | 'too_short';
+      source: 'json_map' | 'env' | 'none';
+    };
+
+export function resolvePartnerHmacSecretWithSource(
+  secretEnvVar: string,
+  partnerHmacSecretsJson: string,
+): PartnerHmacSecretResolution {
+  const key = secretEnvVar.trim();
+  if (!key) return { ok: false, reason: 'empty_ref', source: 'none' };
+
+  if (partnerHmacSecretsJson.trim()) {
+    try {
+      const parsed = JSON.parse(partnerHmacSecretsJson) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, key)
+      ) {
+        const raw = typeof parsed[key] === 'string' ? parsed[key].trim() : '';
+        if (!raw) return { ok: false, reason: 'missing', source: 'json_map' };
+        if (isPlaceholderSecret(raw)) return { ok: false, reason: 'placeholder', source: 'json_map' };
+        const sanitized = sanitizeSecretValue(raw);
+        if (!sanitized) return { ok: false, reason: 'placeholder', source: 'json_map' };
+        if (Buffer.byteLength(sanitized, 'utf8') < MIN_PARTNER_HMAC_SECRET_BYTES) {
+          return { ok: false, reason: 'too_short', source: 'json_map' };
+        }
+        return { ok: true, secret: sanitized, source: 'json_map' };
+      }
+    } catch {
+      // Ignore malformed JSON map and evaluate prefix-allowlisted process.env
+    }
+  }
+
+  if (!isAllowedPartnerSecretEnvVar(key)) {
+    return { ok: false, reason: 'disallowed_env_var', source: 'none' };
+  }
+
+  const rawEnv = typeof process.env[key] === 'string' ? process.env[key]!.trim() : '';
+  if (!rawEnv) return { ok: false, reason: 'missing', source: 'env' };
+  if (isPlaceholderSecret(rawEnv)) return { ok: false, reason: 'placeholder', source: 'env' };
+  const sanitizedEnv = sanitizeSecretValue(rawEnv);
+  if (!sanitizedEnv) return { ok: false, reason: 'placeholder', source: 'env' };
+  if (Buffer.byteLength(sanitizedEnv, 'utf8') < MIN_PARTNER_HMAC_SECRET_BYTES) {
+    return { ok: false, reason: 'too_short', source: 'env' };
+  }
+  return { ok: true, secret: sanitizedEnv, source: 'env' };
+}
 
 interface OidcDiscoveryDocument {
   issuer?: string;
@@ -57,41 +149,6 @@ interface JwkEntry {
 
 interface JwksDocument {
   keys?: JwkEntry[];
-}
-
-function deriveControlPlaneOrigin(
-  req: FastifyRequest | undefined,
-  configuredControlPlaneHost: string,
-): string {
-  if (req) {
-    const rawFwdHost = req.headers['x-forwarded-host'];
-    const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)
-      ?.split(',')[0]
-      ?.trim();
-    const rawHost = req.headers.host;
-    const headerHost =
-      fwdHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim() || '';
-
-    const rawProto = req.headers['x-forwarded-proto'];
-    const proto =
-      (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
-      req.protocol ||
-      'https';
-
-    if (headerHost && headerHost !== 'localhost:80') {
-      try {
-        return new URL(`${proto}://${headerHost}`).origin;
-      } catch {
-        // Fall through to configured host
-      }
-    }
-  }
-
-  try {
-    return new URL(configuredControlPlaneHost).origin;
-  } catch {
-    return 'http://localhost:8080';
-  }
 }
 
 function getExplicitConfigClientId(services: AppServices): string {
@@ -833,12 +890,20 @@ export async function runIdpLiveConnectionTest(
         });
       } else {
         try {
-          const metaRes = await fetchImpl(samlMetadataUrl, {
-            method: 'GET',
-            signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
-          });
+          const metaRes = await safeFetchPublicHttps(
+            samlMetadataUrl,
+            { method: 'GET' },
+            {
+              fetchImpl: services.oidcFetchImpl,
+              skipDnsLookup: services.config.nodeEnv === 'test',
+              timeoutMs: LIVE_TEST_HTTP_TIMEOUT_MS,
+              maxBytes: LIVE_TEST_HTTP_MAX_BYTES,
+              label: 'SAML metadata URL',
+            },
+          );
           const metaLatencyMs = Math.max(1, Date.now() - tMeta);
           if (!metaRes.ok) {
+            await metaRes.body?.cancel().catch(() => {});
             checks.push({
               id: 'saml_metadata_url',
               label: 'SAML 2.0 Metadata XML Reachability',
@@ -852,9 +917,23 @@ export async function runIdpLiveConnectionTest(
             });
           } else {
             const xmlBody = await metaRes.text();
+            const xmlSafety = checkXmlSafetyLimits(xmlBody);
             const looksLikeSamlMetadata =
+              xmlSafety.ok &&
               /<(?:[A-Za-z0-9_-]+:)?Entit(?:y|ies)Descriptor\b/i.test(xmlBody);
-            if (!looksLikeSamlMetadata) {
+            if (!xmlSafety.ok) {
+              checks.push({
+                id: 'saml_metadata_url',
+                label: 'SAML 2.0 Metadata XML Reachability',
+                severity: 'critical',
+                status: 'fail',
+                latencyMs: metaLatencyMs,
+                detail: `SAML metadata XML rejected: ${xmlSafety.reason}.`,
+                remediation:
+                  'Verify the URL returns a well-formed SAML 2.0 Federation Metadata XML document without DTD/ENTITY declarations or excessive nesting.',
+                metadata: { samlMetadataUrl, httpStatus: metaRes.status },
+              });
+            } else if (!looksLikeSamlMetadata) {
               checks.push({
                 id: 'saml_metadata_url',
                 label: 'SAML 2.0 Metadata XML Reachability',
@@ -1105,10 +1184,17 @@ export async function runIdpLiveConnectionTest(
       let doc: OidcDiscoveryDocument;
       let discoveryLatencyMs = 0;
       try {
-        const res = await fetchImpl(discoveryUrl, {
-          method: 'GET',
-          signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
-        });
+        const res = await safeFetchPublicHttps(
+          discoveryUrl,
+          { method: 'GET' },
+          {
+            fetchImpl: services.oidcFetchImpl,
+            skipDnsLookup: skipDns,
+            timeoutMs: LIVE_TEST_HTTP_TIMEOUT_MS,
+            maxBytes: LIVE_TEST_HTTP_MAX_BYTES,
+            label: 'OIDC discovery URL',
+          },
+        );
         discoveryLatencyMs = Math.max(1, Date.now() - tDisc);
         if (!res.ok) {
           return {
@@ -1273,10 +1359,17 @@ export async function runIdpLiveConnectionTest(
       // Fetch and validate live JWKS signing keys
       const tJwks = Date.now();
       try {
-        const jwksRes = await fetchImpl(jwksUri, {
-          method: 'GET',
-          signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
-        });
+        const jwksRes = await safeFetchPublicHttps(
+          jwksUri,
+          { method: 'GET' },
+          {
+            fetchImpl: services.oidcFetchImpl,
+            skipDnsLookup: skipDns,
+            timeoutMs: LIVE_TEST_HTTP_TIMEOUT_MS,
+            maxBytes: LIVE_TEST_HTTP_MAX_BYTES,
+            label: 'OIDC jwks_uri',
+          },
+        );
         const jwksLatencyMs = Math.max(1, Date.now() - tJwks);
         if (!jwksRes.ok) {
           return {
@@ -1691,30 +1784,8 @@ export async function runIdpLiveConnectionTest(
 function hasPartnerHmacSecretConfigured(
   secretEnvVar: string,
   partnerHmacSecretsJson: string,
-): { present: boolean; source: 'json_map' | 'env' | 'none' } {
-  const key = secretEnvVar.trim();
-  if (!key) return { present: false, source: 'none' };
-
-  if (partnerHmacSecretsJson.trim()) {
-    try {
-      const parsed = JSON.parse(partnerHmacSecretsJson) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const val = parsed[key];
-        if (typeof val === 'string' && val.trim().length > 0) {
-          return { present: true, source: 'json_map' };
-        }
-      }
-    } catch {
-      // Ignore malformed JSON and check process.env
-    }
-  }
-
-  const envVal = process.env[key];
-  if (typeof envVal === 'string' && envVal.trim().length > 0) {
-    return { present: true, source: 'env' };
-  }
-
-  return { present: false, source: 'none' };
+): PartnerHmacSecretResolution {
+  return resolvePartnerHmacSecretWithSource(secretEnvVar, partnerHmacSecretsJson);
 }
 
 function describeAsymmetricPublicKey(keyObj: crypto.KeyObject): string {
@@ -1752,7 +1823,6 @@ export async function runPartnerLiveConnectionTest(
   services: AppServices,
 ): Promise<PartnerLiveTestResponse> {
   const startedAtMs = Date.now();
-  const fetchImpl: FetchImpl = services.oidcFetchImpl ?? fetch;
 
   if (input.verificationMethod === 'jwks_url') {
     const jwksUrl = (input.jwksUrl ?? '').trim();
@@ -1776,10 +1846,17 @@ export async function runPartnerLiveConnectionTest(
     }
 
     try {
-      const res = await fetchImpl(jwksUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
-      });
+      const res = await safeFetchPublicHttps(
+        jwksUrl,
+        { method: 'GET' },
+        {
+          fetchImpl: services.oidcFetchImpl,
+          skipDnsLookup: services.config.nodeEnv === 'test',
+          timeoutMs: LIVE_TEST_HTTP_TIMEOUT_MS,
+          maxBytes: LIVE_TEST_HTTP_MAX_BYTES,
+          label: 'Partner JWKS URL',
+        },
+      );
       const latencyMs = Math.max(1, Date.now() - startedAtMs);
       if (!res.ok) {
         return {
@@ -1890,7 +1967,8 @@ export async function runPartnerLiveConnectionTest(
     }
   }
 
-  // hmac_secret — strictly boolean presence check (NEVER returns secret material)
+  // hmac_secret — strictly boolean presence & policy check (NEVER returns secret material
+  // and NEVER probes disallowed process.env variable names).
   const secretRef = (input.secretEnvVar ?? '').trim();
   const check = hasPartnerHmacSecretConfigured(
     secretRef,
@@ -1898,7 +1976,7 @@ export async function runPartnerLiveConnectionTest(
   );
   const latencyMs = Math.max(1, Date.now() - startedAtMs);
 
-  if (check.present) {
+  if (check.ok) {
     return {
       ok: true,
       verificationMethod: 'hmac_secret',
@@ -1913,14 +1991,23 @@ export async function runPartnerLiveConnectionTest(
     };
   }
 
+  const failureMessage =
+    check.reason === 'disallowed_env_var'
+      ? `HMAC secret reference '${secretRef}' is not in PARTNER_HMAC_SECRETS_JSON and does not start with an allowed prefix (${PARTNER_SECRET_ENV_PREFIXES.join(', ')}).`
+      : check.reason === 'too_short'
+        ? `HMAC secret reference '${secretRef}' is shorter than the required ${MIN_PARTNER_HMAC_SECRET_BYTES}-byte minimum.`
+        : check.reason === 'placeholder'
+          ? `HMAC secret reference '${secretRef}' contains a placeholder value and cannot be used.`
+          : `HMAC secret reference '${secretRef || '<unset>'}' is not configured in PARTNER_HMAC_SECRETS_JSON or an allowlisted environment variable.`;
+
   return {
     ok: false,
     verificationMethod: 'hmac_secret',
     latencyMs,
     keyCount: 0,
     algorithmHint: 'HS256 / HS384 / HS512',
-    message: `HMAC secret reference '${secretRef || '<unset>'}' is not configured in PARTNER_HMAC_SECRETS_JSON or process environment.`,
-    remediation: `Add '${secretRef || '<SECRET_NAME>'}' to Secret Manager PARTNER_HMAC_SECRETS_JSON or inject it as a Cloud Run environment variable.`,
+    message: failureMessage,
+    remediation: `Configure a secret of at least ${MIN_PARTNER_HMAC_SECRET_BYTES} bytes in PARTNER_HMAC_SECRETS_JSON or an environment variable prefixed with ${PARTNER_SECRET_ENV_PREFIXES.join(', ')}.`,
   };
 }
 
@@ -2251,6 +2338,10 @@ export async function buildIdpStatusSummary(
   const origin = deriveControlPlaneOrigin(
     req,
     opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+    {
+      nodeEnv: services.config.nodeEnv,
+      fallbackControlPlaneHost: services.config.controlPlaneHost,
+    },
   );
   const oidcRedirectUri = `${origin}/api/v1/auth/oidc/callback`;
 
@@ -2466,7 +2557,7 @@ export async function buildIdpStatusSummary(
     lastVerifiedAdminSsoAt: idpConfig.lastVerifiedAdminSsoAt ?? null,
     lastVerifiedAdminSsoEmail: idpConfig.lastVerifiedAdminSsoEmail ?? null,
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
-    localAuthEnabled: !idpConfig.bootstrapAdminRetired,
+    localAuthEnabled: isLocalAuthEnabledForDeployment(services.config, idpConfig),
     autoRedirectSso: Boolean(idpConfig.autoRedirectSso),
     requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
     oidcRedirectUri,

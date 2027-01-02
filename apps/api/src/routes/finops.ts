@@ -3,11 +3,11 @@ import {
   BRAND_NAME,
   ChargebackQuerySchema,
   EFFORT_TIER_LABELS,
+  FOCUS_12_HEADERS,
   FORECAST_HISTORY_DAYS,
   FinOpsEfficiencyQuerySchema,
   SendFinOpsDigestInputSchema,
   addDaysToDateKey,
-  buildFocus12Csv,
   compareWithSeats,
   computeCostBreakdown,
   computeMissedCacheOpportunityUsd,
@@ -15,6 +15,7 @@ import {
   computeSpendDrivers,
   computeUsageCost,
   computeUtilizationPct,
+  escapeFinOpsCsvCell,
   extractEffortTier,
   forecastMonthEnd,
   generateFinOpsRecommendations,
@@ -52,6 +53,7 @@ import {
   type WhatIfModelBaseline,
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
+import { decryptWebhookUrl } from '../services/alertDispatcher.js';
 import {
   getLocalMidnightIsoInTz,
   getMonthKey,
@@ -295,6 +297,10 @@ function formatDigestMoney(
 }
 
 /** The selected period, with its first day and the day after its last one as billing timestamps. */
+function formatFocusUtcInstant(dateKey: string, timeZone: string): string {
+  return getLocalMidnightIsoInTz(dateKey, timeZone).replace(/\.000Z$/, 'Z');
+}
+
 function resolveBillingWindow(
   query: { range: UsageTimeRange; month?: string; from?: string; to?: string },
   now: Date,
@@ -315,6 +321,31 @@ export type EnterpriseFocus12Record = Omit<Focus12Record, 'PricingCategory'> & {
   PricingCategory: Focus12PricingCategory;
   ContractedCost: number;
 };
+
+const ENTERPRISE_FOCUS_12_HEADERS: readonly (keyof EnterpriseFocus12Record)[] = [
+  ...FOCUS_12_HEADERS,
+  ...(FOCUS_12_HEADERS.includes('ContractedCost' as keyof Focus12Record)
+    ? []
+    : (['ContractedCost'] as const)),
+];
+
+function escapeEnterpriseFocusCsvCell(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string' && /^[\s\u0000-\u001f]+[=+\-@\t\r]/.test(raw)) {
+    return escapeFinOpsCsvCell(`'${raw}`);
+  }
+  return escapeFinOpsCsvCell(raw);
+}
+
+function buildEnterpriseFocus12Csv(rows: readonly EnterpriseFocus12Record[]): string {
+  const lines: string[] = [ENTERPRISE_FOCUS_12_HEADERS.join(',')];
+  for (const row of rows) {
+    lines.push(
+      ENTERPRISE_FOCUS_12_HEADERS.map((col) => escapeEnterpriseFocusCsvCell(row[col])).join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
 
 function normalizeCommitmentProvider(raw: string): string {
   const s = raw.trim().toLowerCase();
@@ -459,6 +490,7 @@ export function buildFocus12RecordsFromBuckets(params: {
   catalogById: Map<string, ModelCatalogEntry>;
   pricingHistory?: readonly ModelPricingHistoryEntry[];
   commitmentPools?: readonly CommitmentPool[];
+  timeZone?: string;
 }): EnterpriseFocus12Record[] {
   const {
     buckets,
@@ -473,6 +505,7 @@ export function buildFocus12RecordsFromBuckets(params: {
     catalogById,
     pricingHistory = [],
     commitmentPools = [],
+    timeZone = 'UTC',
   } = params;
 
   // Group pricing history by canonical modelId sorted newest effective_from first
@@ -537,8 +570,8 @@ export function buildFocus12RecordsFromBuckets(params: {
     const rateCard = contractResolution.matchedRateCard;
     const buMeta = buById.get(b.buId);
     const teamMeta = teamById.get(b.teamId);
-    const chargeStart = `${b.usageDate}T00:00:00Z`;
-    const chargeEnd = `${new Date(Date.parse(chargeStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00Z`;
+    const chargeStart = formatFocusUtcInstant(b.usageDate, timeZone);
+    const chargeEnd = formatFocusUtcInstant(addDaysToDateKey(b.usageDate, 1), timeZone);
 
     const tags = JSON.stringify({
       cost_center: buMeta?.costCenter ?? 'UNASSIGNED',
@@ -2399,6 +2432,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       catalogById,
       pricingHistory,
       commitmentPools,
+      timeZone,
     });
 
     let orgCapUsd: number | null = null;
@@ -2495,7 +2529,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       await Promise.all([
         buildHierarchyTree(services, { includeUsers: false, authUser }),
         services.repo.listModels(),
-        services.repo.listUsers({ status: 'active' }),
+        services.repo.listUsers(),
         services.repo.listModelPricingHistory(),
         services.repo.listCommitmentPools({ status: 'active' }),
         services.repo.listDeletedBuLabels(),
@@ -2603,7 +2637,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           lockedCurrency: closure.frozenCurrency ?? closure.snapshot.displayCurrency ?? 'USD',
           lockedFxRate: closure.frozenFxRate ?? closure.snapshot.exchangeRateToUsd ?? 1,
         });
-        const csv = buildFocus12Csv(snapshotRecords as unknown as Focus12Record[]);
+        const csv = buildEnterpriseFocus12Csv(snapshotRecords);
         const periodSlug = query.month || query.range;
         await recordAdminAudit(services, req, {
           action: 'logs.export',
@@ -2625,6 +2659,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
             `attachment; filename="agy-focus-1.2-${scopeType}-${periodSlug}.csv"`,
           )
           .header('X-Agy-Snapshot-Used', 'true')
+          .header('X-AGY-Truncated', 'false')
           .send(csv);
       }
       return reply.code(503).send({
@@ -2654,9 +2689,10 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       catalogById,
       pricingHistory,
       commitmentPools,
+      timeZone,
     });
 
-    const csv = buildFocus12Csv(records as unknown as Focus12Record[]);
+    const csv = buildEnterpriseFocus12Csv(records);
     const periodSlug = query.month || query.range;
     await recordAdminAudit(services, req, {
       action: 'logs.export',
@@ -2671,6 +2707,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         'Content-Disposition',
         `attachment; filename="agy-focus-1.2-${scopeType}-${periodSlug}.csv"`,
       )
+      .header('X-AGY-Truncated', 'false')
       .send(csv);
   });
 
@@ -3086,17 +3123,21 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     });
 
     const targets: Array<{ channel: 'slack' | 'teams'; url: string }> = [];
-    if (
-      (input.target === 'slack' || input.target === 'all') &&
-      opsSettings.slackWebhookUrl?.trim()
-    ) {
-      targets.push({ channel: 'slack', url: opsSettings.slackWebhookUrl.trim() });
+    const decryptedSlack = decryptWebhookUrl(
+      opsSettings.slackWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    if ((input.target === 'slack' || input.target === 'all') && decryptedSlack) {
+      targets.push({ channel: 'slack', url: decryptedSlack });
     }
-    if (
-      (input.target === 'teams' || input.target === 'all') &&
-      opsSettings.teamsWebhookUrl?.trim()
-    ) {
-      targets.push({ channel: 'teams', url: opsSettings.teamsWebhookUrl.trim() });
+    const decryptedTeams = decryptWebhookUrl(
+      opsSettings.teamsWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    if ((input.target === 'teams' || input.target === 'all') && decryptedTeams) {
+      targets.push({ channel: 'teams', url: decryptedTeams });
     }
 
     if (targets.length === 0) {

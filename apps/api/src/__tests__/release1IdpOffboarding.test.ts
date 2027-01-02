@@ -350,7 +350,9 @@ describe('Release 1 IdP Directory Sync & Offboarding', () => {
       { fetchImpl: async () => { throw new Error('must not call fetch when locked'); } },
     );
 
-    expect(lockSpy).toHaveBeenCalledWith(IDP_AUTO_SYNC_LOCK_JOB, IDP_SYNC_JOB_LOCK_TTL_SECONDS);
+    expect(lockSpy).toHaveBeenCalledWith(IDP_AUTO_SYNC_LOCK_JOB, IDP_SYNC_JOB_LOCK_TTL_SECONDS, {
+      failClosed: true,
+    });
     expect(skipped.skippedDueToLock).toBe(true);
     expect(releaseSpy).not.toHaveBeenCalled();
   });

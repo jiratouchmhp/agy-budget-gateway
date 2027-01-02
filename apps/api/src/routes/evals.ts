@@ -111,6 +111,7 @@ import {
 } from '../services/evalVerifiers.js';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import { isNonChatSpecializedModel } from '../services/modelOnboardingService.js';
+import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
 
 const GATEWAY_REQUIRED_MESSAGE =
   'Live LiteLLM Gateway is required to execute model evaluations. You can still create suites and run free deterministic harness validation.';
@@ -137,6 +138,296 @@ const MAX_TASK_TOTAL_BYTES = 2 * 1024 * 1024;
 
 /** An attempt that reported this recently is still running. */
 const ACTIVE_HEARTBEAT_MS = 180_000;
+
+const DEFAULT_EVAL_MAX_CONCURRENT_RUNS = 3;
+const EVAL_DRAFT_RATE_LIMIT_PER_MIN = 20;
+const EVAL_EXPLAIN_RATE_LIMIT_PER_MIN = 30;
+const EVAL_DRAFT_PREFLIGHT_USD = 0.5;
+const EVAL_EXPLAIN_PREFLIGHT_USD = 0.25;
+const MAX_TRACKED_TEAM_OWNERS = 2_000;
+const PAT_EMAIL_RE = /^pat-([A-Za-z0-9._-]+)@api-token\.local$/i;
+
+const runTeamIdByRunId = new Map<string, string>();
+const suiteTeamIdBySuiteId = new Map<string, string>();
+const inFlightExplainByTrialId = new Map<
+  string,
+  Promise<{ ok: true; explanation: string } | { ok: false; error: string }>
+>();
+let evalLaunchLocalChain: Promise<void> = Promise.resolve();
+
+function resolveEvalMaxConcurrentRuns(): number {
+  const raw = Number.parseInt((process.env.EVAL_MAX_CONCURRENT_RUNS ?? '').trim(), 10);
+  if (Number.isFinite(raw) && raw >= 1) return Math.min(50, raw);
+  return DEFAULT_EVAL_MAX_CONCURRENT_RUNS;
+}
+
+function rememberBoundedTeamOwner(map: Map<string, string>, id: string, teamId: string): void {
+  if (!id || !teamId || teamId === 'system') return;
+  if (map.size >= MAX_TRACKED_TEAM_OWNERS && !map.has(id)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.delete(id);
+  map.set(id, teamId);
+}
+
+async function resolveEmailOwnerUser(
+  services: AppServices,
+  email: string | null | undefined,
+  cache?: Map<string, User | null>,
+): Promise<User | null> {
+  const normalized = (email ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (cache?.has(normalized)) return cache.get(normalized) ?? null;
+  let user = await services.repo.getUserByEmail(normalized).catch(() => null);
+  if (!user) {
+    const patMatch = PAT_EMAIL_RE.exec(normalized);
+    if (patMatch) {
+      const pat = await services.repo.getAdminApiTokenById(patMatch[1]!).catch(() => null);
+      if (pat?.ownerUserId) {
+        user = await services.repo.getUser(pat.ownerUserId).catch(() => null);
+      }
+    }
+  }
+  cache?.set(normalized, user);
+  return user;
+}
+
+async function resolveRunTeamId(
+  services: AppServices,
+  run: Pick<EvalRun, 'runId' | 'createdBy'>,
+  userCache?: Map<string, User | null>,
+): Promise<string | null> {
+  const cached = runTeamIdByRunId.get(run.runId);
+  if (cached) return cached;
+  const owner = await resolveEmailOwnerUser(services, run.createdBy, userCache);
+  return owner?.teamId && owner.teamId !== 'system' ? owner.teamId : null;
+}
+
+async function withEvalRunLaunchLock<T>(
+  services: AppServices,
+  fn: () => Promise<T>,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  let releaseLocal!: () => void;
+  const nextLocal = new Promise<void>((resolve) => {
+    releaseLocal = resolve;
+  });
+  const prevLocal = evalLaunchLocalChain;
+  evalLaunchLocalChain = prevLocal.then(() => nextLocal, () => nextLocal);
+  await prevLocal;
+  try {
+    let distToken: string | null = null;
+    let distAcquired = false;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const lock = await services.budgetEngine.acquireDistributedLock('eval-run-launch', 30, {
+        failClosed: true,
+      });
+      if (lock.acquired) {
+        distAcquired = true;
+        distToken = lock.token;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!distAcquired) {
+      return { acquired: false };
+    }
+    try {
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      await services.budgetEngine.releaseDistributedLock('eval-run-launch', distToken);
+    }
+  } finally {
+    releaseLocal();
+  }
+}
+
+async function computeActiveEvalRunsAndReserved(
+  services: AppServices,
+  targetUser: User,
+  excludeRunId?: string,
+): Promise<{
+  activeRuns: EvalRun[];
+  reservedSpendByScope: Partial<Record<EvalBudgetPreflightScope['scope'], number>>;
+}> {
+  const [queued, running] = await Promise.all([
+    services.repo.listEvalRuns({ includeSoc: true, status: 'queued', limit: 500 }),
+    services.repo.listEvalRuns({ includeSoc: true, status: 'running', limit: 500 }),
+  ]);
+  const seen = new Set<string>();
+  const activeRuns: EvalRun[] = [];
+  for (const run of [...queued, ...running]) {
+    if (seen.has(run.runId) || run.runId === excludeRunId) continue;
+    seen.add(run.runId);
+    if ((run.status === 'queued' || run.status === 'running') && run.runnerState !== 'stopped') {
+      activeRuns.push(run);
+    }
+  }
+
+  let orgReserved = 0;
+  let buReserved = 0;
+  let teamReserved = 0;
+  const userCache = new Map<string, User | null>();
+  for (const run of activeRuns) {
+    const remaining = Math.max(0, Number(run.maxBudgetUsd || 0) - Number(run.totalCostUsd || 0));
+    if (remaining <= 0) continue;
+    orgReserved += remaining;
+    if (targetUser.buId && targetUser.buId !== 'system' && run.buId === targetUser.buId) {
+      buReserved += remaining;
+    }
+    if (targetUser.teamId && targetUser.teamId !== 'system') {
+      const runTeamId = await resolveRunTeamId(services, run, userCache);
+      if (runTeamId === targetUser.teamId) {
+        teamReserved += remaining;
+      }
+    }
+  }
+
+  return {
+    activeRuns,
+    reservedSpendByScope: {
+      org_monthly: Number(orgReserved.toFixed(6)),
+      bu_monthly: Number(buReserved.toFixed(6)),
+      team_monthly: Number(teamReserved.toFixed(6)),
+    },
+  };
+}
+
+async function resolveCallerAllowedModelIds(
+  services: AppServices,
+  authUser: User | undefined,
+): Promise<Set<string> | null> {
+  if (!authUser) return null;
+  const orgId = authUser.orgId && authUser.orgId !== 'system' ? authUser.orgId : null;
+  const buId =
+    (authUser.role === 'bu_admin' || authUser.role === 'team_manager') &&
+    authUser.buId &&
+    authUser.buId !== 'system'
+      ? authUser.buId
+      : null;
+  const teamId =
+    authUser.role === 'team_manager' && authUser.teamId && authUser.teamId !== 'system'
+      ? authUser.teamId
+      : null;
+
+  const [orgPol, buPol, teamPol] = await Promise.all([
+    orgId ? services.repo.getBudgetPolicy('org', orgId).catch(() => null) : Promise.resolve(null),
+    buId ? services.repo.getBudgetPolicy('bu', buId).catch(() => null) : Promise.resolve(null),
+    teamId ? services.repo.getBudgetPolicy('team', teamId).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let effective: Set<string> | null = null;
+  for (const rawList of [orgPol?.allowedModelIds, buPol?.allowedModelIds, teamPol?.allowedModelIds]) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const normalized = new Set(
+      rawList.map((id) => resolveModelAlias(id.trim())).filter((id) => id.length > 0),
+    );
+    if (normalized.size === 0) continue;
+    if (effective === null) {
+      effective = normalized;
+    } else {
+      const next = new Set<string>();
+      for (const id of effective) {
+        if (normalized.has(id)) next.add(id);
+      }
+      effective = next;
+    }
+  }
+  return effective;
+}
+
+async function canViewRunWithTeamScope(
+  services: AppServices,
+  run: EvalRun,
+  suite: EvalSuite | null,
+  authUser: User | undefined,
+  userCache?: Map<string, User | null>,
+): Promise<boolean> {
+  if (!canViewRun(run, suite, authUser)) return false;
+  if (authUser?.role === 'team_manager') {
+    if (run.createdBy.trim().toLowerCase() === authUser.email.trim().toLowerCase()) {
+      return true;
+    }
+    if (!run.buId || run.buId !== authUser.buId) {
+      return false;
+    }
+    const runTeamId = await resolveRunTeamId(services, run, userCache);
+    return Boolean(runTeamId && runTeamId === authUser.teamId);
+  }
+  return true;
+}
+
+async function canViewSuiteWithTeamScope(
+  services: AppServices,
+  suite: EvalSuite,
+  authUser: User | undefined,
+  userCache?: Map<string, User | null>,
+): Promise<boolean> {
+  if (!canViewSuite(suite, authUser)) return false;
+  if (authUser?.role === 'team_manager') {
+    if (suite.createdBy.trim().toLowerCase() === authUser.email.trim().toLowerCase()) {
+      return true;
+    }
+    const owner = await resolveEmailOwnerUser(services, suite.createdBy, userCache);
+    const ownerTeamId = suiteTeamIdBySuiteId.get(suite.suiteId) ?? owner?.teamId ?? null;
+    if (owner?.role === 'team_manager' && ownerTeamId && ownerTeamId !== authUser.teamId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function clampSocExpiresAt(
+  services: AppServices,
+  requested: string | null | undefined,
+  baseMs: number = Date.now(),
+): Promise<string> {
+  const opsSettings = await services.repo.getOpsSettings();
+  const deployedRetention =
+    typeof services.config.deployedPromptAuditRetentionDays === 'number' &&
+    services.config.deployedPromptAuditRetentionDays > 0
+      ? services.config.deployedPromptAuditRetentionDays
+      : Infinity;
+  const retentionDays = Math.max(
+    1,
+    Math.min(opsSettings.promptAuditRetentionDays, deployedRetention),
+  );
+  const maxExpiresMs = baseMs + retentionDays * 86_400_000;
+  if (requested) {
+    const reqMs = Date.parse(requested);
+    if (Number.isFinite(reqMs) && reqMs < maxExpiresMs) {
+      return new Date(reqMs).toISOString();
+    }
+  }
+  return new Date(maxExpiresMs).toISOString();
+}
+
+async function emitSocEvalReadAudit(
+  services: AppServices,
+  req: FastifyRequest,
+  params: {
+    targetType: string;
+    targetId: string;
+    buId: string | null;
+    summary: string;
+    after?: Record<string, unknown>;
+  },
+): Promise<void> {
+  const rawReason = req.headers['x-agy-access-reason'];
+  const reason = (Array.isArray(rawReason) ? rawReason[0] : rawReason)?.trim() || null;
+  await recordAdminAudit(services, req, {
+    action: 'soc.view',
+    targetType: params.targetType,
+    targetId: params.targetId,
+    buId: params.buId,
+    summary: reason ? `${params.summary} [reason: ${reason.slice(0, 200)}]` : params.summary,
+    after: {
+      ...(params.after ?? {}),
+      ...(reason ? { reason: reason.slice(0, 500) } : {}),
+    },
+  });
+}
 
 const IN_PERIMETER_ONLY_WARNING =
   'Plane B SOC log replays contain redacted enterprise prompts. Replaying onto external-egress models outside Google Cloud perimeter requires explicit confirmation.';
@@ -678,10 +969,19 @@ async function redactPreflightForCaller(
 function filterEligibleActiveModels(
   catalogModels: readonly ModelCatalogEntry[],
   authUser: User | undefined,
+  allowedModelIds?: ReadonlySet<string> | null,
 ): ModelCatalogEntry[] {
   return catalogModels
     .filter((model) => {
       if (isNonChatSpecializedModel(model.modelId)) return false;
+      if (
+        allowedModelIds !== undefined &&
+        allowedModelIds !== null &&
+        !allowedModelIds.has(model.modelId) &&
+        !allowedModelIds.has(resolveModelAlias(model.modelId))
+      ) {
+        return false;
+      }
       if (authUser?.role === 'team_manager') {
         return isModelVisibleToUser(model, {
           teamId: authUser.teamId,
@@ -720,15 +1020,13 @@ async function loadTeamDefault(
   };
 }
 
-/** Models that would send SOC prompts outside Google Cloud. */
+/** Models that would send SOC prompts outside Google Cloud. Fails closed on unknown/missing `egressBoundary`. */
 function externalModels(
   settings: readonly EvalSetting[],
   catalog: ReadonlyMap<string, ModelCatalogEntry>,
 ): string[] {
   const ids = new Set(settings.map((s) => s.modelId));
-  return [...ids].filter(
-    (id) => (catalog.get(id)?.egressBoundary ?? 'in_perimeter_gcp') !== 'in_perimeter_gcp',
-  );
+  return [...ids].filter((id) => catalog.get(id)?.egressBoundary !== 'in_perimeter_gcp');
 }
 
 function toLightweightStarterTask(task: StarterTask): StarterTask & {
@@ -1398,10 +1696,34 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     ]);
     const evalHardMaxBudgetUsd = opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
 
-    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser);
+    const ownerCache = new Map<string, User | null>();
+    const suiteById = new Map(rawSuites.map((s) => [s.suiteId, s]));
+    const visibleRawSuites: EvalSuite[] = [];
+    for (const s of rawSuites) {
+      if (await canViewSuiteWithTeamScope(services, s, access.authUser, ownerCache)) {
+        visibleRawSuites.push(s);
+      }
+    }
+    const visibleRecentRuns: EvalRun[] = [];
+    for (const r of recentRuns) {
+      if (
+        await canViewRunWithTeamScope(
+          services,
+          r,
+          suiteById.get(r.suiteId) ?? null,
+          access.authUser,
+          ownerCache,
+        )
+      ) {
+        visibleRecentRuns.push(r);
+      }
+    }
+
+    const allowedModelIds = await resolveCallerAllowedModelIds(services, access.authUser);
+    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser, allowedModelIds);
     const defaultJudgeModelId = activeModels[0]?.modelId ?? null;
-    const latestRunDetail = recentRuns[0]
-      ? await buildEvalRunDetail(services, recentRuns[0].runId, {
+    const latestRunDetail = visibleRecentRuns[0]
+      ? await buildEvalRunDetail(services, visibleRecentRuns[0].runId, {
           includePayloads: query.includePayloads,
           includeTurns: query.includePayloads,
           includeCaseFiles: includeFiles,
@@ -1411,10 +1733,25 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const gatewayReady = services.litellmClient.isRemote;
     const socEnabled = services.bqTelemetry.isSocEnabled;
     const socReplayAvailable = Boolean(access.canUseSocLogs && socEnabled);
-    const suites = includeFiles ? rawSuites : rawSuites.map(toLightweightEvalSuite);
+    const suites = includeFiles ? visibleRawSuites : visibleRawSuites.map(toLightweightEvalSuite);
     const starterKitCases = includeStarterFiles
       ? STARTER_TASKS.map(redactStarterTask)
       : STARTER_TASKS.map((t) => toLightweightStarterTask(redactStarterTask(t)));
+
+    const socSuiteIds = visibleRawSuites.filter((s) => s.containsSocPrompt).map((s) => s.suiteId);
+    if (socSuiteIds.length > 0 || latestRunDetail?.suite.containsSocPrompt) {
+      await emitSocEvalReadAudit(services, req, {
+        targetType: 'eval_overview',
+        targetId: latestRunDetail?.suite.containsSocPrompt ? latestRunDetail.runId : socSuiteIds[0]!,
+        buId: access.authUser?.role === 'bu_admin' ? access.authUser.buId : null,
+        summary: `Viewed eval overview containing ${socSuiteIds.length} Plane B SOC suite(s)`,
+        after: {
+          socSuiteIds: socSuiteIds.slice(0, 50),
+          socSuiteCount: socSuiteIds.length,
+          latestRunContainsSoc: Boolean(latestRunDetail?.suite.containsSocPrompt),
+        },
+      });
+    }
 
     return {
       gatewayReady,
@@ -1436,7 +1773,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       activeModels,
       defaultJudgeModelId,
       suites,
-      recentRuns,
+      recentRuns: visibleRecentRuns,
       latestRunDetail,
     };
   });
@@ -1840,8 +2177,11 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const catalogModels = await services.repo.listModels();
-    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser);
+    const [catalogModels, allowedModelIds] = await Promise.all([
+      services.repo.listModels(),
+      resolveCallerAllowedModelIds(services, access.authUser),
+    ]);
+    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser, allowedModelIds);
     const catalogById = buildCatalogLookup(catalogModels);
 
     const requestedModel = (input.judgeModelId ?? input.modelId ?? '').trim();
@@ -1859,7 +2199,36 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
+    const draftRateKey = `eval-draft:${access.authUser?.userId ?? req.ip}`;
+    const draftLimit = await getAppRateLimiter(app)?.consume(
+      draftRateKey,
+      EVAL_DRAFT_RATE_LIMIT_PER_MIN,
+      60,
+    );
+    if (draftLimit && !draftLimit.allowed) {
+      return sendRateLimitedReply(reply, draftLimit, 'Too many task draft requests; retry shortly.');
+    }
+
     const callerUser = await resolveEvalCallerUser(services, req);
+    const draftPreflightTarget = await resolvePreflightTarget(services, callerUser);
+    const { reservedSpendByScope: draftReserved } = await computeActiveEvalRunsAndReserved(
+      services,
+      draftPreflightTarget.user,
+    );
+    const draftPreflight = await checkEvalBudgetPreflight(services, draftPreflightTarget.user, {
+      additionalSpendUsd: EVAL_DRAFT_PREFLIGHT_USD,
+      reservedSpendByScope: draftReserved,
+      scopes: draftPreflightTarget.scopes,
+    });
+    if (draftPreflight.blocked) {
+      const redacted = await redactPreflightForCaller(draftPreflight, access.authUser, services);
+      return reply.code(409).send({
+        code: 'BUDGET_PREFLIGHT_BLOCKED',
+        error: redacted.message,
+        blockingScopes: redacted.blockingScopes,
+        warnings: redacted.warnings,
+      });
+    }
 
     const draftResult = await withEphemeralEvalKey(
       services,
@@ -1899,6 +2268,11 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           invokeJudge,
         });
       },
+      {
+        maxBudgetUsd: 1.0,
+        models: [judgeModelId],
+        ownerUserId: req.authContext?.ownerUserId,
+      },
     );
 
     if (!draftResult.ok || !draftResult.draft) {
@@ -1936,6 +2310,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           warnings: [err.message],
           errors: [err.message],
           error: err.message,
+          verificationMode: 'eval_runner' as const,
+          runnerConfigured: services.evalRunnerJob.isConfigured,
         };
       } else {
         throw err;
@@ -2097,6 +2473,13 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         return reply.code(503).send({
           error: err.message,
           code: err.code,
+          verificationMode: 'eval_runner',
+          runnerConfigured: services.evalRunnerJob.isConfigured,
+          ...(services.evalRunnerJob.isConfigured
+            ? {
+                hint: 'Legacy inline JS/TS testCode tasks are materialized as hidden tests and routed to the isolated eval-runner with testRunner="node" when launched as a run.',
+              }
+            : {}),
         });
       }
       throw err;
@@ -2123,7 +2506,25 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       limit: query.limit,
       offset: query.offset,
     });
-    const suites = query.includeFiles ? rawSuites : rawSuites.map(toLightweightEvalSuite);
+    const ownerCache = new Map<string, User | null>();
+    const visibleRawSuites: EvalSuite[] = [];
+    for (const s of rawSuites) {
+      if (await canViewSuiteWithTeamScope(services, s, access.authUser, ownerCache)) {
+        visibleRawSuites.push(s);
+      }
+    }
+    const suites = query.includeFiles ? visibleRawSuites : visibleRawSuites.map(toLightweightEvalSuite);
+
+    const socSuiteIds = visibleRawSuites.filter((s) => s.containsSocPrompt).map((s) => s.suiteId);
+    if (socSuiteIds.length > 0) {
+      await emitSocEvalReadAudit(services, req, {
+        targetType: 'eval_suite',
+        targetId: socSuiteIds[0]!,
+        buId: access.authUser?.role === 'bu_admin' ? access.authUser.buId : null,
+        summary: `Listed ${socSuiteIds.length} Plane B SOC evaluation suite(s)`,
+        after: { socSuiteIds: socSuiteIds.slice(0, 50), socSuiteCount: socSuiteIds.length },
+      });
+    }
 
     return {
       suites,
@@ -2143,10 +2544,19 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         code: 'EVAL_SUITE_NOT_FOUND',
       });
     }
-    if (!canViewSuite(suite, access.authUser)) {
+    if (!(await canViewSuiteWithTeamScope(services, suite, access.authUser))) {
       return reply.code(403).send({
         error: 'You do not have permission to view this evaluation suite.',
         code: 'FORBIDDEN',
+      });
+    }
+    if (suite.containsSocPrompt) {
+      await emitSocEvalReadAudit(services, req, {
+        targetType: 'eval_suite',
+        targetId: suite.suiteId,
+        buId: suite.sourceBuId,
+        summary: `Viewed Plane B SOC evaluation suite '${suite.name}'`,
+        after: { suiteId: suite.suiteId, caseCount: suite.cases?.length ?? 0 },
       });
     }
     return suite;
@@ -2197,18 +2607,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     }
 
     let effectiveExpiresAt = input.expiresAt ?? null;
-    if (containsSocPrompt && !effectiveExpiresAt) {
-      const opsSettings = await services.repo.getOpsSettings();
-      const deployedRetention =
-        typeof services.config.deployedPromptAuditRetentionDays === 'number' &&
-        services.config.deployedPromptAuditRetentionDays > 0
-          ? services.config.deployedPromptAuditRetentionDays
-          : Infinity;
-      const retentionDays = Math.max(
-        1,
-        Math.min(opsSettings.promptAuditRetentionDays, deployedRetention),
-      );
-      effectiveExpiresAt = new Date(Date.now() + retentionDays * 86_400_000).toISOString();
+    if (containsSocPrompt) {
+      effectiveExpiresAt = await clampSocExpiresAt(services, effectiveExpiresAt);
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
@@ -2220,6 +2620,9 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       expiresAt: effectiveExpiresAt,
       createdBy: actorEmail,
     });
+    if (access.authUser?.teamId) {
+      rememberBoundedTeamOwner(suiteTeamIdBySuiteId, created.suiteId, access.authUser.teamId);
+    }
 
     await recordAdminAudit(services, req, {
       action: 'eval.suite.created',
@@ -2294,10 +2697,20 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       : undefined;
     if (restored === null) return reply;
 
+    let nextExpiresAt = input.expiresAt;
+    if (existing.containsSocPrompt && input.expiresAt !== undefined) {
+      const createdMs = Date.parse(existing.createdAt);
+      nextExpiresAt = await clampSocExpiresAt(
+        services,
+        input.expiresAt,
+        Number.isFinite(createdMs) ? createdMs : Date.now(),
+      );
+    }
+
     const updated = await services.repo.updateEvalSuite(req.params.suiteId, {
       name: input.name,
       description: input.description,
-      expiresAt: input.expiresAt,
+      expiresAt: nextExpiresAt,
       ...(restored ? { cases: restored.cases } : {}),
     });
     if (!updated) {
@@ -2437,7 +2850,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
         ? (access.authUser.buId ?? undefined)
         : undefined;
-    const runs = await services.repo.listEvalRuns({
+    const rawRuns = await services.repo.listEvalRuns({
       suiteId: query.suiteId,
       status: query.status,
       includeSoc: access.canUseSocLogs,
@@ -2445,6 +2858,13 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       limit: query.limit,
       offset: query.offset,
     });
+    const ownerCache = new Map<string, User | null>();
+    const runs: EvalRun[] = [];
+    for (const r of rawRuns) {
+      if (await canViewRunWithTeamScope(services, r, null, access.authUser, ownerCache)) {
+        runs.push(r);
+      }
+    }
 
     return {
       runs,
@@ -2483,7 +2903,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         code: 'EVAL_SUITE_NOT_FOUND',
       });
     }
-    if (!canViewSuite(suite, access.authUser)) {
+    if (!(await canViewSuiteWithTeamScope(services, suite, access.authUser))) {
       return reply.code(403).send({
         error: 'You do not have permission to execute runs against this evaluation suite.',
         code: 'FORBIDDEN',
@@ -2512,7 +2932,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser);
+    const allowedModelIds = await resolveCallerAllowedModelIds(services, access.authUser);
+    const activeModels = filterEligibleActiveModels(catalogModels, access.authUser, allowedModelIds);
     const activeById = new Map<string, ModelCatalogEntry>(
       activeModels.map((m) => [m.modelId, m]),
     );
@@ -2539,15 +2960,13 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     }
 
     // Prompts from SOC logs leave Google Cloud only when the caller confirms it.
-    if (suite.containsSocPrompt && !input.acknowledgeExternalEgress) {
-      const external = externalModels(settings, activeById);
-      if (external.length > 0) {
-        return reply.code(400).send({
-          error: `Suite '${suite.name}' contains Plane B SOC prompts. Confirm external egress (acknowledgeExternalEgress: true) before running models outside Google Cloud perimeter: ${external.join(', ')}.`,
-          code: 'EXTERNAL_EGRESS_CONFIRMATION_REQUIRED',
-          externalModels: external,
-        });
-      }
+    const socExternalModels = suite.containsSocPrompt ? externalModels(settings, activeById) : [];
+    if (suite.containsSocPrompt && !input.acknowledgeExternalEgress && socExternalModels.length > 0) {
+      return reply.code(400).send({
+        error: `Suite '${suite.name}' contains Plane B SOC prompts. Confirm external egress (acknowledgeExternalEgress: true) before running models outside Google Cloud perimeter: ${socExternalModels.join(', ')}.`,
+        code: 'EXTERNAL_EGRESS_CONFIRMATION_REQUIRED',
+        externalModels: socExternalModels,
+      });
     }
 
     const catalogById = buildCatalogLookup(catalogModels);
@@ -2582,7 +3001,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         ? `The spend limit ($${maxBudgetUsd.toFixed(2)}) is below the estimated $${estimate.estimatedTotalUsd.toFixed(2)} full cost (about ${estimate.estimatedAttemptsCovered} of ${estimate.totalTrials} attempts). The run may stop early and can be continued with a higher limit.`
         : null;
 
-    // Pre-flight check of enclosing team, BU, and org budgets before creating the run.
+    // Serialize concurrency cap + in-flight budget reservation + createEvalRun under a lock (API-36).
     const callerUser = await resolveEvalCallerUser(services, req);
     const preflightTarget = await resolvePreflightTarget(
       services,
@@ -2590,12 +3009,72 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       null,
       suite.sourceBuId,
     );
-    const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
-      additionalSpendUsd: maxBudgetUsd,
-      scopes: preflightTarget.scopes,
+    const actorEmail = resolveActorEmail(req, 'ops-admin@local');
+    const buId =
+      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
+        ? access.authUser.buId
+        : (suite.sourceBuId ?? null);
+    const maxCostPerAttemptUsd = computeRunMaxCostPerAttemptUsd(settings, catalogById);
+    const maxConcurrentRuns = resolveEvalMaxConcurrentRuns();
+
+    type LaunchOutcome =
+      | { kind: 'ok'; run: EvalRun }
+      | { kind: 'concurrency'; activeCount: number }
+      | { kind: 'budget'; preflight: EvalBudgetPreflightResult };
+
+    const lockedLaunch = await withEvalRunLaunchLock<LaunchOutcome>(services, async () => {
+      const { activeRuns, reservedSpendByScope } = await computeActiveEvalRunsAndReserved(
+        services,
+        preflightTarget.user,
+      );
+      if (activeRuns.length >= maxConcurrentRuns) {
+        return { kind: 'concurrency', activeCount: activeRuns.length };
+      }
+      const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
+        additionalSpendUsd: maxBudgetUsd,
+        reservedSpendByScope,
+        scopes: preflightTarget.scopes,
+      });
+      if (rawPreflight.blocked) {
+        return { kind: 'budget', preflight: rawPreflight };
+      }
+      const created = await services.repo.createEvalRun({
+        suiteId: suite.suiteId,
+        settings,
+        attempts: input.attempts,
+        maxBudgetUsd,
+        maxCostPerAttemptUsd,
+        createdBy: actorEmail,
+        buId,
+      });
+      const creatorTeamId =
+        access.authUser?.teamId && access.authUser.teamId !== 'system'
+          ? access.authUser.teamId
+          : preflightTarget.user.teamId;
+      rememberBoundedTeamOwner(runTeamIdByRunId, created.runId, creatorTeamId);
+      return { kind: 'ok', run: created };
     });
-    if (rawPreflight.blocked) {
-      const redacted = await redactPreflightForCaller(rawPreflight, access.authUser, services);
+
+    if (!lockedLaunch.acquired) {
+      return reply.code(409).send({
+        code: 'EVAL_LAUNCH_LOCK_BUSY',
+        error: 'Another evaluation run is currently starting. Retry in a moment.',
+      });
+    }
+    if (lockedLaunch.value.kind === 'concurrency') {
+      return reply.code(429).send({
+        code: 'EVAL_CONCURRENCY_LIMIT_REACHED',
+        error: `Maximum concurrent evaluation runs reached (${lockedLaunch.value.activeCount}/${maxConcurrentRuns}). Wait for an active run to finish or cancel one first.`,
+        activeRunsCount: lockedLaunch.value.activeCount,
+        maxConcurrentRuns,
+      });
+    }
+    if (lockedLaunch.value.kind === 'budget') {
+      const redacted = await redactPreflightForCaller(
+        lockedLaunch.value.preflight,
+        access.authUser,
+        services,
+      );
       return reply.code(409).send({
         code: 'BUDGET_PREFLIGHT_BLOCKED',
         error: redacted.message,
@@ -2603,23 +3082,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         warnings: redacted.warnings,
       });
     }
-
-    const actorEmail = resolveActorEmail(req, 'ops-admin@local');
-    const buId =
-      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
-        ? access.authUser.buId
-        : (suite.sourceBuId ?? null);
-    const maxCostPerAttemptUsd = computeRunMaxCostPerAttemptUsd(settings, catalogById);
-
-    const createdRun = await services.repo.createEvalRun({
-      suiteId: suite.suiteId,
-      settings,
-      attempts: input.attempts,
-      maxBudgetUsd,
-      maxCostPerAttemptUsd,
-      createdBy: actorEmail,
-      buId,
-    });
+    const createdRun = lockedLaunch.value.run;
 
     await recordAdminAudit(services, req, {
       action: 'eval.run.created',
@@ -2630,6 +3093,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       after: {
         runId: createdRun.runId,
         suiteId: suite.suiteId,
+        teamId: runTeamIdByRunId.get(createdRun.runId) ?? null,
         settings,
         attempts: input.attempts,
         maxBudgetUsd,
@@ -2638,6 +3102,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         allowPartial: input.allowPartial,
         totalTrials: createdRun.totalTrials,
         containsSocPrompt: suite.containsSocPrompt,
+        acknowledgeExternalEgress: Boolean(input.acknowledgeExternalEgress),
+        externalModels: socExternalModels,
       },
     });
 
@@ -2682,7 +3148,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
     const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
-    if (!canViewRun(run, suite, access.authUser)) {
+    if (!(await canViewRunWithTeamScope(services, run, suite, access.authUser))) {
       return reply.code(403).send({
         error: 'You do not have permission to view this evaluation run.',
         code: 'FORBIDDEN',
@@ -2699,6 +3165,15 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       return reply.code(404).send({
         error: `Evaluation run '${req.params.runId}' not found`,
         code: 'EVAL_RUN_NOT_FOUND',
+      });
+    }
+    if (suite?.containsSocPrompt) {
+      await emitSocEvalReadAudit(services, req, {
+        targetType: 'eval_run',
+        targetId: run.runId,
+        buId: run.buId,
+        summary: `Viewed Plane B SOC evaluation run '${run.runId}'`,
+        after: { runId: run.runId, suiteId: run.suiteId, includePayloads, includeTurns },
       });
     }
     return detail;
@@ -2727,7 +3202,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
-      if (!canViewRun(run, suite, access.authUser)) {
+      if (!(await canViewRunWithTeamScope(services, run, suite, access.authUser))) {
         return reply.code(403).send({
           error: 'You do not have permission to view this evaluation run.',
           code: 'FORBIDDEN',
@@ -2752,6 +3227,16 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         includePayload: true,
         includeTurns: query.includeTurns,
       });
+
+      if (suite?.containsSocPrompt) {
+        await emitSocEvalReadAudit(services, req, {
+          targetType: 'eval_trial',
+          targetId: trial.trialId,
+          buId: run.buId,
+          summary: `Viewed Plane B SOC evaluation trial '${trial.trialId}' (run '${run.runId}')`,
+          after: { runId: run.runId, trialId: trial.trialId, includeTurns: query.includeTurns },
+        });
+      }
 
       return {
         ...enrichedTrial,
@@ -2781,7 +3266,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
-      if (!canViewRun(run, suite, access.authUser)) {
+      if (!(await canViewRunWithTeamScope(services, run, suite, access.authUser))) {
         return reply.code(403).send({
           error: 'You do not have permission to view this evaluation run.',
           code: 'FORBIDDEN',
@@ -2891,6 +3376,15 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         summary: `Exported evaluation run '${run.runId}' CSV (${detail.trials.length} rows)`,
         after: { runId: run.runId, rows: detail.trials.length },
       });
+      if (suite?.containsSocPrompt) {
+        await emitSocEvalReadAudit(services, req, {
+          targetType: 'eval_run_csv',
+          targetId: run.runId,
+          buId: run.buId,
+          summary: `Exported Plane B SOC evaluation run '${run.runId}' CSV (${detail.trials.length} rows)`,
+          after: { runId: run.runId, rows: detail.trials.length },
+        });
+      }
 
       const safeRunId = run.runId.replace(/[^a-zA-Z0-9._-]/g, '_');
       return reply
@@ -2925,7 +3419,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId);
-      if (!canCancelRun(run, suite, access.authUser)) {
+      if (
+        !canCancelRun(run, suite, access.authUser) ||
+        !(await canViewRunWithTeamScope(services, run, suite, access.authUser))
+      ) {
         return reply.code(403).send({
           error: 'You do not have permission to resume this evaluation run.',
           code: 'FORBIDDEN',
@@ -3023,7 +3520,26 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
-      // Check enclosing budgets before requeuing trials so a blocked resume leaves run state intact.
+      // Re-check SOC external egress confirmation on resume (API-63)
+      const resumeCatalog = await services.repo.listModels();
+      const resumeCatalogById = buildCatalogLookup(resumeCatalog);
+      const rawResumeBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const resumeAckExternal = rawResumeBody?.acknowledgeExternalEgress === true;
+      const resumeExternalModels = suite?.containsSocPrompt
+        ? externalModels(run.settings, resumeCatalogById)
+        : [];
+      if (suite?.containsSocPrompt && resumeExternalModels.length > 0 && !resumeAckExternal) {
+        return reply.code(400).send({
+          error: `Suite '${suite.name}' contains Plane B SOC prompts. Confirm external egress (acknowledgeExternalEgress: true) before resuming models outside Google Cloud perimeter: ${resumeExternalModels.join(', ')}.`,
+          code: 'EXTERNAL_EGRESS_CONFIRMATION_REQUIRED',
+          externalModels: resumeExternalModels,
+        });
+      }
+
+      // Check concurrency cap & enclosing budgets (including in-flight runs) under launch lock (API-36).
       const callerUser = await resolveEvalCallerUser(services, req);
       const preflightTarget = await resolvePreflightTarget(services, callerUser, run);
       const effectiveTargetBudget = requestedMaxBudgetUsd ?? run.maxBudgetUsd;
@@ -3031,12 +3547,59 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         0,
         Number((effectiveTargetBudget - run.totalCostUsd).toFixed(6)),
       );
-      const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
-        additionalSpendUsd,
-        scopes: preflightTarget.scopes,
+      const maxCostPerAttemptUsd = isBudgetIncrease
+        ? computeRunMaxCostPerAttemptUsd(run.settings, resumeCatalogById)
+        : undefined;
+      const maxConcurrentRuns = resolveEvalMaxConcurrentRuns();
+
+      type ResumeOutcome =
+        | { kind: 'ok'; resumed: EvalRun | null }
+        | { kind: 'concurrency'; activeCount: number }
+        | { kind: 'budget'; preflight: EvalBudgetPreflightResult };
+
+      const lockedResume = await withEvalRunLaunchLock<ResumeOutcome>(services, async () => {
+        const { activeRuns, reservedSpendByScope } = await computeActiveEvalRunsAndReserved(
+          services,
+          preflightTarget.user,
+          run.runId,
+        );
+        if (activeRuns.length >= maxConcurrentRuns) {
+          return { kind: 'concurrency', activeCount: activeRuns.length };
+        }
+        const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
+          additionalSpendUsd,
+          reservedSpendByScope,
+          scopes: preflightTarget.scopes,
+        });
+        if (rawPreflight.blocked) {
+          return { kind: 'budget', preflight: rawPreflight };
+        }
+        const nextRun = await services.repo.resumeEvalRun(run.runId, requestedMaxBudgetUsd, {
+          maxCostPerAttemptUsd,
+          hardMaxBudgetUsd,
+        });
+        return { kind: 'ok', resumed: nextRun };
       });
-      if (rawPreflight.blocked) {
-        const redacted = await redactPreflightForCaller(rawPreflight, access.authUser, services);
+      if (!lockedResume.acquired) {
+        return reply.code(409).send({
+          code: 'EVAL_LAUNCH_LOCK_BUSY',
+          error: 'Another evaluation run is currently starting. Retry in a moment.',
+        });
+      }
+      if (lockedResume.value.kind === 'concurrency') {
+        return reply.code(429).send({
+          code: 'EVAL_CONCURRENCY_LIMIT_REACHED',
+          error: `Maximum concurrent evaluation runs reached (${lockedResume.value.activeCount}/${maxConcurrentRuns}). Wait for an active run to finish or cancel one first.`,
+          activeRunsCount: lockedResume.value.activeCount,
+          maxConcurrentRuns,
+        });
+      }
+      if (lockedResume.value.kind === 'budget') {
+        const redacted = await redactPreflightForCaller(
+          lockedResume.value.preflight,
+          access.authUser,
+          services,
+        );
         return reply.code(409).send({
           code: 'BUDGET_PREFLIGHT_BLOCKED',
           error: redacted.message,
@@ -3044,17 +3607,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           warnings: redacted.warnings,
         });
       }
-
-      const maxCostPerAttemptUsd = isBudgetIncrease
-        ? computeRunMaxCostPerAttemptUsd(
-            run.settings,
-            buildCatalogLookup(await services.repo.listModels()),
-          )
-        : undefined;
-      const resumed = await services.repo.resumeEvalRun(run.runId, requestedMaxBudgetUsd, {
-        maxCostPerAttemptUsd,
-        hardMaxBudgetUsd,
-      });
+      const resumed = lockedResume.value.resumed;
       if (!resumed) {
         const latest = await services.repo.getEvalRun(run.runId);
         if (
@@ -3140,7 +3693,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId);
-      if (!canCancelRun(run, suite, access.authUser)) {
+      if (
+        !canCancelRun(run, suite, access.authUser) ||
+        !(await canViewRunWithTeamScope(services, run, suite, access.authUser))
+      ) {
         return reply.code(403).send({
           error: 'You do not have permission to re-check this evaluation run.',
           code: 'FORBIDDEN',
@@ -3254,7 +3810,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId);
-      if (!canCancelRun(run, suite, access.authUser)) {
+      if (
+        !canCancelRun(run, suite, access.authUser) ||
+        !(await canViewRunWithTeamScope(services, run, suite, access.authUser))
+      ) {
         return reply.code(403).send({
           error: 'You do not have permission to cancel this evaluation run.',
           code: 'FORBIDDEN',
@@ -3323,9 +3882,12 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId);
-      if (!canViewRun(run, suite, access.authUser)) {
+      if (
+        !canCancelRun(run, suite, access.authUser) ||
+        !(await canViewRunWithTeamScope(services, run, suite, access.authUser))
+      ) {
         return reply.code(403).send({
-          error: 'You do not have permission to view this evaluation run.',
+          error: 'You do not have permission to explain attempts in this evaluation run.',
           code: 'FORBIDDEN',
         });
       }
@@ -3344,13 +3906,14 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           .send({ code: 'GATEWAY_NOT_CONFIGURED', error: GATEWAY_REQUIRED_MESSAGE });
       }
 
-      const catalogModels = await services.repo.listModels();
+      const [catalogModels, allowedModelIds] = await Promise.all([
+        services.repo.listModels(),
+        resolveCallerAllowedModelIds(services, access.authUser),
+      ]);
       const catalogById = buildCatalogLookup(catalogModels);
-      // SOC prompts must not leave Google Cloud for this, so use only models inside it.
-      const model = filterEligibleActiveModels(catalogModels, access.authUser).find(
-        (m) =>
-          !suite?.containsSocPrompt ||
-          (m.egressBoundary ?? 'in_perimeter_gcp') === 'in_perimeter_gcp',
+      // SOC prompts must not leave Google Cloud for this, so fail closed on unknown `egressBoundary`.
+      const model = filterEligibleActiveModels(catalogModels, access.authUser, allowedModelIds).find(
+        (m) => !suite?.containsSocPrompt || m.egressBoundary === 'in_perimeter_gcp',
       );
       if (!evalCase || !model) {
         return reply.code(409).send({
@@ -3359,39 +3922,111 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
-      const callerUser = await resolveEvalCallerUser(services, req);
-      const result = await withEphemeralEvalKey(
-        services,
-        callerUser,
-        'ops-eval-explain',
-        (apiKey) =>
-          explainFailedAttempt({
-            evalCase,
-            trial: redactTrialSecrets(trial, secrets),
-            modelId: model.modelId,
-            invoke: createLiteLlmExpertJudgeInvoker({
-              litellmClient: services.litellmClient,
-              apiKey,
-              project: `eval:${run.runId}`,
-              conversationIdPrefix: 'eval-explain',
-              computeCostUsd: (modelId, usage) =>
-                computeEvalTurnCostUsd(modelId, usage, catalogById),
-              timeoutMs: 60_000,
-            }),
-          }),
+      const existingInFlight = inFlightExplainByTrialId.get(trial.trialId);
+      if (existingInFlight) {
+        const shared = await existingInFlight;
+        if (!shared.ok) {
+          return reply.code(502).send({
+            error: 'The model could not explain this attempt. Try again.',
+            code: 'EVAL_EXPLAIN_FAILED',
+          });
+        }
+        return { explanation: shared.explanation };
+      }
+
+      const explainRateKey = `eval-explain:${access.authUser?.userId ?? req.ip}`;
+      const explainLimit = await getAppRateLimiter(app)?.consume(
+        explainRateKey,
+        EVAL_EXPLAIN_RATE_LIMIT_PER_MIN,
+        60,
       );
-      if (!result.ok) {
+      if (explainLimit && !explainLimit.allowed) {
+        return sendRateLimitedReply(reply, explainLimit, 'Too many explanation requests; retry shortly.');
+      }
+
+      const callerUser = await resolveEvalCallerUser(services, req);
+      const explainPreflightTarget = await resolvePreflightTarget(services, callerUser, run);
+      const { reservedSpendByScope: explainReserved } = await computeActiveEvalRunsAndReserved(
+        services,
+        explainPreflightTarget.user,
+      );
+      const explainPreflight = await checkEvalBudgetPreflight(
+        services,
+        explainPreflightTarget.user,
+        {
+          additionalSpendUsd: EVAL_EXPLAIN_PREFLIGHT_USD,
+          reservedSpendByScope: explainReserved,
+          scopes: explainPreflightTarget.scopes,
+        },
+      );
+      if (explainPreflight.blocked) {
+        const redacted = await redactPreflightForCaller(explainPreflight, access.authUser, services);
+        return reply.code(409).send({
+          code: 'BUDGET_PREFLIGHT_BLOCKED',
+          error: redacted.message,
+          blockingScopes: redacted.blockingScopes,
+          warnings: redacted.warnings,
+        });
+      }
+
+      const explainWork = (async (): Promise<
+        { ok: true; explanation: string } | { ok: false; error: string }
+      > => {
+        const result = await withEphemeralEvalKey(
+          services,
+          callerUser,
+          'ops-eval-explain',
+          (apiKey) =>
+            explainFailedAttempt({
+              evalCase,
+              trial: redactTrialSecrets(trial, secrets),
+              modelId: model.modelId,
+              invoke: createLiteLlmExpertJudgeInvoker({
+                litellmClient: services.litellmClient,
+                apiKey,
+                project: `eval:${run.runId}`,
+                conversationIdPrefix: 'eval-explain',
+                computeCostUsd: (modelId, usage) =>
+                  computeEvalTurnCostUsd(modelId, usage, catalogById),
+                timeoutMs: 60_000,
+              }),
+            }),
+          {
+            maxBudgetUsd: 0.5,
+            models: [model.modelId],
+            ownerUserId: req.authContext?.ownerUserId,
+          },
+        );
+        if (!result.ok) {
+          return { ok: false, error: result.error };
+        }
+        const safeExplanation = hideAllKeys(result.explanation, secrets);
+        await services.repo.updateEvalTrial(trial.trialId, { explanation: safeExplanation });
+        return { ok: true, explanation: safeExplanation };
+      })().finally(() => {
+        inFlightExplainByTrialId.delete(trial.trialId);
+      });
+      inFlightExplainByTrialId.set(trial.trialId, explainWork);
+
+      const outcome = await explainWork;
+      if (!outcome.ok) {
         app.log.warn(
-          `Explaining ${trial.trialId} failed: ${hideAllKeys(result.error, secrets).slice(0, 300)}`,
+          `Explaining ${trial.trialId} failed: ${hideAllKeys(outcome.error, secrets).slice(0, 300)}`,
         );
         return reply.code(502).send({
           error: 'The model could not explain this attempt. Try again.',
           code: 'EVAL_EXPLAIN_FAILED',
         });
       }
-      const safeExplanation = hideAllKeys(result.explanation, secrets);
-      await services.repo.updateEvalTrial(trial.trialId, { explanation: safeExplanation });
-      return { explanation: safeExplanation };
+      await recordAdminAudit(services, req, {
+        action: 'eval.trial.explained',
+        targetType: 'eval_trial',
+        targetId: trial.trialId,
+        buId: run.buId,
+        summary: `Generated explanation for failed eval trial '${trial.trialId}' using '${model.modelId}'`,
+        after: { runId: run.runId, trialId: trial.trialId, modelId: model.modelId },
+      });
+      return { explanation: outcome.explanation };
     },
   );
 }

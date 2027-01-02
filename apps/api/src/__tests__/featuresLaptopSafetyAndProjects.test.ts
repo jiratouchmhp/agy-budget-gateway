@@ -1044,7 +1044,7 @@ describe('#92 Laptop safety & #93 Project budgets', () => {
         const dpop = await createDpopProof({
           keyPair: creds.keyPair,
           method: 'GET',
-          url: `http://localhost/api/v1/broker/me/usage`,
+          url: `https://cp.example.test/api/v1/broker/me/usage`,
           ath,
         });
         const res = await appCtx.app.inject({
@@ -1290,7 +1290,7 @@ describe('#92 Laptop safety & #93 Project budgets', () => {
         const dpop = await createDpopProof({
           keyPair: creds.keyPair,
           method: 'GET',
-          url: 'http://localhost/api/v1/broker/me/usage',
+          url: 'https://cp.example.test/api/v1/broker/me/usage',
           ath: computeAccessTokenHash(creds.accessToken),
         });
         const res = await appCtx.app.inject({

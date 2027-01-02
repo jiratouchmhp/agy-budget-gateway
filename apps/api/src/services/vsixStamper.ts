@@ -10,6 +10,8 @@ const VSIX_DEFAULTS_ENTRY_NAME = 'extension/defaults.json';
 const VSIX_PACKAGE_JSON_ENTRY_NAME = 'extension/package.json';
 const FIXED_STAMP_MTIME = new Date('2026-01-01T00:00:00Z');
 const MAX_STAMPED_VSIX_CACHE_ENTRIES = 8;
+/** Maximum uncompressed bytes allowed when inflating a single PKZIP entry (zip-bomb defense). */
+export const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const COPILOT_MODEL_VENDOR = 'agy-gateway';
 const MAX_MODEL_HEADING_LENGTH = 40;
 
@@ -112,9 +114,23 @@ function sha256Hex(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function normalizeZipEntryName(entryName: string): string {
-  const normalized = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!normalized || normalized.includes('\0')) {
+export function normalizeZipEntryName(entryName: string): string {
+  if (
+    typeof entryName !== 'string' ||
+    entryName.length === 0 ||
+    entryName.includes('\0') ||
+    entryName.startsWith('/') ||
+    entryName.startsWith('\\') ||
+    /^[A-Za-z]:/.test(entryName)
+  ) {
+    throw new Error(`Invalid ZIP entry name: "${entryName}"`);
+  }
+  const normalized = entryName.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(`Invalid ZIP entry name (path traversal rejected): "${entryName}"`);
+  }
+  if (!normalized || normalized.startsWith('/')) {
     throw new Error(`Invalid ZIP entry name: "${entryName}"`);
   }
   return normalized;
@@ -192,7 +208,7 @@ export function parseZipEntries(buf: Buffer): ParsedZipEntry[] {
     }
 
     const nameBuf = Buffer.from(buf.subarray(ptr + 46, ptr + 46 + nameLen));
-    const name = nameBuf.toString('utf8');
+    const name = normalizeZipEntryName(nameBuf.toString('utf8'));
     const cdExtra = Buffer.from(buf.subarray(ptr + 46 + nameLen, ptr + 46 + nameLen + extraLen));
     const comment = Buffer.from(
       buf.subarray(ptr + 46 + nameLen + extraLen, ptr + 46 + nameLen + extraLen + commentLen),
@@ -247,12 +263,26 @@ export function parseZipEntries(buf: Buffer): ParsedZipEntry[] {
 /**
  * Inflates or returns the uncompressed bytes of a parsed PKZIP entry (verifying CRC-32).
  */
-export function readZipEntryBuffer(entry: ParsedZipEntry): Buffer {
+export function readZipEntryBuffer(
+  entry: ParsedZipEntry,
+  maxOutputLength: number = MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES,
+): Buffer {
+  const safeMaxBytes = Math.max(1, Math.floor(maxOutputLength));
+  if (entry.uncompressedSize > safeMaxBytes) {
+    throw new Error(
+      `PKZIP entry "${entry.name}" uncompressed size (${entry.uncompressedSize}) exceeds limit (${safeMaxBytes})`,
+    );
+  }
   let content: Buffer;
   if (entry.method === 0) {
+    if (entry.compressedData.length > safeMaxBytes) {
+      throw new Error(
+        `PKZIP entry "${entry.name}" stored size (${entry.compressedData.length}) exceeds limit (${safeMaxBytes})`,
+      );
+    }
     content = Buffer.from(entry.compressedData);
   } else if (entry.method === 8) {
-    content = zlib.inflateRawSync(entry.compressedData);
+    content = zlib.inflateRawSync(entry.compressedData, { maxOutputLength: safeMaxBytes });
   } else {
     throw new Error(`Unsupported PKZIP compression method ${entry.method} for "${entry.name}"`);
   }
@@ -534,15 +564,18 @@ export function stampVsixWithDefaults(
 }
 
 const stampedVsixCache = new Map<string, StampedVsixResult>();
+const inFlightStampedVsix = new Map<string, Promise<StampedVsixResult>>();
 
 export function clearStampedVsixCache(): void {
   stampedVsixCache.clear();
+  inFlightStampedVsix.clear();
 }
 
 /**
  * Loads and (when `defaults` is non-null and the on-disk archive is a valid PKZIP) stamps a
  * `.vsix` file asynchronously, caching up to 8 results in an LRU Map keyed by
- * `(vsixPath, stat.mtimeMs, stat.size, JSON.stringify(defaults))`.
+ * `(vsixPath, stat.mtimeMs, stat.size, JSON.stringify(defaults))` with in-flight deduplication
+ * so concurrent cold requests do not redundantly stamp the same archive.
  */
 export async function getCachedStampedVsix(
   vsixPath: string,
@@ -558,61 +591,73 @@ export async function getCachedStampedVsix(
     return existing;
   }
 
-  const baseBuf = await fs.promises.readFile(vsixPath);
-  const baseVsixSha256 = sha256Hex(baseBuf);
-  const defaultBuildHash = baseVsixSha256.slice(0, 16);
-  let computed: StampedVsixResult;
-  if (defaults) {
-    try {
-      const stamped = stampVsixWithDefaults(baseBuf, defaults);
-      computed = {
-        ...stamped,
-        stamped: true,
-        preconfiguredHost: defaults.preconfiguredHost || null,
-      };
-    } catch {
-      // Graceful fallback when an on-disk fixture is not a valid PKZIP archive.
+  const pending = inFlightStampedVsix.get(cacheKey);
+  if (pending) {
+    return pending;
+  }
+
+  const work = (async (): Promise<StampedVsixResult> => {
+    const baseBuf = await fs.promises.readFile(vsixPath);
+    const baseVsixSha256 = sha256Hex(baseBuf);
+    const defaultBuildHash = baseVsixSha256.slice(0, 16);
+    let computed: StampedVsixResult;
+    if (defaults) {
+      try {
+        const stamped = stampVsixWithDefaults(baseBuf, defaults);
+        computed = {
+          ...stamped,
+          stamped: true,
+          preconfiguredHost: defaults.preconfiguredHost || null,
+        };
+      } catch {
+        // Graceful fallback when an on-disk fixture is not a valid PKZIP archive.
+        computed = {
+          buffer: baseBuf,
+          sha256: baseVsixSha256,
+          sizeBytes: baseBuf.length,
+          baseVsixSha256,
+          extensionBuildHash: defaultBuildHash,
+          extensionVersion: null,
+          copilotModelHeading: null,
+          stamped: false,
+          preconfiguredHost: null,
+        };
+      }
+    } else {
+      let extensionVersion: string | null = null;
+      let copilotModelHeading: string | null = null;
+      try {
+        const entries = parseZipEntries(baseBuf);
+        extensionVersion = extractExtensionVersionFromEntries(entries);
+        copilotModelHeading = readModelHeading(entries);
+      } catch {
+        extensionVersion = null;
+      }
       computed = {
         buffer: baseBuf,
         sha256: baseVsixSha256,
         sizeBytes: baseBuf.length,
         baseVsixSha256,
         extensionBuildHash: defaultBuildHash,
-        extensionVersion: null,
-        copilotModelHeading: null,
+        extensionVersion,
+        copilotModelHeading,
         stamped: false,
         preconfiguredHost: null,
       };
     }
-  } else {
-    let extensionVersion: string | null = null;
-    let copilotModelHeading: string | null = null;
-    try {
-      const entries = parseZipEntries(baseBuf);
-      extensionVersion = extractExtensionVersionFromEntries(entries);
-      copilotModelHeading = readModelHeading(entries);
-    } catch {
-      extensionVersion = null;
-    }
-    computed = {
-      buffer: baseBuf,
-      sha256: baseVsixSha256,
-      sizeBytes: baseBuf.length,
-      baseVsixSha256,
-      extensionBuildHash: defaultBuildHash,
-      extensionVersion,
-      copilotModelHeading,
-      stamped: false,
-      preconfiguredHost: null,
-    };
-  }
 
-  if (stampedVsixCache.size >= MAX_STAMPED_VSIX_CACHE_ENTRIES) {
-    const oldestKey = stampedVsixCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      stampedVsixCache.delete(oldestKey);
+    if (stampedVsixCache.size >= MAX_STAMPED_VSIX_CACHE_ENTRIES) {
+      const oldestKey = stampedVsixCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        stampedVsixCache.delete(oldestKey);
+      }
     }
-  }
-  stampedVsixCache.set(cacheKey, computed);
-  return computed;
+    stampedVsixCache.set(cacheKey, computed);
+    return computed;
+  })().finally(() => {
+    inFlightStampedVsix.delete(cacheKey);
+  });
+
+  inFlightStampedVsix.set(cacheKey, work);
+  return work;
 }

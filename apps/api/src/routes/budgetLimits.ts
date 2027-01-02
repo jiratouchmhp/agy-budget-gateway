@@ -3,6 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   DEFAULT_DOWNGRADE_MAP,
+  DEFAULT_USER_DAILY_USD_LIMIT,
+  DEFAULT_USER_MONTHLY_USD_LIMIT,
   UpdateBudgetLimitsSchema,
   UpdateDeveloperAllowanceDefaultsSchema,
   addDaysToDateKey,
@@ -55,6 +57,7 @@ import {
   recordAdminAudit,
   resolveActorEmail,
   resolveReportScope,
+  syncUserKeyLimitsToLiteLlm,
   type AppServices,
 } from './context.js';
 
@@ -136,7 +139,10 @@ async function countPeopleByUsedPct(
   let peopleWithoutCap = 0;
   for (const { userId } of users) {
     const policy = byKey.get(`user:${userId}`) ?? makeFallbackPolicy('user', userId);
-    if (policy.monthlyUncapped && !policy.dailyUsdLimit) {
+    if (
+      policy.monthlyUncapped &&
+      (policy.dailyUsdLimit === null || policy.dailyUsdLimit === undefined)
+    ) {
       peopleWithoutCap += 1;
       continue;
     }
@@ -184,12 +190,6 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
   app.put('/api/v1/budgets/limits', async (req, reply) => {
     const input = parseOrReply(UpdateBudgetLimitsSchema, req.body, reply);
     if (!input) return;
-    const { orgPolicy, below } = await readBudgets(services, null);
-    if (!orgPolicy) return reply.code(404).send(NO_ORG);
-    const before = ruleOf(orgPolicy);
-    if (!sameRule(before, input.expected)) {
-      return reply.code(409).send({ error: 'Somebody else changed these limits in the meantime', code: 'STALE_LIMITS' });
-    }
     const after: BudgetLimitRule = {
       alertPct1: input.alertPct1,
       downgradePct: input.downgradePct,
@@ -197,31 +197,51 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
     };
     const updatedBy = resolveActorEmail(req, 'ops-admin');
     const changed = noCounts();
-    if (!sameRule(before, after)) {
+
+    const txOutcome = await services.repo.withTransaction(async () => {
+      const orgs = await services.repo.listOrganizations();
+      const org = orgs[0];
+      if (!org) return { kind: 'no_org' as const };
+      await services.repo.lockBudgetPolicyScope('org', org.orgId);
+      const { orgPolicy, below } = await readBudgets(services, null);
+      if (!orgPolicy) return { kind: 'no_org' as const };
+      const before = ruleOf(orgPolicy);
+      if (!sameRule(before, input.expected)) {
+        return { kind: 'stale' as const };
+      }
+      if (sameRule(before, after)) {
+        return { kind: 'unchanged' as const };
+      }
       const targets = below.filter(
         (p): p is BudgetPolicy & { scopeType: 'bu' | 'team' | 'user' } =>
           p.scopeType !== 'org' && sameRule(ruleOf(p), before),
       );
-      const savedPolicies = await services.repo.withTransaction(async () => {
-        const updated = [
-          ...(await services.repo.bulkUpdateBudgetPolicyThresholds([...targets, orgPolicy], {
+      const updated = [
+        ...(await services.repo.bulkUpdateBudgetPolicyThresholds([...targets, orgPolicy], {
+          ...after,
+          updatedBy,
+        })),
+      ];
+      if (!updated.some((p) => p.scopeType === 'org' && p.scopeId === orgPolicy.scopeId)) {
+        updated.push(
+          await services.repo.upsertBudgetPolicy(orgPolicy.scopeType, orgPolicy.scopeId, {
+            monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+            monthlyUncapped: orgPolicy.monthlyUncapped,
             ...after,
+            alertPct2: Math.min(after.downgradePct, Math.max(after.alertPct1, orgPolicy.alertPct2)),
             updatedBy,
-          })),
-        ];
-        if (!updated.some((p) => p.scopeType === 'org' && p.scopeId === orgPolicy.scopeId)) {
-          updated.push(
-            await services.repo.upsertBudgetPolicy(orgPolicy.scopeType, orgPolicy.scopeId, {
-              monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
-              monthlyUncapped: orgPolicy.monthlyUncapped,
-              ...after,
-              alertPct2: Math.min(after.downgradePct, Math.max(after.alertPct1, orgPolicy.alertPct2)),
-              updatedBy,
-            }),
-          );
-        }
-        return updated;
-      });
+          }),
+        );
+      }
+      return { kind: 'updated' as const, orgPolicy, before, savedPolicies: updated };
+    });
+
+    if (txOutcome.kind === 'no_org') return reply.code(404).send(NO_ORG);
+    if (txOutcome.kind === 'stale') {
+      return reply.code(409).send({ error: 'Somebody else changed these limits in the meantime', code: 'STALE_LIMITS' });
+    }
+    if (txOutcome.kind === 'updated') {
+      const { orgPolicy, before, savedPolicies } = txOutcome;
       for (const p of savedPolicies) {
         if (p.scopeType === 'org') continue;
         changed[COUNT_KEY[p.scopeType]] += 1;
@@ -585,7 +605,11 @@ async function computeAffectedOrgDefaultUsers(
       services.repo.getPendingDeveloperDefault(),
     ]);
     if (!summary) return reply.code(404).send(NO_ORG);
-    return { ...summary, pendingDefault };
+    const visiblePendingDefault =
+      pendingDefault && authUser && authUser.role !== 'org_admin'
+        ? { ...pendingDefault, updatedBy: null }
+        : pendingDefault;
+    return { ...summary, pendingDefault: visiblePendingDefault };
   });
 
   app.put('/api/v1/budgets/developer-defaults', async (req, reply) => {
@@ -596,8 +620,6 @@ async function computeAffectedOrgDefaultUsers(
     const org = orgs[0];
     if (!org) return reply.code(404).send(NO_ORG);
 
-    const orgPolicy =
-      (await services.repo.getBudgetPolicy('org', org.orgId)) ?? makeFallbackPolicy('org', org.orgId);
     const nextMonthlyUncapped = Boolean(input.monthlyUncapped);
     const nextMonthlyUsdLimit = nextMonthlyUncapped ? 0 : input.monthlyUsdLimit;
     const nextDailyUsdLimit = input.dailyUsdLimit;
@@ -747,81 +769,143 @@ async function computeAffectedOrgDefaultUsers(
       return response;
     }
 
-    const before = {
-      dailyUsdLimit: orgPolicy.defaultMemberDailyUsdLimit ?? beforeOps.defaultUserDailyUsdLimit ?? null,
-      monthlyUsdLimit:
-        orgPolicy.defaultMemberMonthlyUsdLimit ?? beforeOps.defaultUserMonthlyUsdLimit ?? 200,
-      monthlyUncapped: Boolean(orgPolicy.defaultMemberMonthlyUncapped),
-    };
-
-    const affectedBefore = await computeAffectedOrgDefaultUsers(services, {
-      orgId: org.orgId,
-      nextDailyUsdLimit,
-      nextMonthlyUsdLimit,
-      nextMonthlyUncapped,
-      resetCustomOverrides: Boolean(input.resetCustomOverrides),
-      updatedBy: actorEmail,
-    });
-    const userSnapshots: DeveloperDefaultUserUndoSnapshot[] = affectedBefore.map((item) => ({
-      userId: item.user.userId,
-      prevDaily: item.existingPolicy ? item.existingPolicy.dailyUsdLimit : item.prevDailyUsdLimit,
-      prevMonthly: item.existingPolicy
-        ? item.existingPolicy.monthlyUncapped
-          ? 0
-          : item.existingPolicy.monthlyUsdLimit
-        : item.prevMonthlyUsdLimit,
-      prevUncapped: item.existingPolicy
-        ? Boolean(item.existingPolicy.monthlyUncapped)
-        : item.prevMonthlyUncapped,
-      prevSource: item.existingPolicy?.allowanceSource ?? 'inherited',
-      appliedDaily: item.nextDailyUsdLimit,
-      appliedMonthly: item.nextMonthlyUsdLimit,
-      appliedUncapped: item.nextMonthlyUncapped,
-    }));
-
-    const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
-      monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
-      monthlyUncapped: orgPolicy.monthlyUncapped,
-      dailyUsdLimit: orgPolicy.dailyUsdLimit,
-      defaultMemberDailyUsdLimit: nextDailyUsdLimit,
-      defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
-      defaultMemberMonthlyUncapped: nextMonthlyUncapped,
-      updatedBy: actorEmail,
-    });
-    await services.budgetEngine.syncPolicyToRedis(savedOrgPolicy);
-
-    const updatedOps = await services.repo.upsertOpsSettings({
-      defaultUserDailyUsdLimit: nextDailyUsdLimit,
-      ...(nextMonthlyUncapped ? {} : { defaultUserMonthlyUsdLimit: nextMonthlyUsdLimit }),
-      updatedBy: actorEmail,
-    });
-    await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
-
-    const syncResult = await syncInheritedMemberAllowances(services, {
-      scopeType: 'org',
-      scopeId: org.orgId,
-      dryRun: false,
-      resetCustomOverrides: Boolean(input.resetCustomOverrides),
-      updatedBy: actorEmail,
-    });
-    await services.repo.clearPendingDeveloperDefault();
-
     const undoToken = crypto.randomUUID();
-    const undoSnapshot: DeveloperDefaultUndoSnapshot = {
-      token: undoToken,
-      createdAt: new Date().toISOString(),
-      orgId: org.orgId,
-      applied: {
-        dailyUsdLimit: nextDailyUsdLimit,
-        monthlyUsdLimit: nextMonthlyUsdLimit,
-        monthlyUncapped: nextMonthlyUncapped,
-      },
-      previous: before,
-      userSnapshots,
-    };
-    await services.repo.setLastDeveloperDefaultUndo(JSON.stringify(undoSnapshot));
+    const {
+      before,
+      savedOrgPolicy,
+      updatedOps,
+      savedUserPolicies,
+      syncPreview,
+    } = await services.repo.withTransaction(async () => {
+      await services.repo.lockBudgetPolicyScope('org', org.orgId);
+      const freshOrgPolicy =
+        (await services.repo.getBudgetPolicy('org', org.orgId)) ??
+        makeFallbackPolicy('org', org.orgId);
+      const freshOps = await services.repo.getOpsSettings();
+      const txBefore = {
+        dailyUsdLimit:
+          freshOrgPolicy.defaultMemberDailyUsdLimit !== undefined &&
+          freshOrgPolicy.defaultMemberDailyUsdLimit !== null
+            ? freshOrgPolicy.defaultMemberDailyUsdLimit
+            : freshOps.defaultUserDailyUsdLimit !== undefined
+              ? freshOps.defaultUserDailyUsdLimit
+              : DEFAULT_USER_DAILY_USD_LIMIT,
+        monthlyUsdLimit:
+          freshOrgPolicy.defaultMemberMonthlyUsdLimit ??
+          freshOps.defaultUserMonthlyUsdLimit ??
+          DEFAULT_USER_MONTHLY_USD_LIMIT,
+        monthlyUncapped: Boolean(freshOrgPolicy.defaultMemberMonthlyUncapped),
+      };
 
+      const affectedBefore = await computeAffectedOrgDefaultUsers(services, {
+        orgId: org.orgId,
+        nextDailyUsdLimit,
+        nextMonthlyUsdLimit,
+        nextMonthlyUncapped,
+        resetCustomOverrides: Boolean(input.resetCustomOverrides),
+        updatedBy: actorEmail,
+      });
+      const preview = await syncInheritedMemberAllowances(services, {
+        scopeType: 'org',
+        scopeId: org.orgId,
+        dryRun: true,
+        resetCustomOverrides: Boolean(input.resetCustomOverrides),
+        updatedBy: actorEmail,
+        overrideScopeDefaults: {
+          defaultMemberDailyUsdLimit: nextDailyUsdLimit,
+          defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
+          defaultMemberMonthlyUncapped: nextMonthlyUncapped,
+        },
+      });
+      const userSnapshots: DeveloperDefaultUserUndoSnapshot[] = affectedBefore.map((item) => ({
+        userId: item.user.userId,
+        prevDaily: item.existingPolicy ? item.existingPolicy.dailyUsdLimit : item.prevDailyUsdLimit,
+        prevMonthly: item.existingPolicy
+          ? item.existingPolicy.monthlyUncapped
+            ? 0
+            : item.existingPolicy.monthlyUsdLimit
+          : item.prevMonthlyUsdLimit,
+        prevUncapped: item.existingPolicy
+          ? Boolean(item.existingPolicy.monthlyUncapped)
+          : item.prevMonthlyUncapped,
+        prevSource: item.existingPolicy?.allowanceSource ?? 'inherited',
+        appliedDaily: item.nextDailyUsdLimit,
+        appliedMonthly: item.nextMonthlyUsdLimit,
+        appliedUncapped: item.nextMonthlyUncapped,
+      }));
+
+      const nextOrgPolicy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
+        monthlyUsdLimit: freshOrgPolicy.monthlyUsdLimit,
+        monthlyUncapped: freshOrgPolicy.monthlyUncapped,
+        dailyUsdLimit: freshOrgPolicy.dailyUsdLimit,
+        defaultMemberDailyUsdLimit: nextDailyUsdLimit,
+        defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
+        defaultMemberMonthlyUncapped: nextMonthlyUncapped,
+        updatedBy: actorEmail,
+      });
+      const nextOps = await services.repo.upsertOpsSettings({
+        defaultUserDailyUsdLimit: nextDailyUsdLimit,
+        ...(nextMonthlyUncapped ? {} : { defaultUserMonthlyUsdLimit: nextMonthlyUsdLimit }),
+        updatedBy: actorEmail,
+      });
+      const updatedUsers =
+        affectedBefore.length > 0
+          ? await services.repo.bulkUpdateDefaultAllowances(
+              affectedBefore.map((item) => ({
+                scopeId: item.user.userId,
+                monthlyUsdLimit: item.nextMonthlyUncapped ? 0 : item.nextMonthlyUsdLimit,
+                monthlyUncapped: item.nextMonthlyUncapped,
+                dailyUsdLimit: item.nextDailyUsdLimit,
+              })),
+              actorEmail,
+            )
+          : [];
+      await services.repo.clearPendingDeveloperDefault();
+
+      const undoSnapshot: DeveloperDefaultUndoSnapshot = {
+        token: undoToken,
+        createdAt: new Date().toISOString(),
+        orgId: org.orgId,
+        applied: {
+          dailyUsdLimit: nextDailyUsdLimit,
+          monthlyUsdLimit: nextMonthlyUsdLimit,
+          monthlyUncapped: nextMonthlyUncapped,
+        },
+        previous: txBefore,
+        userSnapshots,
+      };
+      await services.repo.setLastDeveloperDefaultUndo(JSON.stringify(undoSnapshot));
+
+      return {
+        before: txBefore,
+        savedOrgPolicy: nextOrgPolicy,
+        updatedOps: nextOps,
+        savedUserPolicies: updatedUsers,
+        syncPreview: preview,
+      };
+    });
+
+    await services.budgetEngine.syncPolicyToRedis(savedOrgPolicy);
+    await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
+    const REDIS_BATCH = 25;
+    for (let i = 0; i < savedUserPolicies.length; i += REDIS_BATCH) {
+      const batchIds = savedUserPolicies.slice(i, i + REDIS_BATCH).map((p) => p.scopeId);
+      const freshPolicies = await services.repo.listBudgetPoliciesByScopeIds('user', batchIds);
+      await Promise.all(
+        freshPolicies.map(async (p) => {
+          await services.budgetEngine.syncPolicyToRedis(p);
+          await syncUserKeyLimitsToLiteLlm(services, p.scopeId, p);
+        }),
+      );
+    }
     await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+
+    const syncResult = {
+      affectedCount: savedUserPolicies.length,
+      preservedCustomCount: syncPreview.preservedCustomCount,
+      preservedLowerOverrideCount: syncPreview.preservedLowerOverrideCount,
+      sampleUsers: syncPreview.sampleUsers,
+    };
 
     await recordAdminAudit(services, req, {
       action: 'budget.developer_defaults_update',
@@ -865,140 +949,181 @@ async function computeAffectedOrgDefaultUsers(
     const input = parseOrReply(UndoDeveloperDefaultsBodySchema, req.body, reply);
     if (!input) return;
 
-    const rawUndo = await services.repo.getLastDeveloperDefaultUndo();
-    if (!rawUndo) {
-      return reply.code(404).send({
-        error: 'No recent default change is available to undo.',
-        code: 'NOT_FOUND',
-      });
-    }
-    let snapshot: DeveloperDefaultUndoSnapshot;
-    try {
-      snapshot = JSON.parse(rawUndo) as DeveloperDefaultUndoSnapshot;
-    } catch {
-      await services.repo.setLastDeveloperDefaultUndo(null);
-      return reply.code(404).send({
-        error: 'No recent default change is available to undo.',
-        code: 'NOT_FOUND',
-      });
-    }
-    const expectedBuf = Buffer.from(snapshot.token ?? '');
-    const actualBuf = Buffer.from(input.undoToken);
-    if (
-      expectedBuf.length === 0 ||
-      expectedBuf.length !== actualBuf.length ||
-      !crypto.timingSafeEqual(expectedBuf, actualBuf)
-    ) {
-      return reply.code(409).send({
-        error: 'This undo token does not match the latest default change.',
-        code: 'UNDO_TOKEN_MISMATCH',
-      });
-    }
-    const createdMs = Date.parse(snapshot.createdAt);
-    if (!Number.isFinite(createdMs) || Date.now() - createdMs > UNDO_WINDOW_MS) {
-      await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
-      return reply.code(409).send({
-        error: 'This undo window expired after 24 hours.',
-        code: 'UNDO_EXPIRED',
-      });
-    }
-
-    const claimed = await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
-    if (!claimed) {
-      return reply.code(409).send({
-        error: 'This default change was already undone or superseded.',
-        code: 'UNDO_ALREADY_CONSUMED',
-      });
-    }
-
     const actorEmail = resolveActorEmail(req, 'ops-admin');
-    let orgDefaultRestored = false;
-    const orgPolicy = await services.repo.getBudgetPolicy('org', snapshot.orgId);
-    if (orgPolicy) {
-      const orgDailyMatches =
-        snapshot.applied.dailyUsdLimit === null
-          ? (orgPolicy.defaultMemberDailyUsdLimit ?? null) === null
-          : orgPolicy.defaultMemberDailyUsdLimit !== null &&
-            orgPolicy.defaultMemberDailyUsdLimit !== undefined &&
-            Math.abs(orgPolicy.defaultMemberDailyUsdLimit - snapshot.applied.dailyUsdLimit) < 1e-6;
-      const orgUncappedMatches =
-        Boolean(orgPolicy.defaultMemberMonthlyUncapped) === Boolean(snapshot.applied.monthlyUncapped);
-      const orgMonthlyMatches = snapshot.applied.monthlyUncapped
-        ? orgUncappedMatches
-        : orgUncappedMatches &&
-          Math.abs((orgPolicy.defaultMemberMonthlyUsdLimit ?? 0) - snapshot.applied.monthlyUsdLimit) < 1e-6;
-      if (orgDailyMatches && orgMonthlyMatches) {
-        const restoredOrg = await services.repo.upsertBudgetPolicy('org', snapshot.orgId, {
-          monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
-          monthlyUncapped: orgPolicy.monthlyUncapped,
-          dailyUsdLimit: orgPolicy.dailyUsdLimit,
-          defaultMemberDailyUsdLimit: snapshot.previous.dailyUsdLimit,
-          defaultMemberMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit,
-          defaultMemberMonthlyUncapped: snapshot.previous.monthlyUncapped,
-          updatedBy: actorEmail,
-        });
-        await services.budgetEngine.syncPolicyToRedis(restoredOrg);
-        const restoredOps = await services.repo.upsertOpsSettings({
-          defaultUserDailyUsdLimit: snapshot.previous.dailyUsdLimit,
-          ...(snapshot.previous.monthlyUncapped
-            ? {}
-            : { defaultUserMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit }),
-          updatedBy: actorEmail,
-        });
-        await services.budgetEngine.syncOpsSettingsToRedis(restoredOps);
-        orgDefaultRestored = true;
+    const undoTxResult = await services.repo.withTransaction(async () => {
+      const rawUndo = await services.repo.getLastDeveloperDefaultUndo();
+      if (!rawUndo) {
+        return {
+          ok: false as const,
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          error: 'No recent default change is available to undo.',
+        };
       }
+      let snapshot: DeveloperDefaultUndoSnapshot;
+      try {
+        snapshot = JSON.parse(rawUndo) as DeveloperDefaultUndoSnapshot;
+      } catch {
+        await services.repo.setLastDeveloperDefaultUndo(null);
+        return {
+          ok: false as const,
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          error: 'No recent default change is available to undo.',
+        };
+      }
+      const expectedBuf = Buffer.from(snapshot.token ?? '');
+      const actualBuf = Buffer.from(input.undoToken);
+      if (
+        expectedBuf.length === 0 ||
+        expectedBuf.length !== actualBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        return {
+          ok: false as const,
+          statusCode: 409,
+          code: 'UNDO_TOKEN_MISMATCH',
+          error: 'This undo token does not match the latest default change.',
+        };
+      }
+      const createdMs = Date.parse(snapshot.createdAt);
+      if (!Number.isFinite(createdMs) || Date.now() - createdMs > UNDO_WINDOW_MS) {
+        await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
+        return {
+          ok: false as const,
+          statusCode: 409,
+          code: 'UNDO_EXPIRED',
+          error: 'This undo window expired after 24 hours.',
+        };
+      }
+
+      const claimed = await services.repo.claimLastDeveloperDefaultUndo(rawUndo);
+      if (!claimed) {
+        return {
+          ok: false as const,
+          statusCode: 409,
+          code: 'UNDO_ALREADY_CONSUMED',
+          error: 'This default change was already undone or superseded.',
+        };
+      }
+
+      await services.repo.lockBudgetPolicyScope('org', snapshot.orgId);
+      let orgDefaultRestored = false;
+      let restoredOrg: BudgetPolicy | null = null;
+      let restoredOps: Awaited<ReturnType<AppServices['repo']['upsertOpsSettings']>> | null = null;
+      const orgPolicy = await services.repo.getBudgetPolicy('org', snapshot.orgId);
+      if (orgPolicy) {
+        const orgDailyMatches =
+          snapshot.applied.dailyUsdLimit === null
+            ? (orgPolicy.defaultMemberDailyUsdLimit ?? null) === null
+            : orgPolicy.defaultMemberDailyUsdLimit !== null &&
+              orgPolicy.defaultMemberDailyUsdLimit !== undefined &&
+              Math.abs(orgPolicy.defaultMemberDailyUsdLimit - snapshot.applied.dailyUsdLimit) < 1e-6;
+        const orgUncappedMatches =
+          Boolean(orgPolicy.defaultMemberMonthlyUncapped) === Boolean(snapshot.applied.monthlyUncapped);
+        const orgMonthlyMatches = snapshot.applied.monthlyUncapped
+          ? orgUncappedMatches
+          : orgUncappedMatches &&
+            Math.abs((orgPolicy.defaultMemberMonthlyUsdLimit ?? 0) - snapshot.applied.monthlyUsdLimit) < 1e-6;
+        if (orgDailyMatches && orgMonthlyMatches) {
+          restoredOrg = await services.repo.upsertBudgetPolicy('org', snapshot.orgId, {
+            monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+            monthlyUncapped: orgPolicy.monthlyUncapped,
+            dailyUsdLimit: orgPolicy.dailyUsdLimit,
+            defaultMemberDailyUsdLimit: snapshot.previous.dailyUsdLimit,
+            defaultMemberMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit,
+            defaultMemberMonthlyUncapped: snapshot.previous.monthlyUncapped,
+            updatedBy: actorEmail,
+          });
+          restoredOps = await services.repo.upsertOpsSettings({
+            defaultUserDailyUsdLimit: snapshot.previous.dailyUsdLimit,
+            ...(snapshot.previous.monthlyUncapped
+              ? {}
+              : { defaultUserMonthlyUsdLimit: snapshot.previous.monthlyUsdLimit }),
+            updatedBy: actorEmail,
+          });
+          orgDefaultRestored = true;
+        }
+      }
+
+      const sortedSnapshots = [...snapshot.userSnapshots].sort((a, b) =>
+        a.userId.localeCompare(b.userId),
+      );
+      let restoredCount = 0;
+      let skippedChangedCount = 0;
+      const restoredPolicies: BudgetPolicy[] = [];
+      for (const snap of sortedSnapshots) {
+        await services.repo.lockBudgetPolicyScope('user', snap.userId);
+        const cur = await services.repo.getBudgetPolicy('user', snap.userId);
+        if (
+          !cur ||
+          (cur.allowanceSource ?? 'inherited') !== 'inherited' ||
+          !allowanceValuesMatch(cur, {
+            dailyUsdLimit: snap.appliedDaily,
+            monthlyUsdLimit: snap.appliedMonthly,
+            monthlyUncapped: snap.appliedUncapped,
+          })
+        ) {
+          skippedChangedCount += 1;
+          continue;
+        }
+        // Update ONLY allowance columns inside the locked tx so concurrent top-ups,
+        // rate limits, and model allowlists remain intact.
+        const restored = await services.repo.upsertBudgetPolicy('user', snap.userId, {
+          monthlyUsdLimit: snap.prevUncapped ? 0 : snap.prevMonthly,
+          monthlyUncapped: snap.prevUncapped,
+          dailyUsdLimit: snap.prevDaily,
+          allowanceSource: snap.prevSource,
+          updatedBy: actorEmail,
+        });
+        restoredPolicies.push(restored);
+        restoredCount += 1;
+      }
+
+      return {
+        ok: true as const,
+        snapshot,
+        orgDefaultRestored,
+        restoredOrg,
+        restoredOps,
+        restoredPolicies,
+        restoredCount,
+        skippedChangedCount,
+      };
+    });
+
+    if (!undoTxResult.ok) {
+      return reply.code(undoTxResult.statusCode).send({
+        error: undoTxResult.error,
+        code: undoTxResult.code,
+      });
     }
 
-    const userIds = snapshot.userSnapshots.map((s) => s.userId);
-    const currentPolicies =
-      userIds.length > 0 ? await services.repo.listBudgetPoliciesByScopeIds('user', userIds) : [];
-    const currentById = new Map(currentPolicies.map((p) => [p.scopeId, p]));
+    const {
+      snapshot,
+      orgDefaultRestored,
+      restoredOrg,
+      restoredOps,
+      restoredPolicies,
+      restoredCount,
+      skippedChangedCount,
+    } = undoTxResult;
 
-    let restoredCount = 0;
-    let skippedChangedCount = 0;
-    const restoredPolicies: BudgetPolicy[] = [];
-    for (const snap of snapshot.userSnapshots) {
-      const cur = currentById.get(snap.userId);
-      if (
-        !cur ||
-        !allowanceValuesMatch(cur, {
-          dailyUsdLimit: snap.appliedDaily,
-          monthlyUsdLimit: snap.appliedMonthly,
-          monthlyUncapped: snap.appliedUncapped,
-        })
-      ) {
-        skippedChangedCount += 1;
-        continue;
-      }
-      const restored = await services.repo.upsertBudgetPolicy('user', snap.userId, {
-        monthlyUsdLimit: snap.prevUncapped ? 0 : snap.prevMonthly,
-        monthlyUncapped: snap.prevUncapped,
-        dailyUsdLimit: snap.prevDaily,
-        allowanceSource: snap.prevSource,
-        alertPct1: cur.alertPct1,
-        alertPct2: cur.alertPct2,
-        downgradePct: cur.downgradePct,
-        hardStopPct: cur.hardStopPct,
-        downgradeMap: cur.downgradeMap,
-        tempTopupUsd: cur.tempTopupUsd,
-        tempTopupExpiresAt: cur.tempTopupExpiresAt,
-        activeTopupGrants: cur.activeTopupGrants,
-        resetTimezone: cur.resetTimezone,
-        tpmLimit: cur.tpmLimit ?? null,
-        rpmLimit: cur.rpmLimit ?? null,
-        maxParallelRequests: cur.maxParallelRequests ?? null,
-        allowedModelIds: cur.allowedModelIds ?? null,
-        updatedBy: actorEmail,
-      });
-      restoredPolicies.push(restored);
-      restoredCount += 1;
+    if (restoredOrg) {
+      await services.budgetEngine.syncPolicyToRedis(restoredOrg);
+    }
+    if (restoredOps) {
+      await services.budgetEngine.syncOpsSettingsToRedis(restoredOps);
     }
 
     const REDIS_BATCH = 25;
     for (let i = 0; i < restoredPolicies.length; i += REDIS_BATCH) {
+      const batch = restoredPolicies.slice(i, i + REDIS_BATCH);
       await Promise.all(
-        restoredPolicies.slice(i, i + REDIS_BATCH).map((p) => services.budgetEngine.syncPolicyToRedis(p)),
+        batch.map(async (p) => {
+          await services.budgetEngine.syncPolicyToRedis(p);
+          await syncUserKeyLimitsToLiteLlm(services, p.scopeId, p);
+        }),
       );
     }
 
@@ -1143,23 +1268,37 @@ async function computeAffectedOrgDefaultUsers(
       return !scopeRes.scopeId || u.orgId === scopeRes.scopeId;
     });
 
-    const visibleTeams = teams.filter((t) => {
-      if (scopeRes.scopeType === 'user') {
-        const u = userById.get(scopeRes.scopeId);
-        return Boolean(u && t.teamId === u.teamId);
+    const canSeePoolTier = (tier: 'org' | 'bu' | 'team'): boolean => {
+      if (!authUser) return true;
+      if (
+        authUser.role === 'org_admin' ||
+        authUser.role === 'finops_viewer' ||
+        authUser.role === 'security_auditor'
+      ) {
+        return true;
       }
+      if (authUser.role === 'bu_admin') return tier === 'bu' || tier === 'team';
+      if (authUser.role === 'team_manager') return tier === 'team';
+      return false;
+    };
+
+    const visibleTeams = teams.filter((t) => {
+      if (!canSeePoolTier('team')) return false;
+      if (scopeRes.scopeType === 'user') return false;
       if (scopeRes.scopeType === 'team') return t.teamId === scopeRes.scopeId;
       if (scopeRes.scopeType === 'bu') return t.buId === scopeRes.scopeId;
       return !scopeRes.scopeId || t.orgId === scopeRes.scopeId;
     });
 
     const visibleBus = bus.filter((b) => {
+      if (!canSeePoolTier('bu')) return false;
       if (scopeRes.scopeType === 'team' || scopeRes.scopeType === 'user') return false;
       if (scopeRes.scopeType === 'bu') return b.buId === scopeRes.scopeId;
       return !scopeRes.scopeId || b.orgId === scopeRes.scopeId;
     });
 
     const visibleOrgs = orgs.filter((o) => {
+      if (!canSeePoolTier('org')) return false;
       if (scopeRes.scopeType !== 'org') return false;
       return !scopeRes.scopeId || o.orgId === scopeRes.scopeId;
     });
@@ -1355,22 +1494,23 @@ async function computeAffectedOrgDefaultUsers(
       if (!metrics) return;
       if (!query.includeHealthy && metrics.status === 'healthy') return;
       const pending = pendingByScopeKey.get(`${scopeType}:${scopeId}`);
+      const redactPool = !canSeePoolTier(scopeType);
       pools.push({
         scopeType,
         scopeId,
         scopeName,
         parentName,
         status: metrics.status,
-        monthlySpendUsd: metrics.monthlySpendUsd,
-        inflightUsd: metrics.inflightUsd,
-        effectiveLimitUsd: metrics.effectiveLimitUsd,
+        monthlySpendUsd: redactPool ? 0 : metrics.monthlySpendUsd,
+        inflightUsd: redactPool ? 0 : metrics.inflightUsd,
+        effectiveLimitUsd: redactPool ? 0 : metrics.effectiveLimitUsd,
         monthlyUncapped: Boolean(metrics.monthlyUncapped),
-        utilizationPct: metrics.utilizationPct,
-        activeTopupUsd: metrics.activeTopupUsd,
-        topupExpiresAt: metrics.topupExpiresAt,
+        utilizationPct: redactPool ? 0 : metrics.utilizationPct,
+        activeTopupUsd: redactPool ? 0 : metrics.activeTopupUsd,
+        topupExpiresAt: redactPool ? null : metrics.topupExpiresAt,
         affectedUserCount,
-        pendingRequestId: pending?.requestId ?? null,
-        pendingRequestedUsd: pending?.requestedUsd ?? null,
+        pendingRequestId: redactPool ? null : (pending?.requestId ?? null),
+        pendingRequestedUsd: redactPool ? null : (pending?.requestedUsd ?? null),
       });
     };
 
@@ -1496,13 +1636,19 @@ async function computeAffectedOrgDefaultUsers(
         limitingScopePct = metrics.monthlyUncapped ? null : metrics.utilizationPct;
       } else if (limitingScope === 'team_monthly') {
         limitingScopeName = teamName;
-        limitingScopePct = teamMetricsById.get(u.teamId)?.utilizationPct ?? null;
+        limitingScopePct = canSeePoolTier('team')
+          ? (teamMetricsById.get(u.teamId)?.utilizationPct ?? null)
+          : null;
       } else if (limitingScope === 'bu_monthly') {
         limitingScopeName = buName;
-        limitingScopePct = buMetricsById.get(u.buId)?.utilizationPct ?? null;
+        limitingScopePct = canSeePoolTier('bu')
+          ? (buMetricsById.get(u.buId)?.utilizationPct ?? null)
+          : null;
       } else if (limitingScope === 'org_monthly') {
         limitingScopeName = orgName;
-        limitingScopePct = orgMetricsById.get(u.orgId)?.utilizationPct ?? null;
+        limitingScopePct = canSeePoolTier('org')
+          ? (orgMetricsById.get(u.orgId)?.utilizationPct ?? null)
+          : null;
       }
 
       let lastBlockCategory: LiveCapUserEntry['lastBlockCategory'] = null;

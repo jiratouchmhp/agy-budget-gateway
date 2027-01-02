@@ -14,8 +14,10 @@ import {
   type TestEmailResponse,
   type TopUpRequest,
 } from '@agy/shared';
+import type { AppConfig } from '../config.js';
 import type { AppServices } from '../routes/context.js';
-import { assertSafeModelApiBaseWithDns } from './modelOnboardingService.js';
+import { SsrfGuardError, safeFetchPublicHttps } from './ssrfGuard.js';
+import { resolveMfaEncryptionKeys } from './totp.js';
 
 export type AlertCategory =
   | 'budget_threshold'
@@ -26,7 +28,97 @@ export type AlertCategory =
 export type AlertSeverity = 'info' | 'warning' | 'critical';
 
 type DispatchLog = Pick<FastifyBaseLogger, 'info' | 'warn' | 'error'>;
-type DispatchServices = Pick<AppServices, 'repo' | 'config'>;
+type DispatchServices = Pick<AppServices, 'repo' | 'config'> & { sessionSecret?: string };
+
+const NATIVE_FETCH: typeof fetch | undefined =
+  typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
+
+const WEBHOOK_ENC_PREFIX = 'enc:wh:v1:';
+const WEBHOOK_HKDF_SALT = Buffer.from('agy-webhook-aes256gcm-salt-v1', 'utf8');
+const WEBHOOK_HKDF_INFO = Buffer.from('agy-webhook-url-at-rest-key', 'utf8');
+const WEBHOOK_AAD = Buffer.from('agy-ops-webhook-url-v1', 'utf8');
+const MAX_SMTP_BUFFER_BYTES = 64 * 1024;
+const MAX_WEBHOOK_RESPONSE_BYTES = 1 * 1024 * 1024;
+
+function deriveWebhookAesKey(secretKey: string): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync('sha256', Buffer.from(secretKey, 'utf8'), WEBHOOK_HKDF_SALT, WEBHOOK_HKDF_INFO, 32),
+  );
+}
+
+/** Returns true when a stored webhook URL is encrypted in the `enc:wh:v1:` envelope. */
+export function isEncryptedWebhookUrl(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.trim().startsWith(WEBHOOK_ENC_PREFIX);
+}
+
+/**
+ * Encrypts a webhook URL at rest with AES-256-GCM using a key derived from
+ * `MFA_ENCRYPTION_KEY` (preferred) or `sessionSecret` via `resolveMfaEncryptionKeys`.
+ * Preserves case sensitivity (unlike Base32 TOTP helpers) and returns plaintext unchanged
+ * only when no encryption key is configured.
+ */
+export function encryptWebhookUrl(
+  rawUrl: string | null | undefined,
+  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  sessionSecret: string,
+): string | null {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith(WEBHOOK_ENC_PREFIX)) return trimmed;
+  const { primaryKey } = resolveMfaEncryptionKeys(config, sessionSecret);
+  if (!primaryKey) return trimmed;
+  const key = deriveWebhookAesKey(primaryKey);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(WEBHOOK_AAD);
+  const ciphertext = Buffer.concat([cipher.update(trimmed, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${WEBHOOK_ENC_PREFIX}${iv.toString('base64url')}:${authTag.toString('base64url')}:${ciphertext.toString('base64url')}`;
+}
+
+/**
+ * Decrypts a stored `enc:wh:v1:` webhook URL with dual-key fallback (`MFA_ENCRYPTION_KEY` ->
+ * `sessionSecret`), and transparently returns legacy plaintext URLs as-is.
+ * Returns `null` if empty or if ciphertext fails authentication under all keys.
+ */
+export function decryptWebhookUrl(
+  stored: string | null | undefined,
+  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  sessionSecret?: string,
+): string | null {
+  const trimmed = (stored ?? '').trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith(WEBHOOK_ENC_PREFIX)) return trimmed;
+  const parts = trimmed.slice(WEBHOOK_ENC_PREFIX.length).split(':');
+  if (parts.length !== 3) return null;
+  let iv: Buffer;
+  let authTag: Buffer;
+  let ciphertext: Buffer;
+  try {
+    iv = Buffer.from(parts[0]!, 'base64url');
+    authTag = Buffer.from(parts[1]!, 'base64url');
+    ciphertext = Buffer.from(parts[2]!, 'base64url');
+  } catch {
+    return null;
+  }
+  if (iv.length !== 12 || authTag.length !== 16 || ciphertext.length === 0) return null;
+  const { primaryKey, fallbackKeys } = resolveMfaEncryptionKeys(config, sessionSecret ?? '');
+  const candidates = [primaryKey, ...fallbackKeys].filter((k) => k.length > 0);
+  for (const candidate of candidates) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', deriveWebhookAesKey(candidate), iv);
+      decipher.setAAD(WEBHOOK_AAD);
+      decipher.setAuthTag(authTag);
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
+        .toString('utf8')
+        .trim();
+      if (plaintext) return plaintext;
+    } catch {
+      // Try next rotation key
+    }
+  }
+  return null;
+}
 
 export interface AlertDispatchInput {
   category: AlertCategory;
@@ -91,6 +183,7 @@ export function normalizeAlertChannel(channel: string): string {
 const PERMANENT_DELIVERY_REASONS = new Set([
   'unsafe_webhook_url',
   'unsafe_webhook_dns',
+  'unsafe_webhook_redirect',
   'email_transport_unconfigured',
   'invalid_url',
 ]);
@@ -339,12 +432,15 @@ class SmtpReplyError extends Error {
   }
 }
 
-function tlsOptionsForHost(host: string, checkCertificate: boolean): tls.ConnectionOptions {
+function tlsOptionsForHost(host: string): tls.ConnectionOptions {
+  const isProd = (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+  const allowInsecureInNonProd =
+    !isProd && process.env.SMTP_TLS_REJECT_UNAUTHORIZED === 'false';
   return {
     // A certificate name check needs a host name. Node rejects IP addresses here.
     ...(net.isIP(host) ? {} : { servername: host }),
-    rejectUnauthorized:
-      checkCertificate && process.env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false',
+    // Always verify server TLS certificates even when SMTP auth is absent; never allow opt-out in production.
+    rejectUnauthorized: !allowInsecureInNonProd,
   };
 }
 
@@ -375,6 +471,10 @@ class SmtpSession {
 
   private readonly onData = (chunk: Buffer): void => {
     this.buffer += chunk.toString('utf8');
+    if (Buffer.byteLength(this.buffer, 'utf8') > MAX_SMTP_BUFFER_BYTES) {
+      this.close(new Error('The mail server sent an excessively large response'));
+      return;
+    }
     let end = this.buffer.indexOf('\n');
     while (end !== -1) {
       const line = this.buffer.slice(0, end).replace(/\r$/, '');
@@ -433,14 +533,14 @@ class SmtpSession {
     return reply;
   }
 
-  public async startTls(host: string, checkCertificate: boolean): Promise<void> {
+  public async startTls(host: string): Promise<void> {
     const plain = this.socket;
     plain.off('data', this.onData);
     plain.off('timeout', this.onTimeout);
     plain.setTimeout(0);
     // Anything the server said before encryption started could have been added by someone else.
     this.replies.length = 0;
-    const secure = tls.connect({ ...tlsOptionsForHost(host, checkCertificate), socket: plain });
+    const secure = tls.connect({ ...tlsOptionsForHost(host), socket: plain });
     this.listenTo(secure);
     await new Promise<void>((resolve, reject) => {
       this.reader = { resolve: () => reject(new Error('Unexpected answer during encryption')), reject };
@@ -481,12 +581,13 @@ function encodeHeaderText(raw: string): string {
 }
 
 function buildMailData(from: string, to: string[], message: SmtpMessage): string {
+  const normalizedText = message.text.replace(/\r\n?/g, '\n');
   const plainBody =
-    /^[\x09\x0a\x0d\x20-\x7e]*$/.test(message.text) &&
-    message.text.split('\n').every((line) => line.length <= 900);
+    /^[\x09\x0a\x20-\x7e]*$/.test(normalizedText) &&
+    normalizedText.split('\n').every((line) => line.length <= 900);
   const body = plainBody
-    ? message.text.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..')
-    : (Buffer.from(message.text, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n');
+    ? normalizedText.replace(/\n/g, '\r\n').replace(/^\./gm, '..')
+    : (Buffer.from(normalizedText, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n');
   return [
     `From: <${from}>`,
     `To: ${to.map((address) => `<${address}>`).join(',\r\n ')}`,
@@ -539,16 +640,14 @@ export async function sendSmtpMail(
     throw new Error('There is no valid recipient address');
   }
 
-  // A company relay without a sign-in often has a self-made certificate. Refusing it would gain
-  // nothing, because the same relay without any encryption is accepted. A password needs more.
+  // Always verify TLS certificates whenever TLS/STARTTLS is active, regardless of SMTP auth.
   const login = config.user && config.pass ? { user: config.user, pass: config.pass } : null;
-  const checkCertificate = login !== null;
 
   const socket = config.secure
     ? tls.connect({
         host: config.host,
         port: config.port,
-        ...tlsOptionsForHost(config.host, checkCertificate),
+        ...tlsOptionsForHost(config.host),
       })
     : net.createConnection({ host: config.host, port: config.port });
   const session = new SmtpSession(socket, config.timeoutMs ?? SMTP_ANSWER_TIMEOUT_MS);
@@ -566,8 +665,15 @@ export async function sendSmtpMail(
     let features = (await session.command(hello, 250)).text;
     if (!session.encrypted && /^STARTTLS\b/im.test(features)) {
       await session.command('STARTTLS', 220);
-      await session.startTls(config.host, checkCertificate);
+      await session.startTls(config.host);
       features = (await session.command(hello, 250)).text;
+    }
+
+    const isProd = (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+    if (!session.encrypted && !isLoopbackHost(config.host) && isProd) {
+      throw new Error(
+        'The mail server does not offer an encrypted connection (TLS/STARTTLS is required in production)',
+      );
     }
 
     if (login) {
@@ -659,7 +765,7 @@ async function sendEmail(
   setup: Exclude<EmailSetup, { transport: 'none' }>,
   recipients: string[],
   input: AlertDispatchInput,
-  options: { fetchImpl: typeof fetch; log?: DispatchLog; isolateRecipients?: boolean },
+  options: { fetchImpl?: typeof fetch; log?: DispatchLog; isolateRecipients?: boolean },
 ): Promise<EmailResult> {
   if (options.isolateRecipients && recipients.length > 1) {
     const accepted: string[] = [];
@@ -945,7 +1051,7 @@ export async function sendTestEmail(
         'This is a test. If you can read it, budget and spend alerts can reach this address.\n\n' +
         `Sent from ${consoleLink(services, opsSettings)}`,
     },
-    { fetchImpl: options.fetchImpl ?? fetch, log: options.log },
+    { fetchImpl: options.fetchImpl, log: options.log },
   );
 
   if (result.accepted.length === 0) {
@@ -1113,7 +1219,7 @@ export async function describeAlertDelivery(
 // ---------------------------------------------------------------------------
 
 async function postJsonWebhook(params: {
-  fetchImpl: typeof fetch;
+  fetchImpl?: typeof fetch;
   channel: AlertChannelResult['channel'];
   url: string;
   payload: unknown;
@@ -1129,29 +1235,32 @@ async function postJsonWebhook(params: {
     );
     return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_url' };
   }
-  const dnsSafe = await assertSafeModelApiBaseWithDns(params.url, {
-    allowPrivateVpc: false,
-    allowedPrivateHosts: [],
-    skipDnsLookup: process.env.NODE_ENV === 'test',
-  });
-  if (!dnsSafe.ok) {
-    logWarn(
-      params.log,
-      { channel: params.channel, category: params.category, err: dnsSafe.error },
-      'Alert webhook blocked by SSRF DNS resolution policy',
-    );
-    return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_dns' };
-  }
+  const isTestEnv = process.env.NODE_ENV === 'test';
+  const resolvedFetchImpl =
+    params.fetchImpl ??
+    (isTestEnv && typeof globalThis.fetch === 'function' && globalThis.fetch !== NATIVE_FETCH
+      ? globalThis.fetch
+      : undefined);
   try {
-    const res = await params.fetchImpl(params.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(params.headers ?? {}),
+    const res = await safeFetchPublicHttps(
+      params.url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(params.headers ?? {}),
+        },
+        body: JSON.stringify(params.payload),
       },
-      body: JSON.stringify(params.payload),
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
-    });
+      {
+        label: `${params.channel} webhook`,
+        timeoutMs: WEBHOOK_TIMEOUT_MS,
+        maxBytes: MAX_WEBHOOK_RESPONSE_BYTES,
+        redirect: 'error',
+        skipDnsLookup: isTestEnv,
+        fetchImpl: resolvedFetchImpl,
+      },
+    );
     if (!res.ok) {
       logWarn(
         params.log,
@@ -1167,6 +1276,24 @@ async function postJsonWebhook(params: {
     }
     return { channel: params.channel, status: 'sent', statusCode: res.status };
   } catch (err) {
+    if (err instanceof SsrfGuardError) {
+      if (err.code === 'SSRF_BLOCKED') {
+        logWarn(
+          params.log,
+          { channel: params.channel, category: params.category, err: err.message },
+          'Alert webhook blocked by SSRF DNS resolution policy',
+        );
+        return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_dns' };
+      }
+      if (err.code === 'SSRF_REDIRECT_BLOCKED') {
+        logWarn(
+          params.log,
+          { channel: params.channel, category: params.category, err: err.message },
+          'Alert webhook redirect blocked by SSRF policy',
+        );
+        return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_redirect' };
+      }
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     logWarn(
       params.log,
@@ -1187,7 +1314,7 @@ export async function dispatchAlert(
   input: AlertDispatchInput,
   options: AlertDispatchOptions = {},
 ): Promise<AlertDispatchResult> {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = options.fetchImpl;
   const env = options.env ?? process.env;
   const log = options.log;
   const channels: AlertChannelResult[] = [];
@@ -1233,8 +1360,9 @@ export async function dispatchAlert(
   const deliveries: Array<Promise<AlertChannelResult>> = [];
   const themeColor = input.themeColor ?? themeColorForSeverity(input.severity);
 
-  // 1. Slack incoming webhook
-  const slackUrl = (opsSettings.slackWebhookUrl ?? '').trim();
+  // 1. Slack incoming webhook (decrypts enc:wh:v1: envelopes with transparent plaintext fallback)
+  const slackUrl =
+    decryptWebhookUrl(opsSettings.slackWebhookUrl, services.config, services.sessionSecret) ?? '';
   if (slackUrl) {
     if (alreadyDelivered.has('slack')) {
       channels.push({ channel: 'slack', status: 'skipped', reason: 'already_delivered' });
@@ -1253,7 +1381,8 @@ export async function dispatchAlert(
   }
 
   // 2. Microsoft Teams MessageCard webhook
-  const teamsUrl = (opsSettings.teamsWebhookUrl ?? '').trim();
+  const teamsUrl =
+    decryptWebhookUrl(opsSettings.teamsWebhookUrl, services.config, services.sessionSecret) ?? '';
   if (teamsUrl) {
     if (alreadyDelivered.has('teams')) {
       channels.push({ channel: 'teams', status: 'skipped', reason: 'already_delivered' });

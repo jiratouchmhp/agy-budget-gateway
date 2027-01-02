@@ -697,6 +697,51 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       });
     }
 
+    const suppliedApiKey = input.apiKey?.trim() || '';
+    if (suppliedApiKey) {
+      const issuedKey = await services.repo.getIssuedKeyByHash(hashVirtualKey(suppliedApiKey));
+      if (!issuedKey) {
+        return reply.code(401).send({
+          error: 'Invalid enterprise virtual API key.',
+          code: 'INVALID_API_KEY',
+        });
+      }
+      if (issuedKey.revokedAt !== null) {
+        return reply.code(401).send({
+          error: `Virtual API key was revoked (${issuedKey.revokedReason ?? 'revoked'}).`,
+          code: 'KEY_REVOKED',
+        });
+      }
+      if (Date.parse(issuedKey.expiresAt) <= Date.now()) {
+        return reply.code(401).send({
+          error: 'Virtual API key has expired.',
+          code: 'KEY_EXPIRED',
+        });
+      }
+      if (issuedKey.userId !== user.userId) {
+        return reply.code(403).send({
+          error: 'Supplied API key does not belong to the target user.',
+          code: 'API_KEY_OWNER_MISMATCH',
+        });
+      }
+      if (authUser) {
+        const keyOwner = await services.repo.getUser(issuedKey.userId);
+        if (!keyOwner || keyOwner.status !== 'active') {
+          return reply.code(401).send({
+            error: 'Supplied API key owner is inactive.',
+            code: 'USER_REVOKED',
+          });
+        }
+        const keyScopeCheck = checkSimulatorCallerScope(authUser, keyOwner);
+        if (!keyScopeCheck.allowed) {
+          return reply.code(403).send({
+            error: keyScopeCheck.error,
+            code: keyScopeCheck.code,
+          });
+        }
+      }
+    }
+
     const requestedModel = resolveModelAlias(input.modelId);
     const requestedCatalogForSim = await services.repo.getModel(requestedModel);
     const simVisibility = await checkGatewayModelVisibility(
@@ -720,7 +765,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       const callStartedIso = new Date().toISOString();
       const preScopes = await services.budgetEngine.getUserScopeSnapshots(user);
 
-      let apiKeyToUse = input.apiKey?.trim() || '';
+      let apiKeyToUse = suppliedApiKey;
       let ephemeralKeyHash: string | null = null;
       if (!apiKeyToUse) {
         const tempKey = await services.litellmClient.generateKey({
@@ -925,8 +970,8 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       method: 'POST',
       url: `/gateway/v1beta/models/${encodeURIComponent(input.modelId)}:generateContent`,
       headers: {
-        ...(input.apiKey
-          ? { authorization: `Bearer ${input.apiKey}` }
+        ...(suppliedApiKey
+          ? { authorization: `Bearer ${suppliedApiKey}` }
           : { 'x-agy-simulate-user-id': targetUserId }),
         'x-agy-client-surface': input.clientSurface || 'simulator',
         'x-agy-audit-is-test': 'true',

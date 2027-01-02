@@ -233,17 +233,64 @@ export function planEvalRecheck(
   return { caseUpdates, trialIds: [...trialIds] };
 }
 
-/** The person a run's keys belong to, or null when that person lost access. */
+const PAT_SYNTHETIC_EMAIL_RE = /^pat-([A-Za-z0-9._-]+)@api-token\.local$/i;
+
+function isAllowlistedOrgAdminServiceAccount(
+  services: AppServices,
+  email: string,
+): boolean {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  const allowlist = services.config.oidcAllowedServiceAccounts ?? [];
+  return allowlist.some((entry) => entry.trim().toLowerCase() === normalized);
+}
+
+/**
+ * The person a run's keys belong to, or null when that person lost access.
+ * - Resolves enrolled human creators directly (must be `active`).
+ * - Resolves PAT synthetic emails (`pat-<tokenId>@api-token.local`) strictly to the active PAT's
+ *   `ownerUserId` (must also be `active`).
+ * - Fails closed (`null`) for missing, deleted, or inactive creators — never escalates to
+ *   `org_admin` except for explicitly configured `OIDC_ALLOWED_SERVICE_ACCOUNTS` principals.
+ */
 export async function resolveRunKeyUser(services: AppServices, run: EvalRun): Promise<User | null> {
-  const creator = await services.repo.getUserByEmail(run.createdBy);
+  const rawCreator = (run.createdBy ?? '').trim();
+  if (!rawCreator) return null;
+
+  const creator = await services.repo.getUserByEmail(rawCreator);
   if (creator) return creator.status === 'active' ? creator : null;
-  // Service accounts have no user record, so their runs use an administrator's.
-  const [admin] = await services.repo.listUsers({
-    status: 'active',
-    sortBy: 'role_asc',
-    limit: 1,
-  });
-  return admin?.role === 'org_admin' ? admin : null;
+
+  const patMatch = PAT_SYNTHETIC_EMAIL_RE.exec(rawCreator);
+  if (patMatch) {
+    const tokenId = patMatch[1]!;
+    const pat = await services.repo.getAdminApiTokenById(tokenId).catch(() => null);
+    if (!pat || pat.status !== 'active' || !pat.ownerUserId) {
+      return null;
+    }
+    if (pat.expiresAt && Date.parse(pat.expiresAt) <= Date.now()) {
+      return null;
+    }
+    const owner = await services.repo.getUser(pat.ownerUserId).catch(() => null);
+    return owner && owner.status === 'active' ? owner : null;
+  }
+
+  if (isAllowlistedOrgAdminServiceAccount(services, rawCreator)) {
+    const [admin] = await services.repo.listUsers({
+      status: 'active',
+      sortBy: 'role_asc',
+      limit: 1,
+    });
+    return admin?.role === 'org_admin' ? admin : null;
+  }
+
+  return null;
+}
+
+export interface IssueTrialKeyOptions {
+  /** Hard USD budget ceiling for this single attempt (clamped >= $0.01). */
+  maxBudgetUsd: number;
+  /** Restricts the LiteLLM virtual key strictly to these model IDs (e.g. `[trial.modelId]`). */
+  models: readonly string[];
 }
 
 /** A key for one attempt. The attempt's ID is in the alias so it can be found and revoked. */
@@ -251,13 +298,25 @@ export async function issueTrialKey(
   services: AppServices,
   user: User,
   trialId: string,
+  options?: IssueTrialKeyOptions,
 ): Promise<string> {
   const alias = `ops-eval-${trialId}-${crypto.randomBytes(4).toString('hex')}`;
+  const rawBudget = options?.maxBudgetUsd;
+  const maxBudgetUsd =
+    typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget > 0
+      ? Math.max(0.01, Number(rawBudget.toFixed(6)))
+      : EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  const models =
+    options?.models && options.models.length > 0
+      ? Array.from(new Set(options.models.map((m) => m.trim()).filter(Boolean)))
+      : undefined;
   const key = await services.litellmClient.generateKey({
     user,
     alias,
     authPhase: 'eval_runner',
     durationSeconds: EVAL_KEY_TTL_SECONDS,
+    maxBudgetUsd,
+    ...(models && models.length > 0 ? { models } : {}),
   });
   try {
     await services.repo.createIssuedKey({
@@ -269,7 +328,16 @@ export async function issueTrialKey(
       expiresAt: key.expiresAt,
     });
   } catch (err) {
-    await services.litellmClient.deleteKey(key.keyHash).catch(() => {});
+    await services.litellmClient.deleteKey(key.keyHash).catch(async (delErr) => {
+      await services.repo
+        .enqueueRevocationOutbox({
+          kind: 'litellm_delete_key',
+          targetId: key.keyHash,
+          payload: { keyHash: key.keyHash, alias, trialId, reason: 'eval_key_persist_failed' },
+          lastError: delErr instanceof Error ? delErr.message : String(delErr),
+        })
+        .catch(() => {});
+    });
     throw err;
   }
   return key.apiKey;
@@ -611,6 +679,8 @@ export async function checkEvalBudgetPreflight(
   user: User,
   options: {
     additionalSpendUsd?: number;
+    /** Remaining `maxBudgetUsd - totalCostUsd` of currently queued/running eval runs per scope. */
+    reservedSpendByScope?: Partial<Record<EvalBudgetPreflightScope['scope'], number>>;
     now?: Date;
     scopes?: ReadonlyArray<EvalBudgetPreflightScope['scope']>;
   } = {},
@@ -644,11 +714,16 @@ export async function checkEvalBudgetPreflight(
     const enforcementMode: 'enforce' | 'shadow' =
       policy?.enforcementMode === 'shadow' ? 'shadow' : 'enforce';
     const spentUsd = Number((snap?.spendAfterUsd ?? 0).toFixed(6));
+    const reservedUsd = Math.max(
+      0,
+      Number(options.reservedSpendByScope?.[scope] ?? 0) || 0,
+    );
     const effectiveLimitUsd = uncapped ? 0 : Number((snap?.effectiveLimitUsd ?? 0).toFixed(6));
     const downgradePct = policy?.downgradePct ?? 90;
     const hardStopPct = policy?.hardStopPct ?? 100;
     const utilizationPct = uncapped ? 0 : Number((snap?.pctAfter ?? 0).toFixed(1));
-    const projectedSpendUsd = Number((spentUsd + additionalSpendUsd).toFixed(6));
+    const totalPendingUsd = reservedUsd + additionalSpendUsd;
+    const projectedSpendUsd = Number((spentUsd + totalPendingUsd).toFixed(6));
     const projectedUtilizationPct = uncapped
       ? 0
       : computeUtilizationPct(projectedSpendUsd, effectiveLimitUsd, false);
@@ -661,18 +736,20 @@ export async function checkEvalBudgetPreflight(
       const exhausted = utilizationPct >= hardStopPct;
       const alreadyAtDowngrade = autoDowngrade && utilizationPct >= downgradePct;
       const alreadyTight = autoDowngrade && utilizationPct >= EVAL_PREFLIGHT_BLOCK_PCT;
-      const projectsBlock = additionalSpendUsd > 0 && projectedUtilizationPct >= hardStopPct;
+      const projectsBlock = totalPendingUsd > 0 && projectedUtilizationPct >= hardStopPct;
       const projectsDowngrade =
-        additionalSpendUsd > 0 && autoDowngrade && projectedUtilizationPct >= downgradePct;
+        totalPendingUsd > 0 && autoDowngrade && projectedUtilizationPct >= downgradePct;
 
       if (exhausted) {
         reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used and exhausted. Raise the budget before starting.`;
       } else if (alreadyTight || alreadyAtDowngrade) {
         reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Raise the budget before starting.`;
       } else if (projectsBlock) {
-        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit would reach ${formatPctWhole(projectedUtilizationPct)} and block requests. Raise the budget or lower the run limit before starting.`;
+        const reserveNote = reservedUsd > 0 ? ` (plus $${reservedUsd.toFixed(2)} reserved by active runs)` : '';
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit${reserveNote} would reach ${formatPctWhole(projectedUtilizationPct)} and block requests. Raise the budget or lower the run limit before starting.`;
       } else if (projectsDowngrade) {
-        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit would reach ${formatPctWhole(projectedUtilizationPct)} and trigger automatic model downgrade. Raise the budget or lower the run limit before starting.`;
+        const reserveNote = reservedUsd > 0 ? ` (plus $${reservedUsd.toFixed(2)} reserved by active runs)` : '';
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit${reserveNote} would reach ${formatPctWhole(projectedUtilizationPct)} and trigger automatic model downgrade. Raise the budget or lower the run limit before starting.`;
       }
 
       if (reason) {
@@ -874,47 +951,151 @@ export function computeEvalTurnCostUsd(
 
 /**
  * Resolves an enrolled active user for ephemeral Gateway virtual-key issuance.
- * Human IAP/SSO callers resolve to their own enrolled record; synthetic service
- * accounts / Control Plane API tokens (`sa:...`) fall back to an active enrolled
- * `org_admin` so automation callers pass Gateway Redis identity checks cleanly.
+ * - Human callers resolve to their own active record (never escalated to `org_admin`).
+ * - PAT callers (`pat:<tokenId>`) resolve strictly to the active PAT's `ownerUserId`.
+ * - Synthetic `sa:` principals may fall back to an active `org_admin` only when they carry
+ *   `org_admin` role and are allowlisted in `OIDC_ALLOWED_SERVICE_ACCOUNTS` (in tests without
+ *   an explicit allowlist, direct `sa:` `org_admin` callers remain permitted).
  */
 async function resolveEnrolledEvalKeyUser(
   services: AppServices,
   callerUser: User,
+  ownerUserId?: string | null,
 ): Promise<User> {
-  const existing = await services.repo.getUser(callerUser.userId).catch(() => null);
-  if (existing && existing.status === 'active') {
-    return existing;
+  if (ownerUserId) {
+    const owner = await services.repo.getUser(ownerUserId).catch(() => null);
+    if (owner && owner.status === 'active') return owner;
+    throw new Error('The owner of this API token is missing or inactive.');
   }
-  const [admin] = await services.repo
-    .listUsers({ status: 'active', sortBy: 'role_asc', limit: 1 })
-    .catch(() => [] as User[]);
-  return admin ?? callerUser;
+
+  if (callerUser.userId.startsWith('pat:')) {
+    const tokenId = callerUser.userId.slice(4);
+    const pat = await services.repo.getAdminApiTokenById(tokenId).catch(() => null);
+    if (!pat || pat.status !== 'active' || !pat.ownerUserId) {
+      throw new Error('This API token is inactive or has no active owner.');
+    }
+    const owner = await services.repo.getUser(pat.ownerUserId).catch(() => null);
+    if (owner && owner.status === 'active') return owner;
+    throw new Error('The owner of this API token is missing or inactive.');
+  }
+
+  const existing = await services.repo.getUser(callerUser.userId).catch(() => null);
+  if (existing) {
+    if (existing.status === 'active') return existing;
+    throw new Error('The caller account is inactive and cannot issue evaluation keys.');
+  }
+
+  if (callerUser.userId.startsWith('sa:') && callerUser.role === 'org_admin') {
+    const allowlist = services.config.oidcAllowedServiceAccounts ?? [];
+    const explicitlyAllowed =
+      isAllowlistedOrgAdminServiceAccount(services, callerUser.email) ||
+      (allowlist.length === 0 && services.config.nodeEnv === 'test');
+    if (explicitlyAllowed) {
+      const [admin] = await services.repo
+        .listUsers({ status: 'active', sortBy: 'role_asc', limit: 1 })
+        .catch(() => [] as User[]);
+      if (admin?.role === 'org_admin') return admin;
+    }
+  }
+
+  throw new Error('The caller account is not enrolled or is inactive.');
+}
+
+export interface EphemeralEvalKeyOptions {
+  maxBudgetUsd?: number;
+  models?: readonly string[];
+  ownerUserId?: string | null;
 }
 
 /**
  * Lends a five-minute key to `fn` for a single evaluation helper call, such as
- * drafting a task, and always revokes it.
+ * drafting a task, and always revokes it (recording persistence + outbox fallback).
  */
 export async function withEphemeralEvalKey<T>(
   services: AppServices,
   callerUser: User,
   aliasPrefix: string,
   fn: (apiKey: string) => Promise<T>,
+  options?: EphemeralEvalKeyOptions,
 ): Promise<T> {
-  const keyUser = await resolveEnrolledEvalKeyUser(services, callerUser);
+  const keyUser = await resolveEnrolledEvalKeyUser(services, callerUser, options?.ownerUserId);
+  const alias = `${aliasPrefix}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+  const maxBudgetUsd =
+    typeof options?.maxBudgetUsd === 'number' &&
+    Number.isFinite(options.maxBudgetUsd) &&
+    options.maxBudgetUsd > 0
+      ? Math.max(0.01, Number(options.maxBudgetUsd.toFixed(6)))
+      : 1.0;
+  const models =
+    options?.models && options.models.length > 0
+      ? Array.from(new Set(options.models.map((m) => m.trim()).filter(Boolean)))
+      : undefined;
   const tempKey = await services.litellmClient.generateKey({
     user: keyUser,
-    alias: `${aliasPrefix}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+    alias,
     authPhase: 'eval_runner',
     durationSeconds: 300,
+    maxBudgetUsd,
+    ...(models && models.length > 0 ? { models } : {}),
   });
+
+  let issuedKeyId: string | null = null;
+  try {
+    const created = await services.repo.createIssuedKey({
+      userId: keyUser.userId,
+      keyPrefix: tempKey.keyPrefix,
+      litellmKeyHash: tempKey.keyHash,
+      keyAlias: alias,
+      authPhase: 'eval_runner',
+      expiresAt: tempKey.expiresAt,
+    });
+    issuedKeyId = created.keyId;
+  } catch (err) {
+    console.warn(
+      `[evals] Failed to persist ephemeral key '${alias}':`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 
   try {
     return await fn(tempKey.apiKey);
   } finally {
-    await services.litellmClient.deleteKey(tempKey.keyHash).catch(() => {});
+    if (issuedKeyId) {
+      await services.repo.revokeIssuedKey(issuedKeyId, 'eval_ephemeral_finished').catch(() => {});
+    }
+    try {
+      await services.litellmClient.deleteKey(tempKey.keyHash);
+    } catch (delErr) {
+      console.error(
+        `[evals] Failed to revoke ephemeral eval key '${alias}':`,
+        delErr instanceof Error ? delErr.message : String(delErr),
+      );
+      await services.repo
+        .enqueueRevocationOutbox({
+          kind: 'litellm_delete_key',
+          targetId: tempKey.keyHash,
+          payload: { keyHash: tempKey.keyHash, keyId: issuedKeyId, alias, reason: 'eval_ephemeral_finished' },
+          lastError: delErr instanceof Error ? delErr.message : String(delErr),
+        })
+        .catch(() => {});
+    }
   }
+}
+
+function redactUnknownForEval(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return hideAllKeys(value, secrets);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactUnknownForEval(item, secrets, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknownForEval(v, secrets, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 /** Masks recognized keys, private-key blocks, and task secrets before a trial leaves the server. */
@@ -930,6 +1111,29 @@ export function redactTrialSecrets(
         ]),
       ) as EvalTrial['checks'])
     : trial.checks;
+  const turns = Array.isArray(trial.turns)
+    ? trial.turns.map((turn) => ({
+        ...turn,
+        toolCalls: turn.toolCalls.map((call) => ({
+          ...call,
+          ...(call.arguments !== undefined
+            ? {
+                arguments: redactUnknownForEval(call.arguments, secrets) as Record<string, unknown>,
+              }
+            : {}),
+          ...(call.rawArguments !== undefined
+            ? { rawArguments: hideAllKeys(call.rawArguments, secrets) }
+            : {}),
+        })),
+        toolResults: turn.toolResults.map((res) => ({
+          ...res,
+          output: hideAllKeys(res.output, secrets),
+          ...(res.error !== undefined
+            ? { error: res.error === null ? null : hideAllKeys(res.error, secrets) }
+            : {}),
+        })),
+      }))
+    : trial.turns;
   return {
     ...trial,
     finalDiff: trial.finalDiff === null ? null : hideAllKeys(trial.finalDiff, secrets),
@@ -949,6 +1153,7 @@ export function redactTrialSecrets(
       evidence: hideAllKeys(h.evidence, secrets),
     })),
     checks,
+    ...(turns !== undefined ? { turns } : {}),
   };
 }
 

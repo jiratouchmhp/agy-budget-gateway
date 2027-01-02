@@ -47,7 +47,10 @@ export async function runIdpSyncJob(
 ): Promise<IdpSyncJobResult> {
   const config = loadConfig(configOverrides);
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
-    ? new PgControlPlaneRepository(config.databaseUrl)
+    ? new PgControlPlaneRepository(config.databaseUrl, {
+        ...(config.pgCaCert ? { sslCaCert: config.pgCaCert } : {}),
+        ...(config.pgSslMode ? { sslMode: config.pgSslMode } : {}),
+      })
     : new SqliteControlPlaneRepository(config.sqlitePath);
   const bqTelemetry = new BigQueryTelemetryService(config);
   const budgetEngine = new BudgetEngine(repo, config, undefined, bqTelemetry);
@@ -65,6 +68,7 @@ export async function runIdpSyncJob(
     const lock = await budgetEngine.acquireDistributedLock(
       IDP_AUTO_SYNC_LOCK_JOB,
       IDP_SYNC_JOB_LOCK_TTL_SECONDS,
+      { failClosed: true },
     );
     if (!lock.acquired) {
       const skippedMode: IdpSyncMode = isStandaloneIdpProvider(idpConfig.activeProvider)
@@ -102,7 +106,7 @@ export async function runIdpSyncJob(
         budgetEngine,
         config,
         directorySyncService,
-        { syncAllSources: true },
+        { syncAllSources: true, lockAlreadyHeld: true },
       );
     } catch (err) {
       const nowIso = new Date().toISOString();

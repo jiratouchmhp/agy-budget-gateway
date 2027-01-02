@@ -25,6 +25,10 @@ export interface GenerateVirtualKeyInput {
   rpmLimit?: number | null;
   /** Optional LiteLLM OSS native concurrent request cap (enforced on Virtual Keys). */
   maxParallelRequests?: number | null;
+  /** Optional LiteLLM OSS native hard USD spend ceiling for this Virtual Key. */
+  maxBudgetUsd?: number | null;
+  /** Optional LiteLLM OSS model allowlist restricting which models this key may call. */
+  models?: readonly string[] | null;
 }
 
 export interface SyncLiteLlmTeamInput {
@@ -234,6 +238,7 @@ export interface LiteLlmCredentialOpResult {
   ok: boolean;
   credentialName: string;
   unsupported?: boolean;
+  conflict?: boolean;
   error?: string;
 }
 
@@ -1127,6 +1132,21 @@ export class LiteLlmClient {
       if (input.maxParallelRequests && input.maxParallelRequests > 0) {
         keyPayload.max_parallel_requests = Math.floor(input.maxParallelRequests);
       }
+      if (
+        typeof input.maxBudgetUsd === 'number' &&
+        Number.isFinite(input.maxBudgetUsd) &&
+        input.maxBudgetUsd > 0
+      ) {
+        keyPayload.max_budget = Number(input.maxBudgetUsd.toFixed(6));
+      }
+      if (Array.isArray(input.models) && input.models.length > 0) {
+        const cleanModels = Array.from(
+          new Set(input.models.map((m) => String(m).trim()).filter((m) => m.length > 0)),
+        );
+        if (cleanModels.length > 0) {
+          keyPayload.models = cleanModels;
+        }
+      }
       // Note: Do NOT send `tags` on LiteLLM OSS `/key/generate` — LiteLLM gates `tags` behind
       // `require_enterprise_license` (HTTP 403). Hierarchy attribution lives in `metadata` (100% OSS).
 
@@ -1135,7 +1155,7 @@ export class LiteLlmClient {
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
         throw new LiteLlmUpstreamError(
-          `LiteLLM /key/generate failed (${res.status}): ${bodyText.slice(0, 200)}`,
+          `LiteLLM /key/generate failed (${res.status}): ${sanitizeLiteLlmErrorSnippet(bodyText, 200)}`,
           502,
           'LITELLM_KEY_GENERATE_FAILED',
         );
@@ -2248,16 +2268,16 @@ export class LiteLlmClient {
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         if (res.status === 409 || /already exists|duplicate|unique/i.test(errText)) {
-          await this.deleteCredential(input.credentialName).catch(() => {});
-          res = await this.postLiteLlm('/credentials', body, 8_000);
-          if (res.ok) {
-            return { ok: true, credentialName: input.credentialName };
-          }
-          const retryErr = await res.text().catch(() => '');
+          // Never delete-before-create on 409: callers must allocate a versioned credential name,
+          // re-point bound models first, and delete the previous credential only after routes sync.
           return {
             ok: false,
             credentialName: input.credentialName,
-            error: sanitizeLiteLlmErrorSnippet(retryErr || `HTTP ${res.status}`, 250),
+            conflict: true,
+            error: sanitizeLiteLlmErrorSnippet(
+              errText || `Credential '${input.credentialName}' already exists (HTTP 409)`,
+              250,
+            ),
           };
         }
         return {
@@ -2286,7 +2306,7 @@ export class LiteLlmClient {
    */
   public async deleteCredential(
     credentialName: string,
-  ): Promise<{ deleted: boolean; unsupported?: boolean }> {
+  ): Promise<{ deleted: boolean; unsupported?: boolean; notFound?: boolean }> {
     if (!this.isRemote || !credentialName.trim()) {
       return { deleted: false, unsupported: true };
     }
@@ -2296,7 +2316,10 @@ export class LiteLlmClient {
         8_000,
       );
       await res.text().catch(() => '');
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
+      if (res.status === 404) {
+        return { deleted: false, notFound: true };
+      }
+      if (res.status === 405 || res.status === 501) {
         return { deleted: false, unsupported: true };
       }
       return { deleted: res.ok };

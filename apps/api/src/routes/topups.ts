@@ -34,6 +34,7 @@ import {
 } from '../services/budgetEngine.js';
 import {
   getAuthenticatedUser,
+  isCohortExpired,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
@@ -252,12 +253,24 @@ export async function isUserMemberOfTeam(
   services: Pick<AppServices, 'repo'>,
   user: Pick<User, 'userId' | 'teamId'>,
   teamId: string,
+  nowMs: number = Date.now(),
 ): Promise<boolean> {
   if (!teamId) return false;
-  if (user.teamId === teamId) return true;
+  if (typeof services.repo.isUserMemberOfTeam === 'function') {
+    return services.repo.isUserMemberOfTeam(user.userId, teamId, new Date(nowMs)).catch(() => false);
+  }
+  const isTeamEligible = async (): Promise<boolean> => {
+    if (typeof services.repo.getTeam !== 'function') return true;
+    const team = await services.repo.getTeam(teamId).catch(() => null);
+    return Boolean(team && team.active && !isCohortExpired(team.expiresAt, nowMs));
+  };
+  if (user.teamId === teamId) {
+    return isTeamEligible();
+  }
   if (typeof services.repo.listUserMemberships !== 'function') return false;
   const memberships = await services.repo.listUserMemberships(user.userId).catch(() => []);
-  return memberships.some((m) => m.teamId === teamId);
+  if (!memberships.some((m) => m.teamId === teamId)) return false;
+  return isTeamEligible();
 }
 
 type TopUpApproversByStage = {
@@ -855,13 +868,71 @@ export type TopUpCanDecideReason =
   | 'role_cannot_decide';
 
 export interface TopUpCanDecideContext {
-  authUser?: User;
+  authUser?: User & { ownerUserId?: string | null };
+  /** Optional underlying human owner userId when the caller authenticates via a PAT. */
+  ownerUserId?: string | null;
   opsSettings: Pick<
     OpsSettings,
     'topupBuAdminThresholdUsd' | 'topupOrgAdminThresholdUsd' | 'allowOrgAdminSelfApproval'
   >;
   userById?: ReadonlyMap<string, Pick<User, 'userId' | 'buId' | 'teamId'>> | null;
   teamBuById?: ReadonlyMap<string, string> | null;
+}
+
+function getActorIdentityIds(
+  authUser?: Pick<User, 'userId'> & { ownerUserId?: string | null },
+  ownerUserId?: string | null,
+): Set<string> {
+  const ids = new Set<string>();
+  const uid = authUser?.userId?.trim();
+  if (uid) ids.add(uid);
+  const directOwner = authUser?.ownerUserId?.trim();
+  if (directOwner) ids.add(directOwner);
+  const ctxOwner = ownerUserId?.trim();
+  if (ctxOwner) ids.add(ctxOwner);
+  return ids;
+}
+
+function resolveActorOwnerUserId(
+  authUser: (User & { ownerUserId?: string | null }) | undefined,
+  req: { authContext?: { ownerUserId?: string | null } },
+): string | null {
+  const owner = req.authContext?.ownerUserId?.trim() || authUser?.ownerUserId?.trim() || '';
+  return owner || null;
+}
+
+function resolveDecisionExpiresAtIso(
+  targetReq: Pick<TopUpRequest, 'scopeType' | 'targetPeriod' | 'expiresAt' | 'durationDays'>,
+  explicitExpiresAtIso: string | null,
+  now: Date,
+  resetTz: string,
+  billingCycleStartDay: number,
+): string {
+  const isUserDaily =
+    targetReq.scopeType === 'user' && (targetReq.targetPeriod ?? 'daily') === 'daily';
+  if (explicitExpiresAtIso) {
+    return explicitExpiresAtIso;
+  }
+  if (targetReq.expiresAt) {
+    const existingExpMs = Date.parse(targetReq.expiresAt);
+    if (Number.isFinite(existingExpMs) && existingExpMs > now.getTime()) {
+      return new Date(existingExpMs).toISOString();
+    }
+    if (targetReq.scopeType !== 'user') {
+      return computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+    }
+    if (isUserDaily) {
+      return computeDailyTopUpExpiresAt(now, targetReq.durationDays, resetTz);
+    }
+    return new Date(now.getTime() + targetReq.durationDays * DAY_MS).toISOString();
+  }
+  if (targetReq.scopeType !== 'user' && targetReq.durationDays <= 0) {
+    return computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+  }
+  if (isUserDaily) {
+    return computeDailyTopUpExpiresAt(now, targetReq.durationDays, resetTz);
+  }
+  return new Date(now.getTime() + targetReq.durationDays * DAY_MS).toISOString();
 }
 
 type TopUpThresholds = TopUpCanDecideContext['opsSettings'];
@@ -925,11 +996,11 @@ export interface TopUpCanDecideEvaluation {
 export function evaluateTopUpCanDecide(
   request: Pick<
     TopUpRequest,
-    'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
+    'status' | 'requesterUserId' | 'submittedByUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
   >,
   ctx: TopUpCanDecideContext,
 ): TopUpCanDecideEvaluation {
-  const { authUser, opsSettings, userById, teamBuById } = ctx;
+  const { authUser, ownerUserId, opsSettings, userById, teamBuById } = ctx;
   const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
   const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
 
@@ -941,7 +1012,11 @@ export function evaluateTopUpCanDecide(
   if (!authUser) {
     return { allowed: true, reason: null, maxApproveUsd: null, selfAdminOverride: false }; // dev_open
   }
-  const isSelfRequester = authUser.userId === request.requesterUserId;
+  const actorIds = getActorIdentityIds(authUser, ownerUserId);
+  const isSelfRequester =
+    Boolean(request.requesterUserId && actorIds.has(request.requesterUserId)) ||
+    Boolean(request.submittedByUserId && actorIds.has(request.submittedByUserId)) ||
+    (request.scopeType === 'user' && actorIds.has(request.scopeId));
   if (authUser.role === 'org_admin') {
     if (isSelfRequester) {
       if (opsSettings.allowOrgAdminSelfApproval !== false) {
@@ -1017,7 +1092,7 @@ export function evaluateTopUpCanDecide(
 export function canDecideTopUp(
   request: Pick<
     TopUpRequest,
-    'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
+    'status' | 'requesterUserId' | 'submittedByUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
   >,
   ctx: TopUpCanDecideContext,
 ): boolean {
@@ -1029,6 +1104,16 @@ class MissingBudgetError extends Error {}
 
 /** Undoes an approval when an inline monthly ceiling raise is invalid against the locked policy. */
 class InvalidCeilingUpdateError extends Error {}
+
+/** Undoes an approval when an inline monthly ceiling delta exceeds the approver's dollar limit. */
+class ForbiddenCeilingUpdateError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+  ) {
+    super(message);
+  }
+}
 
 const autoApproveTargetLocks = new Map<string, Promise<unknown>>();
 
@@ -1272,6 +1357,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     const canDecideCtx: TopUpCanDecideContext = {
       authUser,
+      ownerUserId: resolveActorOwnerUserId(authUser, req),
       opsSettings,
       userById,
       teamBuById,
@@ -1564,7 +1650,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
-    // Derive requesterUserId strictly from authenticated user unless caller is org_admin
+    // Derive requesterUserId strictly from authenticated user unless caller is org_admin.
+    // `submittedByUserId` is always immutable from the authenticated caller (or PAT owner) so
+    // caller-supplied `requesterUserId` cannot spoof Segregation of Duties checks.
+    const actorOwnerUserId = resolveActorOwnerUserId(authUser, req);
+    const submittedByUserId = authUser ? (actorOwnerUserId || authUser.userId) : null;
     let requesterUserId: string | undefined;
     if (authUser && authUser.role !== 'org_admin') {
       requesterUserId = authUser.userId;
@@ -1625,9 +1715,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const hasMonthlyCap = !Boolean(policy.monthlyUncapped);
+    const candidateAutoExpiresAt =
+      input.scopeType === 'user' && targetPeriod === 'daily'
+        ? (() => {
+            const cappedByCycleIso = computeAutoApproveExpiresAt(
+              now,
+              effectiveDurationDays,
+              resetTz,
+              billingCycleStartDay,
+            );
+            return explicitExp.iso && Date.parse(explicitExp.iso) < Date.parse(cappedByCycleIso)
+              ? explicitExp.iso
+              : cappedByCycleIso;
+          })()
+        : null;
+    const autoApproveSpannedDays = candidateAutoExpiresAt
+      ? countLocalCalendarDaysSpanned(now, candidateAutoExpiresAt, resetTz)
+      : effectiveDurationDays;
     const totalRequestedUsd = computeAutoApproveTotalUsd(
       input.requestedUsd,
-      effectiveDurationDays,
+      autoApproveSpannedDays,
       policy,
       targetPeriod,
     );
@@ -1656,22 +1763,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             return null;
           }
 
-          const cappedByCycleIso = computeAutoApproveExpiresAt(
-            now,
-            effectiveDurationDays,
-            resetTz,
-            billingCycleStartDay,
-          );
           const expiresAt =
-            explicitExp.iso && Date.parse(explicitExp.iso) < Date.parse(cappedByCycleIso)
-              ? explicitExp.iso
-              : cappedByCycleIso;
+            candidateAutoExpiresAt ??
+            (() => {
+              const cappedByCycleIso = computeAutoApproveExpiresAt(
+                now,
+                effectiveDurationDays,
+                resetTz,
+                billingCycleStartDay,
+              );
+              return explicitExp.iso && Date.parse(explicitExp.iso) < Date.parse(cappedByCycleIso)
+                ? explicitExp.iso
+                : cappedByCycleIso;
+            })();
           const autoDecisionNote =
             targetPeriod === 'daily' && !hasMonthlyCap
-              ? `Auto-approved by policy:auto_approve ($${input.requestedUsd.toFixed(2)}/day x ${effectiveDurationDays} ${effectiveDurationDays === 1 ? 'day' : 'days'} = $${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`
+              ? `Auto-approved by policy:auto_approve ($${input.requestedUsd.toFixed(2)}/day x ${autoApproveSpannedDays} ${autoApproveSpannedDays === 1 ? 'day' : 'days'} = $${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`
               : `Auto-approved by policy:auto_approve ($${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
           const autoCreated = await services.repo.createTopUpRequest({
             requesterUserId,
+            submittedByUserId,
             scopeType: input.scopeType,
             scopeId: input.scopeId,
             requestedUsd: input.requestedUsd,
@@ -1692,6 +1803,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             expiresAt,
             'policy:auto_approve',
             autoCreated.requestId,
+            targetPeriod,
           );
           return { created: autoCreated, updatedPolicy: creditedPolicy };
         }),
@@ -1792,6 +1904,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
         const createdReq = await services.repo.createTopUpRequest({
           requesterUserId,
+          submittedByUserId,
           scopeType: input.scopeType,
           scopeId: input.scopeId,
           requestedUsd: input.requestedUsd,
@@ -1875,7 +1988,17 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       input.decision === 'approved' && (hasNewMonthlyCeiling || hasMonthlyCeilingIncrease);
 
     const authUser = getAuthenticatedUser(req);
+    const decideOwnerUserId = resolveActorOwnerUserId(authUser, req);
+    const decideActorIds = getActorIdentityIds(authUser, decideOwnerUserId);
     const opsSettings = await services.repo.getOpsSettings();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const explicitExp = resolveExplicitExpiresAtIso(extraInput.expiresAt, now, resetTz);
+    if (explicitExp.error) {
+      return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
+    }
     let selfAdminOverride = false;
     let preloadedTargetReq: TopUpRequest | null = null;
     let preloadedTargetUser: User | null = null;
@@ -1941,17 +2064,20 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       // - bu_admin & team_manager: always prohibited from self-approval & own-envelope approval.
       // - org_admin: allowed to approve own request (audited) unless allowOrgAdminSelfApproval === false.
       if (input.decision === 'approved') {
-        const isSelfRequester = authUser.userId === targetReq.requesterUserId;
+        const isSelfRequester =
+          Boolean(targetReq.requesterUserId && decideActorIds.has(targetReq.requesterUserId)) ||
+          Boolean(targetReq.submittedByUserId && decideActorIds.has(targetReq.submittedByUserId)) ||
+          (targetReq.scopeType === 'user' && decideActorIds.has(targetReq.scopeId));
         const isOrgAdminSelfAllowed =
           authUser.role === 'org_admin' && opsSettings.allowOrgAdminSelfApproval !== false;
         const isManagerOwnEnvelope =
           authUser.role === 'team_manager' &&
           ((targetReq.scopeType === 'team' && targetReq.scopeId === authUser.teamId) ||
-            (targetReq.scopeType === 'user' && targetReq.scopeId === authUser.userId));
+            (targetReq.scopeType === 'user' && decideActorIds.has(targetReq.scopeId)));
         const isBuAdminOwnEnvelope =
           authUser.role === 'bu_admin' &&
           ((targetReq.scopeType === 'bu' && targetReq.scopeId === authUser.buId) ||
-            (targetReq.scopeType === 'user' && targetReq.scopeId === authUser.userId));
+            (targetReq.scopeType === 'user' && decideActorIds.has(targetReq.scopeId)));
         if (isSelfRequester && isOrgAdminSelfAllowed) {
           selfAdminOverride = true;
         } else if (isSelfRequester || isManagerOwnEnvelope || isBuAdminOwnEnvelope) {
@@ -1964,12 +2090,25 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           });
         }
 
-        // The amount asked for and the amount granted must both be within the approver's limit.
-        const limitError = findTopUpLimitError(
-          authUser.role,
-          Math.max(targetReq.requestedUsd, input.approvedUsd ?? 0),
-          opsSettings,
+        // The total exposure asked for and granted (including spanned local calendar days for
+        // daily user boosts) must both be within the approver's limit.
+        const isUserDaily =
+          targetReq.scopeType === 'user' && (targetReq.targetPeriod ?? 'daily') === 'daily';
+        const precheckExpiresAt = resolveDecisionExpiresAtIso(
+          targetReq,
+          explicitExp.iso,
+          now,
+          resetTz,
+          billingCycleStartDay,
         );
+        const spannedDays = isUserDaily
+          ? countLocalCalendarDaysSpanned(now, precheckExpiresAt, resetTz)
+          : 1;
+        const maxPerDayOrTotal = Math.max(targetReq.requestedUsd, input.approvedUsd ?? 0);
+        const totalExposureUsd = isUserDaily
+          ? Number((maxPerDayOrTotal * spannedDays).toFixed(4))
+          : maxPerDayOrTotal;
+        const limitError = findTopUpLimitError(authUser.role, totalExposureUsd, opsSettings);
         if (limitError) {
           return reply.code(403).send(limitError);
         }
@@ -1978,6 +2117,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           if (targetReq.status === 'pending') {
             const evalRes = evaluateTopUpCanDecide(targetReq, {
               authUser,
+              ownerUserId: decideOwnerUserId,
               opsSettings,
               userById: preloadedTargetUser
                 ? new Map([[preloadedTargetUser.userId, preloadedTargetUser]])
@@ -2025,14 +2165,6 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
-    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
-    const explicitExp = resolveExplicitExpiresAtIso(extraInput.expiresAt, now, resetTz);
-    if (explicitExp.error) {
-      return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
-    }
     const approverEmail = resolveActorEmail(req, 'org-admin@enterprise.local', input.approverEmail);
 
     const money = (usd: number) =>
@@ -2063,28 +2195,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
       let expiresAt: string | null = null;
       if (input.decision === 'approved') {
-        const isUserDaily =
-          existing.scopeType === 'user' && (existing.targetPeriod ?? 'daily') === 'daily';
-        if (explicitExp.iso) {
-          expiresAt = explicitExp.iso;
-        } else if (existing.expiresAt) {
-          const existingExpMs = Date.parse(existing.expiresAt);
-          if (Number.isFinite(existingExpMs) && existingExpMs > now.getTime()) {
-            expiresAt = new Date(existingExpMs).toISOString();
-          } else if (existing.scopeType !== 'user') {
-            expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
-          } else if (isUserDaily) {
-            expiresAt = computeDailyTopUpExpiresAt(now, existing.durationDays, resetTz);
-          } else {
-            expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
-          }
-        } else if (existing.scopeType !== 'user' && existing.durationDays <= 0) {
-          expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
-        } else if (isUserDaily) {
-          expiresAt = computeDailyTopUpExpiresAt(now, existing.durationDays, resetTz);
-        } else {
-          expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
-        }
+        expiresAt = resolveDecisionExpiresAtIso(
+          existing,
+          explicitExp.iso,
+          now,
+          resetTz,
+          billingCycleStartDay,
+        );
       }
 
       const approvedUsd =
@@ -2116,6 +2233,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         newMonthlyUsdLimit: number;
       } | null = null;
       if (input.decision === 'approved' && expiresAt) {
+        const grantTargetPeriod: TopUpTargetPeriod =
+          existing.targetPeriod ?? (existing.scopeType === 'user' ? 'daily' : 'monthly');
         updatedPolicy = await services.repo.applyTopUpToPolicy(
           existing.scopeType,
           existing.scopeId,
@@ -2123,6 +2242,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           expiresAt,
           approverEmail,
           existing.requestId,
+          grantTargetPeriod,
         );
         if (!updatedPolicy) throw new MissingBudgetError();
 
@@ -2147,6 +2267,24 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             );
           }
           if (nextMonthlyUsdLimit > previousMonthlyUsdLimit) {
+            const ceilingDeltaUsd = Number(
+              (nextMonthlyUsdLimit - previousMonthlyUsdLimit).toFixed(4),
+            );
+            if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+              const maxApproveUsd = getTopUpLimitUsd(authUser.role, opsSettings);
+              const ceilingLimitErr = findTopUpLimitError(
+                authUser.role,
+                ceilingDeltaUsd,
+                opsSettings,
+              );
+              if (ceilingLimitErr || (maxApproveUsd !== null && ceilingDeltaUsd > maxApproveUsd + 1e-9)) {
+                throw new ForbiddenCeilingUpdateError(
+                  ceilingLimitErr?.error ??
+                    `Monthly ceiling increase (+$${ceilingDeltaUsd.toFixed(2)}) exceeds your $${maxApproveUsd?.toFixed(2)} approval limit.`,
+                  ceilingLimitErr?.code ?? 'APPROVAL_LIMIT_EXCEEDED',
+                );
+              }
+            }
             updatedPolicy = await services.repo.upsertBudgetPolicy('user', existing.scopeId, {
               monthlyUsdLimit: nextMonthlyUsdLimit,
               monthlyUncapped: false,
@@ -2184,6 +2322,12 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         return reply.code(400).send({
           error: err.message,
           code: 'VALIDATION_ERROR',
+        });
+      }
+      if (err instanceof ForbiddenCeilingUpdateError) {
+        return reply.code(403).send({
+          error: err.message,
+          code: err.code,
         });
       }
       throw err;
@@ -2325,6 +2469,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const authUser = getAuthenticatedUser(req);
+    const emergencyOwnerUserId = resolveActorOwnerUserId(authUser, req);
+    const emergencyActorIds = getActorIdentityIds(authUser, emergencyOwnerUserId);
     if (
       authUser &&
       authUser.role !== 'org_admin' &&
@@ -2343,7 +2489,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           code: 'FORBIDDEN_TEAM_SCOPE',
         });
       }
-      if (input.scopeId === authUser.userId) {
+      if (emergencyActorIds.has(input.scopeId)) {
         return reply.code(403).send({
           error: 'You cannot grant an emergency boost to your own account.',
           code: 'SELF_CAP_EDIT_FORBIDDEN',
@@ -2399,7 +2545,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         }
       }
       if (input.scopeType === 'user') {
-        if (input.scopeId === authUser.userId) {
+        if (emergencyActorIds.has(input.scopeId)) {
           return reply.code(403).send({
             error:
               'Segregation of duties violation: BU admins cannot apply emergency top-ups to their own personal account.',
@@ -2422,6 +2568,19 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
     const opsSettings = await services.repo.getOpsSettings();
+    if (
+      authUser &&
+      authUser.role === 'org_admin' &&
+      opsSettings.allowOrgAdminSelfApproval === false &&
+      input.scopeType === 'user' &&
+      emergencyActorIds.has(input.scopeId)
+    ) {
+      return reply.code(403).send({
+        error:
+          'Segregation of duties policy requires a second organization administrator to apply an emergency top-up to your own account.',
+        code: 'SELF_APPROVAL_FORBIDDEN',
+      });
+    }
     const now = new Date();
     const nowIso = now.toISOString();
     const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
@@ -2454,7 +2613,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const maxApproveUsd = getTopUpLimitUsd(authUser.role, opsSettings);
       const ceilingDays = explicitExp.iso
         ? Math.max(notificationDurationDays, countLocalCalendarDaysSpanned(now, expiresAt, resetTz))
-        : Math.max(1, effectiveDurationDays);
+        : countLocalCalendarDaysSpanned(now, expiresAt, resetTz);
       const totalUsd =
         input.scopeType === 'user' && emergencyTargetPeriod === 'daily'
           ? Number((input.amountUsd * ceilingDays).toFixed(4))
@@ -2498,6 +2657,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       if (input.scopeType !== 'org' && requesterUserId) {
         createdAudit = await services.repo.createTopUpRequest({
           requesterUserId,
+          submittedByUserId: authUser ? (emergencyOwnerUserId || authUser.userId) : null,
           scopeType: input.scopeType,
           scopeId: input.scopeId,
           requestedUsd: input.amountUsd,
@@ -2520,6 +2680,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         expiresAt,
         operatorEmail,
         grantId,
+        emergencyTargetPeriod,
       );
       return { updatedPolicy: credited, auditRecord: createdAudit };
     });
@@ -2594,8 +2755,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
+      const cancelActorIds = getActorIdentityIds(authUser, resolveActorOwnerUserId(authUser, req));
       const isRequesterCancelingPending =
-        targetReq.status === 'pending' && authUser.userId === targetReq.requesterUserId;
+        targetReq.status === 'pending' &&
+        (Boolean(targetReq.requesterUserId && cancelActorIds.has(targetReq.requesterUserId)) ||
+          Boolean(targetReq.submittedByUserId && cancelActorIds.has(targetReq.submittedByUserId)));
 
       if (!isRequesterCancelingPending) {
         if (authUser.role === 'developer') {
@@ -2688,12 +2852,23 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const queryReason = typeof req.query?.reason === 'string' ? req.query.reason.trim() : '';
     const reason = bodyReason || queryReason || null;
     const actorEmail = resolveActorEmail(req, 'org-admin@enterprise.local');
-    const priorStatus = targetReq.status;
+    const deleteActorIds = getActorIdentityIds(authUser, resolveActorOwnerUserId(authUser, req));
+    const requesterOwnPendingOnly = Boolean(
+      authUser &&
+        authUser.role !== 'org_admin' &&
+        targetReq.status === 'pending' &&
+        (Boolean(targetReq.requesterUserId && deleteActorIds.has(targetReq.requesterUserId)) ||
+          Boolean(targetReq.submittedByUserId && deleteActorIds.has(targetReq.submittedByUserId))),
+    );
+    const allowedStatuses: ReadonlyArray<'pending' | 'approved'> = requesterOwnPendingOnly
+      ? ['pending']
+      : ['pending', 'approved'];
 
     const result = await services.repo.cancelOrRevokeTopUpRequest(
       targetReq.requestId,
       actorEmail,
       reason,
+      { allowedStatuses },
     );
     if (!result) {
       return reply.code(409).send({
@@ -2701,6 +2876,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         code: 'ALREADY_DECIDED',
       });
     }
+    const priorStatus = result.priorStatus ?? targetReq.status;
 
     if (result.policy) {
       await services.budgetEngine.syncPolicyToRedis(result.policy);

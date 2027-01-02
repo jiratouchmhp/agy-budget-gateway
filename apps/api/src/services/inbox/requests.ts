@@ -182,7 +182,7 @@ function buildRequestItem(
     teamBuById: ctx.teamBuById,
   });
 
-  const requester = ctx.userById.get(req.requesterUserId);
+  const requester = req.requesterUserId ? ctx.userById.get(req.requesterUserId) : undefined;
   const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
   const amountStr = fmtMoney(ctx.opsSettings, req.requestedUsd);
   const targetPeriod: TopUpTargetPeriod =
@@ -283,13 +283,15 @@ export async function listRequestItems(
   if (raw.length === 0) return [];
   await hydrateUsersIntoContext(services, ctx, {
     userIds: [
-      ...raw.map((r) => r.requesterUserId),
+      ...raw
+        .map((r) => r.requesterUserId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
       ...raw.filter((r) => r.scopeType === 'user').map((r) => r.scopeId),
     ],
   });
   const visible = raw.filter((r) => {
     if (!isScopeVisibleToUser(ctx, r.scopeType, r.scopeId, authUser)) return false;
-    const requester = ctx.userById.get(r.requesterUserId);
+    const requester = r.requesterUserId ? ctx.userById.get(r.requesterUserId) : undefined;
     if (requester && requester.status !== 'active') return false;
     if (r.scopeType === 'user') {
       const targetUser = ctx.userById.get(r.scopeId);
@@ -312,12 +314,15 @@ export async function getRequestItemDetail(
   const req = await services.repo.getTopUpRequest(requestId);
   if (!req) return null;
   await hydrateUsersIntoContext(services, ctx, {
-    userIds: [req.requesterUserId, ...(req.scopeType === 'user' ? [req.scopeId] : [])],
+    userIds: [
+      ...(req.requesterUserId ? [req.requesterUserId] : []),
+      ...(req.scopeType === 'user' ? [req.scopeId] : []),
+    ],
     emails: req.approverEmail ? [req.approverEmail] : [],
   });
   if (!isScopeVisibleToUser(ctx, req.scopeType, req.scopeId, authUser)) return null;
   if (req.status !== 'pending') {
-    const requester = ctx.userById.get(req.requesterUserId);
+    const requester = req.requesterUserId ? ctx.userById.get(req.requesterUserId) : undefined;
     const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
     const requesterCount = Math.max(1, req.requesterCount ?? 1);
     const approverName =
@@ -421,7 +426,7 @@ export async function getRequestItemDetail(
       requesterCount,
     };
   }
-  const requesterCheck = ctx.userById.get(req.requesterUserId);
+  const requesterCheck = req.requesterUserId ? ctx.userById.get(req.requesterUserId) : undefined;
   if (requesterCheck && requesterCheck.status !== 'active') return null;
   if (req.scopeType === 'user') {
     const targetCheck = ctx.userById.get(req.scopeId);
@@ -456,7 +461,7 @@ export async function getRequestItemDetail(
     : `${targetName} requested ${amountStr} for ${req.durationDays} ${dayWord}`;
 
   const facts: InboxFact[] = [];
-  const requester = ctx.userById.get(req.requesterUserId);
+  const requester = req.requesterUserId ? ctx.userById.get(req.requesterUserId) : undefined;
   const requesterCount = Math.max(1, req.requesterCount ?? 1);
   if (req.scopeType !== 'user' || req.requesterUserId !== req.scopeId) {
     facts.push({
@@ -622,28 +627,46 @@ export async function getRequestItemDetail(
       downgradedParentName = parent.name;
     }
 
+    const parentVisible = isScopeVisibleToUser(ctx, parent.scopeType, parent.scopeId, authUser);
+
     if (!addedRoomEffect || roomLeft < req.requestedUsd) {
       addedRoomEffect = true;
-      parentPicture = {
-        scopeType: parent.scopeType,
-        name: parent.name,
-        spentUsd: parentSpend.monthlyUsd,
-        capUsd: parentLimit,
-        addUsd: req.requestedUsd,
-      };
-      let afterText: string;
-      if (roomLeft <= 0) {
-        afterText = `Budget exhausted — ${parent.name} has reached its ${fmtMoney(ctx.opsSettings, parentLimit)} limit`;
-      } else if (roomLeft < req.requestedUsd) {
-        afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)} (less than the ${amountStr} requested)`;
+      if (parentVisible) {
+        parentPicture = {
+          scopeType: parent.scopeType,
+          name: parent.name,
+          spentUsd: parentSpend.monthlyUsd,
+          capUsd: parentLimit,
+          addUsd: req.requestedUsd,
+        };
+        let afterText: string;
+        if (roomLeft <= 0) {
+          afterText = `Budget exhausted — ${parent.name} has reached its ${fmtMoney(ctx.opsSettings, parentLimit)} limit`;
+        } else if (roomLeft < req.requestedUsd) {
+          afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)} (less than the ${amountStr} requested)`;
+        } else {
+          afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)}`;
+        }
+        effects.push({
+          label: `Remaining ${parent.name} budget`,
+          before: null,
+          after: afterText,
+        });
       } else {
-        afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)}`;
+        let afterText: string;
+        if (roomLeft <= 0) {
+          afterText = `Budget exhausted — ${parent.name} has reached its limit`;
+        } else if (roomLeft < req.requestedUsd) {
+          afterText = `Insufficient remaining room in ${parent.name} budget`;
+        } else {
+          afterText = 'Budget details restricted to parent-scope administrators';
+        }
+        effects.push({
+          label: `Remaining ${parent.name} budget`,
+          before: null,
+          after: afterText,
+        });
       }
-      effects.push({
-        label: `Remaining ${parent.name} budget`,
-        before: null,
-        after: afterText,
-      });
     }
   }
 

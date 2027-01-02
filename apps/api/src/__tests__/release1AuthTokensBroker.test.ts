@@ -387,7 +387,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
     expect(arePatScopesWithinCaller(['identity:*'], ['identity:write'])).toBe(false);
     expect(arePatScopesWithinCaller(['identity:read'], ['identity:write'])).toBe(true);
     expect(arePatScopesWithinCaller(['identity:write'], ['identity:write'])).toBe(true);
-    expect(arePatScopesWithinCaller([], [])).toBe(true);
+    expect(arePatScopesWithinCaller([], [])).toBe(false);
 
     const { built } = await createTestApp();
     const { org, buA, buB, teamA, teamB } = await createOrgAndTwoBus(built);
@@ -412,7 +412,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { cookie: aliceCookie },
-      payload: { name: 'Alice Org PAT', role: 'org_admin', scopes: [] },
+      payload: { name: 'Alice Org PAT', role: 'org_admin', scopes: ['admin:*'], expiresInDays: 30 },
     });
     expect(mintOrgRes.statusCode, mintOrgRes.body).toBe(201);
     const orgPat = mintOrgRes.json().rawToken as string;
@@ -421,7 +421,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { cookie: aliceCookie },
-      payload: { name: 'Alice BU-A PAT', role: 'bu_admin', buId: buA.buId, scopes: [] },
+      payload: { name: 'Alice BU-A PAT', role: 'bu_admin', buId: buA.buId, scopes: ['admin:*'], expiresInDays: 30 },
     });
     expect(mintBuARes.statusCode, mintBuARes.body).toBe(201);
     const buAPat = mintBuARes.json().rawToken as string;
@@ -430,7 +430,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { cookie: aliceCookie },
-      payload: { name: 'Alice BU-B PAT', role: 'bu_admin', buId: buB.buId, scopes: [] },
+      payload: { name: 'Alice BU-B PAT', role: 'bu_admin', buId: buB.buId, scopes: ['admin:*'], expiresInDays: 30 },
     });
     expect(mintBuBRes.statusCode, mintBuBRes.body).toBe(201);
     const buBPat = mintBuBRes.json().rawToken as string;
@@ -443,6 +443,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
         name: 'Identity Only PAT',
         role: 'org_admin',
         scopes: ['identity:write'],
+        expiresInDays: 30,
       },
     });
     expect(mintIdentityRes.statusCode, mintIdentityRes.body).toBe(201);
@@ -457,6 +458,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
         role: 'org_admin',
         buId: buA.buId,
         scopes: ['identity:write'],
+        expiresInDays: 30,
       },
     });
     expect(mintBuScopedOrgRes.statusCode, mintBuScopedOrgRes.body).toBe(201);
@@ -569,12 +571,12 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
 
     // Scope-restricted PAT cannot mint empty/wider scopes
     for (const payload of [
-      { name: 'Esc Empty', role: 'org_admin', scopes: [] },
-      { name: 'Esc Omitted', role: 'org_admin' },
-      { name: 'Esc Star', role: 'org_admin', scopes: ['*'] },
-      { name: 'Esc Admin Read', role: 'org_admin', scopes: ['admin:read'] },
-      { name: 'Esc Logs', role: 'org_admin', scopes: ['identity:write', 'logs:read'] },
-      { name: 'Esc Identity Star', role: 'org_admin', scopes: ['identity:*'] },
+      { name: 'Esc Empty', role: 'org_admin', scopes: [], expiresInDays: 30 },
+      { name: 'Esc Omitted', role: 'org_admin', expiresInDays: 30 },
+      { name: 'Esc Star', role: 'org_admin', scopes: ['*'], expiresInDays: 30 },
+      { name: 'Esc Admin Read', role: 'org_admin', scopes: ['admin:read'], expiresInDays: 30 },
+      { name: 'Esc Logs', role: 'org_admin', scopes: ['identity:write', 'logs:read'], expiresInDays: 30 },
+      { name: 'Esc Identity Star', role: 'org_admin', scopes: ['identity:*'], expiresInDays: 30 },
     ]) {
       const res = await built.app.inject({
         method: 'POST',
@@ -586,12 +588,12 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       expect(res.json().code).toBe('FORBIDDEN_SCOPE_ESCALATION');
     }
 
-    // Same or narrower scope is allowed
+    // Same or narrower scope (and expiry <= caller token's expiry) is allowed
     const narrowRes = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/api-tokens',
       headers: { authorization: `Bearer ${identityPat}` },
-      payload: { name: 'Narrow Identity Read', role: 'org_admin', scopes: ['identity:read'] },
+      payload: { name: 'Narrow Identity Read', role: 'org_admin', scopes: ['identity:read'], expiresInDays: 7 },
     });
     expect(narrowRes.statusCode, narrowRes.body).toBe(201);
 
@@ -606,6 +608,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
           role: 'org_admin',
           buId,
           scopes: ['identity:read'],
+          expiresInDays: 30,
         },
       });
       expect(res.statusCode, res.body).toBe(403);
@@ -673,17 +676,16 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       idpSubject: 'entra-oid-dev-1',
       authoritativeSourceId: entraSource.sourceId,
     });
-    await built.services.repo.upsertUserIdentity({
-      userId: entraDev.userId,
-      sourceId: oktaSource.sourceId,
-      idpProvider: 'generic_oidc',
-      idpSubject: 'revoked-okta-sub',
-      externalEmail: entraDev.email,
-      emailVerified: true,
-      isAuthoritative: false,
-      status: 'unlinked',
-      lastGroups: [],
-      lastSeenAt: new Date().toISOString(),
+    const entraMigratingAdmin = await built.services.repo.createUser({
+      email: 'migrating.admin@acme.test',
+      displayName: 'Migrating Admin',
+      orgId: org.orgId,
+      buId: buA.buId,
+      teamId: teamA.teamId,
+      role: 'org_admin',
+      status: 'active',
+      idpProvider: 'standalone_local',
+      idpSubject: 'local:migrating-admin-1',
     });
 
     const devDevice = await enrollViaStartApproveComplete(built, entraDev, {
@@ -759,7 +761,19 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
     expect(unverifiedRes.statusCode).toBe(401);
     expect(unverifiedRes.json().code).toBe('EMAIL_UNVERIFIED');
 
-    // 3. Revoked user_identities link is rejected even when subject matches
+    // 3. Revoked user_identities link is rejected even when subject matches (and a different subject on the same source is blocked by subject_mismatch_for_email)
+    await built.services.repo.upsertUserIdentity({
+      userId: entraDev.userId,
+      sourceId: oktaSource.sourceId,
+      idpProvider: 'generic_oidc',
+      idpSubject: 'revoked-okta-sub',
+      externalEmail: entraDev.email,
+      emailVerified: true,
+      isAuthoritative: false,
+      status: 'unlinked',
+      lastGroups: [],
+      lastSeenAt: new Date().toISOString(),
+    });
     const revokedLinkToken = await signIdToken({
       key: oktaKeys.privateKey,
       kid: 'okta-k1',
@@ -783,7 +797,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
       kid: 'entra-k1',
       issuer: entraIssuer,
       audience: 'entra-client-1',
-      claims: { oid: 'entra-oid-admin-new', preferred_username: entraAdmin.email },
+      claims: { oid: 'entra-oid-admin-new', tid: entraTenantId, preferred_username: entraMigratingAdmin.email },
     });
     const entraOkRes = await built.app.inject({
       method: 'GET',
@@ -802,7 +816,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
           kid: 'entra-k1',
           issuer: entraIssuer,
           audience: 'entra-client-1',
-          claims: { oid: 'entra-oid-admin-1', email: entraAdmin.email, email_verified: false },
+          claims: { oid: 'entra-oid-admin-1', tid: entraTenantId, email: entraAdmin.email, email_verified: false },
         })}`,
       },
     });
@@ -952,7 +966,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
         cookie: adminCookie,
         'x-forwarded-for': '10.1.2.3, 203.0.113.9',
       },
-      payload: { name: 'Audit IP Token', role: 'finops_viewer', scopes: ['finops:read'] },
+      payload: { name: 'Audit IP Token', role: 'finops_viewer', scopes: ['finops:read'], expiresInDays: 30 },
     });
     expect(mintAuditRes.statusCode).toBe(201);
     const mintedId = mintAuditRes.json().token.tokenId as string;
@@ -971,7 +985,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
         'x-agy-broker-relay': 'true',
         'x-agy-relay-secret': TEST_RELAY_SECRET,
       },
-      payload: { name: 'Relay Audit IP Token', role: 'finops_viewer', scopes: ['finops:read'] },
+      payload: { name: 'Relay Audit IP Token', role: 'finops_viewer', scopes: ['finops:read'], expiresInDays: 30 },
     });
     expect(relayAuditRes.statusCode).toBe(201);
     const relayMintedId = relayAuditRes.json().token.tokenId as string;
@@ -1232,7 +1246,7 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
     expect(unauthLimited.statusCode).toBe(429);
   });
 
-  it('Item #19: accepts previous refresh token after >60s until successor is used, then revokes family on retired replay', async () => {
+  it('Item #19: accepts previous refresh token within <60s grace window, then revokes family on expired (>60s) or retired replay', async () => {
     const { built, sqlitePath, kv } = await createTestApp();
     const admin = (await built.services.repo.getUserByEmail('owner-admin@acme.test'))!;
     const enrolled = await enrollViaStartApproveComplete(built, admin);
@@ -1240,20 +1254,28 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
 
     const refreshWith = async (
       refreshToken: string,
-      kp = { privateKey: enrolled.privateKey, publicJwk: enrolled.publicJwk },
+      target: {
+        deviceId: string;
+        privateKey: TestPrivateKey;
+        publicJwk: { kty: 'EC'; crv: 'P-256'; x: string; y: string };
+      } = {
+        deviceId: enrolled.deviceId,
+        privateKey: enrolled.privateKey,
+        publicJwk: enrolled.publicJwk,
+      },
     ) =>
       built.app.inject({
         method: 'POST',
         url: '/api/v1/broker/token',
         headers: {
           dpop: await signDpop({
-            privateKey: kp.privateKey,
-            publicJwk: kp.publicJwk,
+            privateKey: target.privateKey,
+            publicJwk: target.publicJwk,
             method: 'POST',
             url: 'https://portal.acme.test/api/v1/broker/token',
           }),
         },
-        payload: { deviceId: enrolled.deviceId, refreshToken },
+        payload: { deviceId: target.deviceId, refreshToken },
       });
 
     // T1 -> T2
@@ -1262,37 +1284,28 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
     const t2 = r1.json().refreshToken as string;
     expect(t2).not.toBe(t1);
 
-    // Move prev_refresh_rotated_at 10 minutes into the past (well past old 60s window)
+    // Retry T1 within the 60s grace window -> succeeds, shifts T2 into prev, and retires T1
     const db = new DatabaseSync(sqlitePath);
     db.prepare('UPDATE enrolled_devices SET prev_refresh_rotated_at = ? WHERE device_id = ?').run(
-      new Date(Date.now() - 600_000).toISOString(),
+      new Date(Date.now() - 15_000).toISOString(),
       enrolled.deviceId,
     );
     db.close();
 
-    // Retry T1 after 10 minutes -> succeeds because T2 was never used!
-    const retry1 = await refreshWith(t1);
-    expect(retry1.statusCode, retry1.body).toBe(200);
-    const t2b = retry1.json().refreshToken as string;
+    const retryWithinGrace = await refreshWith(t1);
+    expect(retryWithinGrace.statusCode, retryWithinGrace.body).toBe(200);
+    const t2b = retryWithinGrace.json().refreshToken as string;
     expect(t2b).not.toBe(t2);
 
-    // Second dropped reply retry of T1 -> still succeeds because T2b was never used!
-    const retry2 = await refreshWith(t1);
-    expect(retry2.statusCode, retry2.body).toBe(200);
-    const t2c = retry2.json().refreshToken as string;
-
     const midDevice = (await built.services.repo.getEnrolledDevice(enrolled.deviceId))!;
-    expect(midDevice.consumedRefreshTokenHashes).toEqual([]);
-
-    // Now use the successor T2c -> succeeds and retires T1 into consumedRefreshTokenHashes
-    const r3 = await refreshWith(t2c);
-    expect(r3.statusCode, r3.body).toBe(200);
-    const t3 = r3.json().refreshToken as string;
-
-    const afterSuccessor = (await built.services.repo.getEnrolledDevice(enrolled.deviceId))!;
-    expect(afterSuccessor.consumedRefreshTokenHashes).toContain(
+    expect(midDevice.consumedRefreshTokenHashes).toContain(
       built.services.brokerCrypto.hashOpaqueToken(t1),
     );
+
+    // Winning caller's T2 remains valid in prev within the 60s grace window
+    const r3 = await refreshWith(t2);
+    expect(r3.statusCode, r3.body).toBe(200);
+    const t3 = r3.json().refreshToken as string;
 
     // Replaying already-retired T1 now triggers TOKEN_REUSE_DETECTED and revokes family
     const replayRetired = await refreshWith(t1);
@@ -1304,6 +1317,30 @@ describe('Release 1 Auth, Admin API Tokens, Broker & Server wiring', () => {
     const afterRevoke = await refreshWith(t3);
     expect(afterRevoke.statusCode).toBe(401);
     expect(afterRevoke.json().code).toBe('DEVICE_REVOKED');
+
+    // Retrying a previous refresh token after 10 minutes (>60s grace) triggers TOKEN_REUSE_DETECTED
+    const enrolledExpired = await enrollViaStartApproveComplete(built, admin, {
+      deviceName: 'Laptop Expired Grace',
+    });
+    const e1 = enrolledExpired.refreshToken;
+    const expRot = await refreshWith(e1, enrolledExpired);
+    expect(expRot.statusCode).toBe(200);
+    const e2 = expRot.json().refreshToken as string;
+
+    const dbExp = new DatabaseSync(sqlitePath);
+    dbExp
+      .prepare('UPDATE enrolled_devices SET prev_refresh_rotated_at = ? WHERE device_id = ?')
+      .run(new Date(Date.now() - 600_000).toISOString(), enrolledExpired.deviceId);
+    dbExp.close();
+
+    const retryExpired = await refreshWith(e1, enrolledExpired);
+    expect(retryExpired.statusCode).toBe(401);
+    expect(retryExpired.json().code).toBe('TOKEN_REUSE_DETECTED');
+    expect(kv.get(`agy:revoked:device:${enrolledExpired.deviceId}`)).toBe('1');
+
+    const expAfterRevoke = await refreshWith(e2, enrolledExpired);
+    expect(expAfterRevoke.statusCode).toBe(401);
+    expect(expAfterRevoke.json().code).toBe('DEVICE_REVOKED');
 
     // Wrong device key presenting prev refresh token immediately revokes family
     const enrolled2 = await enrollViaStartApproveComplete(built, admin, { deviceName: 'Laptop 2' });

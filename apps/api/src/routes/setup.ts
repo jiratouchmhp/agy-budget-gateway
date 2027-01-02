@@ -1931,10 +1931,27 @@ try {
     }
     Write-Host "[OK] Verified SHA-256 ($ActualHash)"
 
-    New-Item -ItemType Directory -Path $PolicyDir -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $PolicyDir)) {
+        New-Item -ItemType Directory -Path $PolicyDir -Force | Out-Null
+    }
+    & icacls $PolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $PolicyDir (icacls exit code $LASTEXITCODE)"
+    }
     $JsonBytes = [System.Convert]::FromBase64String('${adminJsonB64}')
-    [System.IO.File]::WriteAllBytes($PolicyFile, $JsonBytes)
-    & icacls $PolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    $TempPolicy = Join-Path $PolicyDir ((Split-Path -Leaf $PolicyFile) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllBytes($TempPolicy, $JsonBytes)
+        & icacls $TempPolicy /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to set ACLs on $TempPolicy (icacls exit code $LASTEXITCODE)"
+        }
+        Move-Item -LiteralPath $TempPolicy -Destination $PolicyFile -Force
+    } finally {
+        if (Test-Path -LiteralPath $TempPolicy) {
+            Remove-Item -LiteralPath $TempPolicy -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $EditorBins = @()
     foreach ($cmdName in @('antigravity', 'code')) {
@@ -2456,42 +2473,60 @@ echo "[OK] Processed managed tool policy files for Claude Code and Codex (review
 $Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
 $ClaudePolicyDir  = 'C:\\Program Files\\ClaudeCode'
 $ClaudePolicyFile = 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
-New-Item -ItemType Directory -Path $ClaudePolicyDir -Force | Out-Null
+if (-not (Test-Path -LiteralPath $ClaudePolicyDir)) {
+    New-Item -ItemType Directory -Path $ClaudePolicyDir -Force | Out-Null
+}
+& icacls $ClaudePolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set ACLs on $ClaudePolicyDir (icacls exit code $LASTEXITCODE)"
+}
 $ClaudePolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${claudeB64}'))
-if (Test-Path -LiteralPath $ClaudePolicyFile) {
-    $ClaudeDest = $ClaudePolicyFile + '.agy-recommended'
-    [System.IO.File]::WriteAllText($ClaudeDest, $ClaudePolicyText, $Utf8NoBom)
-    & icacls $ClaudeDest /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+$ClaudeExists = Test-Path -LiteralPath $ClaudePolicyFile
+$ClaudeDest = if ($ClaudeExists) { $ClaudePolicyFile + '.agy-recommended' } else { $ClaudePolicyFile }
+$ClaudeTemp = Join-Path $ClaudePolicyDir ((Split-Path -Leaf $ClaudeDest) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+try {
+    [System.IO.File]::WriteAllText($ClaudeTemp, $ClaudePolicyText, $Utf8NoBom)
+    & icacls $ClaudeTemp /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set ACLs on $ClaudeDest (icacls exit code $LASTEXITCODE)"
+        throw "Failed to set ACLs on $ClaudeTemp (icacls exit code $LASTEXITCODE)"
     }
+    Move-Item -LiteralPath $ClaudeTemp -Destination $ClaudeDest -Force
+} finally {
+    if (Test-Path -LiteralPath $ClaudeTemp) {
+        Remove-Item -LiteralPath $ClaudeTemp -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($ClaudeExists) {
     Write-Warning "[WARN] Existing file preserved; review and merge $ClaudeDest manually."
-} else {
-    [System.IO.File]::WriteAllText($ClaudePolicyFile, $ClaudePolicyText, $Utf8NoBom)
-    & icacls $ClaudePolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set ACLs on $ClaudePolicyFile (icacls exit code $LASTEXITCODE)"
-    }
 }
 
 $CodexPolicyFile = Join-Path $env:ProgramData 'OpenAI\\Codex\\requirements.toml'
 $CodexPolicyDir  = Split-Path -Parent $CodexPolicyFile
-New-Item -ItemType Directory -Path $CodexPolicyDir -Force | Out-Null
+if (-not (Test-Path -LiteralPath $CodexPolicyDir)) {
+    New-Item -ItemType Directory -Path $CodexPolicyDir -Force | Out-Null
+}
+& icacls $CodexPolicyDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set ACLs on $CodexPolicyDir (icacls exit code $LASTEXITCODE)"
+}
 $CodexPolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${codexB64}'))
-if (Test-Path -LiteralPath $CodexPolicyFile) {
-    $CodexDest = $CodexPolicyFile + '.agy-recommended'
-    [System.IO.File]::WriteAllText($CodexDest, $CodexPolicyText, $Utf8NoBom)
-    & icacls $CodexDest /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+$CodexExists = Test-Path -LiteralPath $CodexPolicyFile
+$CodexDest = if ($CodexExists) { $CodexPolicyFile + '.agy-recommended' } else { $CodexPolicyFile }
+$CodexTemp = Join-Path $CodexPolicyDir ((Split-Path -Leaf $CodexDest) + '.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+try {
+    [System.IO.File]::WriteAllText($CodexTemp, $CodexPolicyText, $Utf8NoBom)
+    & icacls $CodexTemp /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set ACLs on $CodexDest (icacls exit code $LASTEXITCODE)"
+        throw "Failed to set ACLs on $CodexTemp (icacls exit code $LASTEXITCODE)"
     }
+    Move-Item -LiteralPath $CodexTemp -Destination $CodexDest -Force
+} finally {
+    if (Test-Path -LiteralPath $CodexTemp) {
+        Remove-Item -LiteralPath $CodexTemp -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($CodexExists) {
     Write-Warning "[WARN] Existing file preserved; review and merge $CodexDest manually."
-} else {
-    [System.IO.File]::WriteAllText($CodexPolicyFile, $CodexPolicyText, $Utf8NoBom)
-    & icacls $CodexPolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set ACLs on $CodexPolicyFile (icacls exit code $LASTEXITCODE)"
-    }
 }
 Write-Host "[OK] Processed managed tool policy files for Claude Code and Codex (review any warnings above)"
 `;

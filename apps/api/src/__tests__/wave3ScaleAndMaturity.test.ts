@@ -118,6 +118,7 @@ function extractSessionCookie(setCookieHeader: string | string[] | undefined): s
 function buildSignedSamlResponse(params: {
   issuer: string;
   audience: string;
+  recipient: string;
   email: string;
   displayName: string;
   privateKey: crypto.KeyObject;
@@ -133,10 +134,22 @@ function buildSignedSamlResponse(params: {
   const assertionId = `_assert_${crypto.randomBytes(8).toString('hex')}`;
   const responseId = `_resp_${crypto.randomBytes(8).toString('hex')}`;
 
+  const scdPairs: Array<[string, string]> = [];
+  if (params.inResponseTo) scdPairs.push(['InResponseTo', params.inResponseTo]);
+  scdPairs.push(['NotOnOrAfter', notOnOrAfter]);
+  scdPairs.push(['Recipient', params.recipient]);
+  scdPairs.sort((a, b) => a[0].localeCompare(b[0]));
+  const scdAttrs = scdPairs.map(([k, v]) => ` ${k}="${v}"`).join('');
+
   const unsignedAssertion =
-    `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${assertionId}" Version="2.0" IssueInstant="${issueInstant}">` +
+    `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${assertionId}" IssueInstant="${issueInstant}" Version="2.0">` +
     `<saml:Issuer>${params.issuer}</saml:Issuer>` +
-    `<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID></saml:Subject>` +
+    `<saml:Subject>` +
+    `<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${params.email}</saml:NameID>` +
+    `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
+    `<saml:SubjectConfirmationData${scdAttrs}></saml:SubjectConfirmationData>` +
+    `</saml:SubjectConfirmation>` +
+    `</saml:Subject>` +
     `<saml:Conditions NotBefore="${notBefore}" NotOnOrAfter="${notOnOrAfter}">` +
     `<saml:AudienceRestriction><saml:Audience>${params.audience}</saml:Audience></saml:AudienceRestriction>` +
     `</saml:Conditions>` +
@@ -153,11 +166,14 @@ function buildSignedSamlResponse(params: {
 
   const signedInfo =
     `<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">` +
-    `<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>` +
-    `<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>` +
+    `<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>` +
+    `<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>` +
     `<ds:Reference URI="#${assertionId}">` +
-    `<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/></ds:Transforms>` +
-    `<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>` +
+    `<ds:Transforms>` +
+    `<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>` +
+    `<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform>` +
+    `</ds:Transforms>` +
+    `<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>` +
     `<ds:DigestValue>${digestValue}</ds:DigestValue>` +
     `</ds:Reference>` +
     `</ds:SignedInfo>`;
@@ -185,7 +201,7 @@ function buildSignedSamlResponse(params: {
     ? ` InResponseTo="${params.inResponseTo}"`
     : '';
   const responseXml =
-    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${responseId}"${inResponseToAttr} Version="2.0" IssueInstant="${issueInstant}">` +
+    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Destination="${params.recipient}" ID="${responseId}"${inResponseToAttr} IssueInstant="${issueInstant}" Version="2.0">` +
     `<saml:Issuer>${params.issuer}</saml:Issuer>` +
     `<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>` +
     signedAssertion +
@@ -1132,8 +1148,19 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     expect(loc.startsWith('https://okta.enterprise.example/app/exk123/sso/saml?')).toBe(true);
     expect(loc).toContain('SAMLRequest=');
     expect(loc).toContain('RelayState=');
-    expect(loc).toContain('SigAlg=');
-    expect(loc).toContain('Signature=');
+    expect(loc).not.toContain('SigAlg=');
+    expect(loc).not.toContain('Signature=');
+
+    const startSetCookies = Array.isArray(startRes.headers['set-cookie'])
+      ? startRes.headers['set-cookie']
+      : startRes.headers['set-cookie']
+        ? [startRes.headers['set-cookie']]
+        : [];
+    const samlStateCookie =
+      startSetCookies
+        .map((entry) => entry.split(';', 1)[0]?.trim() ?? '')
+        .find((entry) => entry.startsWith('agy_saml_state=')) ?? '';
+    expect(samlStateCookie).toContain('agy_saml_state=');
 
     const redirectUrl = new URL(loc);
     const relayState = redirectUrl.searchParams.get('RelayState') ?? '';
@@ -1144,16 +1171,34 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     expect(requestIdMatch?.[1]).toBeTruthy();
     const requestId = requestIdMatch![1];
 
-    // 3. ACS verifies signed assertion (with matching InResponseTo & RelayState; cross-site form POST bypasses browser CSRF) and issues agy_session cookie
+    // 3. ACS verifies signed assertion (with matching InResponseTo, agy_saml_state cookie & RelayState; cross-site form POST bypasses browser CSRF) and issues agy_session cookie
     const spEntityId = `https://cp.enterprise.example/api/v1/auth/saml/metadata/${samlSource.sourceId}`;
+    const acsUrl = 'https://cp.enterprise.example/api/v1/auth/saml/acs';
     const validSamlResponse = buildSignedSamlResponse({
       issuer: 'https://okta.enterprise.example/app/exk123',
       audience: spEntityId,
+      recipient: acsUrl,
       email: 'saml.user@enterprise.local',
       displayName: 'SAML User',
       inResponseTo: requestId,
       privateKey,
     });
+
+    const missingCookieAcsRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/saml/acs',
+      headers: {
+        host: 'cp.enterprise.example',
+        'x-forwarded-proto': 'https',
+        origin: 'https://okta.enterprise.example',
+        'sec-fetch-site': 'cross-site',
+        accept: 'application/json',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: `SAMLResponse=${encodeURIComponent(validSamlResponse)}&RelayState=${encodeURIComponent(relayState)}`,
+    });
+    expect(missingCookieAcsRes.statusCode).toBe(401);
+    expect(missingCookieAcsRes.json().code).toBe('SAML_IN_RESPONSE_TO_MISMATCH');
 
     const acsRes = await built.app.inject({
       method: 'POST',
@@ -1163,11 +1208,13 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
         'x-forwarded-proto': 'https',
         origin: 'https://okta.enterprise.example',
         'sec-fetch-site': 'cross-site',
+        cookie: samlStateCookie,
         'content-type': 'application/x-www-form-urlencoded',
       },
       payload: `SAMLResponse=${encodeURIComponent(validSamlResponse)}&RelayState=${encodeURIComponent(relayState)}`,
     });
     expect(acsRes.statusCode).toBe(302);
+    expect(acsRes.headers.location).toBe('/');
     expect(extractSessionCookie(acsRes.headers['set-cookie'])).toContain(`${SESSION_COOKIE_NAME}=`);
     const provisionedSamlUser = await built.services.repo.getUserByEmail(
       'saml.user@enterprise.local',
@@ -1179,6 +1226,7 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     const tamperedSamlResponse = buildSignedSamlResponse({
       issuer: 'https://okta.enterprise.example/app/exk123',
       audience: spEntityId,
+      recipient: acsUrl,
       email: 'saml.user@enterprise.local',
       displayName: 'SAML User',
       inResponseTo: requestId,
@@ -1191,6 +1239,7 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
       headers: {
         host: 'cp.enterprise.example',
         'x-forwarded-proto': 'https',
+        cookie: samlStateCookie,
         accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
       },

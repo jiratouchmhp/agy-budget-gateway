@@ -1001,7 +1001,8 @@ describe('Billing months', () => {
       expect(await o.get(`/api/v1/analytics/digest/preview?month=${finished}`)).toMatchObject({ mtdSpendUsd: 64, projectedEomUsd: 64 });
 
       const focus = csvRows((await o.request('/api/v1/analytics/focus/export.csv?range=mtd')).body);
-      expect(focus.every((r) => r.ChargePeriodStart >= c.from)).toBe(true);
+      expect(focus.length).toBeGreaterThan(0);
+      expect(focus.every((r) => Date.parse(r.ChargePeriodStart) >= firstMoment)).toBe(true);
       expect(focus.every((r) => r.BillingPeriodStart === `${c.from}T00:00:00Z`)).toBe(true);
       expect(sum(focus.map((r) => Number(r.EffectiveCost)))).toBeCloseTo(expected, 3);
 

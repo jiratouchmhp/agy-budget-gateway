@@ -564,7 +564,13 @@ function raiseTeamAlert(changes: Record<string, unknown> = {}): RaisedAlert {
 async function pushAlert(
   app: BuiltApp,
   message: Record<string, unknown>,
-  options: { token?: string; authorization?: string; query?: string; publishTime?: string } = {},
+  options: {
+    token?: string;
+    authorization?: string;
+    relaySecret?: string;
+    query?: string;
+    publishTime?: string;
+  } = {},
 ) {
   return app.app.inject({
     method: 'POST',
@@ -572,6 +578,7 @@ async function pushAlert(
     headers: {
       'x-goog-authenticated-user-email': `accounts.google.com:${GATEWAY_ACCOUNT}`,
       ...(options.authorization ? { authorization: options.authorization } : {}),
+      ...(options.relaySecret ? { 'x-agy-relay-secret': options.relaySecret } : {}),
       ...(options.token === '' ? {} : { [RELAYED_BEARER]: options.token ?? (await signPushToken()) }),
     },
     payload: {
@@ -729,11 +736,19 @@ describe('Collecting alerts from Pub/Sub', () => {
     const [header, claims] = (await signPushToken()).split('.');
     const token = `${header}.${claims}.SIGNATURE_REMOVED_BY_GOOGLE`;
 
-    const wrong = await pushAlert(app, message, { token, query: '?token=guess' });
+    const queryRejected = await pushAlert(app, message, {
+      token,
+      query: '?token=shared-token-of-this-installation',
+    });
+    expect([queryRejected.statusCode, queryRejected.json().code]).toEqual([
+      401,
+      'QUERY_TOKEN_NOT_ALLOWED',
+    ]);
+    const wrong = await pushAlert(app, message, { token, relaySecret: 'guess' });
     expect(wrong.statusCode).toBe(401);
     const right = await pushAlert(app, message, {
       token,
-      query: '?token=shared-token-of-this-installation',
+      relaySecret: 'shared-token-of-this-installation',
     });
     expect(right.statusCode).toBe(200);
   });
@@ -1115,6 +1130,14 @@ describe('Test email', () => {
       useMailServer(mail.port, { SMTP_HOST: 'localhost' });
       const app = await startApp();
       await saveRecipients(app, 'finops@example.com');
+      // Self-signed TLS certificates are rejected by default even when SMTP auth is absent.
+      const rejected = (await send(app)).result;
+      expect(rejected.ok).toBe(false);
+      expect(rejected.message).toContain('The security certificate of localhost is not trusted');
+      expect(mail.mails).toEqual([]);
+
+      // Explicit non-production opt-out allows connecting to a self-signed internal relay.
+      useMailServer(mail.port, { SMTP_HOST: 'localhost', SMTP_TLS_REJECT_UNAUTHORIZED: 'false' });
       expect((await send(app)).result.ok).toBe(true);
       expect(mail.mails).toMatchObject([{ encrypted: true, signedInAs: null }]);
     });
@@ -1819,6 +1842,7 @@ describe('Scheduled checks', () => {
               HOME: database.dir,
               NODE_ENV: 'production',
               SQLITE_PATH: database.file,
+              SESSION_SECRET: 'test-maintenance-job-session-secret-01',
             },
           },
           (err, stdout, stderr) =>

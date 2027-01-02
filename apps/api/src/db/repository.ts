@@ -10,6 +10,8 @@ import {
   TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
+  DEFAULT_MEMBER_DAILY_USD_LIMIT,
+  DEFAULT_MEMBER_MONTHLY_USD_LIMIT,
   DEFAULT_OPS_SETTINGS,
   LaptopSafetyPolicySchema,
   cloneLaptopSafetyPolicy,
@@ -338,6 +340,8 @@ export interface ModelSpendAggregateRow {
 export interface CreateTopUpRecordInput {
   requestId?: string;
   requesterUserId: string;
+  /** Immutable actor user ID (or PAT owner ID) who actually submitted the request (SoD audit). */
+  submittedByUserId?: string | null;
   scopeType: TopUpScopeType;
   scopeId: string;
   requestedUsd: number;
@@ -604,6 +608,113 @@ export interface UtcOffsetStep {
   offsetMinutes: number;
 }
 
+declare module '@agy/shared' {
+  interface TopUpGrant {
+    targetPeriod?: TopUpTargetPeriod | null;
+  }
+  interface TopUpRequest {
+    submittedByUserId?: string | null;
+  }
+  interface ServiceAccount {
+    revokedBefore?: string | null;
+  }
+  interface UpdateServiceAccountInput {
+    revokedBefore?: string | null;
+  }
+}
+
+export const DEFAULT_REPO_LIST_LIMIT = 10_000;
+export const MAX_REPO_LIST_LIMIT = 50_000;
+export const MAX_REPO_LIST_OFFSET = 100_000;
+
+export const DEFAULT_USER_MONTHLY_USD_FALLBACK =
+  DEFAULT_OPS_SETTINGS.defaultUserMonthlyUsdLimit ?? DEFAULT_MEMBER_MONTHLY_USD_LIMIT;
+export const DEFAULT_USER_DAILY_USD_FALLBACK =
+  DEFAULT_OPS_SETTINGS.defaultUserDailyUsdLimit ?? DEFAULT_MEMBER_DAILY_USD_LIMIT;
+
+export function clampRepoLimit(
+  raw: number | undefined,
+  defaultLimit = DEFAULT_REPO_LIST_LIMIT,
+  maxLimit = MAX_REPO_LIST_LIMIT,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return defaultLimit;
+  }
+  return Math.min(maxLimit, Math.max(1, Math.floor(raw)));
+}
+
+export function clampRepoOffset(
+  raw: number | undefined,
+  maxOffset = MAX_REPO_LIST_OFFSET,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  return Math.min(maxOffset, Math.floor(raw));
+}
+
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+export function isTeamCohortExpired(expiresAt: string | null | undefined, nowMs: number): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+export interface CancelOrRevokeTopUpOptions {
+  allowedStatuses?: ReadonlyArray<'pending' | 'approved'>;
+}
+
+export interface RebalanceScopeRef {
+  scopeType: ScopeType;
+  scopeId: string;
+}
+
+export interface RevocationOutboxEntry {
+  id: string;
+  kind: string;
+  targetId: string;
+  payloadJson: string;
+  attempts: number;
+  lastError: string | null;
+  nextRetryAt: string;
+  createdAt: string;
+}
+
+export interface EnqueueRevocationOutboxInput {
+  id?: string;
+  kind: string;
+  targetId: string;
+  payload?: Record<string, unknown> | string;
+  lastError?: string | null;
+  nextRetryAt?: string;
+}
+
+export interface PruneExpiredAuthAndTelemetryParams {
+  nowIso: string;
+  inactiveKeyCutoffIso?: string;
+  finopsCutoffIso?: string;
+  toolUsageCutoffIso?: string;
+  traceSpansCutoffIso?: string;
+  budgetAlertsCutoffIso?: string;
+  batchSize?: number;
+  maxBatchesPerTable?: number;
+}
+
+export interface PruneExpiredAuthAndTelemetryResult {
+  samlAssertionReplays: number;
+  partnerAssertionJtis: number;
+  partnerSsoCodes: number;
+  brokerEnrollments: number;
+  inactiveIssuedKeys: number;
+  traceSpans: number;
+  finopsEvents: number;
+  toolUsageEvents: number;
+  budgetAlerts: number;
+}
+
 /**
  * Lists how far a time zone is from UTC since a given moment: one entry, plus one for each clock
  * change. Both databases group requests by local day from this list, so a request made late in the
@@ -640,8 +751,11 @@ export function listUtcOffsetSteps(
   };
 
   const endMs = now.getTime() + 2 * 86_400_000;
+  const minStartMs = now.getTime() - 10 * 366 * 86_400_000;
   const parsedStart = Date.parse(sinceIso);
-  let cursor = Number.isFinite(parsedStart) ? Math.min(parsedStart, endMs) : endMs - 400 * 86_400_000;
+  let cursor = Number.isFinite(parsedStart)
+    ? Math.max(minStartMs, Math.min(parsedStart, endMs))
+    : Math.max(minStartMs, endMs - 400 * 86_400_000);
   let offset = offsetAt(cursor);
   const steps: UtcOffsetStep[] = [
     { fromIso: new Date(cursor).toISOString(), offsetMinutes: offset },
@@ -1549,6 +1663,10 @@ export interface ControlPlaneRepository {
   close(): Promise<void>;
   ping(timeoutMs?: number): Promise<boolean>;
   withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
+  tryWithAdvisoryLock?<T>(
+    lockKey: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; value?: T }>;
   withTransaction<T>(fn: () => Promise<T>): Promise<T>;
   isEmpty(): Promise<boolean>;
   resetAllControlPlaneTables(): Promise<void>;
@@ -1715,6 +1833,10 @@ export interface ControlPlaneRepository {
   ): Promise<BudgetPolicy[]>;
   deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean>;
   lockBudgetPolicyScope(scopeType: ScopeType, scopeId: string): Promise<void>;
+  /** Locks two budget policy scopes in deterministic sorted `(scopeType, scopeId)` order inside a transaction. */
+  lockScopePairForRebalance(scopeA: RebalanceScopeRef, scopeB: RebalanceScopeRef): Promise<void>;
+  /** Returns true when `userId` is in `teamId` (primary or secondary) and the team is active and unexpired. */
+  isUserMemberOfTeam(userId: string, teamId: string, now?: Date): Promise<boolean>;
   applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -1722,6 +1844,7 @@ export interface ControlPlaneRepository {
     expiresAt: string,
     updatedBy: string,
     requestId?: string,
+    targetPeriod?: TopUpTargetPeriod | null,
   ): Promise<BudgetPolicy | null>;
 
   // Model Catalog
@@ -1792,10 +1915,12 @@ export interface ControlPlaneRepository {
     requestId: string,
     actorEmail: string,
     reason?: string | null,
+    options?: CancelOrRevokeTopUpOptions,
   ): Promise<{
     topup: TopUpRequest;
     policy: BudgetPolicy | null;
     revokedGrantUsd: number;
+    priorStatus?: 'pending' | 'approved';
   } | null>;
   /** Marks approved top-ups whose window has ended as expired. Returns how many changed. */
   expireApprovedTopUps(now: Date): Promise<number>;
@@ -2509,6 +2634,22 @@ export interface ControlPlaneRepository {
 
   insertEvalTrialTurn(input: InsertEvalTrialTurnInput): Promise<EvalTrialTurn>;
   listEvalTrialTurns(trialId: string): Promise<EvalTrialTurn[]>;
+
+  // SAML Assertion Replay Cache
+  /** Returns true if `assertionId` was newly recorded; false if already present and unexpired. */
+  recordSamlAssertionReplay(assertionId: string, expiresAtIso: string): Promise<boolean>;
+  pruneExpiredSamlAssertionReplays(nowIso?: string, limit?: number): Promise<number>;
+
+  // Durable Revocation Outbox
+  enqueueRevocationOutbox(input: EnqueueRevocationOutboxInput): Promise<RevocationOutboxEntry>;
+  listDueRevocationOutbox(nowIso?: string, limit?: number): Promise<RevocationOutboxEntry[]>;
+  markRevocationOutboxDone(id: string): Promise<boolean>;
+  markRevocationOutboxFailed(id: string, error: string, nextRetryAtIso: string): Promise<boolean>;
+
+  // Bounded TTL Pruning for Ephemeral Auth & Telemetry Tables
+  pruneExpiredAuthAndTelemetry(
+    params: PruneExpiredAuthAndTelemetryParams,
+  ): Promise<PruneExpiredAuthAndTelemetryResult>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -3357,14 +3498,14 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     allowedPrivateEndpointHosts: parseJson<string[]>(r.allowed_private_endpoint_hosts_json, []),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
-        ? 100
-        : toNum(r.default_user_monthly_usd_limit, 100),
+        ? DEFAULT_USER_MONTHLY_USD_FALLBACK
+        : toNum(r.default_user_monthly_usd_limit, DEFAULT_USER_MONTHLY_USD_FALLBACK),
     defaultUserDailyUsdLimit:
       r.default_user_daily_usd_limit === undefined
-        ? 25
+        ? DEFAULT_USER_DAILY_USD_FALLBACK
         : r.default_user_daily_usd_limit === null
           ? null
-          : toNum(r.default_user_daily_usd_limit, 25),
+          : toNum(r.default_user_daily_usd_limit, DEFAULT_USER_DAILY_USD_FALLBACK),
     seatBenchmarkUsdPerUser:
       r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
         ? 30
@@ -3982,6 +4123,7 @@ function mapServiceAccountRow(r: SqlRow): ServiceAccount {
     status: (toStr(r.status) === 'revoked' ? 'revoked' : 'active') as ServiceAccountStatus,
     expiresAt: toNullStr(r.expires_at),
     lastUsedAt: toNullStr(r.last_used_at),
+    revokedBefore: toNullStr(r.revoked_before),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
   };
@@ -4705,6 +4847,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     if (this.dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
@@ -5214,6 +5357,23 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         PRIMARY KEY (partner_id, jti)
       );
 
+      CREATE TABLE IF NOT EXISTS saml_assertion_replays (
+        assertion_id TEXT PRIMARY KEY,
+        expires_at   TEXT NOT NULL,
+        created_at   TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS revocation_outbox (
+        id            TEXT PRIMARY KEY,
+        kind          TEXT NOT NULL,
+        target_id     TEXT NOT NULL,
+        payload_json  TEXT NOT NULL DEFAULT '{}',
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        last_error    TEXT,
+        next_retry_at TEXT NOT NULL,
+        created_at    TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS partner_sso_codes (
         code_hash       TEXT PRIMARY KEY,
         user_id         TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
@@ -5225,7 +5385,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS topup_requests (
         request_id         TEXT PRIMARY KEY,
-        requester_user_id  TEXT NOT NULL REFERENCES users(user_id),
+        requester_user_id  TEXT REFERENCES users(user_id) ON DELETE SET NULL,
+        submitted_by_user_id TEXT,
         scope_type         TEXT NOT NULL,
         scope_id           TEXT NOT NULL,
         requested_usd      REAL NOT NULL,
@@ -5402,6 +5563,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
         expires_at             TEXT,
         last_used_at           TEXT,
+        revoked_before         TEXT,
         created_at             TEXT NOT NULL,
         updated_at             TEXT NOT NULL
       );
@@ -5726,11 +5888,23 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_enrolled_devices_user_status ON enrolled_devices (user_id, status);
       CREATE INDEX IF NOT EXISTS idx_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
       CREATE INDEX IF NOT EXISTS idx_enrolled_devices_family ON enrolled_devices (refresh_family_id);
-      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_user_code ON broker_enrollments (user_code);
-      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
       CREATE INDEX IF NOT EXISTS idx_broker_enrollments_expires ON broker_enrollments (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_upper_user_code ON broker_enrollments (UPPER(user_code)) WHERE user_code IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_approved_user ON broker_enrollments (approved_user_id) WHERE approved_user_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_saml_assertion_replays_exp ON saml_assertion_replays (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_revocation_outbox_due ON revocation_outbox (next_retry_at ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_partner_sso_codes_expires ON partner_sso_codes (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_partner_sso_codes_user_id ON partner_sso_codes (user_id);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_action_ts ON admin_audit_events (action, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_events (target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_actor_email ON admin_audit_events (actor_email);
+      CREATE INDEX IF NOT EXISTS idx_spans_request_id ON trace_spans (request_id);
+      CREATE INDEX IF NOT EXISTS idx_keys_expires_at ON issued_keys (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_keys_eval_runner ON issued_keys (is_eval_runner) WHERE is_eval_runner = 1;
+      CREATE INDEX IF NOT EXISTS idx_access_review_items_user_id ON access_review_items (user_id);
+      CREATE INDEX IF NOT EXISTS idx_users_org_id ON users (org_id);
+      CREATE INDEX IF NOT EXISTS idx_teams_org_id ON teams (org_id);
       CREATE INDEX IF NOT EXISTS idx_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities (user_id);
       CREATE INDEX IF NOT EXISTS idx_user_identities_source ON user_identities (source_id);
@@ -5744,14 +5918,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_service_accounts_issuer ON service_accounts (wif_issuer, status);
       CREATE INDEX IF NOT EXISTS idx_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
       CREATE INDEX IF NOT EXISTS idx_commitment_pools_status ON commitment_pools (status, provider);
-      CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_hash ON admin_api_tokens (token_hash);
       CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_access_reviews_status ON access_reviews (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_access_review_items_review ON access_review_items (review_id, decision);
       CREATE INDEX IF NOT EXISTS idx_users_bu_status ON users (bu_id, status);
       CREATE INDEX IF NOT EXISTS idx_users_team_status ON users (team_id, status);
       CREATE INDEX IF NOT EXISTS idx_users_status ON users (status);
-      CREATE INDEX IF NOT EXISTS idx_users_idp_provider_subject ON users (idp_provider, idp_subject);
       CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email));
       CREATE INDEX IF NOT EXISTS idx_topups_status_created ON topup_requests (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_topups_scope ON topup_requests (scope_type, scope_id);
@@ -6172,6 +6344,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!saCols.some((c) => toStr(c.name) === 'wif_audience')) {
       this.db.exec('ALTER TABLE service_accounts ADD COLUMN wif_audience TEXT;');
     }
+    if (!saCols.some((c) => toStr(c.name) === 'revoked_before')) {
+      this.db.exec('ALTER TABLE service_accounts ADD COLUMN revoked_before TEXT;');
+    }
     const adminTokenCols = this.db.prepare('PRAGMA table_info(admin_api_tokens)').all() as SqlRow[];
     if (!adminTokenCols.some((c) => toStr(c.name) === 'team_id')) {
       this.db.exec('ALTER TABLE admin_api_tokens ADD COLUMN team_id TEXT;');
@@ -6357,6 +6532,82 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!topupCols.some((c) => toStr(c.name) === 'last_escalated_at')) {
       this.db.exec('ALTER TABLE topup_requests ADD COLUMN last_escalated_at TEXT;');
     }
+    if (!topupCols.some((c) => toStr(c.name) === 'submitted_by_user_id')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN submitted_by_user_id TEXT;');
+    }
+    const requesterColInfo = topupCols.find((c) => toStr(c.name) === 'requester_user_id');
+    const topupDdlRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'topup_requests'")
+      .get() as { sql?: string } | undefined;
+    if (
+      (requesterColInfo && Number(requesterColInfo.notnull ?? 0) === 1) ||
+      (topupDdlRow?.sql && !/ON\s+DELETE\s+SET\s+NULL/i.test(topupDdlRow.sql))
+    ) {
+      const rebuiltCols = (this.db.prepare('PRAGMA table_info(topup_requests)').all() as SqlRow[])
+        .map((c) => `"${toStr(c.name).replace(/"/g, '""')}"`)
+        .join(', ');
+      this.db.exec('PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;');
+      try {
+        this.db.exec(`
+          BEGIN IMMEDIATE;
+          DROP INDEX IF EXISTS idx_topups_expiry_warning;
+          DROP INDEX IF EXISTS idx_topups_pending_scope;
+          DROP INDEX IF EXISTS idx_topups_status_created;
+          DROP INDEX IF EXISTS idx_topups_scope;
+          DROP INDEX IF EXISTS idx_topups_status_expires;
+          DROP INDEX IF EXISTS idx_topups_requester_created;
+          DROP INDEX IF EXISTS idx_topups_scope_decided;
+          ALTER TABLE topup_requests RENAME TO topup_requests__w1_old;
+          CREATE TABLE topup_requests (
+            request_id              TEXT PRIMARY KEY,
+            requester_user_id       TEXT REFERENCES users(user_id) ON DELETE SET NULL,
+            submitted_by_user_id    TEXT,
+            scope_type              TEXT NOT NULL,
+            scope_id                TEXT NOT NULL,
+            requested_usd           REAL NOT NULL,
+            duration_days           INTEGER NOT NULL DEFAULT 7,
+            target_period           TEXT NOT NULL DEFAULT 'daily',
+            justification           TEXT NOT NULL,
+            status                  TEXT NOT NULL DEFAULT 'pending',
+            approver_email          TEXT,
+            decision_note           TEXT,
+            decided_at              TEXT,
+            expires_at              TEXT,
+            expiry_warning_sent_at  TEXT,
+            requester_count         INTEGER NOT NULL DEFAULT 1,
+            supporter_user_ids_json TEXT NOT NULL DEFAULT '[]',
+            escalation_stage        INTEGER NOT NULL DEFAULT 0,
+            last_escalated_at       TEXT,
+            created_at              TEXT NOT NULL,
+            approved_usd            REAL
+          );
+          INSERT INTO topup_requests (${rebuiltCols}) SELECT ${rebuiltCols} FROM topup_requests__w1_old;
+          DROP TABLE topup_requests__w1_old;
+          CREATE INDEX IF NOT EXISTS idx_topups_status_created ON topup_requests (status, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_topups_scope ON topup_requests (scope_type, scope_id);
+          CREATE INDEX IF NOT EXISTS idx_topups_status_expires ON topup_requests (status, expires_at);
+          CREATE INDEX IF NOT EXISTS idx_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
+          COMMIT;
+        `);
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // Ignore rollback errors if transaction did not start.
+        }
+        throw err;
+      } finally {
+        this.db.exec('PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;');
+      }
+    }
+    this.db.exec(`
+      DROP INDEX IF EXISTS idx_admin_api_tokens_hash;
+      DROP INDEX IF EXISTS idx_broker_enrollments_bootstrap;
+      DROP INDEX IF EXISTS idx_broker_enrollments_user_code;
+      DROP INDEX IF EXISTS idx_users_idp_provider_subject;
+      CREATE INDEX IF NOT EXISTS idx_budget_counter_snapshots_updated ON budget_counter_snapshots (updated_at);
+    `);
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;',
     );
@@ -6775,8 +7026,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
       .get() as SqlRow | undefined;
     const opsForBackfill = opsRowForBackfill ? mapOpsRow(opsRowForBackfill) : null;
-    const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? 25;
-    const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? 200;
+    const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? DEFAULT_MEMBER_DAILY_USD_LIMIT;
+    const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? DEFAULT_MEMBER_MONTHLY_USD_LIMIT;
     const orgSeedResult = this.db
       .prepare(
         `UPDATE budget_policies
@@ -6804,9 +7055,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const userRows = this.db
         .prepare('SELECT user_id, org_id, bu_id, team_id FROM users')
         .all() as SqlRow[];
-      const markCustomStmt = this.db.prepare(
-        "UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id = ?",
-      );
+      const customPolicyIds: string[] = [];
       for (const u of userRows) {
         const userId = toStr(u.user_id);
         const userPol = policyByKey.get(`user:${userId}`);
@@ -6828,8 +7077,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
               userPol.dailyUsdLimit !== undefined &&
               Math.abs(userPol.dailyUsdLimit - resolved.inheritedDailyUsdLimit) < 1e-6;
         if (!sameMonthly || !sameDaily) {
-          markCustomStmt.run(userPol.policyId);
+          customPolicyIds.push(userPol.policyId);
         }
+      }
+      for (let i = 0; i < customPolicyIds.length; i += 400) {
+        const chunk = customPolicyIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        this.db
+          .prepare(
+            `UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id IN (${placeholders})`,
+          )
+          .run(...chunk);
       }
     }
   }
@@ -6896,6 +7154,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const db = this.conn();
       // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       const tables = [
+        'eval_trial_turns',
+        'eval_trials',
+        'eval_runs',
+        'eval_cases',
+        'eval_suites',
+        'saml_assertion_replays',
+        'revocation_outbox',
         'access_review_items',
         'access_reviews',
         'admin_api_tokens',
@@ -7475,36 +7740,64 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
             'SELECT membership_id, user_id, membership_type FROM user_team_memberships WHERE team_id = ?',
           )
           .all(teamId) as SqlRow[];
-        for (const mem of teamMemRows) {
-          const memId = toStr(mem.membership_id);
-          const uid = toStr(mem.user_id);
-          const memType = toStr(mem.membership_type);
-          const existingTarget = this.conn()
-            .prepare(
-              'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id = ? AND team_id = ?',
-            )
-            .get(uid, targetTeam.teamId) as SqlRow | undefined;
-          if (existingTarget) {
-            if (memType === 'primary' && toStr(existingTarget.membership_type) !== 'primary') {
-              this.conn()
-                .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
-                .run(toStr(existingTarget.membership_id));
-              this.conn()
-                .prepare(
-                  'UPDATE user_team_memberships SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE membership_id = ?',
-                )
-                .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, memId);
-            } else {
-              this.conn()
-                .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
-                .run(memId);
+        if (teamMemRows.length > 0) {
+          const existingTargetByUser = new Map<
+            string,
+            { membershipId: string; membershipType: string }
+          >();
+          const memUserIds = Array.from(new Set(teamMemRows.map((m) => toStr(m.user_id))));
+          for (let i = 0; i < memUserIds.length; i += 400) {
+            const chunk = memUserIds.slice(i, i + 400);
+            const placeholders = chunk.map(() => '?').join(', ');
+            const targetRows = this.conn()
+              .prepare(
+                `SELECT membership_id, user_id, membership_type
+                 FROM user_team_memberships
+                 WHERE team_id = ? AND user_id IN (${placeholders})`,
+              )
+              .all(targetTeam.teamId, ...chunk) as SqlRow[];
+            for (const tr of targetRows) {
+              existingTargetByUser.set(toStr(tr.user_id), {
+                membershipId: toStr(tr.membership_id),
+                membershipType: toStr(tr.membership_type),
+              });
             }
-          } else {
+          }
+          const deleteIds: string[] = [];
+          const moveIds: string[] = [];
+          for (const mem of teamMemRows) {
+            const memId = toStr(mem.membership_id);
+            const uid = toStr(mem.user_id);
+            const memType = toStr(mem.membership_type);
+            const existingTarget = existingTargetByUser.get(uid);
+            if (existingTarget) {
+              if (memType === 'primary' && existingTarget.membershipType !== 'primary') {
+                deleteIds.push(existingTarget.membershipId);
+                moveIds.push(memId);
+              } else {
+                deleteIds.push(memId);
+              }
+            } else {
+              moveIds.push(memId);
+            }
+          }
+          for (let i = 0; i < deleteIds.length; i += 400) {
+            const chunk = deleteIds.slice(i, i + 400);
+            const placeholders = chunk.map(() => '?').join(', ');
+            this.conn()
+              .prepare(`DELETE FROM user_team_memberships WHERE membership_id IN (${placeholders})`)
+              .run(...chunk);
+          }
+          for (let i = 0; i < moveIds.length; i += 400) {
+            const chunk = moveIds.slice(i, i + 400);
+            const placeholders = chunk.map(() => '?').join(', ');
             this.conn()
               .prepare(
-                'UPDATE user_team_memberships SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE membership_id = ?',
+                `UPDATE user_team_memberships
+                 SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ?
+                 WHERE membership_id IN (${placeholders})`,
               )
-              .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, memId);
+              .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, ...chunk);
           }
         }
 
@@ -7723,13 +8016,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                       offboarded_at DESC,
                       display_name ASC`
           : 'ORDER BY display_name ASC';
-    const limitSql =
-      typeof filter?.limit === 'number' && filter.limit > 0
-        ? ` LIMIT ${Math.floor(filter.limit)}`
-        : '';
+    const limit = clampRepoLimit(filter?.limit, 20_000, MAX_REPO_LIST_LIMIT);
     const rows = this.conn()
-      .prepare(`SELECT * FROM users ${where} ${orderBy}${limitSql}`)
-      .all(...params) as SqlRow[];
+      .prepare(`SELECT * FROM users ${where} ${orderBy} LIMIT ?`)
+      .all(...params, limit) as SqlRow[];
     return rows.map(mapUserRow);
   }
 
@@ -7921,8 +8211,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listIdentityConflictUsers(): Promise<User[]> {
     const rows = this.conn()
-      .prepare('SELECT * FROM users WHERE identity_conflict = 1 ORDER BY updated_at DESC')
-      .all() as SqlRow[];
+      .prepare('SELECT * FROM users WHERE identity_conflict = 1 ORDER BY updated_at DESC LIMIT ?')
+      .all(DEFAULT_REPO_LIST_LIMIT) as SqlRow[];
     return rows.map(mapUserRow);
   }
 
@@ -8230,13 +8520,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           `UPDATE topup_requests
            SET status = 'rejected', approver_email = 'system:user_deleted',
                decision_note = 'Target user permanently deleted', decided_at = ?
-           WHERE status = 'pending' AND scope_type = 'user' AND scope_id = ? AND requester_user_id <> ?`,
+           WHERE status = 'pending' AND scope_type = 'user' AND scope_id = ?`,
         )
-        .run(now, userId, userId);
-      // Remove dependent rows while preserving immutable compliance/telemetry ledgers
-      // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
+        .run(now, userId);
+      // Preserve historical top-up records (e.g. approved team/BU boosts) by nulling requester_user_id.
       this.conn()
-        .prepare('DELETE FROM topup_requests WHERE requester_user_id = ?')
+        .prepare('UPDATE topup_requests SET requester_user_id = NULL WHERE requester_user_id = ?')
         .run(userId);
       this.conn()
         .prepare('DELETE FROM partner_sso_codes WHERE user_id = ?')
@@ -8492,54 +8781,73 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           "SELECT membership_id, team_id FROM user_team_memberships WHERE user_id = ? AND membership_type = 'secondary' AND source = 'idp_group'",
         )
         .all(userId) as SqlRow[];
-      for (const row of existingIdpSecondaries) {
-        if (!desiredTeamIds.has(toStr(row.team_id))) {
-          this.conn()
-            .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
-            .run(toStr(row.membership_id));
+      const staleIds = existingIdpSecondaries
+        .filter((row) => !desiredTeamIds.has(toStr(row.team_id)))
+        .map((row) => toStr(row.membership_id));
+      for (let i = 0; i < staleIds.length; i += 400) {
+        const chunk = staleIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        this.conn()
+          .prepare(`DELETE FROM user_team_memberships WHERE membership_id IN (${placeholders})`)
+          .run(...chunk);
+      }
+
+      const existingByTeam = new Map<string, { membershipId: string; membershipType: string }>();
+      const desiredTeamList = Array.from(desiredTeamIds);
+      for (let i = 0; i < desiredTeamList.length; i += 400) {
+        const chunk = desiredTeamList.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.conn()
+          .prepare(
+            `SELECT membership_id, team_id, membership_type
+             FROM user_team_memberships
+             WHERE user_id = ? AND team_id IN (${placeholders})`,
+          )
+          .all(userId, ...chunk) as SqlRow[];
+        for (const r of rows) {
+          existingByTeam.set(toStr(r.team_id), {
+            membershipId: toStr(r.membership_id),
+            membershipType: toStr(r.membership_type),
+          });
         }
       }
 
+      const updateStmt = this.conn().prepare(
+        `UPDATE user_team_memberships
+         SET org_id = ?, bu_id = ?, scope_role = ?, source = 'idp_group', idp_mapping_id = ?, updated_at = ?
+         WHERE membership_id = ?`,
+      );
+      const insertStmt = this.conn().prepare(
+        `INSERT INTO user_team_memberships (
+           membership_id, user_id, org_id, bu_id, team_id,
+           membership_type, scope_role, source, idp_mapping_id,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'secondary', ?, 'idp_group', ?, ?, ?)`,
+      );
       for (const item of filtered) {
-        const existingRow = this.conn()
-          .prepare('SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id = ? AND team_id = ?')
-          .get(userId, item.teamId) as SqlRow | undefined;
+        const existingRow = existingByTeam.get(item.teamId);
         if (existingRow) {
-          if (toStr(existingRow.membership_type) === 'primary') continue;
-          this.conn()
-            .prepare(
-              `UPDATE user_team_memberships
-               SET org_id = ?, bu_id = ?, scope_role = ?, source = 'idp_group', idp_mapping_id = ?, updated_at = ?
-               WHERE membership_id = ?`,
-            )
-            .run(
-              orgId,
-              item.buId,
-              item.scopeRole ?? null,
-              item.idpMappingId ?? null,
-              now,
-              toStr(existingRow.membership_id),
-            );
+          if (existingRow.membershipType === 'primary') continue;
+          updateStmt.run(
+            orgId,
+            item.buId,
+            item.scopeRole ?? null,
+            item.idpMappingId ?? null,
+            now,
+            existingRow.membershipId,
+          );
         } else {
-          this.conn()
-            .prepare(
-              `INSERT INTO user_team_memberships (
-                 membership_id, user_id, org_id, bu_id, team_id,
-                 membership_type, scope_role, source, idp_mapping_id,
-                 created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, 'secondary', ?, 'idp_group', ?, ?, ?)`,
-            )
-            .run(
-              crypto.randomUUID(),
-              userId,
-              orgId,
-              item.buId,
-              item.teamId,
-              item.scopeRole ?? null,
-              item.idpMappingId ?? null,
-              now,
-              now,
-            );
+          insertStmt.run(
+            crypto.randomUUID(),
+            userId,
+            orgId,
+            item.buId,
+            item.teamId,
+            item.scopeRole ?? null,
+            item.idpMappingId ?? null,
+            now,
+            now,
+          );
         }
       }
     });
@@ -8990,7 +9298,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   // -------------------------------------------------------------------------
 
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
-    const rows = this.conn().prepare('SELECT * FROM budget_policies').all() as SqlRow[];
+    const rows = this.conn()
+      .prepare('SELECT * FROM budget_policies LIMIT ?')
+      .all(MAX_REPO_LIST_LIMIT) as SqlRow[];
     return rows.map(mapPolicyRow);
   }
 
@@ -9379,6 +9689,37 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     // SQLite `withTransaction` already acquires a BEGIN IMMEDIATE write lock.
   }
 
+  public async lockScopePairForRebalance(
+    _scopeA: RebalanceScopeRef,
+    _scopeB: RebalanceScopeRef,
+  ): Promise<void> {
+    // SQLite `withTransaction` already acquires a BEGIN IMMEDIATE write lock.
+  }
+
+  public async isUserMemberOfTeam(
+    userId: string,
+    teamId: string,
+    now: Date = new Date(),
+  ): Promise<boolean> {
+    const cleanUserId = userId.trim();
+    const cleanTeamId = teamId.trim();
+    if (!cleanUserId || !cleanTeamId) return false;
+    const teamRow = this.conn()
+      .prepare('SELECT active, expires_at FROM teams WHERE team_id = ?')
+      .get(cleanTeamId) as SqlRow | undefined;
+    if (!teamRow || !toBool(teamRow.active) || isTeamCohortExpired(toNullStr(teamRow.expires_at), now.getTime())) {
+      return false;
+    }
+    const primary = this.conn()
+      .prepare('SELECT 1 AS ok FROM users WHERE user_id = ? AND team_id = ?')
+      .get(cleanUserId, cleanTeamId);
+    if (primary) return true;
+    const secondary = this.conn()
+      .prepare('SELECT 1 AS ok FROM user_team_memberships WHERE user_id = ? AND team_id = ?')
+      .get(cleanUserId, cleanTeamId);
+    return Boolean(secondary);
+  }
+
   public async applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -9386,6 +9727,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     expiresAt: string,
     updatedBy: string,
     requestId?: string,
+    targetPeriod?: TopUpTargetPeriod | null,
   ): Promise<BudgetPolicy | null> {
     return this.withTransaction(async () => {
       const existing = await this.getBudgetPolicy(scopeType, scopeId);
@@ -9411,12 +9753,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
               ]
             : [];
 
+      const normalizedTargetPeriod: TopUpTargetPeriod | null =
+        targetPeriod === 'daily' || targetPeriod === 'monthly' ? targetPeriod : null;
       const nextGrants: Array<TopUpGrant & { grantedAt?: string }> = [
         ...priorGrants,
         {
           ...(requestId ? { requestId } : {}),
           amountUsd: Number(amountUsd.toFixed(4)),
           expiresAt,
+          targetPeriod: normalizedTargetPeriod,
           grantedAt: nowIso,
         },
       ];
@@ -10090,11 +10435,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
-          : (current.defaultUserMonthlyUsdLimit ?? 100),
+          : (current.defaultUserMonthlyUsdLimit ?? DEFAULT_USER_MONTHLY_USD_FALLBACK),
       defaultUserDailyUsdLimit:
         input.defaultUserDailyUsdLimit !== undefined
           ? input.defaultUserDailyUsdLimit
-          : (current.defaultUserDailyUsdLimit !== undefined ? current.defaultUserDailyUsdLimit : 25),
+          : (current.defaultUserDailyUsdLimit !== undefined
+              ? current.defaultUserDailyUsdLimit
+              : DEFAULT_USER_DAILY_USD_FALLBACK),
       seatBenchmarkUsdPerUser:
         input.seatBenchmarkUsdPerUser !== undefined
           ? input.seatBenchmarkUsdPerUser
@@ -10398,8 +10745,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         (next.allowManagedVaultApiKeys ?? true) ? 1 : 0,
         (next.allowPrivateVpcEndpoints ?? false) ? 1 : 0,
         JSON.stringify(next.allowedPrivateEndpointHosts ?? []),
-        next.defaultUserMonthlyUsdLimit ?? 100,
-        next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
+        next.defaultUserMonthlyUsdLimit ?? DEFAULT_USER_MONTHLY_USD_FALLBACK,
+        next.defaultUserDailyUsdLimit !== undefined
+          ? next.defaultUserDailyUsdLimit
+          : DEFAULT_USER_DAILY_USD_FALLBACK,
         next.seatBenchmarkUsdPerUser ?? 30,
         (next.seatPriceConfirmed ?? false) ? 1 : 0,
         next.cacheTargetPct ?? 70,
@@ -10585,7 +10934,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           : 'monthly';
     return {
       requestId: toStr(r.request_id),
-      requesterUserId: toStr(r.requester_user_id),
+      requesterUserId: toNullStr(r.requester_user_id),
+      submittedByUserId: toNullStr(r.submitted_by_user_id),
       requesterEmail: toStr(r.requester_email, 'unknown@enterprise.local'),
       requesterName: toStr(r.requester_name, 'Unknown User'),
       scopeType,
@@ -10828,14 +11178,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `INSERT INTO topup_requests (
-           request_id, requester_user_id, scope_type, scope_id, requested_usd,
+           request_id, requester_user_id, submitted_by_user_id, scope_type, scope_id, requested_usd,
            duration_days, target_period, justification, status, approver_email, decision_note,
            decided_at, expires_at, escalation_stage, last_escalated_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         requestId,
         input.requesterUserId,
+        input.submittedByUserId ?? null,
         input.scopeType,
         input.scopeId,
         input.requestedUsd,
@@ -10890,24 +11241,40 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     requestId: string,
     actorEmail: string,
     reason?: string | null,
+    options?: CancelOrRevokeTopUpOptions,
   ): Promise<{
     topup: TopUpRequest;
     policy: BudgetPolicy | null;
     revokedGrantUsd: number;
+    priorStatus?: 'pending' | 'approved';
   } | null> {
+    const allowed: Array<'pending' | 'approved'> = Array.from(
+      new Set(
+        (options?.allowedStatuses ?? ['pending', 'approved']).filter(
+          (s): s is 'pending' | 'approved' => s === 'pending' || s === 'approved',
+        ),
+      ),
+    );
+    if (allowed.length === 0) return null;
     return this.withTransaction(async () => {
       const existing = await this.getTopUpRequest(requestId);
-      if (!existing || (existing.status !== 'pending' && existing.status !== 'approved')) {
+      if (
+        !existing ||
+        (existing.status !== 'pending' && existing.status !== 'approved') ||
+        !allowed.includes(existing.status)
+      ) {
         return null;
       }
+      const priorStatus: 'pending' | 'approved' = existing.status;
 
       const grantedUsd = existing.approvedUsd ?? existing.requestedUsd;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const cleanReason =
         reason?.trim() ||
-        (existing.status === 'approved' ? 'Revoked by administrator' : 'Canceled');
+        (priorStatus === 'approved' ? 'Revoked by administrator' : 'Canceled');
 
+      const statusPlaceholders = allowed.map(() => '?').join(', ');
       const result = this.conn()
         .prepare(
           `UPDATE topup_requests
@@ -10916,14 +11283,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                decision_note = ?,
                decided_at = ?,
                expires_at = ?
-           WHERE request_id = ? AND status IN ('pending', 'approved')`,
+           WHERE request_id = ? AND status IN (${statusPlaceholders})`,
         )
         .run(
           actorEmail,
           cleanReason,
           nowIso,
-          existing.status === 'approved' ? nowIso : null,
+          priorStatus === 'approved' ? nowIso : null,
           requestId,
+          ...allowed,
         );
       if (Number(result.changes) === 0) return null;
 
@@ -11017,6 +11385,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         topup: updatedTopup,
         policy: updatedPolicy,
         revokedGrantUsd: Number(revokedGrantUsd.toFixed(4)),
+        priorStatus,
       };
     });
   }
@@ -12303,9 +12672,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `SELECT ui.*, s.name AS source_name
          FROM user_identities ui
          LEFT JOIN idp_sources s ON s.source_id = ui.source_id
-         ORDER BY ui.user_id ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+         ORDER BY ui.user_id ASC, ui.is_authoritative DESC, ui.created_at ASC
+         LIMIT ?`,
       )
-      .all() as SqlRow[];
+      .all(20_000) as SqlRow[];
     return rows.map(mapUserIdentityRow);
   }
 
@@ -12629,9 +12999,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          FROM issued_keys k
          LEFT JOIN users u ON u.user_id = k.user_id
          ${where}
-         ORDER BY k.created_at DESC`,
+         ORDER BY k.created_at DESC
+         LIMIT ?`,
       )
-      .all(...params) as SqlRow[];
+      .all(...params, 20_000) as SqlRow[];
     return rows.map(mapIssuedKeyRow);
   }
 
@@ -13003,9 +13374,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
     }
     if (filter?.search) {
-      const q = `%${filter.search.toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.toLowerCase())}%`;
       clauses.push(
-        `(LOWER(user_email) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(trace_id) LIKE ? OR LOWER(request_id) LIKE ? OR LOWER(COALESCE(repo_slug, '')) LIKE ? OR LOWER(COALESCE(project_tag, '')) LIKE ? OR LOWER(COALESCE(conversation_id, '')) LIKE ?)`,
+        `(LOWER(user_email) LIKE ? ESCAPE '\\' OR LOWER(requested_model) LIKE ? ESCAPE '\\' OR LOWER(served_model) LIKE ? ESCAPE '\\' OR LOWER(trace_id) LIKE ? ESCAPE '\\' OR LOWER(request_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(repo_slug, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(project_tag, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(conversation_id, '')) LIKE ? ESCAPE '\\')`,
       );
       params.push(q, q, q, q, q, q, q, q);
     }
@@ -13014,8 +13385,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM finops_events ${where}`)
       .get(...params) as SqlRow;
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rows = this.conn()
       .prepare(`SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as SqlRow[];
@@ -13227,9 +13598,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          FROM finops_events
          WHERE ${clauses.join(' AND ')}
          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
-         ORDER BY usage_date ASC`,
+         ORDER BY usage_date ASC
+         LIMIT ?`,
       )
-      .all(...args) as SqlRow[];
+      .all(...args, MAX_REPO_LIST_LIMIT) as SqlRow[];
 
     return rows.map((r) => ({
       usageDate: toStr(r.usage_date),
@@ -13871,9 +14243,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
     }
     if (filter?.search) {
-      const q = `%${filter.search.toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.toLowerCase())}%`;
       clauses.push(
-        '(LOWER(user_email) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(redacted_prompt_json) LIKE ? OR LOWER(trace_id) LIKE ?)',
+        "(LOWER(user_email) LIKE ? ESCAPE '\\' OR LOWER(served_model) LIKE ? ESCAPE '\\' OR LOWER(redacted_prompt_json) LIKE ? ESCAPE '\\' OR LOWER(trace_id) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q);
     }
@@ -13882,8 +14254,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM soc_audit_events ${where}`)
       .get(...params) as SqlRow;
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rows = this.conn()
       .prepare(`SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as SqlRow[];
@@ -13981,10 +14353,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async purgeExpiredSocAuditEvents(retentionDays: number): Promise<number> {
     if (!Number.isFinite(retentionDays) || retentionDays < 1) return 0;
     const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
-    const result = this.conn()
-      .prepare('DELETE FROM soc_audit_events WHERE event_ts < ?')
-      .run(cutoffIso);
-    return Number(result.changes);
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const expiredRows = db
+        .prepare('SELECT audit_id FROM soc_audit_events WHERE event_ts < ?')
+        .all(cutoffIso) as SqlRow[];
+      if (expiredRows.length === 0) return 0;
+      const result = db.prepare('DELETE FROM soc_audit_events WHERE event_ts < ?').run(cutoffIso);
+      const expiredIds = expiredRows.map((r) => toStr(r.audit_id)).filter(Boolean);
+      for (let i = 0; i < expiredIds.length; i += 400) {
+        const chunk = expiredIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        db.prepare(`DELETE FROM soc_case_triage WHERE audit_id IN (${placeholders})`).run(...chunk);
+      }
+      return Number(result.changes);
+    });
   }
 
   public async listSocTriageIds(
@@ -14001,11 +14384,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('updated_at <= ?');
       args.push(options.untilIso);
     }
-    const limitSql =
-      options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
+    const hasExplicitLimit =
+      typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0;
+    const limit = clampRepoLimit(options?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    const orderSql = hasExplicitLimit ? ' ORDER BY updated_at DESC' : '';
     const rows = this.conn()
-      .prepare(`SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${limitSql}`)
-      .all(...args) as SqlRow[];
+      .prepare(`SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${orderSql} LIMIT ?`)
+      .all(...args, limit) as SqlRow[];
     return rows.map((r) => toStr(r.audit_id));
   }
 
@@ -14189,8 +14574,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.anomalyType);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = filter?.limit ?? 100;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rows = this.conn()
       .prepare(
         `SELECT * FROM finops_anomalies ${where}
@@ -14444,22 +14829,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.wifIssuer);
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        "(LOWER(name) LIKE ? OR LOWER(sa_id) LIKE ? OR LOWER(wif_issuer) LIKE ? OR LOWER(wif_subject_pattern) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)",
+        "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(sa_id) LIKE ? ESCAPE '\\' OR LOWER(wif_issuer) LIKE ? ESCAPE '\\' OR LOWER(wif_subject_pattern) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q, q);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const paginationSql =
-      typeof filter?.limit === 'number' && filter.limit > 0
-        ? ' LIMIT ? OFFSET ?'
-        : '';
-    if (paginationSql) {
-      params.push(Math.floor(filter!.limit!), Math.max(0, Math.floor(filter?.offset ?? 0)));
-    }
+    const limit = clampRepoLimit(filter?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
+    params.push(limit, offset);
     const rows = this.conn()
-      .prepare(`SELECT * FROM service_accounts ${where} ORDER BY created_at DESC${paginationSql}`)
+      .prepare(`SELECT * FROM service_accounts ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
       .all(...params) as SqlRow[];
     return rows.map(mapServiceAccountRow);
   }
@@ -14495,9 +14876,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.wifIssuer);
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        "(LOWER(name) LIKE ? OR LOWER(sa_id) LIKE ? OR LOWER(wif_issuer) LIKE ? OR LOWER(wif_subject_pattern) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)",
+        "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(sa_id) LIKE ? ESCAPE '\\' OR LOWER(wif_issuer) LIKE ? ESCAPE '\\' OR LOWER(wif_subject_pattern) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q, q);
     }
@@ -14572,7 +14953,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          SET name = ?, description = ?, owner_user_id = ?, bu_id = ?, team_id = ?,
              wif_issuer = ?, wif_subject_pattern = ?, wif_audience = ?, allowed_cidrs_json = ?,
              allowed_model_ids_json = ?, monthly_usd_limit = ?, status = ?,
-             expires_at = ?, updated_at = ?
+             expires_at = ?, revoked_before = ?, updated_at = ?
          WHERE sa_id = ?`,
       )
       .run(
@@ -14593,6 +14974,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.monthlyUsdLimit ?? existing.monthlyUsdLimit,
         input.status ?? existing.status,
         input.expiresAt !== undefined ? toTrimmedNull(input.expiresAt) : existing.expiresAt,
+        input.revokedBefore !== undefined
+          ? toTrimmedNull(input.revokedBefore)
+          : (existing.revokedBefore ?? null),
         now,
         saId,
       );
@@ -14602,8 +14986,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async revokeServiceAccount(saId: string): Promise<ServiceAccount | null> {
     const now = new Date().toISOString();
     const result = this.conn()
-      .prepare("UPDATE service_accounts SET status = 'revoked', updated_at = ? WHERE sa_id = ?")
-      .run(now, saId);
+      .prepare(
+        "UPDATE service_accounts SET status = 'revoked', revoked_before = ?, updated_at = ? WHERE sa_id = ?",
+      )
+      .run(now, now, saId);
     if (Number(result.changes) === 0) return null;
     return this.getServiceAccount(saId);
   }
@@ -14739,9 +15125,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
     }
     if (filter?.search) {
-      const q = `%${filter.search.toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.toLowerCase())}%`;
       clauses.push(
-        '(LOWER(actor_email) LIKE ? OR LOWER(action) LIKE ? OR LOWER(target_id) LIKE ? OR LOWER(summary) LIKE ?)',
+        "(LOWER(actor_email) LIKE ? ESCAPE '\\' OR LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(target_id) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q);
     }
@@ -14749,8 +15135,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM admin_audit_events ${where}`)
       .get(...params) as SqlRow;
-    const limit = filter?.limit ?? 50;
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 50, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
     const rows = this.conn()
       .prepare(`SELECT * FROM admin_audit_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as SqlRow[];
@@ -14886,9 +15272,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        "(LOWER(scope_name) LIKE ? OR LOWER(scope_id) LIKE ? OR LOWER(COALESCE(user_email, '')) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(action_taken) LIKE ? OR LOWER(alert_id) LIKE ?)",
+        "(LOWER(scope_name) LIKE ? ESCAPE '\\' OR LOWER(scope_id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(user_email, '')) LIKE ? ESCAPE '\\' OR LOWER(requested_model) LIKE ? ESCAPE '\\' OR LOWER(action_taken) LIKE ? ESCAPE '\\' OR LOWER(alert_id) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q, q, q);
     }
@@ -14928,8 +15314,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM budget_alerts ${where}`)
       .get(...params) as SqlRow;
-    const limit = filter?.limit ?? 50;
-    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+    const limit = clampRepoLimit(filter?.limit, 50, DEFAULT_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset, MAX_REPO_LIST_OFFSET);
     const rows = this.conn()
       .prepare(`SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as SqlRow[];
@@ -14969,9 +15355,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          WHERE scope_type IN (${placeholders})
            AND digest_sent_at IS NULL
            AND event_ts >= ?
-         ORDER BY event_ts ASC, alert_id ASC`,
+         ORDER BY event_ts ASC, alert_id ASC
+         LIMIT ?`,
       )
-      .all(...PERSONAL_ALERT_SCOPE_TYPES, sinceIso) as SqlRow[];
+      .all(...PERSONAL_ALERT_SCOPE_TYPES, sinceIso, DEFAULT_REPO_LIST_LIMIT) as SqlRow[];
     return rows.map(mapAlertRow);
   }
 
@@ -15163,6 +15550,220 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return Number(res.changes ?? 0);
   }
 
+  public async recordSamlAssertionReplay(
+    assertionId: string,
+    expiresAtIso: string,
+  ): Promise<boolean> {
+    const cleanId = assertionId.trim();
+    if (!cleanId) return false;
+    const nowIso = new Date().toISOString();
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      db.prepare('DELETE FROM saml_assertion_replays WHERE assertion_id = ? AND expires_at <= ?').run(
+        cleanId,
+        nowIso,
+      );
+      const res = db
+        .prepare(
+          `INSERT OR IGNORE INTO saml_assertion_replays (assertion_id, expires_at, created_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(cleanId, expiresAtIso, nowIso);
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  public async pruneExpiredSamlAssertionReplays(
+    nowIso = new Date().toISOString(),
+    limit = 5_000,
+  ): Promise<number> {
+    const safeLimit = clampRepoLimit(limit, 5_000, 50_000);
+    const res = this.conn()
+      .prepare(
+        `DELETE FROM saml_assertion_replays
+         WHERE rowid IN (
+           SELECT rowid FROM saml_assertion_replays WHERE expires_at <= ? LIMIT ?
+         )`,
+      )
+      .run(nowIso, safeLimit);
+    return Number(res.changes ?? 0);
+  }
+
+  public async enqueueRevocationOutbox(
+    input: EnqueueRevocationOutboxInput,
+  ): Promise<RevocationOutboxEntry> {
+    const id = input.id?.trim() || crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const nextRetryAt = input.nextRetryAt ?? nowIso;
+    const payloadJson =
+      typeof input.payload === 'string'
+        ? input.payload
+        : JSON.stringify(input.payload ?? {});
+    this.conn()
+      .prepare(
+        `INSERT INTO revocation_outbox (
+           id, kind, target_id, payload_json, attempts, last_error, next_retry_at, created_at
+         ) VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+      )
+      .run(id, input.kind.trim(), input.targetId.trim(), payloadJson, input.lastError ?? null, nextRetryAt, nowIso);
+    return {
+      id,
+      kind: input.kind.trim(),
+      targetId: input.targetId.trim(),
+      payloadJson,
+      attempts: 0,
+      lastError: input.lastError ?? null,
+      nextRetryAt,
+      createdAt: nowIso,
+    };
+  }
+
+  public async listDueRevocationOutbox(
+    nowIso = new Date().toISOString(),
+    limit = 100,
+  ): Promise<RevocationOutboxEntry[]> {
+    const safeLimit = clampRepoLimit(limit, 100, 1_000);
+    const rows = this.conn()
+      .prepare(
+        `SELECT * FROM revocation_outbox
+         WHERE next_retry_at <= ?
+         ORDER BY next_retry_at ASC, created_at ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, safeLimit) as SqlRow[];
+    return rows.map((r) => ({
+      id: toStr(r.id),
+      kind: toStr(r.kind),
+      targetId: toStr(r.target_id),
+      payloadJson: toStr(r.payload_json, '{}'),
+      attempts: Math.max(0, Math.round(toNum(r.attempts, 0))),
+      lastError: toNullStr(r.last_error),
+      nextRetryAt: toStr(r.next_retry_at),
+      createdAt: toStr(r.created_at),
+    }));
+  }
+
+  public async markRevocationOutboxDone(id: string): Promise<boolean> {
+    const res = this.conn().prepare('DELETE FROM revocation_outbox WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public async markRevocationOutboxFailed(
+    id: string,
+    error: string,
+    nextRetryAtIso: string,
+  ): Promise<boolean> {
+    const res = this.conn()
+      .prepare(
+        `UPDATE revocation_outbox
+         SET attempts = attempts + 1, last_error = ?, next_retry_at = ?
+         WHERE id = ?`,
+      )
+      .run(error.slice(0, 2_000), nextRetryAtIso, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private pruneTableBatched(
+    sql: string,
+    params: Array<string | number>,
+    batchSize: number,
+    maxBatches: number,
+  ): number {
+    const stmt = this.conn().prepare(sql);
+    let total = 0;
+    for (let i = 0; i < maxBatches; i += 1) {
+      const res = stmt.run(...params, batchSize);
+      const deleted = Number(res.changes ?? 0);
+      total += deleted;
+      if (deleted < batchSize) break;
+    }
+    return total;
+  }
+
+  public async pruneExpiredAuthAndTelemetry(
+    params: PruneExpiredAuthAndTelemetryParams,
+  ): Promise<PruneExpiredAuthAndTelemetryResult> {
+    const batchSize = clampRepoLimit(params.batchSize, 5_000, 25_000);
+    const maxBatches = clampRepoLimit(params.maxBatchesPerTable, 20, 200);
+    const result: PruneExpiredAuthAndTelemetryResult = {
+      samlAssertionReplays: this.pruneTableBatched(
+        'DELETE FROM saml_assertion_replays WHERE rowid IN (SELECT rowid FROM saml_assertion_replays WHERE expires_at <= ? LIMIT ?)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      partnerAssertionJtis: this.pruneTableBatched(
+        'DELETE FROM partner_assertion_jtis WHERE rowid IN (SELECT rowid FROM partner_assertion_jtis WHERE expires_at <= ? LIMIT ?)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      partnerSsoCodes: this.pruneTableBatched(
+        'DELETE FROM partner_sso_codes WHERE rowid IN (SELECT rowid FROM partner_sso_codes WHERE expires_at <= ? LIMIT ?)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      brokerEnrollments: this.pruneTableBatched(
+        'DELETE FROM broker_enrollments WHERE rowid IN (SELECT rowid FROM broker_enrollments WHERE expires_at <= ? LIMIT ?)',
+        [params.nowIso],
+        batchSize,
+        maxBatches,
+      ),
+      inactiveIssuedKeys: params.inactiveKeyCutoffIso
+        ? this.pruneTableBatched(
+            `DELETE FROM issued_keys WHERE rowid IN (
+               SELECT rowid FROM issued_keys
+               WHERE is_eval_runner = 0
+                 AND ((revoked_at IS NOT NULL AND revoked_at < ?) OR expires_at < ?)
+               LIMIT ?
+             )`,
+            [params.inactiveKeyCutoffIso, params.inactiveKeyCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      traceSpans: params.traceSpansCutoffIso
+        ? this.pruneTableBatched(
+            `DELETE FROM trace_spans WHERE rowid IN (
+               SELECT ts.rowid FROM trace_spans ts
+               INNER JOIN finops_events fe ON fe.request_id = ts.request_id
+               WHERE fe.event_ts < ?
+               LIMIT ?
+             )`,
+            [params.traceSpansCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      finopsEvents: params.finopsCutoffIso
+        ? this.pruneTableBatched(
+            'DELETE FROM finops_events WHERE rowid IN (SELECT rowid FROM finops_events WHERE event_ts < ? LIMIT ?)',
+            [params.finopsCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      toolUsageEvents: params.toolUsageCutoffIso
+        ? this.pruneTableBatched(
+            'DELETE FROM tool_usage_events WHERE rowid IN (SELECT rowid FROM tool_usage_events WHERE event_ts < ? LIMIT ?)',
+            [params.toolUsageCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+      budgetAlerts: params.budgetAlertsCutoffIso
+        ? this.pruneTableBatched(
+            'DELETE FROM budget_alerts WHERE rowid IN (SELECT rowid FROM budget_alerts WHERE event_ts < ? LIMIT ?)',
+            [params.budgetAlertsCutoffIso],
+            batchSize,
+            maxBatches,
+          )
+        : 0,
+    };
+    return result;
+  }
+
   // -------------------------------------------------------------------------
   // Plane A (Tools): Antigravity Tool & Agentic Usage Events
   // -------------------------------------------------------------------------
@@ -15296,17 +15897,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (filter?.search) {
       clauses.push(
-        `(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, '')) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, '')) LIKE ? OR LOWER(COALESCE(error_code, '')) LIKE ? OR LOWER(COALESCE(repo_slug, '')) LIKE ?)`,
+        `(LOWER(tool_name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(mcp_server, '')) LIKE ? ESCAPE '\\' OR LOWER(user_email) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(trace_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(error_code, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(repo_slug, '')) LIKE ? ESCAPE '\\')`,
       );
-      const like = `%${filter.search.toLowerCase()}%`;
+      const like = `%${escapeLikePattern(filter.search.toLowerCase())}%`;
       params.push(like, like, like, like, like, like);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM tool_usage_events ${where}`)
       .get(...params) as SqlRow;
-    const limit = Math.min(25_000, Math.max(1, filter?.limit ?? 100));
-    const offset = Math.max(0, filter?.offset ?? 0);
+    const limit = clampRepoLimit(filter?.limit, 100, 25_000);
+    const offset = clampRepoOffset(filter?.offset);
     const rows = this.conn()
       .prepare(`SELECT * FROM tool_usage_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as SqlRow[];
@@ -15580,9 +16181,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.userId);
     }
     if (filter?.search) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        `(LOWER(d.device_name) LIKE ? OR LOWER(d.device_id) LIKE ? OR LOWER(d.os) LIKE ? OR LOWER(d.arch) LIKE ? OR LOWER(d.jwk_thumbprint) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ? OR LOWER(COALESCE(u.display_name, '')) LIKE ?)`,
+        `(LOWER(d.device_name) LIKE ? ESCAPE '\\' OR LOWER(d.device_id) LIKE ? ESCAPE '\\' OR LOWER(d.os) LIKE ? ESCAPE '\\' OR LOWER(d.arch) LIKE ? ESCAPE '\\' OR LOWER(d.jwk_thumbprint) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\\')`,
       );
       params.push(q, q, q, q, q, q, q);
     }
@@ -16376,27 +16977,23 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.buId);
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        '(LOWER(t.name) LIKE ? OR LOWER(t.token_prefix) LIKE ? OR LOWER(t.token_id) LIKE ? OR LOWER(t.role) LIKE ?)',
+        "(LOWER(t.name) LIKE ? ESCAPE '\\' OR LOWER(t.token_prefix) LIKE ? ESCAPE '\\' OR LOWER(t.token_id) LIKE ? ESCAPE '\\' OR LOWER(t.role) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const paginationSql =
-      typeof filter?.limit === 'number' && filter.limit > 0
-        ? ' LIMIT ? OFFSET ?'
-        : '';
-    if (paginationSql) {
-      params.push(Math.floor(filter!.limit!), Math.max(0, Math.floor(filter?.offset ?? 0)));
-    }
+    const limit = clampRepoLimit(filter?.limit, DEFAULT_REPO_LIST_LIMIT, MAX_REPO_LIST_LIMIT);
+    const offset = clampRepoOffset(filter?.offset);
+    params.push(limit, offset);
     const rows = this.conn()
       .prepare(
         `SELECT t.*, u.email AS owner_email, u.display_name AS owner_display_name
          FROM admin_api_tokens t
          LEFT JOIN users u ON u.user_id = t.owner_user_id
          ${where}
-         ORDER BY t.created_at DESC${paginationSql}`,
+         ORDER BY t.created_at DESC LIMIT ? OFFSET ?`,
       )
       .all(...params) as SqlRow[];
     return rows.map(mapAdminApiTokenRow);
@@ -16423,9 +17020,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.buId);
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        '(LOWER(name) LIKE ? OR LOWER(token_prefix) LIKE ? OR LOWER(token_id) LIKE ? OR LOWER(role) LIKE ?)',
+        "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(token_prefix) LIKE ? ESCAPE '\\' OR LOWER(token_id) LIKE ? ESCAPE '\\' OR LOWER(role) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q, q);
     }
@@ -16644,9 +17241,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
     }
     if (filter?.search?.trim()) {
-      const q = `%${filter.search.trim().toLowerCase()}%`;
+      const q = `%${escapeLikePattern(filter.search.trim().toLowerCase())}%`;
       clauses.push(
-        '(LOWER(user_email) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(user_id) LIKE ?)',
+        "(LOWER(user_email) LIKE ? ESCAPE '\\' OR LOWER(display_name) LIKE ? ESCAPE '\\' OR LOWER(user_id) LIKE ? ESCAPE '\\')",
       );
       params.push(q, q, q);
     }
@@ -17564,9 +18161,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          FROM eval_trials t
          LEFT JOIN eval_cases c ON c.case_id = t.case_id
          WHERE t.run_id = ?
-         ORDER BY COALESCE(c.sort_order, 0) ASC, t.case_id ASC, t.setting_index ASC, t.attempt ASC, t.trial_id ASC`,
+         ORDER BY COALESCE(c.sort_order, 0) ASC, t.case_id ASC, t.setting_index ASC, t.attempt ASC, t.trial_id ASC
+         LIMIT ?`,
       )
-      .all(runId) as SqlRow[];
+      .all(runId, 20_000) as SqlRow[];
 
     const trials = rows.map((r) => {
       const trial = mapEvalTrialRow(r);

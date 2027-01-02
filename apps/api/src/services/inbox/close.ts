@@ -289,7 +289,9 @@ export async function closeRoutineFindings(
     throw new InboxHttpError(403, 'FORBIDDEN_ROLE', 'Your role cannot resolve security findings.');
   }
   const ctx = await loadSharedContext(services, options.now ?? new Date());
-  const seenMs = Date.parse(options.seenAt);
+  const rawSeenMs = Date.parse(options.seenAt);
+  const nowMs = ctx.now.getTime();
+  const seenMs = Number.isFinite(rawSeenMs) ? Math.min(rawSeenMs, nowMs) : nowMs;
   const groups = (await loadSecurityFindingGroups(services, ctx, options.authUser))
     .filter(isRoutineGroup)
     .map((g) => ({

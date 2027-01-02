@@ -53,6 +53,11 @@ export const DEFAULT_MEMBER_DAILY_USD_LIMIT = 25;
 export const DEFAULT_MEMBER_MONTHLY_USD_LIMIT = 200;
 export const DEFAULT_MEMBER_MONTHLY_UNCAPPED = true;
 
+/** Single-source fallback for `ops_settings.defaultUserDailyUsdLimit` when unset. */
+export const DEFAULT_USER_DAILY_USD_LIMIT = DEFAULT_MEMBER_DAILY_USD_LIMIT;
+/** Single-source fallback for `ops_settings.defaultUserMonthlyUsdLimit` when unset. */
+export const DEFAULT_USER_MONTHLY_USD_LIMIT = 100;
+
 export const DEFAULT_DEVELOPER_ALLOWANCE = {
   dailyUsdLimit: DEFAULT_MEMBER_DAILY_USD_LIMIT,
   monthlyUsdLimit: 0,

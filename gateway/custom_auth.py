@@ -1904,7 +1904,8 @@ async def _authenticate_workload_broker_token(
             code=403,
         )
 
-    # Instant service-account revocation check (`agy:revoked:sa:<sa_id>`)
+    # Instant service-account revocation check (`agy:revoked:sa:<sa_id>` boolean tombstone for
+    # hard revoked/suspended status, plus `revoked_before` timestamp cutoff on `agy:user_id:sa:<sa_id>`).
     try:
         revoked_sa = await r.get(f"agy:revoked:sa:{sa_id}")
     except Exception as exc:
@@ -1918,12 +1919,69 @@ async def _authenticate_workload_broker_token(
     if isinstance(revoked_sa, bytes):
         revoked_sa = revoked_sa.decode("utf-8", errors="replace")
     if revoked_sa is not None and str(revoked_sa).strip().lower() not in ("", "0", "false"):
+        _identity_cache.pop(f"agy:user_id:{mapped_user_id}", None)
         raise ProxyException(
             message=f"WORKLOAD_SA_REVOKED: Service account '{sa_id}' has been revoked.",
             type="auth_error",
             param="authorization",
             code=401,
         )
+
+    sa_redis_key = f"agy:user_id:{mapped_user_id}"
+    try:
+        try:
+            raw_sa_rev = await r.get(sa_redis_key)
+        except Exception as sa_get_exc:
+            if "WRONGTYPE" in str(sa_get_exc).upper() and hasattr(r, "hget"):
+                raw_sa_rev = {"revoked_before": await r.hget(sa_redis_key, "revoked_before")}
+            else:
+                raise
+        if raw_sa_rev is None and hasattr(r, "hget"):
+            h_rev_before = await r.hget(sa_redis_key, "revoked_before")
+            if h_rev_before is not None:
+                raw_sa_rev = {"revoked_before": h_rev_before}
+    except Exception as exc:
+        logger.exception("Redis SA revoked_before lookup failed for SA '%s': %s", sa_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    raw_rev_before: Any = None
+    if isinstance(raw_sa_rev, bytes):
+        raw_sa_rev = raw_sa_rev.decode("utf-8", errors="replace")
+    if isinstance(raw_sa_rev, str) and raw_sa_rev.strip():
+        try:
+            parsed_sa_rev = json.loads(raw_sa_rev)
+            if isinstance(parsed_sa_rev, Mapping):
+                raw_rev_before = parsed_sa_rev.get("revoked_before")
+        except Exception:
+            raw_rev_before = None
+    elif isinstance(raw_sa_rev, Mapping):
+        raw_rev_before = raw_sa_rev.get("revoked_before")
+        if raw_rev_before is None:
+            raw_rev_before = raw_sa_rev.get(b"revoked_before")
+    if isinstance(raw_rev_before, bytes):
+        raw_rev_before = raw_rev_before.decode("utf-8", errors="replace")
+    if raw_rev_before is not None and str(raw_rev_before).strip().lower() not in (
+        "",
+        "0",
+        "null",
+        "none",
+    ):
+        parsed_rev_before = _parse_cohort_expiry_epoch(raw_rev_before)
+        if parsed_rev_before is None or float(iat) < float(int(parsed_rev_before)):
+            _identity_cache.pop(sa_redis_key, None)
+            raise ProxyException(
+                message=(
+                    f"WORKLOAD_SA_REVOKED: Workload token for service account '{sa_id}' "
+                    "was issued before its revocation timestamp."
+                ),
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
 
     await _check_user_revoked_in_redis(r, mapped_user_id, param="authorization")
 

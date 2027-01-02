@@ -145,6 +145,7 @@ async function fetchGcpSecretManagerAccessToken(
   const res = await fetchImpl(tokenUrl, {
     method: 'GET',
     headers: { 'Metadata-Flavor': 'Google' },
+    redirect: 'error',
     signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
   });
   if (!res.ok) {
@@ -186,6 +187,7 @@ async function resolveGcpProjectId(
     const res = await fetchImpl(GCE_METADATA_PROJECT_URL, {
       method: 'GET',
       headers: { 'Metadata-Flavor': 'Google' },
+      redirect: 'error',
       signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
     });
     if (!res.ok) return null;

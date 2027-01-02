@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AdminKeysQuerySchema,
   CreateIdpGroupMappingInputSchema,
@@ -50,6 +50,8 @@ import { offboardUserLifecycle } from '../services/offboardingLifecycle.js';
 import {
   getAuthenticatedUser,
   getIapIdentity,
+  isOrgWideRole,
+  isSameActorOrOwner,
   parseOrReply,
   recordAdminAudit,
   wouldLeaveZeroActiveOrgAdmins,
@@ -405,9 +407,34 @@ export async function validateIdpConfigPostureSafety(
   return { ok: true, readinessAfterPatch };
 }
 
+function enforceIdentityOrgAdmin(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  actionDesc: string,
+  options?: { allowDirectorySyncSa?: boolean },
+): { allowed: true; authUser: ReturnType<typeof getAuthenticatedUser> } | { allowed: false } {
+  const authUser = getAuthenticatedUser(req);
+  if (!authUser) {
+    return { allowed: true, authUser };
+  }
+  if (authUser.role === 'org_admin') {
+    return { allowed: true, authUser };
+  }
+  if (options?.allowDirectorySyncSa && (authUser.role as string) === 'directory_sync') {
+    return { allowed: true, authUser };
+  }
+  reply.code(403).send({
+    error: `Only organization administrators can ${actionDesc}`,
+    code: 'FORBIDDEN_ROLE',
+  });
+  return { allowed: false };
+}
+
 export function registerIdentityRoutes(app: FastifyInstance, services: AppServices): void {
-  // Canonical 3-Stage Sign-In Posture Readiness & Impact Preview (org_admin / bu_admin read)
-  app.get('/api/v1/identity/auth-posture/readiness', async (req) => {
+  // Canonical 3-Stage Sign-In Posture Readiness & Impact Preview (org_admin only)
+  app.get('/api/v1/identity/auth-posture/readiness', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'view authentication posture readiness');
+    if (!auth.allowed) return;
     return evaluateAuthPostureReadiness(services, req);
   });
 
@@ -537,8 +564,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     };
   });
 
-  // Unified Multi-IdP Health, Status & Governance Summary
-  app.get('/api/v1/identity/status', async (req) => {
+  // Unified Multi-IdP Health, Status & Governance Summary (org_admin only)
+  app.get('/api/v1/identity/status', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'view identity provider status');
+    if (!auth.allowed) return;
     const [summary, idpConfig, rawSources] = await Promise.all([
       buildIdpStatusSummary(services, req),
       services.repo.getIdpConfig(),
@@ -573,6 +602,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // Live Pre-Flight Connection Test (OIDC Discovery, JWKS, Credentials, Directory API, Lockout & User Preview)
   app.post('/api/v1/identity/test-connection', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'run identity provider connection tests');
+    if (!auth.allowed) return;
     const input = parseOrReply(IdpTestConnectionInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -594,6 +625,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // Multi-IdP Governance Policies (account linking, conflict precedence, cross-source offboarding)
   app.put('/api/v1/identity/policies', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'modify multi-IdP governance policies');
+    if (!auth.allowed) return;
     const input = parseOrReply(UpdateMultiIdpPoliciesInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -629,8 +662,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return updated;
   });
 
-  // Multi-IdP Source Registry CRUD
-  app.get('/api/v1/identity/sources', async () => {
+  // Multi-IdP Source Registry CRUD (org_admin only)
+  app.get('/api/v1/identity/sources', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'list identity provider sources');
+    if (!auth.allowed) return;
     const [idpConfig, rawSources] = await Promise.all([
       services.repo.getIdpConfig(),
       services.repo.listIdpSources(),
@@ -645,6 +680,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   });
 
   app.post('/api/v1/identity/sources', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'create identity provider sources');
+    if (!auth.allowed) return;
     const input = parseOrReply(CreateIdpSourceInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -706,6 +743,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.patch<{ Params: { sourceId: string } }>(
     '/api/v1/identity/sources/:sourceId',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'update identity provider sources');
+      if (!auth.allowed) return;
       const input = parseOrReply(UpdateIdpSourceInputSchema, req.body ?? {}, reply);
       if (!input) return;
 
@@ -892,6 +931,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.delete<{ Params: { sourceId: string } }>(
     '/api/v1/identity/sources/:sourceId',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'delete identity provider sources');
+      if (!auth.allowed) return;
       const existing = await services.repo.getIdpSource(req.params.sourceId);
       if (!existing) {
         return reply.code(404).send({
@@ -991,6 +1032,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.get<{ Params: { sourceId: string } }>(
     '/api/v1/identity/sources/:sourceId/discover-groups',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'discover identity provider groups');
+      if (!auth.allowed) return;
       const source = await services.repo.getIdpSource(req.params.sourceId);
       if (!source) {
         return reply.code(404).send({
@@ -1020,6 +1063,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.post<{ Params: { sourceId: string } }>(
     '/api/v1/identity/sources/:sourceId/sync',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'run identity provider directory sync');
+      if (!auth.allowed) return;
       const source = await services.repo.getIdpSource(req.params.sourceId);
       if (!source) {
         return reply.code(404).send({
@@ -1089,8 +1134,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     },
   );
 
-  // IdP Configuration (Entra ID / GCP Cloud Identity)
-  app.get('/api/v1/identity/config', async () => {
+  // IdP Configuration (Entra ID / GCP Cloud Identity — org_admin only)
+  app.get('/api/v1/identity/config', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'view identity provider configuration');
+    if (!auth.allowed) return;
     const [idpConfig, sources] = await Promise.all([
       services.repo.getIdpConfig(),
       services.repo.listIdpSources(),
@@ -1104,6 +1151,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   });
 
   app.put('/api/v1/identity/config', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'update identity provider configuration');
+    if (!auth.allowed) return;
     const input = parseOrReply(UpdateIdpConfigInputSchema, req.body, reply);
     if (!input) return;
     const before = await services.repo.getIdpConfig();
@@ -1307,13 +1356,17 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return response;
   });
 
-  // Group -> BU / Team / Role Mapping CRUD
-  app.get('/api/v1/identity/mappings', async () => {
+  // Group -> BU / Team / Role Mapping CRUD (org_admin only)
+  app.get('/api/v1/identity/mappings', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'list identity group mappings');
+    if (!auth.allowed) return;
     const mappings = await services.repo.listIdpGroupMappings();
     return { mappings };
   });
 
   app.post('/api/v1/identity/mappings', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'create identity group mappings');
+    if (!auth.allowed) return;
     const input = parseOrReply(CreateIdpGroupMappingInputSchema, req.body, reply);
     if (!input) return;
 
@@ -1346,6 +1399,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   });
 
   app.patch<{ Params: { id: string } }>('/api/v1/identity/mappings/:id', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'update identity group mappings');
+    if (!auth.allowed) return;
     const input = parseOrReply(UpdateIdpGroupMappingInputSchema, req.body, reply);
     if (!input) return;
 
@@ -1400,6 +1455,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   });
 
   app.delete<{ Params: { id: string } }>('/api/v1/identity/mappings/:id', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'delete identity group mappings');
+    if (!auth.allowed) return;
     const existing = await services.repo.getIdpGroupMapping(req.params.id);
     const deleted = await services.repo.deleteIdpGroupMapping(req.params.id);
     if (!deleted) {
@@ -1415,8 +1472,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return { deleted: true, mappingId: req.params.id };
   });
 
-  // Discover live IdP groups (Google Cloud Identity Groups API / Microsoft Entra Graph API / Okta)
-  app.get('/api/v1/identity/discover-groups', async () => {
+  // Discover live IdP groups (Google Cloud Identity Groups API / Microsoft Entra Graph API / Okta — org_admin only)
+  app.get('/api/v1/identity/discover-groups', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'discover identity provider groups');
+    if (!auth.allowed) return;
     const [idpConfig, sources] = await Promise.all([
       services.repo.getIdpConfig(),
       services.repo.listIdpSources(),
@@ -1443,6 +1502,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // Directory Sync (multi-source by default when sourceId & candidate overrides are omitted; supports ?dryRun=true)
   app.post('/api/v1/identity/sync', async (req, reply) => {
+    const auth = enforceIdentityOrgAdmin(req, reply, 'run identity directory sync', {
+      allowDirectorySyncSa: true,
+    });
+    if (!auth.allowed) return;
     const q = (req.query ?? {}) as Record<string, unknown>;
     const rawBody =
       req.body && typeof req.body === 'object' && !Array.isArray(req.body)
@@ -1535,21 +1598,35 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return result;
   });
 
-  // Multi-IdP User Identity Management
+  // Multi-IdP User Identity Management (org_admin or strictly BU-scoped bu_admin)
   app.get<{ Params: { userId: string } }>(
     '/api/v1/identity/users/:userId/identities',
     async (req, reply) => {
-      const user = await services.repo.getUser(req.params.userId);
-      if (!user) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can inspect user identities',
+          code: 'FORBIDDEN_ROLE',
+        });
       }
 
-      const authUser = getAuthenticatedUser(req);
-      if (authUser?.role === 'bu_admin' && user.buId !== authUser.buId) {
-        return reply.code(403).send({
-          error: 'BU admins can only inspect identities for users in their own business unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
+      const user = await services.repo.getUser(req.params.userId);
+      if (authUser?.role === 'bu_admin') {
+        if (!user || user.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'User not found or outside your business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (isOrgWideRole(user.role)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot inspect identities for org-wide accounts',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
       }
 
       const identities = await services.repo.listUserIdentities(user.userId);
@@ -1566,6 +1643,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.post<{ Params: { userId: string; identityId: string } }>(
     '/api/v1/identity/users/:userId/unlink-identity/:identityId',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'unlink user identities');
+      if (!auth.allowed) return;
       const user = await services.repo.getUser(req.params.userId);
       if (!user) {
         return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
@@ -1667,6 +1746,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.post<{ Params: { userId: string } }>(
     '/api/v1/identity/users/:userId/resolve-conflict',
     async (req, reply) => {
+      const auth = enforceIdentityOrgAdmin(req, reply, 'resolve user identity conflicts');
+      if (!auth.allowed) return;
       const input = parseOrReply(ResolveIdentityConflictInputSchema, req.body ?? {}, reply);
       if (!input) return;
 
@@ -1775,31 +1856,43 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.post<{ Params: { userId: string } }>(
     '/api/v1/identity/users/:userId/revoke',
     async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can offboard or revoke users',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
       const input = parseOrReply(RevokeUserInputSchema, req.body ?? {}, reply);
       if (!input) return;
 
       const user = await services.repo.getUser(req.params.userId);
-      if (!user) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-      }
-
-      const authUser = getAuthenticatedUser(req);
       if (authUser?.role === 'bu_admin') {
-        if (user.buId !== authUser.buId) {
+        if (!user || user.buId !== authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins can only offboard or revoke users in their own business unit',
+            error: 'User not found or outside your business unit',
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        if (user.role === 'org_admin') {
+        if (isOrgWideRole(user.role)) {
           return reply.code(403).send({
-            error: 'BU admins cannot offboard or suspend an organization administrator',
+            error: 'BU admins cannot offboard or suspend org-wide accounts',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        if (user.role === 'bu_admin' && !isSameActorOrOwner(req, authUser, user.userId)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot offboard or suspend peer BU administrators',
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
       }
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
 
-      if (authUser && authUser.userId === user.userId) {
+      if (authUser && isSameActorOrOwner(req, authUser, user.userId)) {
         return reply.code(409).send({
           error: 'Administrators cannot revoke or offboard their own account.',
           code: 'SELF_OFFBOARD_FORBIDDEN',

@@ -220,6 +220,7 @@ try {
     $brokerUrl    = [string]$state.brokerUrl
     $setupBaseUrl = [string]$state.setupBaseUrl
     $adminCookie  = [string]$state.adminCookie
+    $relaySecret  = [string]$state.relaySecret
     Write-Host "[OK] Local CP=$cpUrl Gateway=$gatewayUrl" -ForegroundColor Green
 
     # --------------------------------------------------------------------------
@@ -464,6 +465,7 @@ exit 0
         $headers = @{
             'Cookie'             = $adminCookie
             'X-AGY-Broker-Relay' = '1'
+            'X-AGY-Relay-Secret' = $relaySecret
         }
         $bundle = Invoke-RestMethod -Uri "$cpUrl/api/v1/ops/mdm-bundle/windows?$q" -Headers $headers -Method Get
         $adminCfg = $bundle.adminSettingsJson | ConvertFrom-Json

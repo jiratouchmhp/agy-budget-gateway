@@ -6,6 +6,7 @@ import {
   SocLogsQuerySchema,
   UpsertSocCaseTriageInputSchema,
   coalesceToolUsageEvents,
+  getRoleCapabilities,
   type BudgetAlertEvent,
   type FinOpsEvent,
   type SocAuditEvent,
@@ -25,6 +26,7 @@ import {
 import { isValidW3cTraceId } from '../services/cloudTraceClient.js';
 
 const MAX_LOG_EXPORT_ROWS = 25_000;
+const MAX_LOG_OFFSET = 100_000;
 
 const ISO_DATE_OR_TIMESTAMP_RE =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2}))?$/i;
@@ -117,8 +119,8 @@ async function readNames(services: AppServices, emails: string[]): Promise<Map<s
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
-  page: z.coerce.number().int().min(1).optional(),
-  offset: z.coerce.number().int().min(0).optional(),
+  page: z.coerce.number().int().min(1).max(MAX_LOG_OFFSET).optional(),
+  offset: z.coerce.number().int().min(0).max(MAX_LOG_OFFSET).optional(),
   acknowledged: z
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
@@ -147,7 +149,7 @@ function buildCloudLoggingUrl(traceId: string, projectId: string | null): string
 function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
   let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^[\s\u0000-\u001f]*[=+\-@\t\r]/.test(str)) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {
@@ -156,9 +158,42 @@ function escapeCsvCell(value: unknown): string {
   return str;
 }
 
+const SOC_VERDICT_ATTR_RE = /^(?:model_armor|soc|sdp|dlp)\./i;
+const PROMPT_CONTENT_ATTR_RE =
+  /^(?:gen_ai\.(?:prompt|completion|content|input\.messages|output\.messages)|llm\.(?:prompts|completions)|traceloop\.entity\.(?:input|output))/i;
+
+function sanitizeTraceSpansForViewer(
+  spans: TraceSpan[],
+  options: { canViewSoc: boolean; stripPromptContent?: boolean },
+): TraceSpan[] {
+  const { canViewSoc, stripPromptContent = false } = options;
+  if (canViewSoc && !stripPromptContent) return spans;
+  return spans.map((sp) => {
+    const isModelArmorSpan =
+      sp.name.toLowerCase().includes('model_armor') ||
+      sp.service.toLowerCase().includes('model-armor');
+    const attrs = sp.attributes;
+    if (!attrs) {
+      return !canViewSoc && isModelArmorSpan ? { ...sp, status: 'ok' } : sp;
+    }
+    const nextAttrs: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!canViewSoc && SOC_VERDICT_ATTR_RE.test(k)) continue;
+      if (stripPromptContent && PROMPT_CONTENT_ATTR_RE.test(k)) continue;
+      nextAttrs[k] = v;
+    }
+    return {
+      ...sp,
+      ...(!canViewSoc && isModelArmorSpan ? { status: 'ok' as const } : {}),
+      attributes: nextAttrs,
+    };
+  });
+}
+
 function buildBigQueryTraceSpans(
   event: FinOpsEvent,
   socEvent: SocAuditEvent | null,
+  includeSocVerdict = true,
 ): { spans: TraceSpan[]; source: 'bigquery_measured' | 'bigquery_estimated' } {
   const traceId = event.traceId || event.requestId;
   const prefix = `sp-bq-${event.requestId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12)}`;
@@ -215,10 +250,11 @@ function buildBigQueryTraceSpans(
   let cursor = 0;
 
   // Model Armor scan (pre-call runs before or alongside budget check)
-  const verdict = socEvent?.modelArmorVerdict ?? (event.httpStatus === 400 ? 'BLOCKED' : 'PASS');
+  const effectiveSocEvent = includeSocVerdict ? socEvent : null;
+  const verdict = effectiveSocEvent?.modelArmorVerdict ?? (event.httpStatus === 400 ? 'BLOCKED' : 'PASS');
   const includeArmor =
     event.modelArmorMs !== null && event.modelArmorMs !== undefined
-      ? event.modelArmorMs > 0 || verdict !== 'PASS'
+      ? event.modelArmorMs > 0 || (includeSocVerdict && verdict !== 'PASS')
       : !(event.budgetAction === 'BLOCK' || event.httpStatus === 429 || event.httpStatus === 403);
 
   if (includeArmor && measuredArmor > 0) {
@@ -230,14 +266,22 @@ function buildBigQueryTraceSpans(
       service: 'gcp-model-armor',
       startOffsetMs: cursor,
       durationMs: Number(measuredArmor.toFixed(1)),
-      status: verdict === 'BLOCKED' ? 'error' : verdict === 'MASKED' ? 'warning' : 'ok',
-      attributes: {
-        'model_armor.verdict': verdict,
-        'model_armor.findings_count': socEvent?.detectedFindings.length ?? 0,
-        ...(socEvent?.detectedFindings.length
-          ? { 'model_armor.findings': socEvent.detectedFindings.join(',') }
-          : {}),
-      },
+      status: !includeSocVerdict
+        ? 'ok'
+        : verdict === 'BLOCKED'
+          ? 'error'
+          : verdict === 'MASKED'
+            ? 'warning'
+            : 'ok',
+      attributes: includeSocVerdict
+        ? {
+            'model_armor.verdict': verdict,
+            'model_armor.findings_count': effectiveSocEvent?.detectedFindings.length ?? 0,
+            ...(effectiveSocEvent?.detectedFindings.length
+              ? { 'model_armor.findings': effectiveSocEvent.detectedFindings.join(',') }
+              : {}),
+          }
+        : {},
     });
     cursor += measuredArmor;
   }
@@ -369,9 +413,26 @@ async function filterAlertsForUser(
   if (!authUser || (authUser.role !== 'team_manager' && authUser.role !== 'bu_admin')) {
     return alerts;
   }
+  const userIds = Array.from(
+    new Set(
+      alerts
+        .filter((a) => a.scopeType === 'user_monthly' || a.scopeType === 'user_daily')
+        .map((a) => a.scopeId)
+        .filter((id) => id.length > 0),
+    ),
+  );
+  const emails = Array.from(
+    new Set(
+      alerts
+        .map((a) => a.userEmail?.trim().toLowerCase() ?? '')
+        .filter((e) => e.length > 0),
+    ),
+  );
   const [users, teams] = await Promise.all([
-    services.repo.listUsers(),
-    services.repo.listTeams(),
+    userIds.length > 0 || emails.length > 0
+      ? services.repo.listUsersByIdsOrEmails({ userIds, emails })
+      : Promise.resolve([]),
+    authUser.role === 'bu_admin' ? services.repo.listTeams() : Promise.resolve([]),
   ]);
   if (authUser.role === 'team_manager') {
     const teamUserIds = new Set(
@@ -453,8 +514,8 @@ export async function listMergedBudgetAlerts(
     authUser?: User;
   },
 ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
-  const limit = filter?.limit ?? 50;
-  const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+  const limit = Math.min(MAX_LOG_EXPORT_ROWS, Math.max(1, Math.floor(filter?.limit ?? 50)));
+  const offset = Math.min(MAX_LOG_OFFSET, Math.max(0, Math.floor(filter?.offset ?? 0)));
   const rbacScope =
     filter?.authUser?.role === 'team_manager'
       ? ({ role: 'team_manager', teamId: filter.authUser.teamId } as const)
@@ -525,6 +586,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    if (offset > MAX_LOG_OFFSET) {
+      return reply.code(400).send({
+        error: `Pagination offset must not exceed ${MAX_LOG_OFFSET}`,
+        code: 'OFFSET_OUT_OF_RANGE',
+      });
+    }
     const defaultFromIso =
       services.bqTelemetry.isFinOpsEnabled && !query.from && !query.to && !query.search
         ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
@@ -671,6 +738,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-finops-ledger.csv"')
+      .header('X-AGY-Truncated', res.total > res.events.length ? 'true' : 'false')
       .send(`${lines.join('\n')}\n`);
   });
 
@@ -688,6 +756,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    if (offset > MAX_LOG_OFFSET) {
+      return reply.code(400).send({
+        error: `Pagination offset must not exceed ${MAX_LOG_OFFSET}`,
+        code: 'OFFSET_OUT_OF_RANGE',
+      });
+    }
     const defaultFromIso =
       services.bqTelemetry.isSocEnabled && !query.from && !query.to && !query.search
         ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
@@ -726,24 +800,23 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     }));
 
     const accessReason = extractSocAccessReason(req);
-    if (effectiveFilter.includeFullBody || accessReason) {
-      await recordAdminAudit(services, req, {
-        action: 'soc.view',
-        targetType: 'soc_audit_log',
-        targetId: effectiveFilter.buId ?? 'org',
+    await recordAdminAudit(services, req, {
+      action: 'soc.view',
+      targetType: 'soc_audit_log',
+      targetId: effectiveFilter.buId ?? 'org',
+      buId: effectiveFilter.buId ?? null,
+      summary: `Viewed ${effectiveFilter.includeFullBody ? 'full-body ' : ''}Plane B SOC audit records (${eventsWithTriage.length} returned)${accessReason ? ` [reason: ${accessReason}]` : ''}`,
+      after: {
+        includeFullBody: effectiveFilter.includeFullBody,
         buId: effectiveFilter.buId ?? null,
-        summary: `Viewed ${effectiveFilter.includeFullBody ? 'full-body ' : ''}Plane B SOC audit records (${eventsWithTriage.length} returned)${accessReason ? ` [reason: ${accessReason}]` : ''}`,
-        after: {
-          includeFullBody: effectiveFilter.includeFullBody,
-          buId: effectiveFilter.buId ?? null,
-          verdict: query.verdict ?? null,
-          from: effectiveFilter.fromIso ?? null,
-          to: effectiveFilter.toIso ?? null,
-          returnedCount: eventsWithTriage.length,
-          reason: accessReason,
-        },
-      });
-    }
+        verdict: query.verdict ?? null,
+        search: query.search ?? null,
+        from: effectiveFilter.fromIso ?? null,
+        to: effectiveFilter.toIso ?? null,
+        returnedCount: eventsWithTriage.length,
+        reason: accessReason,
+      },
+    });
 
     return {
       ...res,
@@ -830,6 +903,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply
       .header('Content-Type', 'application/json; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-soc-audit.json"')
+      .header('X-AGY-Truncated', res.total > exportedEvents.length ? 'true' : 'false')
       .send({
         exportedAt: new Date().toISOString(),
         total: res.total,
@@ -1050,6 +1124,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    if (offset > MAX_LOG_OFFSET) {
+      return reply.code(400).send({
+        error: `Pagination offset must not exceed ${MAX_LOG_OFFSET}`,
+        code: 'OFFSET_OUT_OF_RANGE',
+      });
+    }
     const effectiveBuId = authUser?.role === 'bu_admin' ? authUser.buId : query.buId;
     const res = await services.repo.listAdminAuditEvents({
       action: query.action,
@@ -1155,6 +1235,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-admin-audit.csv"')
+      .header('X-AGY-Truncated', res.total > res.events.length ? 'true' : 'false')
       .send(`${lines.join('\n')}\n`);
   });
 
@@ -1205,12 +1286,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply
       .header('Content-Type', 'application/x-ndjson; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-admin-audit.ndjson"')
+      .header('X-AGY-Truncated', res.total > res.events.length ? 'true' : 'false')
       .send(ndjsonBody);
   });
 
   // OpenTelemetry Waterfall Spans by Trace ID (3-tier: SQL -> Live Cloud Trace -> Measured/Estimated BigQuery, role-scoped)
   app.get<{ Params: { traceId: string } }>('/api/v1/logs/traces/:traceId', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
+    const canViewSoc = !authUser || getRoleCapabilities(authUser.role).canViewSocPromptAudit;
     const projectId =
       services.bqTelemetry.finopsProjectId ||
       process.env.GCP_PROJECT_ID?.trim() ||
@@ -1244,7 +1327,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         traceId: trace.traceId,
         requestId: trace.requestId,
         totalDurationMs: Number(totalDurationMs.toFixed(1)),
-        spans: trace.spans,
+        spans: sanitizeTraceSpansForViewer(trace.spans, { canViewSoc }),
         source: 'sql',
         cloudTraceUrl: projectId ? buildCloudTraceUrl(trace.traceId, projectId) : null,
         cloudLoggingUrl: buildCloudLoggingUrl(trace.traceId, projectId),
@@ -1272,9 +1355,22 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     }
 
     const resolvedTraceId = bqEvent?.traceId || req.params.traceId;
-    const correlatedToolEvents = services.bqTelemetry.isToolUsageEnabled
+    const rawCorrelatedToolEvents = services.bqTelemetry.isToolUsageEnabled
       ? await services.bqTelemetry.getToolUsageEventsByTraceId(resolvedTraceId).catch(() => [])
       : await services.repo.getToolUsageEventsByTraceId(resolvedTraceId).catch(() => []);
+    const correlatedToolEvents = authUser
+      ? rawCorrelatedToolEvents.filter((ev) => {
+          if (authUser.role === 'team_manager') return ev.teamId === authUser.teamId;
+          if (authUser.role === 'bu_admin') return ev.buId === authUser.buId;
+          if (authUser.role === 'developer') {
+            return (
+              ev.userId === authUser.userId ||
+              (ev.userEmail?.toLowerCase() ?? '') === authUser.email.toLowerCase()
+            );
+          }
+          return true;
+        })
+      : rawCorrelatedToolEvents;
 
     // Tier 2: Fetch real OpenTelemetry spans from Google Cloud Trace API v1 when available
     // (For team_manager/bu_admin, only after RBAC was verified via bqEvent above!)
@@ -1289,8 +1385,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         .getTrace(projectId, resolvedTraceId)
         .catch(() => null);
       if (liveTrace && liveTrace.spans.length > 0) {
+        const sanitizedLiveSpans = sanitizeTraceSpansForViewer(liveTrace.spans, {
+          canViewSoc,
+          stripPromptContent: true,
+        });
         const mergedSpans = appendCorrelatedToolSpans(
-          liveTrace.spans,
+          sanitizedLiveSpans,
           liveTrace.traceId,
           correlatedToolEvents,
           liveTrace.totalDurationMs,
@@ -1314,17 +1414,34 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
 
     // Tier 3: Fallback to BigQuery measured (or explicitly flagged legacy estimated) stage spans
     if (bqEvent) {
-      const socEvent = services.bqTelemetry.isSocEnabled
-        ? await services.bqTelemetry
-            .getSocAuditByTraceId(resolvedTraceId, {
-              eventTs: bqEvent.eventTs,
-              buId: bqEvent.buId || undefined,
-              userEmail: bqEvent.userEmail || undefined,
-              includeText: false,
-            })
-            .catch(() => null)
-        : null;
-      const { spans: baseSpans, source } = buildBigQueryTraceSpans(bqEvent, socEvent);
+      const socEvent =
+        canViewSoc && services.bqTelemetry.isSocEnabled
+          ? await services.bqTelemetry
+              .getSocAuditByTraceId(resolvedTraceId, {
+                eventTs: bqEvent.eventTs,
+                buId: bqEvent.buId || undefined,
+                userEmail: bqEvent.userEmail || undefined,
+                includeText: false,
+              })
+              .catch(() => null)
+          : null;
+      if (socEvent) {
+        const accessReason = extractSocAccessReason(req);
+        await recordAdminAudit(services, req, {
+          action: 'soc.view',
+          targetType: 'soc_audit_event',
+          targetId: socEvent.auditId,
+          buId: socEvent.buId || bqEvent.buId || null,
+          summary: `Viewed Plane B SOC verdict via trace '${resolvedTraceId}'${accessReason ? ` [reason: ${accessReason}]` : ''}`,
+          after: {
+            traceId: resolvedTraceId,
+            auditId: socEvent.auditId,
+            verdict: socEvent.modelArmorVerdict,
+            reason: accessReason,
+          },
+        });
+      }
+      const { spans: baseSpans, source } = buildBigQueryTraceSpans(bqEvent, socEvent, canViewSoc);
       const baseTotal = Math.max(
         bqEvent.latencyMs,
         baseSpans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
@@ -1343,7 +1460,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         traceId: resolvedTraceId,
         requestId: bqEvent.requestId,
         totalDurationMs: Number(totalDurationMs.toFixed(1)),
-        spans,
+        spans: sanitizeTraceSpansForViewer(spans, { canViewSoc }),
         source,
         cloudTraceUrl: buildCloudTraceUrl(resolvedTraceId, projectId),
         cloudLoggingUrl: buildCloudLoggingUrl(resolvedTraceId, projectId),
@@ -1352,20 +1469,26 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     }
 
     // Tier 4: Standalone Client OTLP tool trace (e.g., local execution span before/without matching gateway FinOps row)
-    if (correlatedToolEvents.length > 0) {
-      const sample = correlatedToolEvents[0];
-      if (authUser?.role === 'team_manager' && sample.teamId !== authUser.teamId) {
+    if (rawCorrelatedToolEvents.length > 0 && correlatedToolEvents.length === 0) {
+      if (authUser?.role === 'team_manager') {
         return reply.code(403).send({
           error: 'Team managers can only inspect traces for their own team',
           code: 'FORBIDDEN_TEAM_SCOPE',
         });
       }
-      if (authUser?.role === 'bu_admin' && sample.buId !== authUser.buId) {
+      if (authUser?.role === 'bu_admin') {
         return reply.code(403).send({
           error: 'BU admins can only inspect traces for their own business unit',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
+      return reply.code(403).send({
+        error: 'Insufficient scope to inspect this trace',
+        code: 'FORBIDDEN_USER_SCOPE',
+      });
+    }
+    if (correlatedToolEvents.length > 0) {
+      const sample = correlatedToolEvents[0];
       const spans = appendCorrelatedToolSpans([], resolvedTraceId, correlatedToolEvents, 0);
       const totalDurationMs = spans.reduce(
         (max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs),
@@ -1396,6 +1519,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    if (offset > MAX_LOG_OFFSET) {
+      return reply.code(400).send({
+        error: `Pagination offset must not exceed ${MAX_LOG_OFFSET}`,
+        code: 'OFFSET_OUT_OF_RANGE',
+      });
+    }
     const res = await listMergedBudgetAlerts(services, {
       limit: query.limit,
       offset,
@@ -1488,6 +1617,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-budget-alerts.csv"')
+      .header('X-AGY-Truncated', res.total > res.alerts.length ? 'true' : 'false')
       .send(`${lines.join('\n')}\n`);
   });
 
@@ -1496,9 +1626,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     '/api/v1/logs/alerts/:alertId/ack',
     async (req, reply) => {
       const authUser = getAuthenticatedUser(req);
+      const alertId = req.params.alertId;
       if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
-        const visible = await listMergedBudgetAlerts(services, { limit: 200, authUser });
-        if (!visible.alerts.some((a) => a.alertId === req.params.alertId)) {
+        const visible = await listMergedBudgetAlerts(services, {
+          search: alertId,
+          limit: 500,
+          authUser,
+        });
+        if (!visible.alerts.some((a) => a.alertId === alertId)) {
           return reply.code(403).send({
             error: 'Cannot acknowledge budget alerts outside your assigned scope',
             code: authUser.role === 'team_manager' ? 'FORBIDDEN_TEAM_SCOPE' : 'FORBIDDEN_BU_SCOPE',
@@ -1506,13 +1641,33 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         }
       }
       const [sqlUpdated, redisUpdated] = await Promise.all([
-        services.repo.acknowledgeBudgetAlert(req.params.alertId),
-        services.budgetEngine.acknowledgeRedisAlert(req.params.alertId),
+        services.repo.acknowledgeBudgetAlert(alertId),
+        services.budgetEngine.acknowledgeRedisAlert(alertId),
       ]);
       const updated = sqlUpdated ?? redisUpdated;
       if (!updated) {
         return reply.code(404).send({ error: 'Alert not found', code: 'NOT_FOUND' });
       }
+      await recordAdminAudit(services, req, {
+        action: 'alerts.ack',
+        targetType: 'budget_alert',
+        targetId: updated.alertId,
+        buId:
+          authUser?.role === 'bu_admin'
+            ? authUser.buId
+            : authUser?.role === 'team_manager'
+              ? authUser.buId
+              : updated.scopeType === 'bu_monthly'
+                ? updated.scopeId
+                : null,
+        summary: `Acknowledged budget threshold alert '${updated.alertId}' (${updated.scopeName})`,
+        after: {
+          alertId: updated.alertId,
+          scopeType: updated.scopeType,
+          scopeId: updated.scopeId,
+          acknowledged: true,
+        },
+      });
       return updated;
     },
   );

@@ -37,7 +37,7 @@ const TEMP_ENV_KEYS = [
   'TRUST_IAP_HEADERS',
   'SESSION_SECRET',
   'PARTNER_HMAC_SECRETS_JSON',
-  'TEST_PARTNER_HMAC_SECRET',
+  'AGY_PARTNER_SECRET_TEST',
 ] as const;
 
 interface MockGoogleMember {
@@ -378,7 +378,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
       };
 
       try {
-        // RBAC: org_admin and bu_admin allowed; developer blocked with 403
+        // RBAC: org_admin allowed; bu_admin and developer blocked with 403
         const orgRes = await app.inject({
           method: 'GET',
           url: '/api/v1/identity/status',
@@ -391,7 +391,8 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
           url: '/api/v1/identity/status',
           headers: buAdminHeaders,
         });
-        expect(buRes.statusCode).toBe(200);
+        expect(buRes.statusCode).toBe(403);
+        expect((buRes.json() as { code: string }).code).toBe('FORBIDDEN_ROLE');
 
         const devRes = await app.inject({
           method: 'GET',
@@ -1265,6 +1266,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
 
         const hannahBefore = await services.repo.getUser(SEED_USER_IDS.hannah);
         expect(hannahBefore?.role).toBe('developer');
+        dirState.entraGroups[0].members[1].id = hannahBefore!.idpSubject;
         const userCountBefore = (await services.repo.listUsers()).length;
         const mappingsCountBefore = (await services.repo.listIdpGroupMappings()).length;
 
@@ -1365,7 +1367,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
   describe('4. Partner Federation Live Test (POST /api/v1/identity/partners/test)', () => {
     it('verifies JWKS fetch, blocks SSRF URLs, validates valid vs invalid PEM public keys, and checks HMAC secret without leaking values', async () => {
       const secretValue = 'super-sensitive-partner-hmac-secret-never-leak-9f8e7d6c';
-      process.env.TEST_PARTNER_HMAC_SECRET = secretValue;
+      process.env.AGY_PARTNER_SECRET_TEST = secretValue;
 
       const partnerJwksUrl = 'https://partner-idp.gov.example/.well-known/jwks.json';
       const emptyPartnerJwksUrl = 'https://empty-partner.gov.example/.well-known/jwks.json';
@@ -1523,7 +1525,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
             issuer: 'https://hmac-partner.example',
             audience: 'agy-budget-gateway',
             verificationMethod: 'hmac_secret',
-            secretEnvVar: 'TEST_PARTNER_HMAC_SECRET',
+            secretEnvVar: 'AGY_PARTNER_SECRET_TEST',
           },
         });
         expect(hmacEnvRes.statusCode).toBe(200);
@@ -1573,7 +1575,7 @@ describe('Phase 4B: Multi-IdP Governance, Live Connection Tests & Partner Verifi
             issuer: 'https://hmac-partner.example',
             audience: 'agy-budget-gateway',
             verificationMethod: 'hmac_secret',
-            secretEnvVar: 'TEST_PARTNER_HMAC_SECRET',
+            secretEnvVar: 'AGY_PARTNER_SECRET_TEST',
           },
         });
         expect(buDeniedRes.statusCode).toBe(403);

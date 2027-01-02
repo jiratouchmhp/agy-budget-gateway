@@ -1,4 +1,4 @@
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
@@ -23,11 +23,16 @@ import { isExternalIdpProvider, isStandaloneIdpProvider, type AppConfig } from '
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
+import {
+  IDP_AUTO_SYNC_LOCK_JOB,
+  IDP_AUTO_SYNC_LOCK_TTL_SECONDS,
+} from './idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService, type MissingIdpGroup } from './idpDirectorySync.js';
 import type { LiteLlmClient } from './litellmClient.js';
 import { resolveInheritedAllowanceForScope } from './memberAllowanceSync.js';
 import {
   ROLE_PRIVILEGE_RANK,
+  doesIncomingSourceSupersedeAuthoritative,
   evaluateCrossSourceOffboarding,
   idpSourceToConfig,
   isEmailDomainAllowedForSource,
@@ -38,7 +43,7 @@ import {
   type CanonicalUserResolutionResult,
 } from './multiIdpUserResolver.js';
 import { offboardUserLifecycle } from './offboardingLifecycle.js';
-import { assertSafePublicHttpsUrlWithDns } from './ssrfGuard.js';
+import { assertSafePublicHttpsUrlWithDns, safeFetchPublicHttps } from './ssrfGuard.js';
 
 export type { IdpSyncPlannedAction, MissingIdpGroup };
 
@@ -62,6 +67,8 @@ export interface DetailedIdpSyncResult extends IdpSyncResult {
   directoryReadFailed?: boolean;
   /** Concise error summary when `directoryReadFailed === true`. */
   directoryReadError?: string | null;
+  /** True when execution was skipped because another directory sync already holds the distributed lock. */
+  skippedDueToLock?: boolean;
 }
 
 export interface RunDirectorySyncOptions {
@@ -69,6 +76,8 @@ export interface RunDirectorySyncOptions {
   forceOffboard?: boolean;
   sourceId?: string | null;
   syncAllSources?: boolean;
+  /** Internal flag indicating the caller already holds `IDP_AUTO_SYNC_LOCK_JOB`. */
+  lockAlreadyHeld?: boolean;
   /** Candidate configuration preview — strictly honored ONLY when `dryRun === true`. */
   candidateConfig?: Partial<IdpConfig> & Partial<IdpSyncCandidateConfig>;
   /** Candidate group mappings preview — strictly honored ONLY when `dryRun === true`. */
@@ -99,6 +108,17 @@ export interface VerifiedOidcClaims {
   verifiedByJwks: boolean;
 }
 
+const ALLOWED_OIDC_ASYMMETRIC_ALGORITHMS = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'PS256',
+];
+export const MAX_JWKS_CACHE_ENTRIES = 128;
+
 interface OidcVerificationCandidate {
   provider: IdpProvider;
   sourceId: string | null;
@@ -107,6 +127,7 @@ interface OidcVerificationCandidate {
   audience: string;
   groupsClaim: string;
   gcpDomain: string;
+  entraTenantId?: string;
   allowedDomains: string[];
   isPrimaryOrConfigFallback: boolean;
 }
@@ -438,6 +459,7 @@ function doIdpSecondaryMembershipsMatch(params: {
  */
 export class IdpAdapter {
   private readonly jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+  private syncInFlight = false;
 
   constructor(
     private readonly config: AppConfig,
@@ -468,11 +490,27 @@ export class IdpAdapter {
     }
     const cleanIssuer = issuerUrl.replace(/\/+$/, '');
     const discoveryUrl = `${cleanIssuer}/.well-known/openid-configuration`;
-    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(5_000) });
+    const res = await safeFetchPublicHttps(
+      discoveryUrl,
+      { method: 'GET' },
+      {
+        timeoutMs: 5_000,
+        maxBytes: 512 * 1024,
+        label: 'OIDC discovery URL',
+      },
+    );
     if (!res.ok) {
       throw new Error(`OIDC discovery failed at ${discoveryUrl} (${res.status})`);
     }
-    const doc = (await res.json()) as { jwks_uri?: string };
+    const doc = (await res.json()) as { issuer?: string; jwks_uri?: string };
+    if (
+      doc.issuer &&
+      normalizeIssuerForComparison(doc.issuer) !== normalizeIssuerForComparison(issuerUrl)
+    ) {
+      throw new Error(
+        `OIDC discovery document issuer '${doc.issuer}' does not match configured issuer '${issuerUrl}'`,
+      );
+    }
     if (!doc.jwks_uri) {
       throw new Error(`OIDC discovery document missing jwks_uri at ${discoveryUrl}`);
     }
@@ -492,9 +530,34 @@ export class IdpAdapter {
   ): Promise<ReturnType<typeof createRemoteJWKSet>> {
     const cacheKey = `${allowConfigJwksOverride && this.config.oidcJwksUri ? 'override:' : ''}${issuerUrl}`;
     const cached = this.jwksCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      // LRU refresh on hit
+      this.jwksCache.delete(cacheKey);
+      this.jwksCache.set(cacheKey, cached);
+      return cached;
+    }
     const jwksUri = await this.resolveJwksUri(issuerUrl, allowConfigJwksOverride);
-    const jwks = createRemoteJWKSet(new URL(jwksUri));
+    const jwks = createRemoteJWKSet(new URL(jwksUri), {
+      [customFetch]: (url, opts) =>
+        safeFetchPublicHttps(
+          url,
+          {
+            method: opts.method ?? 'GET',
+            headers: opts.headers,
+            signal: opts.signal,
+          },
+          {
+            timeoutMs: 5_000,
+            maxBytes: 1024 * 1024,
+            label: 'OIDC JWKS URL',
+          },
+        ),
+    });
+    while (this.jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) {
+      const oldestKey = this.jwksCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.jwksCache.delete(oldestKey);
+    }
     this.jwksCache.set(cacheKey, jwks);
     return jwks;
   }
@@ -559,6 +622,7 @@ export class IdpAdapter {
           audience,
           groupsClaim,
           gcpDomain: '',
+          entraTenantId: s.entraTenantId.trim(),
           allowedDomains: s.allowedDomains ?? [],
           isPrimaryOrConfigFallback: s.isPrimary,
         });
@@ -579,8 +643,11 @@ export class IdpAdapter {
       }
     }
 
-    // Legacy / single-config fallback (covers deployments where idp_sources is empty or
-    // tests passing a standalone IdpConfig without persisted idp_sources)
+    // Legacy / single-config fallback is ONLY emitted when `idp_sources` is empty.
+    // When `sources.length > 0`, a disabled primary source must never fall back to global idpConfig.
+    if (sources.length > 0) {
+      return candidates;
+    }
     const fallbackProvider = idpConfig.activeProvider;
     const fallbackGroupsClaim = idpConfig.oidcGroupsClaim || 'groups';
     if (fallbackProvider === 'gcp_cloud_identity') {
@@ -624,6 +691,7 @@ export class IdpAdapter {
         audience: (idpConfig.entraClientId || this.config.oidcClientId).trim(),
         groupsClaim: fallbackGroupsClaim,
         gcpDomain: '',
+        entraTenantId: idpConfig.entraTenantId.trim(),
         allowedDomains: [],
         isPrimaryOrConfigFallback: true,
       });
@@ -698,7 +766,15 @@ export class IdpAdapter {
                 ? candidate.acceptedIssuers[0]
                 : candidate.acceptedIssuers,
             audience: candidate.audience,
+            algorithms: ALLOWED_OIDC_ASYMMETRIC_ALGORITHMS,
           });
+
+          if (Array.isArray(payload.aud) && payload.aud.length > 1) {
+            const azp = typeof payload.azp === 'string' ? payload.azp.trim() : '';
+            if (!azp || azp !== candidate.audience) {
+              throw new Error('OIDC token azp claim does not match configured client audience');
+            }
+          }
 
           const subject = String(payload.oid ?? payload.sub ?? '');
           if (!subject) {
@@ -755,6 +831,22 @@ export class IdpAdapter {
             throw new Error(
               `OIDC token email domain for '${normalizedEmail}' is not allowed for this identity source`,
             );
+          }
+
+          if (candidate.provider === 'entra_id') {
+            const configuredTenantId = (candidate.entraTenantId ?? '').trim().toLowerCase();
+            if (
+              configuredTenantId &&
+              !['common', 'organizations', 'consumers'].includes(configuredTenantId)
+            ) {
+              const tokenTid =
+                typeof payload.tid === 'string' ? payload.tid.trim().toLowerCase() : '';
+              if (!tokenTid || tokenTid !== configuredTenantId) {
+                throw new Error(
+                  `Microsoft Entra ID OIDC token tenant ID '${tokenTid || '<missing>'}' does not match configured tenant '${configuredTenantId}'`,
+                );
+              }
+            }
           }
 
           const groups = extractGroupsFromClaims(
@@ -876,10 +968,14 @@ export class IdpAdapter {
       .filter((m) => {
         if (m.idpProvider !== provider) return false;
         if (sourceId && m.sourceId && m.sourceId !== sourceId) return false;
-        return (
-          normalized.has(m.idpGroupId.toLowerCase()) ||
-          normalized.has(m.idpGroupName.toLowerCase())
-        );
+        // Prefer immutable idpGroupId whenever present; only fall back to mutable idpGroupName
+        // when idpGroupId is empty.
+        const groupId = m.idpGroupId.trim().toLowerCase();
+        if (groupId) {
+          return normalized.has(groupId);
+        }
+        const groupName = m.idpGroupName.trim().toLowerCase();
+        return Boolean(groupName && normalized.has(groupName));
       })
       .sort((a, b) => {
         if (a.priority !== b.priority) return a.priority - b.priority;
@@ -1065,6 +1161,7 @@ export class IdpAdapter {
       lastSyncFailedAt: effectiveSource.lastSyncFailedAt ?? null,
       lastSyncError: effectiveSource.lastSyncError ?? null,
       clientSecretRef: effectiveSource.clientSecretRef ?? null,
+      isPrimary: effectiveSource.isPrimary,
     };
     const activeProvider = effectiveSource.provider;
 
@@ -2027,7 +2124,7 @@ export class IdpAdapter {
             !existing.authoritativeSourceId ||
             authoritativeSource === null ||
             effectiveSource.sourceId === existing.authoritativeSourceId ||
-            effectiveSource.priority <= authoritativeSource.priority;
+            doesIncomingSourceSupersedeAuthoritative(effectiveSource, authoritativeSource);
           const nextAuthoritativeSourceId = incomingIsAuthoritative
             ? effectiveSource.sourceId
             : (existing.authoritativeSourceId ?? effectiveSource.sourceId);
@@ -2932,6 +3029,69 @@ export class IdpAdapter {
     return { result, perSourceResult };
   }
 
+  private async buildSkippedDueToLockResult(
+    repo: ControlPlaneRepository,
+  ): Promise<DetailedIdpSyncResult> {
+    const idpConfig = await repo.getIdpConfig();
+    const skippedMode: IdpSyncMode = isStandaloneIdpProvider(idpConfig.activeProvider)
+      ? 'standalone_local'
+      : idpConfig.lastSyncMode === 'directory_api_live'
+        ? 'directory_api_live'
+        : 'jit_claims_only';
+    return {
+      provider: idpConfig.activeProvider,
+      syncMode: skippedMode,
+      roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
+      syncedAt: new Date().toISOString(),
+      groupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? 0,
+      usersChecked: 0,
+      usersCreated: 0,
+      usersUpdated: 0,
+      usersOffboarded: 0,
+      keysRevoked: 0,
+      warning: 'Skipped directory sync because another sync run already holds the lock.',
+      actionRequired: null,
+      plannedActions: [],
+      skippedDueToLock: true,
+    };
+  }
+
+  private async withDirectorySyncLock(
+    repo: ControlPlaneRepository,
+    budgetEngine: BudgetEngine | undefined,
+    options: RunDirectorySyncOptions | undefined,
+    fn: () => Promise<DetailedIdpSyncResult>,
+  ): Promise<DetailedIdpSyncResult> {
+    if (options?.dryRun === true || options?.lockAlreadyHeld === true) {
+      return fn();
+    }
+    if (this.syncInFlight) {
+      return this.buildSkippedDueToLockResult(repo);
+    }
+
+    this.syncInFlight = true;
+    let acquiredToken: string | null = null;
+    try {
+      if (budgetEngine) {
+        const lock = await budgetEngine.acquireDistributedLock(
+          IDP_AUTO_SYNC_LOCK_JOB,
+          IDP_AUTO_SYNC_LOCK_TTL_SECONDS,
+          { failClosed: true },
+        );
+        if (!lock.acquired) {
+          return this.buildSkippedDueToLockResult(repo);
+        }
+        acquiredToken = lock.token;
+      }
+      return await fn();
+    } finally {
+      this.syncInFlight = false;
+      if (budgetEngine && acquiredToken !== null) {
+        await budgetEngine.releaseDistributedLock(IDP_AUTO_SYNC_LOCK_JOB, acquiredToken);
+      }
+    }
+  }
+
   /**
    * Runs live IdP directory reconciliation (Google Cloud Identity Groups API or
    * Microsoft Entra ID Graph API when configured) and enforces key & device revocation for
@@ -2947,60 +3107,62 @@ export class IdpAdapter {
     directorySyncService?: IdpDirectorySyncService,
     options?: RunDirectorySyncOptions,
   ): Promise<DetailedIdpSyncResult> {
-    if (options?.syncAllSources === true && !options?.sourceId) {
-      return this.runMultiSourceDirectorySync(
+    return this.withDirectorySyncLock(repo, budgetEngine, options, async () => {
+      if (options?.syncAllSources === true && !options?.sourceId) {
+        return this.runMultiSourceDirectorySync(
+          repo,
+          litellmClient,
+          budgetEngine,
+          configOverride,
+          directorySyncService,
+          { ...options, lockAlreadyHeld: true },
+        );
+      }
+
+      const effectiveConfig = configOverride ?? this.config;
+      const dirSync = directorySyncService ?? new IdpDirectorySyncService(effectiveConfig);
+      const syncedAt = new Date().toISOString();
+      const [baseIdpConfig, allSources] = await Promise.all([
+        repo.getIdpConfig(),
+        repo.listIdpSources(),
+      ]);
+
+      const requestedSourceId = options?.sourceId?.trim() || null;
+      let baseSource: IdpSourceConfig;
+      let hasPersistedSource = true;
+
+      if (requestedSourceId) {
+        const found = allSources.find((s) => s.sourceId === requestedSourceId);
+        if (!found) {
+          const err = new Error(`Identity provider source '${requestedSourceId}' not found`) as Error & {
+            code?: string;
+          };
+          err.code = 'IDP_SOURCE_NOT_FOUND';
+          throw err;
+        }
+        baseSource = found;
+      } else if (allSources.length > 0) {
+        baseSource = allSources.find((s) => s.isPrimary) ?? allSources[0];
+      } else {
+        baseSource = synthesizeFallbackPrimarySource(baseIdpConfig);
+        hasPersistedSource = false;
+      }
+
+      const { result } = await this.reconcileSingleSource({
         repo,
         litellmClient,
         budgetEngine,
-        configOverride,
-        directorySyncService,
+        effectiveConfig,
+        dirSync,
+        baseSource,
+        hasPersistedSource,
+        allSources,
+        baseIdpConfig,
         options,
-      );
-    }
-
-    const effectiveConfig = configOverride ?? this.config;
-    const dirSync = directorySyncService ?? new IdpDirectorySyncService(effectiveConfig);
-    const syncedAt = new Date().toISOString();
-    const [baseIdpConfig, allSources] = await Promise.all([
-      repo.getIdpConfig(),
-      repo.listIdpSources(),
-    ]);
-
-    const requestedSourceId = options?.sourceId?.trim() || null;
-    let baseSource: IdpSourceConfig;
-    let hasPersistedSource = true;
-
-    if (requestedSourceId) {
-      const found = allSources.find((s) => s.sourceId === requestedSourceId);
-      if (!found) {
-        const err = new Error(`Identity provider source '${requestedSourceId}' not found`) as Error & {
-          code?: string;
-        };
-        err.code = 'IDP_SOURCE_NOT_FOUND';
-        throw err;
-      }
-      baseSource = found;
-    } else if (allSources.length > 0) {
-      baseSource = allSources.find((s) => s.isPrimary) ?? allSources[0];
-    } else {
-      baseSource = synthesizeFallbackPrimarySource(baseIdpConfig);
-      hasPersistedSource = false;
-    }
-
-    const { result } = await this.reconcileSingleSource({
-      repo,
-      litellmClient,
-      budgetEngine,
-      effectiveConfig,
-      dirSync,
-      baseSource,
-      hasPersistedSource,
-      allSources,
-      baseIdpConfig,
-      options,
-      syncedAt,
+        syncedAt,
+      });
+      return result;
     });
-    return result;
   }
 
   /**
@@ -3016,6 +3178,18 @@ export class IdpAdapter {
     directorySyncService?: IdpDirectorySyncService,
     options?: RunDirectorySyncOptions,
   ): Promise<DetailedIdpSyncResult> {
+    if (options?.dryRun !== true && options?.lockAlreadyHeld !== true) {
+      return this.withDirectorySyncLock(repo, budgetEngine, options, () =>
+        this.runMultiSourceDirectorySync(
+          repo,
+          litellmClient,
+          budgetEngine,
+          configOverride,
+          directorySyncService,
+          { ...options, lockAlreadyHeld: true },
+        ),
+      );
+    }
     const dryRun = options?.dryRun === true;
     const effectiveConfig = configOverride ?? this.config;
     const dirSync = directorySyncService ?? new IdpDirectorySyncService(effectiveConfig);

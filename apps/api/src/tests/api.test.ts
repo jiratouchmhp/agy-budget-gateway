@@ -711,6 +711,7 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(meRes.statusCode).toBe(200);
     const meBody = meRes.json();
     expect(meBody.user.email).toBe('hannah.brooks@acme-fin.internal');
+    const hannahSubject = String(meBody.user.idpSubject);
     const allowedModelIds = (meBody.effectiveAllowedModels as Array<{ modelId: string }>).map(
       (m) => m.modelId,
     );
@@ -789,12 +790,12 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(issued.apiKey).toMatch(/^sk-agy-p1-/);
     expect(issued.authPhase).toBe('phase1_portal');
 
-    // Phase 2: Exchange OIDC dev token for 4h ephemeral broker key
+    // Phase 2: Exchange OIDC dev token for 4h ephemeral broker key (subject matches seeded IdP subject)
     const exchangeRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/exchange',
       headers: {
-        authorization: 'Bearer dev-oidc:hannah.brooks@acme-fin.internal',
+        authorization: `Bearer dev-oidc:${hannahSubject}`,
       },
       payload: {},
     });
@@ -889,10 +890,11 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const exchangeBlocked = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/exchange',
-      headers: { authorization: 'Bearer dev-oidc:hannah.brooks@acme-fin.internal' },
+      headers: { authorization: `Bearer dev-oidc:${hannahSubject}` },
       payload: {},
     });
     expect(exchangeBlocked.statusCode).toBe(403);
+    expect(exchangeBlocked.json().code).toBe('USER_INACTIVE');
 
     // Verify seeded top-ups endpoint & alerts endpoint
     const topupsRes = await app.inject({ method: 'GET', url: '/api/v1/topups?status=pending' });
@@ -1050,6 +1052,17 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
   });
 
   it('supports GET /api/v1/portal/whoami and idempotent POST /api/v1/portal/self-enroll', async () => {
+    const whoUnconfigured = await app.inject({ method: 'GET', url: '/api/v1/portal/whoami' });
+    expect(whoUnconfigured.statusCode).toBe(200);
+    expect(whoUnconfigured.json().defaultTeamId).toBeNull();
+
+    const cfgRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/identity/config',
+      payload: { defaultTeamId: SEED_TEAM_IDS.cloudInfra },
+    });
+    expect(cfgRes.statusCode).toBe(200);
+
     const whoRes = await app.inject({ method: 'GET', url: '/api/v1/portal/whoami' });
     expect(whoRes.statusCode).toBe(200);
     const who = whoRes.json();
@@ -1059,7 +1072,7 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(who.user).toBeNull();
     expect(who.defaultTeamId).toBe(SEED_TEAM_IDS.cloudInfra);
 
-    const enrollRes = await app.inject({
+    const wrongTeamRes = await app.inject({
       method: 'POST',
       url: '/api/v1/portal/self-enroll',
       payload: {
@@ -1068,13 +1081,25 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
         teamId: SEED_TEAM_IDS.paymentsCore,
       },
     });
+    expect(wrongTeamRes.statusCode).toBe(403);
+    expect(wrongTeamRes.json().code).toBe('FORBIDDEN_TEAM_SCOPE');
+
+    const enrollRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/portal/self-enroll',
+      payload: {
+        email: 'pilot.dev@acme-fin.internal',
+        displayName: 'Pilot Developer',
+        teamId: SEED_TEAM_IDS.cloudInfra,
+      },
+    });
     expect(enrollRes.statusCode).toBe(201);
     const enrolled = enrollRes.json();
     expect(enrolled.created).toBe(true);
     expect(enrolled.user.email).toBe('pilot.dev@acme-fin.internal');
     expect(enrolled.user.role).toBe('developer');
     expect(enrolled.user.status).toBe('active');
-    expect(enrolled.user.teamId).toBe(SEED_TEAM_IDS.paymentsCore);
+    expect(enrolled.user.teamId).toBe(SEED_TEAM_IDS.cloudInfra);
     expect(enrolled.policy.monthlyUsdLimit).toBe(100);
     expect(enrolled.policy.dailyUsdLimit).toBe(25);
 

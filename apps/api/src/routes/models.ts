@@ -31,6 +31,7 @@ import {
   UpdateProviderCredentialInputSchema,
   computeCostBreakdown,
   containsEnvInterpolation,
+  getRoleCapabilities,
   hasModelRoutingChanges,
   isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
@@ -84,8 +85,11 @@ import {
   resolveModelLimits,
 } from '../db/repository.js';
 import {
+  decryptWebhookUrl,
   describeAlertDelivery,
+  encryptWebhookUrl,
   getEmailTransport,
+  isEncryptedWebhookUrl,
   sendTestEmail,
 } from '../services/alertDispatcher.js';
 import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
@@ -129,10 +133,13 @@ import {
   resolveVerificationActorId,
   runModelCandidateLiveTest,
   testProviderCredentialLive,
+  validateAndNormalizeExtraHeaders,
   validateExternalSecretManagerRef,
   verifyModelVerificationToken,
   type CandidateSpecCredentialSnapshot,
 } from '../services/modelOnboardingService.js';
+import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
+import { SsrfGuardError, safeFetchPublicHttps } from '../services/ssrfGuard.js';
 import { compareSemver } from './broker.js';
 import {
   getAuthenticatedUser,
@@ -150,6 +157,46 @@ import { resolveServedClientVersion } from './setup.js';
 
 export const BQ_DROPPED_ROWS_KEY_PREFIX = 'agy:metrics:bq_dropped_rows:';
 const USAGE_ROW_GAP_WINDOW_DAYS = 7;
+
+const NATIVE_FETCH: typeof fetch | undefined =
+  typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
+
+function resolveOptionalTestFetch(): typeof fetch | undefined {
+  if (
+    process.env.NODE_ENV === 'test' &&
+    typeof globalThis.fetch === 'function' &&
+    globalThis.fetch !== NATIVE_FETCH
+  ) {
+    return (u, init) => globalThis.fetch(u, init);
+  }
+  return undefined;
+}
+
+function assertPinnedGcpProjectId(
+  services: AppServices,
+  rawProjectId: string | null | undefined,
+  reply: FastifyReply,
+): boolean {
+  const requested = (rawProjectId ?? '').trim();
+  if (!requested) return true;
+  const deploymentProject = resolveDeploymentGcpProjectId(services);
+  if (deploymentProject && requested !== deploymentProject) {
+    reply.code(400).send({
+      error: `projectId must match deployment project '${deploymentProject}'.`,
+      code: 'INVALID_PROJECT_ID',
+    });
+    return false;
+  }
+  if (!deploymentProject && services.config.nodeEnv === 'production') {
+    reply.code(400).send({
+      error:
+        'Deployment Google Cloud project ID is not configured; arbitrary projectId is not allowed.',
+      code: 'INVALID_PROJECT_ID',
+    });
+    return false;
+  }
+  return true;
+}
 
 export interface UsageRowGapSummary {
   today: number;
@@ -290,7 +337,7 @@ function sanitizeOpsSettingAuditValue(key: string, value: unknown): unknown {
   return value;
 }
 
-function buildOpsSettingsAuditDiff(
+export function buildOpsSettingsAuditDiff(
   before: OpsSettings,
   updated: OpsSettings,
 ): {
@@ -1870,8 +1917,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       includeNonChat?: string;
       refresh?: string;
     };
-  }>('/api/v1/models/discover-model-garden', async (req) => {
+  }>('/api/v1/models/discover-model-garden', async (req, reply) => {
     const projectId = req.query?.projectId?.trim() || undefined;
+    if (!assertPinnedGcpProjectId(services, projectId, reply)) return;
     const location = req.query?.location?.trim() || undefined;
     const rawPublisher = req.query?.publisher?.trim().toLowerCase() || '';
     const rawIncludeNonChat = req.query?.includeNonChat?.trim().toLowerCase() || '';
@@ -1906,6 +1954,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.get('/api/v1/models/model-garden/status', async (req, reply) => {
     const query = parseOrReply(ModelGardenModelStatusQuerySchema, req.query ?? {}, reply);
     if (!query) return;
+    if (!assertPinnedGcpProjectId(services, query.projectId, reply)) return;
     const status: ModelGardenModelStatusResponse = await checkModelGardenModelStatus(
       services,
       query,
@@ -1916,6 +1965,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.post('/api/v1/models/model-garden/enable', async (req, reply) => {
     const input = parseOrReply(EnableModelGardenModelInputSchema, req.body ?? {}, reply);
     if (!input) return;
+    if (!assertPinnedGcpProjectId(services, input.projectId, reply)) return;
 
     if (input.enableDataSharingProvider && input.confirmDataSharingConsent !== true) {
       return reply.code(400).send({
@@ -1954,6 +2004,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.post('/api/v1/models/model-garden/quick-activate', async (req, reply) => {
     const input = parseOrReply(QuickActivateModelGardenInputSchema, req.body ?? {}, reply);
     if (!input) return;
+    if (!assertPinnedGcpProjectId(services, input.projectId, reply)) return;
 
     const publisher = input.publisher.trim().toLowerCase();
     const modelSlug = input.modelSlug.trim();
@@ -2506,6 +2557,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             input.inlineApiKey,
           ),
           code: 'INVALID_MODEL_ROUTE',
+        });
+      }
+    }
+
+    if (input.extraHeaders !== undefined) {
+      try {
+        validateAndNormalizeExtraHeaders(input.extraHeaders);
+      } catch (err) {
+        return reply.code(400).send({
+          error: sanitizeRouteError(
+            err instanceof Error ? err.message : 'Invalid custom extraHeaders.',
+            input.inlineApiKey,
+          ),
+          code: 'INVALID_EXTRA_HEADERS',
         });
       }
     }
@@ -3355,6 +3420,19 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         : (before.vertexEndpointId ?? null);
     const nextExtraHeaders =
       input.extraHeaders !== undefined ? input.extraHeaders : (before.extraHeaders ?? null);
+    if (input.extraHeaders !== undefined) {
+      try {
+        validateAndNormalizeExtraHeaders(input.extraHeaders);
+      } catch (err) {
+        return reply.code(400).send({
+          error: sanitizeRouteError(
+            err instanceof Error ? err.message : 'Invalid custom extraHeaders.',
+            input.inlineApiKey,
+          ),
+          code: 'INVALID_EXTRA_HEADERS',
+        });
+      }
+    }
     const nextAuthHeaderName =
       input.authHeaderName !== undefined ? input.authHeaderName : (before.authHeaderName ?? null);
     const nextAuthHeaderPrefix =
@@ -4501,7 +4579,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     let canonicalSecretRef: string | null = null;
     let maskedKeyPreview: string | null = null;
     let keyFingerprintSha256: string | null = null;
-    let resolvedLitellmCredentialName: string | null = input.litellmCredentialName ?? null;
+    // Ignore caller-supplied litellmCredentialName for vault-managed credentials to prevent slot collisions.
+    let resolvedLitellmCredentialName: string | null =
+      input.storageMode === 'litellm_encrypted_vault' ? null : (input.litellmCredentialName ?? null);
 
     if (input.storageMode === 'gcp_secret_manager') {
       const refCheck = validateExternalSecretManagerRef(
@@ -4522,8 +4602,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       keyFingerprintSha256 = masked.keyFingerprintSha256;
 
       if (services.litellmClient.isRemote) {
-        const candidateCredName =
-          resolvedLitellmCredentialName || `agy-cred-${resolvedCredentialId}`;
+        const candidateCredName = `agy-cred-${resolvedCredentialId}`;
         const credRes = await services.litellmClient.createCredential({
           credentialName: candidateCredName,
           credentialValues: {
@@ -4536,6 +4615,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             agy_credential_id: resolvedCredentialId,
           },
         });
+        if (credRes.conflict) {
+          return reply.code(409).send({
+            error: sanitizeRouteError(
+              credRes.error || `Gateway vault credential slot '${candidateCredName}' already exists.`,
+              input.apiKey,
+            ),
+            code: 'CREDENTIAL_EXISTS',
+          });
+        }
         if (!credRes.ok && !credRes.unsupported) {
           return reply.code(502).send({
             error: sanitizeRouteError(
@@ -4916,14 +5004,19 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
       }
 
-      // If this vault credential is registered in LiteLLM /credentials, update it first
-      let updatedLitellmCredName = before.litellmCredentialName ?? null;
+      // Create a NEW versioned LiteLLM credential before updating bound models so the existing
+      // credential remains live until every route syncs cleanly (never delete-before-create).
+      const previousLitellmCredName = before.litellmCredentialName ?? null;
+      let updatedLitellmCredName = previousLitellmCredName;
+      let createdNewVersionedCred = false;
       if (
         before.storageMode === 'litellm_encrypted_vault' &&
         input.apiKey &&
         services.litellmClient.isRemote
       ) {
-        const targetCredName = updatedLitellmCredName || `agy-cred-${before.credentialId}`;
+        const targetCredName = previousLitellmCredName
+          ? `agy-cred-${before.credentialId}-r${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`
+          : `agy-cred-${before.credentialId}`;
         const credUpdate = await services.litellmClient.createCredential({
           credentialName: targetCredName,
           credentialValues: {
@@ -4947,6 +5040,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
         if (credUpdate.ok) {
           updatedLitellmCredName = credUpdate.credentialName;
+          createdNewVersionedCred =
+            Boolean(previousLitellmCredName) &&
+            credUpdate.credentialName !== previousLitellmCredName;
         }
       }
 
@@ -5054,6 +5150,17 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         .map((f) => `${f.modelId}: ${f.error}`)
         .join('; ');
 
+      // Delete old versioned credential ONLY after all bound routes succeed; on total failure,
+      // remove the unused new credential and preserve the previous active slot.
+      if (services.litellmClient.isRemote && createdNewVersionedCred) {
+        if (!partialSyncFailure && previousLitellmCredName) {
+          await services.litellmClient.deleteCredential(previousLitellmCredName).catch(() => {});
+        } else if (allRemoteModelsFailed && updatedLitellmCredName) {
+          await services.litellmClient.deleteCredential(updatedLitellmCredName).catch(() => {});
+          updatedLitellmCredName = previousLitellmCredName;
+        }
+      }
+
       const rotatedAt = new Date().toISOString();
       const masked = input.apiKey ? maskApiKey(input.apiKey) : null;
       const updated = await services.repo.updateProviderCredential(before.credentialId, {
@@ -5134,6 +5241,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
       if (allRemoteModelsFailed) {
         return reply.code(502).send(responseBody);
+      }
+      if (partialSyncFailure) {
+        return reply.code(207).send(responseBody);
       }
       return responseBody;
     },
@@ -5397,12 +5507,21 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         headers.Authorization = `Bearer ${accessToken}`;
       }
 
-      const res = await fetch(parsedUrl.toString(), {
-        method: 'GET',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.timeout(MODEL_ARMOR_PROBE_TIMEOUT_MS),
-      });
+      const res = await safeFetchPublicHttps(
+        parsedUrl.toString(),
+        {
+          method: 'GET',
+          headers,
+        },
+        {
+          label: 'Model Armor probe',
+          redirect: 'error',
+          timeoutMs: MODEL_ARMOR_PROBE_TIMEOUT_MS,
+          maxBytes: 2 * 1024 * 1024,
+          skipDnsLookup: services.config.nodeEnv === 'test',
+          fetchImpl: resolveOptionalTestFetch(),
+        },
+      );
       const latencyMs = Math.max(1, Date.now() - started);
 
       if (res.ok) {
@@ -5990,10 +6109,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   };
 
   const MODEL_ARMOR_INSPECT_CACHE_TTL_MS = 60_000;
+  const MAX_MODEL_ARMOR_INSPECT_CACHE_ENTRIES = 64;
   const modelArmorInspectCache = new Map<
     string,
     { expiresAtMs: number; value: ModelArmorTemplateInspectionWithVerification }
   >();
+
+  const MDM_MODELS_CACHE_TTL_MS = 15_000;
+  let mdmModelsCache: {
+    expiresAtMs: number;
+    detailedModels: LiteLlmDetailedModelInfo[] | null;
+    servedSet: Set<string> | null;
+  } | null = null;
 
   const resolveModelArmorAccessToken = async (
     fetchFn: typeof fetch,
@@ -6024,6 +6151,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.get<{
     Querystring: {
       templateId?: string;
+      projectId?: string;
       includeList?: string | boolean;
       force?: string | boolean;
     };
@@ -6039,6 +6167,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         error: 'Only org_admin, bu_admin, or security_auditor can inspect Model Armor templates',
         code: 'FORBIDDEN_ROLE',
       });
+    }
+
+    if (req.query?.projectId && !assertPinnedGcpProjectId(services, req.query.projectId, reply)) {
+      return;
     }
 
     const rawQueryTemplate =
@@ -6077,7 +6209,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const targetTpl = rawQueryTemplate || configuredTemplate;
     const resMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(targetTpl);
-    if (rawQueryTemplate && resMatch && gcpProjectId && resMatch[1] !== gcpProjectId) {
+    if (
+      rawQueryTemplate &&
+      resMatch &&
+      ((gcpProjectId && resMatch[1] !== gcpProjectId) ||
+        (!gcpProjectId && services.config.nodeEnv === 'production'))
+    ) {
       return reply.code(400).send({
         error: 'Model Armor template must belong to the deployment Google Cloud project',
         code: 'INVALID_TEMPLATE_ID',
@@ -6091,19 +6228,58 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ).trim();
     const shortTemplateId = resMatch?.[3] || (targetTpl || null);
 
-    const cacheKey = `${resolvedProjectId ?? ''}|${resolvedLocation}|${targetTpl}|${includeList}|${modelArmorMode}`;
+    const canViewSoc = Boolean(getRoleCapabilities(authUser?.role ?? 'org_admin').canViewSocPromptAudit);
+    const socScopeKey = canViewSoc
+      ? authUser?.role === 'bu_admin'
+        ? `bu:${authUser.buId}`
+        : 'org'
+      : 'none';
+    const baseCacheKey = `${resolvedProjectId ?? ''}|${resolvedLocation}|${targetTpl}|${includeList}|${modelArmorMode}`;
+    const socCachePrefix = `${baseCacheKey}|soc:`;
+    const scopedCacheKey = `${socCachePrefix}${socScopeKey}`;
     const nowMs = Date.now();
     if (!force) {
-      const cached = modelArmorInspectCache.get(cacheKey);
-      if (cached && nowMs < cached.expiresAtMs) {
-        return { ...cached.value, modelArmorMode };
+      const cachedScoped = modelArmorInspectCache.get(scopedCacheKey);
+      if (cachedScoped && nowMs < cachedScoped.expiresAtMs) {
+        modelArmorInspectCache.delete(scopedCacheKey);
+        modelArmorInspectCache.set(scopedCacheKey, cachedScoped);
+        return { ...cachedScoped.value, modelArmorMode };
+      }
+      const cachedShared = modelArmorInspectCache.get(baseCacheKey);
+      if (cachedShared && nowMs < cachedShared.expiresAtMs) {
+        modelArmorInspectCache.delete(baseCacheKey);
+        modelArmorInspectCache.set(baseCacheKey, cachedShared);
+        return { ...cachedShared.value, modelArmorMode };
+      }
+    } else {
+      modelArmorInspectCache.delete(baseCacheKey);
+      for (const key of Array.from(modelArmorInspectCache.keys())) {
+        if (key.startsWith(socCachePrefix)) {
+          modelArmorInspectCache.delete(key);
+        }
       }
     }
 
     const checkedAt = new Date(nowMs).toISOString();
     const emptyState = buildEmptyModelArmorFilterState(resolvedLocation);
-    const fetchFn: typeof fetch =
-      services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+    const rawFetchFn: typeof fetch =
+      services.oidcFetchImpl ?? resolveOptionalTestFetch() ?? ((u, init) => fetch(u, init));
+    const safeFetchImplOpt = services.oidcFetchImpl ?? resolveOptionalTestFetch();
+    const fetchFn: typeof fetch = (input, init) => {
+      const urlStr =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith('http://metadata.google.internal/')) {
+        return rawFetchFn(input, init);
+      }
+      return safeFetchPublicHttps(urlStr, init, {
+        label: 'Model Armor inspection',
+        redirect: 'error',
+        timeoutMs: 4_000,
+        maxBytes: 2 * 1024 * 1024,
+        skipDnsLookup: services.config.nodeEnv === 'test',
+        fetchImpl: safeFetchImplOpt,
+      });
+    };
 
     const host =
       resolvedLocation === 'global'
@@ -6153,10 +6329,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     };
 
     const loadObservedSdpCategories = async (): Promise<string[]> => {
+      if (!canViewSoc) return [];
+      const buFilter = authUser?.role === 'bu_admin' ? authUser.buId : undefined;
       try {
         const socRes = services.bqTelemetry.isSocEnabled
-          ? await services.bqTelemetry.listSocAuditEvents({ limit: 100 })
-          : await services.repo.listSocAuditEvents({ limit: 100 });
+          ? await services.bqTelemetry.listSocAuditEvents({
+              limit: 100,
+              ...(buFilter ? { buId: buFilter } : {}),
+            })
+          : await services.repo.listSocAuditEvents({
+              limit: 100,
+              ...(buFilter ? { buId: buFilter } : {}),
+            });
         const seen = new Set<string>();
         for (const ev of socRes.events ?? []) {
           for (const rawFinding of ev.detectedFindings ?? []) {
@@ -6167,6 +6351,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             seen.add(clean);
           }
         }
+        await recordAdminAudit(services, req, {
+          action: 'soc.view',
+          targetType: 'model_armor_template',
+          targetId: shortTemplateId ?? 'default',
+          buId: buFilter ?? null,
+          summary: `Inspected observed SDP infoType categories for Model Armor template (${seen.size} found)`,
+          after: { count: seen.size, buScoped: Boolean(buFilter) },
+        });
         return Array.from(seen).sort();
       } catch {
         return [];
@@ -6175,6 +6367,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const cacheAndReturn = (
       result: ModelArmorTemplateInspectionResponse,
+      isSocScoped = false,
     ): ModelArmorTemplateInspectionWithVerification => {
       const liveVerified = result.status === 'live';
       const reason = liveVerified
@@ -6186,7 +6379,25 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         liveVerified,
         reason,
       };
-      modelArmorInspectCache.set(cacheKey, {
+      const targetCacheKey = isSocScoped ? scopedCacheKey : baseCacheKey;
+      if (isSocScoped) {
+        modelArmorInspectCache.delete(baseCacheKey);
+      } else {
+        for (const key of Array.from(modelArmorInspectCache.keys())) {
+          if (key.startsWith(socCachePrefix)) {
+            modelArmorInspectCache.delete(key);
+          }
+        }
+      }
+      if (
+        modelArmorInspectCache.size >= MAX_MODEL_ARMOR_INSPECT_CACHE_ENTRIES &&
+        !modelArmorInspectCache.has(targetCacheKey)
+      ) {
+        const oldestKey = modelArmorInspectCache.keys().next().value;
+        if (oldestKey !== undefined) modelArmorInspectCache.delete(oldestKey);
+      }
+      modelArmorInspectCache.delete(targetCacheKey);
+      modelArmorInspectCache.set(targetCacheKey, {
         expiresAtMs: Date.now() + MODEL_ARMOR_INSPECT_CACHE_TTL_MS,
         value: enriched,
       });
@@ -6352,6 +6563,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         (Boolean(shortTemplateId) &&
           Boolean(configuredShortId) &&
           shortTemplateId === configuredShortId &&
+          (!configuredMatch?.[1] || resolvedProjectId === configuredMatch[1]) &&
           (!configuredMatch?.[2] || resolvedLocation === configuredMatch[2]));
       if (isActiveTemplate && rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
         const rec = rawJson as Record<string, unknown>;
@@ -6364,8 +6576,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       // Best-effort Cloud DLP inspectTemplate lookup for configured infoTypes
       let dlpResolved = false;
       const inspectTemplatePath = parsedFilters.sdp.inspectTemplate;
+      const dlpProjectMatch = inspectTemplatePath
+        ? /^projects\/([^/]+)\//.exec(inspectTemplatePath)
+        : null;
+      const dlpProjectAllowed =
+        !dlpProjectMatch || !gcpProjectId || dlpProjectMatch[1] === gcpProjectId;
       if (
         inspectTemplatePath &&
+        dlpProjectAllowed &&
         !inspectTemplatePath.includes('..') &&
         SAFE_DLP_INSPECT_TEMPLATE_RE.test(inspectTemplatePath)
       ) {
@@ -6406,7 +6624,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
       }
 
+      let usedObservedSocFallback = false;
       if (!dlpResolved && parsedFilters.sdp.mode !== 'disabled') {
+        usedObservedSocFallback = true;
         const observed = await loadObservedSdpCategories();
         if (observed.length > 0) {
           parsedFilters.sdp.infoTypes = observed;
@@ -6421,16 +6641,19 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         ? `Malicious URI scanning is not available in ${resolvedLocation}.`
         : undefined;
 
-      return cacheAndReturn({
-        ...parsedFilters,
-        status: 'live',
-        templateId: shortTemplateId,
-        location: resolvedLocation || null,
-        latencyMs,
-        checkedAt,
-        ...(availableTemplates ? { availableTemplates } : {}),
-        ...(regionalNote ? { note: regionalNote } : {}),
-      });
+      return cacheAndReturn(
+        {
+          ...parsedFilters,
+          status: 'live',
+          templateId: shortTemplateId,
+          location: resolvedLocation || null,
+          latencyMs,
+          checkedAt,
+          ...(availableTemplates ? { availableTemplates } : {}),
+          ...(regionalNote ? { note: regionalNote } : {}),
+        },
+        usedObservedSocFallback,
+      );
     } catch (err) {
       return cacheAndReturn({
         ...emptyState,
@@ -6490,8 +6713,41 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         );
       }
     }
+    const plainSlack = decryptWebhookUrl(
+      settings.slackWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    const plainTeams = decryptWebhookUrl(
+      settings.teamsWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    const isNonOrgAdmin = Boolean(authUser && authUser.role !== 'org_admin');
+    const slackWebhookUrl = plainSlack
+      ? isNonOrgAdmin
+        ? redactSecretUrlForAudit(plainSlack)
+        : plainSlack
+      : settings.slackWebhookUrl?.trim()
+        ? isNonOrgAdmin
+          ? '[REDACTED]'
+          : null
+        : null;
+    const teamsWebhookUrl = plainTeams
+      ? isNonOrgAdmin
+        ? redactSecretUrlForAudit(plainTeams)
+        : plainTeams
+      : settings.teamsWebhookUrl?.trim()
+        ? isNonOrgAdmin
+          ? '[REDACTED]'
+          : null
+        : null;
     return {
       ...settings,
+      slackWebhookUrl,
+      teamsWebhookUrl,
+      slackWebhookConfigured: Boolean(plainSlack || settings.slackWebhookUrl?.trim()),
+      teamsWebhookConfigured: Boolean(plainTeams || settings.teamsWebhookUrl?.trim()),
       evalDefaultMaxBudgetUsd: settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
       evalHardMaxBudgetUsd: settings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
     };
@@ -6564,6 +6820,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       }
     }
     const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;
+    const plainBeforeSlack = decryptWebhookUrl(
+      before.slackWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    const plainBeforeTeams = decryptWebhookUrl(
+      before.teamsWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
     // Schedule billing-cycle start day changes for the end of the active period so counters
     // never jump to a prior month or merge two periods mid-month.
     const now = new Date();
@@ -6576,6 +6842,31 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const resetTzChanged =
       updatePayload.defaultResetTimezone !== undefined && nextResetTz !== prevResetTz;
     const nextOpsPayload = { ...updatePayload };
+    for (const [field, prevPlain, prevRaw] of [
+      ['slackWebhookUrl', plainBeforeSlack, before.slackWebhookUrl],
+      ['teamsWebhookUrl', plainBeforeTeams, before.teamsWebhookUrl],
+    ] as const) {
+      const incoming = nextOpsPayload[field];
+      if (incoming === undefined) continue;
+      const trimmed = typeof incoming === 'string' ? incoming.trim() : '';
+      if (!trimmed) {
+        nextOpsPayload[field] = null;
+        continue;
+      }
+      if (prevPlain && (trimmed === redactSecretUrlForAudit(prevPlain) || trimmed === '[REDACTED]')) {
+        delete nextOpsPayload[field];
+        continue;
+      }
+      if (prevPlain && trimmed === prevPlain && isEncryptedWebhookUrl(prevRaw)) {
+        delete nextOpsPayload[field];
+        continue;
+      }
+      nextOpsPayload[field] = encryptWebhookUrl(
+        trimmed,
+        services.config,
+        services.sessionSecret,
+      );
+    }
     if (effectiveBefore.shouldPromote) {
       nextOpsPayload.billingCycleStartDay = activeBillingDay;
       if (nextOpsPayload.pendingBillingCycleStartDay === undefined) {
@@ -6686,11 +6977,25 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       }
     }
 
-    const settingsDiff = buildOpsSettingsAuditDiff(before, updated);
+    const plainUpdatedSlack = decryptWebhookUrl(
+      updated.slackWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    const plainUpdatedTeams = decryptWebhookUrl(
+      updated.teamsWebhookUrl,
+      services.config,
+      services.sessionSecret,
+    );
+    const settingsDiff = buildOpsSettingsAuditDiff(
+      { ...before, slackWebhookUrl: plainBeforeSlack, teamsWebhookUrl: plainBeforeTeams },
+      { ...updated, slackWebhookUrl: plainUpdatedSlack, teamsWebhookUrl: plainUpdatedTeams },
+    );
     await recordAdminAudit(services, req, {
       action: 'ops.settings_update',
       targetType: 'ops_settings',
       targetId: 'global',
+      buId: null,
       summary:
         settingsDiff.changedFields.length > 0
           ? `Updated Ops guardrails (changed: ${settingsDiff.changedFields.join(', ')})`
@@ -6698,7 +7003,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       before: settingsDiff.before,
       after: settingsDiff.after,
     });
-    return updated;
+    return {
+      ...updated,
+      slackWebhookUrl: plainUpdatedSlack,
+      teamsWebhookUrl: plainUpdatedTeams,
+      slackWebhookConfigured: Boolean(plainUpdatedSlack),
+      teamsWebhookConfigured: Boolean(plainUpdatedTeams),
+    };
   };
 
   app.put('/api/v1/ops/settings', handleUpdateOpsSettings);
@@ -6710,9 +7021,11 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (!input) return;
 
     const opsSettings = await services.repo.getOpsSettings();
+    const storedChannelUrl =
+      input.channel === 'slack' ? opsSettings.slackWebhookUrl : opsSettings.teamsWebhookUrl;
     const targetUrl = (
       input.webhookUrl?.trim() ||
-      (input.channel === 'slack' ? opsSettings.slackWebhookUrl : opsSettings.teamsWebhookUrl) ||
+      decryptWebhookUrl(storedChannelUrl, services.config, services.sessionSecret) ||
       ''
     ).trim();
 
@@ -6725,17 +7038,6 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (!isSafeHttpsIssuerUrl(targetUrl)) {
       return reply.code(400).send({
         error: 'Webhook URL must be a public HTTPS endpoint (private/link-local hosts are blocked)',
-        code: 'UNSAFE_WEBHOOK_URL',
-      });
-    }
-    const dnsSafe = await assertSafeModelApiBaseWithDns(targetUrl, {
-      allowPrivateVpc: false,
-      allowedPrivateHosts: [],
-      skipDnsLookup: services.config.nodeEnv === 'test',
-    });
-    if (!dnsSafe.ok) {
-      return reply.code(400).send({
-        error: `Webhook URL did not pass security validation: ${dnsSafe.error}`,
         code: 'UNSAFE_WEBHOOK_URL',
       });
     }
@@ -6756,12 +7058,22 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           };
 
     try {
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(8_000),
-      });
+      const res = await safeFetchPublicHttps(
+        targetUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        {
+          label: `${input.channel} webhook`,
+          redirect: 'error',
+          timeoutMs: 8_000,
+          maxBytes: 1 * 1024 * 1024,
+          skipDnsLookup: services.config.nodeEnv === 'test',
+          fetchImpl: resolveOptionalTestFetch(),
+        },
+      );
       const response: TestWebhookResponse = {
         ok: res.ok,
         channel: input.channel,
@@ -6772,6 +7084,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
       return response;
     } catch (err) {
+      if (
+        err instanceof SsrfGuardError &&
+        (err.code === 'SSRF_BLOCKED' || err.code === 'SSRF_REDIRECT_BLOCKED')
+      ) {
+        return reply.code(400).send({
+          error: `Webhook URL did not pass security validation: ${err.message}`,
+          code: 'UNSAFE_WEBHOOK_URL',
+        });
+      }
       const response: TestWebhookResponse = {
         ok: false,
         channel: input.channel,
@@ -6808,46 +7129,80 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const revokedAt = new Date().toISOString();
     let revokedCount = 0;
     let litellmRevokedCount = 0;
+    const failedKeyIds: string[] = [];
     let firstDeleteError: unknown = null;
+    let opsSettings: OpsSettings | null = null;
 
-    for (const key of activePhase1) {
-      const updated = await services.repo.revokeIssuedKey(key.keyId, input.reason, revokedAt);
-      if (updated) {
-        revokedCount += 1;
+    try {
+      for (const key of activePhase1) {
+        const updated = await services.repo.revokeIssuedKey(key.keyId, input.reason, revokedAt);
+        if (updated) {
+          revokedCount += 1;
+        }
+        try {
+          await services.litellmClient.deleteKey(key.litellmKeyHash);
+          litellmRevokedCount += 1;
+        } catch (err) {
+          failedKeyIds.push(key.keyId);
+          if (!firstDeleteError) firstDeleteError = err;
+          await services.repo
+            .enqueueRevocationOutbox({
+              kind: 'litellm_delete_key',
+              targetId: key.litellmKeyHash,
+              payload: {
+                keyId: key.keyId,
+                keyHash: key.litellmKeyHash,
+                userId: key.userId,
+                reason: input.reason,
+              },
+              lastError: err instanceof Error ? err.message : String(err),
+            })
+            .catch(() => {});
+        }
       }
-      try {
-        await services.litellmClient.deleteKey(key.litellmKeyHash);
-        litellmRevokedCount += 1;
-      } catch (err) {
-        if (!firstDeleteError) firstDeleteError = err;
-      }
-    }
 
-    let opsSettings = await services.repo.getOpsSettings();
-    if (input.disablePhase1 && opsSettings.allowPhase1StaticKeys) {
-      opsSettings = await services.repo.upsertOpsSettings({
-        allowPhase1StaticKeys: false,
-        updatedBy: actorEmail,
+      opsSettings = await services.repo.getOpsSettings();
+      if (input.disablePhase1 && opsSettings.allowPhase1StaticKeys) {
+        opsSettings = await services.repo.upsertOpsSettings({
+          allowPhase1StaticKeys: false,
+          updatedBy: actorEmail,
+        });
+        await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
+      }
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+
+      if (firstDeleteError) {
+        throw firstDeleteError;
+      }
+    } finally {
+      const partialFailure = failedKeyIds.length > 0 || Boolean(firstDeleteError);
+      await recordAdminAudit(services, req, {
+        action: 'ops.revoke_phase1_keys',
+        targetType: 'phase1_keys',
+        targetId: 'all',
+        buId: null,
+        summary: partialFailure
+          ? `Revoked ${revokedCount} Phase 1 static ${revokedCount === 1 ? 'key' : 'keys'} with partial gateway failure (${failedKeyIds.length} queued for retry; disablePhase1=${input.disablePhase1}, reason=${input.reason})`
+          : `Revoked ${revokedCount} Phase 1 static ${revokedCount === 1 ? 'key' : 'keys'} (disablePhase1=${input.disablePhase1}, reason=${input.reason})`,
+        after: {
+          revokedCount,
+          litellmRevokedCount,
+          failedCount: failedKeyIds.length,
+          failedKeyIds,
+          partialFailure,
+          ...(firstDeleteError
+            ? {
+                error: sanitizeRouteError(
+                  firstDeleteError instanceof Error
+                    ? firstDeleteError.message
+                    : String(firstDeleteError),
+                ).slice(0, 300),
+              }
+            : {}),
+          allowPhase1StaticKeys: opsSettings?.allowPhase1StaticKeys ?? null,
+        },
       });
-      await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
     }
-    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
-
-    if (firstDeleteError) {
-      throw firstDeleteError;
-    }
-
-    await recordAdminAudit(services, req, {
-      action: 'ops.revoke_phase1_keys',
-      targetType: 'phase1_keys',
-      targetId: 'all',
-      summary: `Revoked ${revokedCount} Phase 1 static ${revokedCount === 1 ? 'key' : 'keys'} (disablePhase1=${input.disablePhase1}, reason=${input.reason})`,
-      after: {
-        revokedCount,
-        litellmRevokedCount,
-        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
-      },
-    });
 
     const response: RevokePhase1KeysResponse = {
       revokedCount,
@@ -7004,11 +7359,35 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
     }
 
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'finops_viewer' || authUser?.role === 'security_auditor') {
+      return reply.code(403).send({
+        error: `Role '${authUser.role}' cannot generate MDM configuration profiles`,
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const mdmLimit = await getAppRateLimiter(app)?.consume(
+      `mdm-config:${authUser?.userId ?? req.ip}`,
+      120,
+      60,
+    );
+    if (mdmLimit && !mdmLimit.allowed) {
+      return sendRateLimitedReply(reply, mdmLimit, 'Too many MDM config requests; retry shortly.');
+    }
+
     const caCertPath = services.config.corpCaCertPath.trim();
 
     if (phase === 'direct_paygo') {
       const parsed = parseOrReply(DirectPaygoMdmQuerySchema, req.query ?? {}, reply);
       if (!parsed) return;
+      if (
+        parsed.gcpProjectId?.trim() &&
+        authUser &&
+        authUser.role !== 'org_admin' &&
+        !assertPinnedGcpProjectId(services, parsed.gcpProjectId, reply)
+      ) {
+        return;
+      }
 
       const resolvedProject =
         parsed.gcpProjectId?.trim() || resolveDeploymentGcpProjectId(services) || '';
@@ -7037,19 +7416,40 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
     }
 
-    const [opsSettings, models, orgs, detailedModels, servedSet] = await Promise.all([
+    const loadGatewayModelsForMdm = async (): Promise<{
+      detailedModels: LiteLlmDetailedModelInfo[] | null;
+      servedSet: Set<string> | null;
+    }> => {
+      if (!services.litellmClient.isRemote) {
+        return { detailedModels: null, servedSet: null };
+      }
+      const nowMs = Date.now();
+      if (mdmModelsCache && nowMs < mdmModelsCache.expiresAtMs) {
+        return {
+          detailedModels: mdmModelsCache.detailedModels,
+          servedSet: mdmModelsCache.servedSet,
+        };
+      }
+      const [detailedModels, servedSet] = await Promise.all([
+        services.litellmClient.listDetailedModels().catch(() => null),
+        services.litellmClient.listServedModels().catch(() => null),
+      ]);
+      mdmModelsCache = {
+        expiresAtMs: nowMs + MDM_MODELS_CACHE_TTL_MS,
+        detailedModels,
+        servedSet,
+      };
+      return { detailedModels, servedSet };
+    };
+
+    const [opsSettings, models, orgs, gwModels] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
       services.repo.listOrganizations(),
-      services.litellmClient.isRemote
-        ? services.litellmClient.listDetailedModels().catch(() => null)
-        : Promise.resolve(null),
-      services.litellmClient.isRemote
-        ? services.litellmClient.listServedModels().catch(() => null)
-        : Promise.resolve(null),
+      loadGatewayModelsForMdm(),
     ]);
+    const { detailedModels, servedSet } = gwModels;
 
-    const authUser = getAuthenticatedUser(req);
     let reqTeamId = req.query?.teamId?.trim() || '';
     let reqBuId = req.query?.buId?.trim() || '';
 

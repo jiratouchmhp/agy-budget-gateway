@@ -26,6 +26,7 @@ import {
   parseCookieHeader,
 } from '../services/sessionAuth.js';
 import {
+  deriveControlPlaneOrigin,
   getAuthenticatedUser,
   getIapIdentity,
   isCohortExpired,
@@ -44,10 +45,13 @@ const SAML_CLOCK_SKEW_MS = 120 * 1000;
 const SAML_DEFAULT_REPLAY_TTL_SECONDS = 15 * 60;
 const SAML_MIN_REPLAY_TTL_SECONDS = 5 * 60;
 const SAML_MAX_REPLAY_TTL_SECONDS = 24 * 60 * 60;
-const SAML_MAX_LOCAL_REPLAY_ENTRIES = 10_000;
+const SAML_MAX_REPLAY_RECORD_TTL_SECONDS =
+  SAML_MAX_REPLAY_TTL_SECONDS + Math.ceil(SAML_CLOCK_SKEW_MS / 1000);
+export const SAML_MAX_XML_DEPTH = 64;
+export const SAML_MAX_XML_NODES = 10_000;
 
-const SAML_REDIRECT_SIG_ALG_ECDSA_SHA256 =
-  'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+const SAML_STATUS_SUCCESS = 'urn:oasis:names:tc:SAML:2.0:status:Success';
+const SAML_CM_BEARER = 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
 const XMLDSIG_NS = 'http://www.w3.org/2000/09/xmldsig#';
 const EXC_C14N_ALG = 'http://www.w3.org/2001/10/xml-exc-c14n#';
 
@@ -62,6 +66,8 @@ interface SamlStatePayload {
 export interface SamlParsedAssertion {
   statusCode: string | null;
   issuer: string | null;
+  assertionIssuer?: string | null;
+  responseIssuer?: string | null;
   assertionId: string | null;
   responseId: string | null;
   nameId: string | null;
@@ -73,7 +79,15 @@ export interface SamlParsedAssertion {
   audienceRestrictions: string[][];
   notBefore: string | null;
   notOnOrAfter: string | null;
+  conditionsNotOnOrAfter?: string | null;
+  subjectConfirmationNotOnOrAfter?: string | null;
+  subjectConfirmationNotBefore?: string | null;
+  notOnOrAfterInvalid?: boolean;
+  notBeforeInvalid?: boolean;
+  subjectConfirmationMethod?: string | null;
   inResponseTo: string | null;
+  assertionInResponseTo?: string | null;
+  responseInResponseTo?: string | null;
   inResponseToConflict?: boolean;
   recipient?: string | null;
   destination: string | null;
@@ -173,12 +187,126 @@ function splitQName(name: string): { prefix: string; localName: string } {
   return { prefix: name.slice(0, idx), localName: name.slice(idx + 1) };
 }
 
+/**
+ * Iteratively verifies that raw XML contains no DTD/ENTITY declarations and does not exceed
+ * maximum element nesting depth or total element/node count before DOM allocation or parsing.
+ */
+export function checkXmlSafetyLimits(
+  rawXml: string,
+  maxDepth = SAML_MAX_XML_DEPTH,
+  maxNodes = SAML_MAX_XML_NODES,
+): { ok: true } | { ok: false; reason: string } {
+  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(rawXml)) {
+    return { ok: false, reason: 'XML DTD/ENTITY declarations are forbidden in SAML XML' };
+  }
+  const len = rawXml.length;
+  let i = 0;
+  let depth = 0;
+  let nodeCount = 0;
+  while (i < len) {
+    const lt = rawXml.indexOf('<', i);
+    if (lt < 0) {
+      if (depth > 0 && rawXml.slice(i).length > 0) {
+        nodeCount += 1;
+        if (nodeCount > maxNodes) {
+          return { ok: false, reason: `SAML XML exceeds maximum node count (${maxNodes})` };
+        }
+      }
+      break;
+    }
+    if (lt > i && depth > 0) {
+      nodeCount += 1;
+      if (nodeCount > maxNodes) {
+        return { ok: false, reason: `SAML XML exceeds maximum node count (${maxNodes})` };
+      }
+    }
+    if (rawXml.startsWith('<!--', lt)) {
+      const end = rawXml.indexOf('-->', lt + 4);
+      if (end < 0) return { ok: false, reason: 'Unterminated XML comment in SAML XML' };
+      i = end + 3;
+      continue;
+    }
+    if (rawXml.startsWith('<![CDATA[', lt)) {
+      const end = rawXml.indexOf(']]>', lt + 9);
+      if (end < 0) return { ok: false, reason: 'Unterminated XML CDATA section in SAML XML' };
+      if (depth > 0) {
+        nodeCount += 1;
+        if (nodeCount > maxNodes) {
+          return { ok: false, reason: `SAML XML exceeds maximum node count (${maxNodes})` };
+        }
+      }
+      i = end + 3;
+      continue;
+    }
+    if (rawXml.startsWith('<?', lt)) {
+      const end = rawXml.indexOf('?>', lt + 2);
+      if (end < 0) return { ok: false, reason: 'Unterminated XML processing instruction' };
+      i = end + 2;
+      continue;
+    }
+    if (rawXml.startsWith('<!', lt)) {
+      return { ok: false, reason: 'XML DTD/ENTITY declarations are forbidden in SAML XML' };
+    }
+    if (rawXml[lt + 1] === '/') {
+      const gt = rawXml.indexOf('>', lt + 2);
+      if (gt < 0) return { ok: false, reason: 'Unterminated XML closing tag' };
+      if (depth <= 0) return { ok: false, reason: 'Unbalanced XML closing tag' };
+      depth -= 1;
+      i = gt + 1;
+      continue;
+    }
+    // Start tag: advance past quoted attribute values
+    let cursor = lt + 1;
+    let selfClosing = false;
+    let closed = false;
+    while (cursor < len) {
+      const ch = rawXml[cursor];
+      if (ch === '"' || ch === "'") {
+        const endQuote = rawXml.indexOf(ch, cursor + 1);
+        if (endQuote < 0) return { ok: false, reason: 'Unterminated XML attribute value' };
+        cursor = endQuote + 1;
+        continue;
+      }
+      if (ch === '/' && rawXml[cursor + 1] === '>') {
+        selfClosing = true;
+        cursor += 2;
+        closed = true;
+        break;
+      }
+      if (ch === '>') {
+        cursor += 1;
+        closed = true;
+        break;
+      }
+      cursor += 1;
+    }
+    if (!closed) return { ok: false, reason: 'Unterminated XML start tag' };
+    nodeCount += 1;
+    if (nodeCount > maxNodes) {
+      return { ok: false, reason: `SAML XML exceeds maximum node count (${maxNodes})` };
+    }
+    const nextDepth = depth + 1;
+    if (nextDepth > maxDepth) {
+      return { ok: false, reason: `SAML XML exceeds maximum nesting depth (${maxDepth})` };
+    }
+    if (!selfClosing) {
+      depth = nextDepth;
+    }
+    i = cursor;
+  }
+  return { ok: true };
+}
+
 function parseXmlStrict(rawXml: string): XmlElementNode | null {
+  if (!checkXmlSafetyLimits(rawXml).ok) {
+    return null;
+  }
   const xml = rawXml.replace(/\r\n?/g, '\n');
   let i = 0;
   const len = xml.length;
   const stack: XmlElementNode[] = [];
   let root: XmlElementNode | null = null;
+  let nodeCount = 0;
 
   const appendText = (text: string) => {
     if (stack.length === 0) {
@@ -186,6 +314,10 @@ function parseXmlStrict(rawXml: string): XmlElementNode | null {
         throw new Error('Unexpected character data outside XML root element');
       }
       return;
+    }
+    nodeCount += 1;
+    if (nodeCount > SAML_MAX_XML_NODES) {
+      throw new Error('SAML XML node limit exceeded');
     }
     stack[stack.length - 1].children.push({ type: 'text', value: unescapeXml(text) });
   };
@@ -308,6 +440,10 @@ function parseXmlStrict(rawXml: string): XmlElementNode | null {
 
       const { prefix, localName } = splitQName(tagName);
       const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+      nodeCount += 1;
+      if (nodeCount > SAML_MAX_XML_NODES || stack.length + 1 > SAML_MAX_XML_DEPTH) {
+        return null;
+      }
       const node: XmlElementNode = {
         type: 'element',
         tagName,
@@ -551,17 +687,24 @@ function extractSamlClaimsFromVerifiedDom(
 
   const assertionIssuerEl = findDirectChildren(assertionEl, 'Issuer')[0] ?? null;
   const responseIssuerEl = findDirectChildren(responseEl, 'Issuer')[0] ?? null;
-  const issuer =
-    (assertionIssuerEl ? getElementText(assertionIssuerEl).trim() : '') ||
-    (responseIssuerEl ? getElementText(responseIssuerEl).trim() : '') ||
-    null;
+  const assertionIssuer = assertionIssuerEl ? getElementText(assertionIssuerEl).trim() || null : null;
+  const responseIssuer = responseIssuerEl ? getElementText(responseIssuerEl).trim() || null : null;
+  const issuer = assertionIssuer ?? responseIssuer ?? null;
 
   const subjectEl = findDirectChildren(assertionEl, 'Subject')[0] ?? null;
-  const nameIdEl = subjectEl ? findFirstDescendant(subjectEl, 'NameID') : null;
+  const nameIdEl = subjectEl ? findDirectChildren(subjectEl, 'NameID')[0] ?? findFirstDescendant(subjectEl, 'NameID') : null;
   const nameId = nameIdEl ? getElementText(nameIdEl).trim() || null : null;
 
-  const subjConfDataEl = subjectEl
-    ? findFirstDescendant(subjectEl, 'SubjectConfirmationData')
+  const subjConfEls = subjectEl ? findDirectChildren(subjectEl, 'SubjectConfirmation') : [];
+  const bearerSubjConfEl =
+    subjConfEls.find((el) => getElementAttr(el, 'Method') === SAML_CM_BEARER) ??
+    subjConfEls[0] ??
+    null;
+  const subjectConfirmationMethod = bearerSubjConfEl
+    ? getElementAttr(bearerSubjConfEl, 'Method')
+    : null;
+  const subjConfDataEl = bearerSubjConfEl
+    ? (findDirectChildren(bearerSubjConfEl, 'SubjectConfirmationData')[0] ?? null)
     : null;
 
   const conditionsEl = findDirectChildren(assertionEl, 'Conditions')[0] ?? null;
@@ -588,10 +731,42 @@ function extractSamlClaimsFromVerifiedDom(
   const audiences = Array.from(new Set(audienceRestrictions.flat()));
   const audience = audiences[0] ?? null;
 
-  const notBefore = conditionsEl ? getElementAttr(conditionsEl, 'NotBefore') : null;
-  const notOnOrAfter =
-    (conditionsEl ? getElementAttr(conditionsEl, 'NotOnOrAfter') : null) ??
-    (subjConfDataEl ? getElementAttr(subjConfDataEl, 'NotOnOrAfter') : null);
+  const conditionsNotBefore = conditionsEl ? getElementAttr(conditionsEl, 'NotBefore') : null;
+  const subjectConfirmationNotBefore = subjConfDataEl
+    ? getElementAttr(subjConfDataEl, 'NotBefore')
+    : null;
+  const conditionsNotOnOrAfter = conditionsEl ? getElementAttr(conditionsEl, 'NotOnOrAfter') : null;
+  const subjectConfirmationNotOnOrAfter = subjConfDataEl
+    ? getElementAttr(subjConfDataEl, 'NotOnOrAfter')
+    : null;
+
+  let notBeforeInvalid = false;
+  let notBefore: string | null = null;
+  let maxNotBeforeMs = -Infinity;
+  for (const rawNb of [conditionsNotBefore, subjectConfirmationNotBefore]) {
+    if (!rawNb) continue;
+    const ms = Date.parse(rawNb);
+    if (!Number.isFinite(ms)) {
+      notBeforeInvalid = true;
+    } else if (ms > maxNotBeforeMs) {
+      maxNotBeforeMs = ms;
+      notBefore = rawNb;
+    }
+  }
+
+  let notOnOrAfterInvalid = false;
+  let notOnOrAfter: string | null = null;
+  let minNotOnOrAfterMs = Infinity;
+  for (const rawNoa of [conditionsNotOnOrAfter, subjectConfirmationNotOnOrAfter]) {
+    if (!rawNoa) continue;
+    const ms = Date.parse(rawNoa);
+    if (!Number.isFinite(ms)) {
+      notOnOrAfterInvalid = true;
+    } else if (ms < minNotOnOrAfterMs) {
+      minNotOnOrAfterMs = ms;
+      notOnOrAfter = rawNoa;
+    }
+  }
 
   const responseInResponseTo = getElementAttr(responseEl, 'InResponseTo');
   const assertionInResponseTo = subjConfDataEl
@@ -675,6 +850,8 @@ function extractSamlClaimsFromVerifiedDom(
   return {
     statusCode,
     issuer,
+    assertionIssuer,
+    responseIssuer,
     assertionId,
     responseId,
     nameId,
@@ -686,7 +863,15 @@ function extractSamlClaimsFromVerifiedDom(
     audienceRestrictions,
     notBefore,
     notOnOrAfter,
+    conditionsNotOnOrAfter,
+    subjectConfirmationNotOnOrAfter,
+    subjectConfirmationNotBefore,
+    notOnOrAfterInvalid,
+    notBeforeInvalid,
+    subjectConfirmationMethod,
     inResponseTo,
+    assertionInResponseTo,
+    responseInResponseTo,
     inResponseToConflict,
     recipient,
     destination,
@@ -714,25 +899,75 @@ function mapXmlSigAlg(
   return null;
 }
 
-function resolvePublicKeyFromCertPem(certPem: string): crypto.KeyObject | null {
+type ResolvedCertKeyResult =
+  | { ok: true; publicKey: crypto.KeyObject }
+  | {
+      ok: false;
+      code: 'INVALID_SAML_SIGNATURE' | 'SAML_CERT_EXPIRED' | 'SAML_CERT_NOT_YET_VALID';
+      reason: string;
+    };
+
+function resolvePublicKeyFromCertPem(certPem: string): ResolvedCertKeyResult {
   const trimmed = certPem.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'Configured SAML X.509 certificate PEM is invalid',
+    };
+  }
   try {
     if (trimmed.includes('BEGIN CERTIFICATE')) {
-      return new crypto.X509Certificate(trimmed).publicKey;
+      const cert = new crypto.X509Certificate(trimmed);
+      const validFromMs = Date.parse(cert.validFrom);
+      const validToMs = Date.parse(cert.validTo);
+      const nowMs = Date.now();
+      if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) {
+        return {
+          ok: false,
+          code: 'INVALID_SAML_SIGNATURE',
+          reason: 'Configured SAML X.509 certificate has invalid validity dates',
+        };
+      }
+      if (nowMs < validFromMs) {
+        return {
+          ok: false,
+          code: 'SAML_CERT_NOT_YET_VALID',
+          reason: `Configured SAML IdP X.509 certificate is not yet valid (validFrom=${cert.validFrom})`,
+        };
+      }
+      if (nowMs > validToMs) {
+        return {
+          ok: false,
+          code: 'SAML_CERT_EXPIRED',
+          reason: `Configured SAML IdP X.509 certificate has expired (validTo=${cert.validTo})`,
+        };
+      }
+      return { ok: true, publicKey: cert.publicKey };
     }
-    return crypto.createPublicKey(trimmed);
+    return { ok: true, publicKey: crypto.createPublicKey(trimmed) };
   } catch {
-    return null;
+    return {
+      ok: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'Configured SAML X.509 certificate PEM is invalid',
+    };
   }
 }
 
 export interface SamlSignatureVerificationResult {
   valid: boolean;
   reason?: string;
-  code?: 'INVALID_SAML_SIGNATURE' | 'SAML_XSW_DETECTED' | 'INVALID_SAML_RESPONSE';
+  code?:
+    | 'INVALID_SAML_SIGNATURE'
+    | 'SAML_XSW_DETECTED'
+    | 'INVALID_SAML_RESPONSE'
+    | 'SAML_CERT_EXPIRED'
+    | 'SAML_CERT_NOT_YET_VALID';
   signedTargetType?: 'Response' | 'Assertion';
   signedTargetId?: string;
+  responseSigned?: boolean;
+  assertionSigned?: boolean;
   parsed?: SamlParsedAssertion;
 }
 
@@ -944,20 +1179,22 @@ export function verifySamlXmlSignature(
   xml: string,
   certificatePem: string,
 ): SamlSignatureVerificationResult {
-  const publicKey = resolvePublicKeyFromCertPem(certificatePem);
-  if (!publicKey) {
+  const keyResult = resolvePublicKeyFromCertPem(certificatePem);
+  if (!keyResult.ok) {
     return {
       valid: false,
-      code: 'INVALID_SAML_SIGNATURE',
-      reason: 'Configured SAML X.509 certificate PEM is invalid',
+      code: keyResult.code,
+      reason: keyResult.reason,
     };
   }
+  const publicKey = keyResult.publicKey;
 
-  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+  const safetyCheck = checkXmlSafetyLimits(xml);
+  if (!safetyCheck.ok) {
     return {
       valid: false,
       code: 'INVALID_SAML_RESPONSE',
-      reason: 'XML DTD/ENTITY declarations are forbidden in SAML responses',
+      reason: safetyCheck.reason,
     };
   }
 
@@ -1091,6 +1328,8 @@ export function verifySamlXmlSignature(
     valid: true,
     signedTargetType: verifiedType,
     signedTargetId: verifiedId,
+    responseSigned: directResponseSigs.length > 0,
+    assertionSigned: directAssertionSigs.length > 0,
     parsed,
   };
 }
@@ -1100,52 +1339,6 @@ function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
   const rawProto = req.headers['x-forwarded-proto'];
   const proto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim();
   return proto === 'https' || req.protocol === 'https';
-}
-
-const DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS = new Set([
-  'ai-portal.corp.internal',
-  'ai-portal.example.com',
-]);
-
-function deriveControlPlaneOrigin(
-  req: FastifyRequest,
-  configuredControlPlaneHost: string,
-): string {
-  const trimmedConfigured = configuredControlPlaneHost.trim();
-  if (trimmedConfigured) {
-    try {
-      const parsedConfigured = new URL(trimmedConfigured);
-      if (!DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS.has(parsedConfigured.hostname.toLowerCase())) {
-        return parsedConfigured.origin;
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-
-  const rawFwdHost = req.headers['x-forwarded-host'];
-  const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)?.split(',')[0]?.trim();
-  const rawHost = req.headers.host;
-  const headerHost = fwdHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim() || '';
-
-  const rawProto = req.headers['x-forwarded-proto'];
-  const proto =
-    (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
-    req.protocol ||
-    'https';
-
-  if (headerHost && headerHost !== 'localhost:80') {
-    try {
-      return new URL(`${proto}://${headerHost}`).origin;
-    } catch {
-      // Fallback below
-    }
-  }
-  try {
-    return new URL(configuredControlPlaneHost).origin;
-  } catch {
-    return 'http://localhost:8080';
-  }
 }
 
 function deriveDisplayName(email: string): string {
@@ -1297,64 +1490,43 @@ async function verifySamlStateJwt(
   }
 }
 
-function getOrCreateSpSigningKey(): crypto.KeyObject {
-  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  return privateKey;
-}
-
 export function registerSamlSsoRoutes(app: FastifyInstance, services: AppServices): void {
-  const spSigningKey = getOrCreateSpSigningKey();
-  // Bounded per-app in-memory TTL cache complementing Redis SET NX EX for Assertion ID replay defense
-  const consumedSamlAssertions = new Map<string, number>();
-
+  // DB-backed durable Assertion ID replay defense (fail closed on duplicate or store error).
   const checkAndRecordAssertionId = async (
     sourceId: string,
     assertionId: string,
     notOnOrAfterIso: string | null,
-  ): Promise<boolean> => {
+  ): Promise<'fresh' | 'replay' | 'error'> => {
     const nowMs = Date.now();
     let ttlSeconds = SAML_DEFAULT_REPLAY_TTL_SECONDS;
     if (notOnOrAfterIso) {
       const expMs = Date.parse(notOnOrAfterIso);
       if (Number.isFinite(expMs)) {
         const remainingSec = Math.ceil((expMs - nowMs + SAML_CLOCK_SKEW_MS) / 1000);
+        // Retain the replay record through the full 24h max NotOnOrAfter plus 120s clock-skew tail.
         ttlSeconds = Math.min(
-          SAML_MAX_REPLAY_TTL_SECONDS,
+          SAML_MAX_REPLAY_RECORD_TTL_SECONDS,
           Math.max(SAML_MIN_REPLAY_TTL_SECONDS, remainingSec),
         );
       }
     }
 
-    const replayKey = `saml_assertion:${sourceId}:${assertionId}`;
-    const digest = crypto.createHash('sha256').update(replayKey, 'utf8').digest('hex');
+    const scopedAssertionId = `${sourceId}:${assertionId}`;
+    const expiresAtIso = new Date(nowMs + ttlSeconds * 1000).toISOString();
 
-    if (consumedSamlAssertions.size >= SAML_MAX_LOCAL_REPLAY_ENTRIES) {
-      for (const [k, exp] of consumedSamlAssertions.entries()) {
-        if (exp <= nowMs) consumedSamlAssertions.delete(k);
+    try {
+      const recorded = await services.repo.recordSamlAssertionReplay(
+        scopedAssertionId,
+        expiresAtIso,
+      );
+      if (!recorded) {
+        return 'replay';
       }
-      if (consumedSamlAssertions.size >= SAML_MAX_LOCAL_REPLAY_ENTRIES) {
-        const oldestKey = consumedSamlAssertions.keys().next().value;
-        if (oldestKey) consumedSamlAssertions.delete(oldestKey);
-      }
+    } catch {
+      return 'error';
     }
 
-    const existingExp = consumedSamlAssertions.get(digest);
-    if (existingExp !== undefined && existingExp > nowMs) {
-      return false;
-    }
-
-    // Also enforce cluster-wide replay defense via Redis SET NX EX (through BudgetEngine)
-    const allowedInCluster = await services.budgetEngine.checkAndStoreDpopJti(
-      replayKey,
-      ttlSeconds,
-    );
-    if (!allowedInCluster) {
-      consumedSamlAssertions.set(digest, nowMs + ttlSeconds * 1000);
-      return false;
-    }
-
-    consumedSamlAssertions.set(digest, nowMs + ttlSeconds * 1000);
-    return true;
+    return 'fresh';
   };
 
   // Zero-dependency application/x-www-form-urlencoded parser for SAML 2.0 HTTP-POST Binding
@@ -1402,6 +1574,10 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       const origin = deriveControlPlaneOrigin(
         req,
         opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+        {
+          nodeEnv: services.config.nodeEnv,
+          fallbackControlPlaneHost: services.config.controlPlaneHost,
+        },
       );
       const spEntityId = `${origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`;
       const acsUrl = `${origin}/api/v1/auth/saml/acs`;
@@ -1498,6 +1674,10 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       const origin = deriveControlPlaneOrigin(
         req,
         opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+        {
+          nodeEnv: services.config.nodeEnv,
+          fallbackControlPlaneHost: services.config.controlPlaneHost,
+        },
       );
       const spEntityId = `${origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`;
       const acsUrl = `${origin}/api/v1/auth/saml/acs`;
@@ -1532,16 +1712,14 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         .setExpirationTime(nowSec + SAML_STATE_TTL_SECONDS)
         .sign(stateKey);
 
-      const signedQueryString =
+      // Omit AuthnRequest SigAlg/Signature because no persistent SP signing key is configured
+      // and SP metadata advertises AuthnRequestsSigned="false" (avoids ephemeral key mismatch).
+      const redirectQueryString =
         `SAMLRequest=${encodeURIComponent(samlRequestB64)}` +
-        `&RelayState=${encodeURIComponent(relayStateJwt)}` +
-        `&SigAlg=${encodeURIComponent(SAML_REDIRECT_SIG_ALG_ECDSA_SHA256)}`;
-      const signatureB64 = crypto
-        .sign('sha256', Buffer.from(signedQueryString, 'utf8'), spSigningKey)
-        .toString('base64');
+        `&RelayState=${encodeURIComponent(relayStateJwt)}`;
 
       const separator = samlSsoUrl.includes('?') ? '&' : '?';
-      const redirectUrl = `${samlSsoUrl}${separator}${signedQueryString}&Signature=${encodeURIComponent(signatureB64)}`;
+      const redirectUrl = `${samlSsoUrl}${separator}${redirectQueryString}`;
 
       const secure = isSecureCookieRequest(req, services.config.nodeEnv);
       reply.header('Set-Cookie', buildSamlStateCookieHeader(relayStateJwt, secure));
@@ -1571,36 +1749,45 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         ? (req.body as Record<string, unknown>)
         : {};
 
-    // Verify signed SAML state from `agy_saml_state` cookie and/or `RelayState` form field
+    // Verify signed SAML state from `agy_saml_state` cookie and `RelayState` form field.
+    // Never fall back from a missing cookie to `RelayState` (blocks SP-initiated login CSRF).
     const cookies = parseCookieHeader(req.headers.cookie);
-    const cookieState = await verifySamlStateJwt(
-      cookies[SAML_STATE_COOKIE_NAME] ?? '',
-      services.sessionSecret,
-    );
+    const rawCookieState = (cookies[SAML_STATE_COOKIE_NAME] ?? '').trim();
+    const cookieState = await verifySamlStateJwt(rawCookieState, services.sessionSecret);
     const rawRelayState =
       typeof body.RelayState === 'string' ? body.RelayState.trim() : '';
     const relayState = await verifySamlStateJwt(rawRelayState, services.sessionSecret);
 
-    // If both cookie state and signed RelayState are present, their requestIds must agree
-    if (
-      cookieState &&
-      relayState &&
-      !timingSafeStringMatch(cookieState.requestId, relayState.requestId)
-    ) {
+    if (cookieState) {
+      if (
+        !relayState ||
+        !timingSafeStringMatch(cookieState.requestId, relayState.requestId) ||
+        cookieState.sourceId !== relayState.sourceId ||
+        cookieState.mode !== relayState.mode
+      ) {
+        return replySamlAcsError(req, reply, {
+          statusCode: 401,
+          apiCode: 'SAML_IN_RESPONSE_TO_MISMATCH',
+          authErrorCode: 'saml_in_response_to_mismatch',
+          message: 'SAML state cookie and RelayState do not match',
+          clearStateCookie,
+          testMode:
+            cookieState.mode === 'test'
+              ? { returnTo: cookieState.returnTo, sourceId: cookieState.sourceId }
+              : null,
+        });
+      }
+    } else if (rawCookieState.length > 0 || relayState !== null) {
       return replySamlAcsError(req, reply, {
         statusCode: 401,
         apiCode: 'SAML_IN_RESPONSE_TO_MISMATCH',
         authErrorCode: 'saml_in_response_to_mismatch',
-        message: 'SAML state cookie and RelayState request IDs do not match',
+        message: 'Missing or invalid agy_saml_state cookie matching RelayState',
         clearStateCookie,
-        testMode:
-          cookieState.mode === 'test'
-            ? { returnTo: cookieState.returnTo, sourceId: cookieState.sourceId }
-            : null,
       });
     }
 
-    const activeState: SamlStatePayload | null = cookieState ?? relayState;
+    const activeState: SamlStatePayload | null = cookieState;
     const testContext =
       activeState?.mode === 'test'
         ? { returnTo: activeState.returnTo, sourceId: activeState.sourceId }
@@ -1657,13 +1844,14 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       );
     }
 
-    // XXE protection: reject any DTD / entity declarations before XML parsing
-    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+    // XXE & depth/node-count protection before XML parsing
+    const xmlSafety = checkXmlSafetyLimits(xml);
+    if (!xmlSafety.ok) {
       return failAcs(
         400,
         'UNSAFE_SAML_XML',
         'saml_assertion_invalid',
-        'XML DTD/ENTITY declarations are forbidden in SAML responses',
+        xmlSafety.reason,
       );
     }
 
@@ -1767,36 +1955,60 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     }
 
     const parsed = sigCheck.parsed;
-    if (
-      parsed.statusCode &&
-      parsed.statusCode !== 'urn:oasis:names:tc:SAML:2.0:status:Success'
-    ) {
+    if (parsed.statusCode !== SAML_STATUS_SUCCESS) {
       return failAcs(
         401,
         'SAML_AUTH_FAILED',
         'saml_error',
-        `SAML IdP returned non-success status '${parsed.statusCode}'`,
+        parsed.statusCode
+          ? `SAML IdP returned non-success status '${parsed.statusCode}'`
+          : 'SAML response is missing required StatusCode Value',
         source.sourceId,
       );
     }
 
-    // Verify Issuer against configured samlEntityId
+    // Require configured samlEntityId and verify Issuer strictly from signed XML scope
+    // (when only <Assertion> is signed, do not trust an unsigned outer <Response>/<Issuer>).
+    const expectedIssuer = (source.samlEntityId ?? '').trim();
+    if (!expectedIssuer) {
+      return failAcs(
+        400,
+        'SAML_NOT_CONFIGURED',
+        'saml_not_configured',
+        'SAML 2.0 source is missing configured IdP Entity ID (samlEntityId)',
+        source.sourceId,
+      );
+    }
+    const verifiedIssuer = sigCheck.responseSigned
+      ? (parsed.assertionIssuer ?? parsed.responseIssuer)
+      : parsed.assertionIssuer;
     if (
-      source.samlEntityId &&
-      (!parsed.issuer ||
-        parsed.issuer.trim().toLowerCase() !== source.samlEntityId.trim().toLowerCase())
+      !verifiedIssuer ||
+      verifiedIssuer.trim().toLowerCase() !== expectedIssuer.toLowerCase()
     ) {
       return failAcs(
         401,
         'INVALID_SAML_ISSUER',
         'saml_assertion_invalid',
-        'SAML assertion Issuer does not match configured IdP Entity ID',
+        'SAML assertion Issuer is missing or does not match configured IdP Entity ID',
         source.sourceId,
       );
     }
 
-    // Verify InResponseTo against HMAC-signed `agy_saml_state` / `RelayState` requestId
-    // unless the source explicitly opted into IdP-initiated SAML (`samlAllowIdpInitiated === true`).
+    // Require SAML 2.0 bearer SubjectConfirmation Method
+    if (parsed.subjectConfirmationMethod !== SAML_CM_BEARER) {
+      return failAcs(
+        401,
+        'INVALID_SAML_SUBJECT_CONFIRMATION',
+        'saml_assertion_invalid',
+        'SAML assertion is missing required SubjectConfirmation Method urn:oasis:names:tc:SAML:2.0:cm:bearer',
+        source.sourceId,
+      );
+    }
+
+    // Verify InResponseTo against HMAC-signed `agy_saml_state` cookie requestId.
+    // Unsolicited IdP-initiated SAML is permitted ONLY when `source.samlAllowIdpInitiated === true`
+    // AND InResponseTo is absent on both <Response> and <SubjectConfirmationData>.
     // Always reject conflicting Response vs SubjectConfirmationData InResponseTo attributes.
     if (parsed.inResponseToConflict) {
       return failAcs(
@@ -1808,25 +2020,32 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       );
     }
     const allowIdpInitiated = source.samlAllowIdpInitiated === true;
+    const responseIrt = parsed.responseInResponseTo ?? null;
+    const assertionIrt = parsed.assertionInResponseTo ?? null;
     if (activeState?.requestId) {
+      // When only <Assertion> is signed (not <Response>), require SubjectConfirmationData@InResponseTo
+      // so an attacker cannot wrap an IdP-initiated assertion in an unsigned <Response InResponseTo="...">.
+      const verifiedInResponseTo = sigCheck.responseSigned
+        ? (assertionIrt ?? responseIrt)
+        : assertionIrt;
       if (
-        !parsed.inResponseTo ||
-        !timingSafeStringMatch(parsed.inResponseTo, activeState.requestId)
+        !verifiedInResponseTo ||
+        !timingSafeStringMatch(verifiedInResponseTo, activeState.requestId)
       ) {
         return failAcs(
           401,
           'SAML_IN_RESPONSE_TO_MISMATCH',
           'saml_in_response_to_mismatch',
-          'SAML response InResponseTo does not match the active AuthnRequest ID',
+          'SAML SubjectConfirmationData InResponseTo is missing or does not match the active AuthnRequest ID',
           source.sourceId,
         );
       }
-    } else if (!allowIdpInitiated) {
+    } else if (!allowIdpInitiated || responseIrt !== null || assertionIrt !== null) {
       return failAcs(
         401,
         'SAML_IN_RESPONSE_TO_MISMATCH',
         'saml_in_response_to_mismatch',
-        'Unsolicited IdP-initiated SAML responses are disabled; start sign-in from the console (missing valid agy_saml_state / InResponseTo).',
+        'Unsolicited IdP-initiated SAML responses require samlAllowIdpInitiated=true with no InResponseTo; otherwise start sign-in from the console with agy_saml_state cookie.',
         source.sourceId,
       );
     }
@@ -1834,6 +2053,10 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     const origin = deriveControlPlaneOrigin(
       req,
       opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+      {
+        nodeEnv: services.config.nodeEnv,
+        fallbackControlPlaneHost: services.config.controlPlaneHost,
+      },
     );
     const expectedAcsUrl = `${origin.replace(/\/+$/, '')}/api/v1/auth/saml/acs`;
     if (parsed.destination) {
@@ -1847,56 +2070,76 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
           source.sourceId,
         );
       }
+    } else if (sigCheck.responseSigned) {
+      return failAcs(
+        401,
+        'INVALID_SAML_DESTINATION',
+        'saml_destination_mismatch',
+        'Signed SAML response is missing required Destination attribute',
+        source.sourceId,
+      );
     }
-    if (parsed.recipient) {
-      const normalizedRecipient = parsed.recipient.trim().replace(/\/+$/, '');
-      if (normalizedRecipient !== expectedAcsUrl) {
-        return failAcs(
-          401,
-          'INVALID_SAML_DESTINATION',
-          'saml_destination_mismatch',
-          `SAML SubjectConfirmationData Recipient '${parsed.recipient}' does not match ACS URL '${expectedAcsUrl}'`,
-          source.sourceId,
-        );
-      }
+    if (!parsed.recipient || parsed.recipient.trim().replace(/\/+$/, '') !== expectedAcsUrl) {
+      return failAcs(
+        401,
+        'INVALID_SAML_DESTINATION',
+        'saml_destination_mismatch',
+        parsed.recipient
+          ? `SAML SubjectConfirmationData Recipient '${parsed.recipient}' does not match ACS URL '${expectedAcsUrl}'`
+          : 'SAML SubjectConfirmationData is missing required Recipient attribute',
+        source.sourceId,
+      );
     }
 
-    // Verify ALL <AudienceRestriction> / <Audience> elements when present (SAML 2.0 Core)
+    // Require <AudienceRestriction> matching the exact SP Entity ID (never bare origin or shared ACS URL)
     const expectedSpEntityId = `${origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`;
-    const allowedAudiences = new Set([
-      expectedSpEntityId.replace(/\/+$/, ''),
-      expectedAcsUrl,
-      origin.replace(/\/+$/, ''),
-    ]);
+    const normalizedSpEntityId = expectedSpEntityId.replace(/\/+$/, '');
     const restrictionsToCheck =
       parsed.audienceRestrictions && parsed.audienceRestrictions.length > 0
         ? parsed.audienceRestrictions
         : parsed.audience
           ? [[parsed.audience]]
           : [];
-    if (restrictionsToCheck.length > 0) {
-      const allRestrictionsSatisfied = restrictionsToCheck.every((group) =>
-        group.some((aud) => allowedAudiences.has(aud.trim().replace(/\/+$/, ''))),
+    if (restrictionsToCheck.length === 0) {
+      return failAcs(
+        401,
+        'INVALID_SAML_AUDIENCE',
+        'saml_audience_mismatch',
+        'SAML assertion is missing required AudienceRestriction element',
+        source.sourceId,
       );
-      if (!allRestrictionsSatisfied) {
-        return failAcs(
-          401,
-          'INVALID_SAML_AUDIENCE',
-          'saml_audience_mismatch',
-          `SAML assertion Audience(s) [${parsed.audiences.join(', ')}] do not satisfy this Service Provider`,
-          source.sourceId,
-        );
-      }
+    }
+    const allRestrictionsSatisfied = restrictionsToCheck.every((group) =>
+      group.some((aud) => aud.trim().replace(/\/+$/, '') === normalizedSpEntityId),
+    );
+    if (!allRestrictionsSatisfied) {
+      return failAcs(
+        401,
+        'INVALID_SAML_AUDIENCE',
+        'saml_audience_mismatch',
+        `SAML assertion Audience(s) [${parsed.audiences.join(', ')}] do not match SP Entity ID '${normalizedSpEntityId}'`,
+        source.sourceId,
+      );
     }
 
-    // Require NotOnOrAfter and verify NotBefore / NotOnOrAfter temporal conditions (±120s clock skew)
+    // Require NotOnOrAfter and enforce min(Conditions@NotOnOrAfter, SubjectConfirmationData@NotOnOrAfter)
+    // with bounded clock skew (±120s) and max lifetime (<= 24h replay window).
     const nowMs = Date.now();
-    if (!parsed.notOnOrAfter) {
+    if (parsed.notOnOrAfterInvalid || !parsed.notOnOrAfter) {
       return failAcs(
         401,
         'SAML_MISSING_NOT_ON_OR_AFTER',
         'saml_assertion_invalid',
-        'SAML assertion is missing required NotOnOrAfter expiration condition',
+        'SAML assertion is missing a valid required NotOnOrAfter expiration condition',
+        source.sourceId,
+      );
+    }
+    if (parsed.notBeforeInvalid) {
+      return failAcs(
+        401,
+        'SAML_ASSERTION_NOT_YET_VALID',
+        'saml_response_expired',
+        'SAML assertion contains an invalid NotBefore timestamp',
         source.sourceId,
       );
     }
@@ -1923,9 +2166,18 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
           source.sourceId,
         );
       }
+      if (noaMs - nowMs > SAML_MAX_REPLAY_TTL_SECONDS * 1000) {
+        return failAcs(
+          401,
+          'SAML_ASSERTION_EXPIRED',
+          'saml_response_expired',
+          'SAML assertion NotOnOrAfter exceeds maximum allowed 24-hour replay lifetime',
+          source.sourceId,
+        );
+      }
     }
 
-    // Assertion ID replay defense (in-memory bounded TTL cache + Redis SET NX EX)
+    // DB-backed Assertion ID replay defense (fails closed on duplicate or DB error)
     if (!parsed.assertionId) {
       return failAcs(
         400,
@@ -1935,17 +2187,26 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         source.sourceId,
       );
     }
-    const freshAssertion = await checkAndRecordAssertionId(
+    const replayStatus = await checkAndRecordAssertionId(
       source.sourceId,
       parsed.assertionId,
       parsed.notOnOrAfter,
     );
-    if (!freshAssertion) {
+    if (replayStatus === 'replay') {
       return failAcs(
         401,
         'SAML_REPLAY_DETECTED',
         'saml_replay_detected',
         'SAML assertion replay detected; each assertion may only be redeemed once',
+        source.sourceId,
+      );
+    }
+    if (replayStatus === 'error') {
+      return failAcs(
+        503,
+        'SAML_REPLAY_STORE_UNAVAILABLE',
+        'saml_error',
+        'Unable to verify SAML assertion replay status; please retry',
         source.sourceId,
       );
     }

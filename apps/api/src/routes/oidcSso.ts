@@ -37,8 +37,12 @@ import {
   createSessionToken,
   parseCookieHeader,
 } from '../services/sessionAuth.js';
-import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import {
+  assertSafePublicHttpsUrlWithDns,
+  safeFetchPublicHttps,
+} from '../services/ssrfGuard.js';
+import {
+  deriveControlPlaneOrigin,
   getAuthenticatedUser,
   getIapIdentity,
   isCohortExpired,
@@ -53,8 +57,22 @@ const OIDC_STATE_TTL_SECONDS = 10 * 60; // 10 minutes
 const OIDC_STATE_ISSUER = 'agy-control-plane';
 const OIDC_STATE_AUDIENCE = 'agy-oidc-state';
 const OIDC_FETCH_TIMEOUT_MS = 8_000;
+const OIDC_FETCH_MAX_BYTES = 1024 * 1024;
 const OIDC_JWKS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const OIDC_JWKS_CACHE_MAX_ENTRIES = 64;
+const ALLOWED_OIDC_ASYMMETRIC_ALGORITHMS = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'PS256',
+];
+
+function normalizeOidcIssuer(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
 
 type CachedLocalJwks = {
   jwks: ReturnType<typeof createLocalJWKSet>;
@@ -74,10 +92,10 @@ function getOidcJwksCache(fetchImpl: FetchImpl): Map<string, CachedLocalJwks> {
 
 async function getCachedOidcJwks(
   jwksUri: string,
-  fetchImpl: FetchImpl,
-  options: { forceRefresh?: boolean } = {},
+  customFetchImpl: FetchImpl | undefined,
+  options: { forceRefresh?: boolean; skipDnsLookup?: boolean } = {},
 ): Promise<{ jwks: ReturnType<typeof createLocalJWKSet>; fromCache: boolean }> {
-  const cache = getOidcJwksCache(fetchImpl);
+  const cache = getOidcJwksCache(customFetchImpl ?? fetch);
   const nowMs = Date.now();
   if (!options.forceRefresh) {
     const existing = cache.get(jwksUri);
@@ -87,10 +105,17 @@ async function getCachedOidcJwks(
       return { jwks: existing.jwks, fromCache: true };
     }
   }
-  const jwksRes = await fetchImpl(jwksUri, {
-    method: 'GET',
-    signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-  });
+  const jwksRes = await safeFetchPublicHttps(
+    jwksUri,
+    { method: 'GET' },
+    {
+      fetchImpl: customFetchImpl,
+      skipDnsLookup: options.skipDnsLookup,
+      timeoutMs: OIDC_FETCH_TIMEOUT_MS,
+      maxBytes: OIDC_FETCH_MAX_BYTES,
+      label: 'OIDC jwks_uri',
+    },
+  );
   if (!jwksRes.ok) {
     const err = new Error(`JWKS fetch failed (HTTP ${jwksRes.status})`) as Error & {
       code?: string;
@@ -382,56 +407,9 @@ function synthesizeFallbackPrimarySource(
   };
 }
 
-const DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS = new Set([
-  'ai-portal.corp.internal',
-  'ai-portal.example.com',
-]);
-
-function deriveControlPlaneOrigin(
-  req: FastifyRequest,
-  configuredControlPlaneHost: string,
-): string {
-  const trimmedConfigured = configuredControlPlaneHost.trim();
-  if (trimmedConfigured) {
-    try {
-      const parsedConfigured = new URL(trimmedConfigured);
-      if (!DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS.has(parsedConfigured.hostname.toLowerCase())) {
-        return parsedConfigured.origin;
-      }
-    } catch {
-      // Fall through to header / fallback handling
-    }
-  }
-
-  const rawFwdHost = req.headers['x-forwarded-host'];
-  const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)?.split(',')[0]?.trim();
-  const rawHost = req.headers.host;
-  const headerHost = fwdHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim() || '';
-
-  const rawProto = req.headers['x-forwarded-proto'];
-  const proto =
-    (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
-    req.protocol ||
-    'https';
-
-  if (headerHost && headerHost !== 'localhost:80') {
-    try {
-      return new URL(`${proto}://${headerHost}`).origin;
-    } catch {
-      // Fall through to configured host
-    }
-  }
-
-  try {
-    return new URL(configuredControlPlaneHost).origin;
-  } catch {
-    return 'http://localhost:8080';
-  }
-}
-
 async function fetchDiscoveryDocument(
   issuer: string,
-  fetchImpl: FetchImpl,
+  customFetchImpl: FetchImpl | undefined,
   skipDnsLookup = false,
 ): Promise<OidcDiscoveryDoc> {
   const issuerCheck = await assertSafePublicHttpsUrlWithDns(issuer, {
@@ -442,10 +420,17 @@ async function fetchDiscoveryDocument(
     throw new Error(issuerCheck.error);
   }
   const discoveryUrl = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
-  const res = await fetchImpl(discoveryUrl, {
-    method: 'GET',
-    signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-  });
+  const res = await safeFetchPublicHttps(
+    discoveryUrl,
+    { method: 'GET' },
+    {
+      fetchImpl: customFetchImpl,
+      skipDnsLookup,
+      timeoutMs: OIDC_FETCH_TIMEOUT_MS,
+      maxBytes: OIDC_FETCH_MAX_BYTES,
+      label: 'OIDC discovery URL',
+    },
+  );
   if (!res.ok) {
     throw new Error(`OIDC discovery failed (${res.status})`);
   }
@@ -559,10 +544,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         effectiveIdpConfig = idpSourceToConfig(selectedSource, idpConfig);
         resolved = resolveOidcClientConfigForSource(selectedSource, idpConfig, services.config);
         resolvedSourceId = selectedSource.sourceId;
+      } else if (allSources.length > 0) {
+        // When idp_sources is populated, do not fall back to legacy global idpConfig if disabled.
+        const primarySource = allSources.find((s) => s.isPrimary) ?? allSources[0];
+        if (!primarySource.enabled) {
+          return reply.code(403).send({
+            error: `Identity provider source '${primarySource.name}' is disabled`,
+            code: 'IDP_SOURCE_DISABLED',
+          });
+        }
+        effectiveIdpConfig = idpSourceToConfig(primarySource, idpConfig);
+        resolved = resolveOidcClientConfigForSource(primarySource, idpConfig, services.config);
+        resolvedSourceId = primarySource.sourceId;
       } else {
-        const primarySource = allSources.find((s) => s.isPrimary) ?? allSources[0] ?? null;
         resolved = resolveOidcClientConfig(idpConfig, services.config);
-        resolvedSourceId = primarySource?.sourceId ?? null;
+        resolvedSourceId = null;
       }
 
       if (!resolved || !resolved.issuer || !resolved.clientId) {
@@ -586,11 +582,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
 
       let doc: OidcDiscoveryDoc;
       try {
-        doc = await fetchDiscoveryDocument(resolved.issuer, getFetch(), skipDns);
+        doc = await fetchDiscoveryDocument(resolved.issuer, services.oidcFetchImpl, skipDns);
       } catch (err) {
         return reply.code(502).send({
           error: err instanceof Error ? err.message : 'Failed to fetch OIDC discovery document',
           code: 'OIDC_DISCOVERY_FAILED',
+        });
+      }
+
+      if (
+        !doc.issuer ||
+        normalizeOidcIssuer(doc.issuer) !== normalizeOidcIssuer(resolved.issuer)
+      ) {
+        return reply.code(502).send({
+          error: 'OIDC discovery document issuer does not match configured issuer URL',
+          code: 'OIDC_DISCOVERY_INVALID',
         });
       }
 
@@ -630,6 +636,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       const origin = deriveControlPlaneOrigin(
         req,
         opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+        {
+          nodeEnv: services.config.nodeEnv,
+          fallbackControlPlaneHost: services.config.controlPlaneHost,
+        },
       );
       const redirectUri = `${origin}/api/v1/auth/oidc/callback`;
 
@@ -773,12 +783,20 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       return failCallback('invalid_state');
     }
 
+    const customFetchImpl = services.oidcFetchImpl;
     const fetchImpl = getFetch();
     const skipDns = services.config.nodeEnv === 'test';
     let doc: OidcDiscoveryDoc;
     try {
-      doc = await fetchDiscoveryDocument(stateData.issuer, fetchImpl, skipDns);
+      doc = await fetchDiscoveryDocument(stateData.issuer, customFetchImpl, skipDns);
     } catch {
+      return failCallback('discovery_failed');
+    }
+
+    if (
+      !doc.issuer ||
+      normalizeOidcIssuer(doc.issuer) !== normalizeOidcIssuer(stateData.issuer)
+    ) {
       return failCallback('discovery_failed');
     }
 
@@ -809,6 +827,12 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         allSourcesForToken.find((s) => s.enabled && s.provider === stateData.provider) ??
         allSourcesForToken.find((s) => s.isPrimary) ??
         null);
+    if (
+      allSourcesForToken.length > 0 &&
+      (!tokenExchangeSource || !tokenExchangeSource.enabled)
+    ) {
+      return failCallback('idp_source_disabled');
+    }
     const resolvedSecret = await resolveIdpSourceClientSecret(
       tokenExchangeSource?.clientSecretRef,
       services.config,
@@ -830,12 +854,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     let idToken = '';
     let accessToken = '';
     try {
-      const tokenRes = await fetchImpl(doc.token_endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form.toString(),
-        signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-      });
+      const tokenRes = await safeFetchPublicHttps(
+        doc.token_endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+        },
+        {
+          fetchImpl: customFetchImpl,
+          skipDnsLookup: skipDns,
+          timeoutMs: OIDC_FETCH_TIMEOUT_MS,
+          maxBytes: OIDC_FETCH_MAX_BYTES,
+          label: 'OIDC token_endpoint',
+        },
+      );
       if (!tokenRes.ok) {
         return failCallback('token_exchange_failed');
       }
@@ -853,14 +886,19 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     }
 
     // Fetch JWKS (15-min TTL bounded cache) and cryptographically verify id_token signature, issuer, audience, expiry & nonce
-    const expectedIssuer = doc.issuer || stateData.issuer;
+    const expectedIssuer = doc.issuer.trim();
+    const acceptedIssuers = Array.from(new Set([expectedIssuer, stateData.issuer.trim()]));
+    const jwtIssuerOption = acceptedIssuers.length === 1 ? acceptedIssuers[0] : acceptedIssuers;
     let verifiedPayload: Record<string, unknown>;
     try {
-      const fetched = await getCachedOidcJwks(doc.jwks_uri, fetchImpl);
+      const fetched = await getCachedOidcJwks(doc.jwks_uri, customFetchImpl, {
+        skipDnsLookup: skipDns,
+      });
       try {
         const { payload } = await jwtVerify(idToken, fetched.jwks, {
-          issuer: expectedIssuer,
+          issuer: jwtIssuerOption,
           audience: stateData.clientId,
+          algorithms: ALLOWED_OIDC_ASYMMETRIC_ALGORITHMS,
         });
         verifiedPayload = payload as Record<string, unknown>;
       } catch (verifyErr) {
@@ -868,12 +906,14 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           throw verifyErr;
         }
         // Key rotation fallback: refresh cached JWKS once before failing
-        const refreshed = await getCachedOidcJwks(doc.jwks_uri, fetchImpl, {
+        const refreshed = await getCachedOidcJwks(doc.jwks_uri, customFetchImpl, {
           forceRefresh: true,
+          skipDnsLookup: skipDns,
         });
         const { payload } = await jwtVerify(idToken, refreshed.jwks, {
-          issuer: expectedIssuer,
+          issuer: jwtIssuerOption,
           audience: stateData.clientId,
+          algorithms: ALLOWED_OIDC_ASYMMETRIC_ALGORITHMS,
         });
         verifiedPayload = payload as Record<string, unknown>;
       }
@@ -881,6 +921,18 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       if ((err as { code?: string })?.code === 'JWKS_FETCH_FAILED') {
         return failCallback('jwks_failed');
       }
+      return failCallback('invalid_id_token');
+    }
+
+    // OIDC Core §3.1.3.7: require matching azp when multiple aud values exist (or whenever azp is present)
+    const hasMultipleAud =
+      Array.isArray(verifiedPayload.aud) && verifiedPayload.aud.length > 1;
+    const azpClaim =
+      typeof verifiedPayload.azp === 'string' ? verifiedPayload.azp.trim() : '';
+    if (
+      (hasMultipleAud && azpClaim !== stateData.clientId) ||
+      (verifiedPayload.azp !== undefined && azpClaim !== stateData.clientId)
+    ) {
       return failCallback('invalid_id_token');
     }
 
@@ -909,7 +961,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         allSources.find((s) => s.isPrimary) ??
         null);
 
-    if (stateData.sourceId && persistedSource && !persistedSource.enabled) {
+    if (allSources.length > 0 && (!persistedSource || !persistedSource.enabled)) {
       return failCallback('idp_source_disabled');
     }
 
@@ -952,11 +1004,20 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
 
     if (needsUserInfo && doc.userinfo_endpoint) {
       try {
-        const uiRes = await fetchImpl(doc.userinfo_endpoint, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${accessToken}` },
-          signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-        });
+        const uiRes = await safeFetchPublicHttps(
+          doc.userinfo_endpoint,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${accessToken}` },
+          },
+          {
+            fetchImpl: customFetchImpl,
+            skipDnsLookup: skipDns,
+            timeoutMs: OIDC_FETCH_TIMEOUT_MS,
+            maxBytes: OIDC_FETCH_MAX_BYTES,
+            label: 'OIDC userinfo_endpoint',
+          },
+        );
         if (uiRes.ok) {
           userInfoDoc = (await uiRes.json()) as Record<string, unknown>;
           if (groups.length === 0) {
@@ -1018,7 +1079,6 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       if (
         configuredTenantId &&
         !['common', 'organizations', 'consumers'].includes(configuredTenantId) &&
-        tokenTid &&
         tokenTid !== configuredTenantId
       ) {
         return failCallback('domain_mismatch');
@@ -1192,6 +1252,8 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
           return failCallback('cohort_expired');
         }
+      } else if (stateData.provider === 'generic_oidc' && emailVerified !== true) {
+        return failCallback('email_unverified');
       } else if (!matchedMapping && effectiveIdpConfig.unmappedUserPolicy !== 'jit_default_team') {
         return failCallback('unmapped_group');
       }
@@ -1472,6 +1534,9 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else if (matchedMapping) {
+      if (stateData.provider === 'generic_oidc' && emailVerified !== true) {
+        return failCallback('email_unverified');
+      }
       const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
       if (!targetTeam || !targetTeam.active) {
         return failCallback('team_unavailable');
@@ -1509,19 +1574,26 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         ) {
           return failCallback('duplicate_citizen');
         }
-        const racedBySub = racedByHash
-          ? null
-          : await services.repo.getUserByIdpSubject(stateData.provider, subject);
-        const racedByEmail =
-          !racedByHash && !racedBySub && emailVerified === true
-            ? await services.repo.getUserByEmail(email)
-            : null;
-        const raced =
-          racedByHash ??
-          racedBySub ??
-          (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
-        if (!raced) {
+        const reResolved = await resolveCanonicalUserForSource({
+          repo: services.repo,
+          source: effectiveSource,
+          idpSubject: subject,
+          email,
+          emailVerified,
+          citizenIdHash,
+          accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+          sources: allSources,
+        });
+        if (reResolved.outcome === 'conflict' || !reResolved.user) {
           return failCallback('provisioning_failed');
+        }
+        const raced = reResolved.user;
+        if (raced.status !== 'active') {
+          return failCallback('account_inactive');
+        }
+        const racedTeam = await services.repo.getTeam(raced.teamId);
+        if (!racedTeam || !racedTeam.active || isCohortExpired(racedTeam.expiresAt)) {
+          return failCallback('cohort_expired');
         }
         user = raced;
       }
@@ -1553,6 +1625,9 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else if (effectiveIdpConfig.unmappedUserPolicy === 'jit_default_team') {
+      if (stateData.provider === 'generic_oidc' && emailVerified !== true) {
+        return failCallback('email_unverified');
+      }
       const teams = await services.repo.listTeams();
       const preferredDefaultTeamId = effectiveIdpConfig.defaultTeamId ?? idpConfig.defaultTeamId;
       const targetTeam =
@@ -1560,7 +1635,6 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           ? teams.find((t) => t.teamId === preferredDefaultTeamId && t.active)
           : null) ??
         teams.find((t) => t.active) ??
-        teams[0] ??
         null;
       if (!targetTeam) {
         return failCallback('team_unavailable');
@@ -1598,19 +1672,26 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         ) {
           return failCallback('duplicate_citizen');
         }
-        const racedBySub = racedByHash
-          ? null
-          : await services.repo.getUserByIdpSubject(stateData.provider, subject);
-        const racedByEmail =
-          !racedByHash && !racedBySub && emailVerified === true
-            ? await services.repo.getUserByEmail(email)
-            : null;
-        const raced =
-          racedByHash ??
-          racedBySub ??
-          (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
-        if (!raced) {
+        const reResolved = await resolveCanonicalUserForSource({
+          repo: services.repo,
+          source: effectiveSource,
+          idpSubject: subject,
+          email,
+          emailVerified,
+          citizenIdHash,
+          accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+          sources: allSources,
+        });
+        if (reResolved.outcome === 'conflict' || !reResolved.user) {
           return failCallback('provisioning_failed');
+        }
+        const raced = reResolved.user;
+        if (raced.status !== 'active') {
+          return failCallback('account_inactive');
+        }
+        const racedTeam = await services.repo.getTeam(raced.teamId);
+        if (!racedTeam || !racedTeam.active || isCohortExpired(racedTeam.expiresAt)) {
+          return failCallback('cohort_expired');
         }
         user = raced;
       }

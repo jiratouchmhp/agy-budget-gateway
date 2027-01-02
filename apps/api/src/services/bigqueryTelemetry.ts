@@ -136,6 +136,9 @@ const BQ_QUERY_TIMEOUT_MS = 25_000;
 const BQ_CANCEL_TIMEOUT_MS = 5_000;
 const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
+export const BQ_DEFAULT_PAGE_SIZE = 10_000;
+export const BQ_DEFAULT_MAX_ROWS = 100_000;
+export const BQ_MAX_CONCURRENT_QUERIES = 8;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
 const BQ_SOC_FINDINGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (300s)
 const BQ_BILLING_RECON_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -179,6 +182,15 @@ const EFFORT_COLUMN_RECHECK_MS = 10 * 60_000;
  * Leaves out the checks an admin runs when adding a model. They are kept in the request log but
  * are not anyone's usage.
  */
+const EXCLUDE_PROBES_ONLY_CLAUSES = [
+  "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
+  "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
+  "LOWER(COALESCE(client_surface, '')) <> 'ops-model-preflight'",
+] as const;
+
+const EXCLUDE_EVALUATION_RUNNER_CLAUSE =
+  "LOWER(COALESCE(client_surface, '')) <> 'ops-eval-runner'";
+
 const EXCLUDE_MODEL_CHECKS_CLAUSES = [
   "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
   "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
@@ -812,6 +824,8 @@ export interface BqQueryOptions {
   kind?: BqQueryKind;
   surface?: string;
   maximumBytesBilled?: number;
+  maxRows?: number;
+  maxResults?: number;
 }
 
 export interface SocAuditLookupOptions {
@@ -831,6 +845,8 @@ export interface BigQueryTelemetryOptions {
   now?: () => number;
   maxBytesBilledUsage?: number;
   maxBytesBilledAudit?: number;
+  maxConcurrentQueries?: number;
+  defaultMaxRows?: number;
 }
 
 function normalizePositiveBytes(value: number | undefined): number | undefined {
@@ -1300,6 +1316,10 @@ export class BigQueryTelemetryService {
   private readonly now: () => number;
   private readonly maxBytesBilledUsageOverride?: number;
   private readonly maxBytesBilledAuditOverride?: number;
+  private readonly maxConcurrentQueries: number;
+  private readonly defaultMaxRows: number;
+  private activeQueryCount = 0;
+  private readonly queryWaitQueue: Array<() => void> = [];
   private readonly finopsTable: string;
   private readonly toolUsageTable: string;
   private readonly toolUsageUnifiedView: string;
@@ -1473,6 +1493,18 @@ export class BigQueryTelemetryService {
     this.tokenFetcher = options.tokenFetcher;
     this.now = options.now ?? (() => Date.now());
     this.maxBytesBilledUsageOverride = normalizePositiveBytes(options.maxBytesBilledUsage);
+    this.maxConcurrentQueries =
+      typeof options.maxConcurrentQueries === 'number' &&
+      Number.isFinite(options.maxConcurrentQueries) &&
+      options.maxConcurrentQueries >= 1
+        ? Math.floor(options.maxConcurrentQueries)
+        : BQ_MAX_CONCURRENT_QUERIES;
+    this.defaultMaxRows =
+      typeof options.defaultMaxRows === 'number' &&
+      Number.isFinite(options.defaultMaxRows) &&
+      options.defaultMaxRows >= 1
+        ? Math.floor(options.defaultMaxRows)
+        : BQ_DEFAULT_MAX_ROWS;
     this.maxBytesBilledAuditOverride = normalizePositiveBytes(options.maxBytesBilledAudit);
 
     this.finopsTable = this.validateOptionalTable(config.bqFinopsTable, 'BQ_FINOPS_TABLE');
@@ -1885,7 +1917,34 @@ export class BigQueryTelemetryService {
     }
   }
 
+  private async withQueryConcurrencySlot<T>(work: () => Promise<T>): Promise<T> {
+    while (this.activeQueryCount >= this.maxConcurrentQueries) {
+      await new Promise<void>((resolve) => {
+        this.queryWaitQueue.push(resolve);
+      });
+    }
+    this.activeQueryCount += 1;
+    try {
+      return await work();
+    } finally {
+      this.activeQueryCount -= 1;
+      const next = this.queryWaitQueue.shift();
+      if (next) next();
+    }
+  }
+
   private async runQuery(
+    projectId: string,
+    sql: string,
+    queryParameters: BqQueryParameter[] = [],
+    options?: BqQueryOptions,
+  ): Promise<Array<Record<string, unknown>>> {
+    return this.withQueryConcurrencySlot(() =>
+      this.executeQuery(projectId, sql, queryParameters, options),
+    );
+  }
+
+  private async executeQuery(
     projectId: string,
     sql: string,
     queryParameters: BqQueryParameter[] = [],
@@ -1896,6 +1955,19 @@ export class BigQueryTelemetryService {
     const maxBytesBilled =
       normalizePositiveBytes(options?.maximumBytesBilled) ??
       (kind === 'audit' ? this.getMaxBytesBilledAudit() : this.getMaxBytesBilledUsage());
+    const maxRows =
+      typeof options?.maxRows === 'number' &&
+      Number.isFinite(options.maxRows) &&
+      options.maxRows >= 1
+        ? Math.floor(options.maxRows)
+        : this.defaultMaxRows;
+    const requestedPageSize =
+      typeof options?.maxResults === 'number' &&
+      Number.isFinite(options.maxResults) &&
+      options.maxResults >= 1
+        ? Math.floor(options.maxResults)
+        : BQ_DEFAULT_PAGE_SIZE;
+    const pageSize = Math.max(1, Math.min(BQ_DEFAULT_PAGE_SIZE, requestedPageSize, maxRows));
     const surface = sanitizeBqLabelValue(
       options?.surface ?? this.inferQuerySurface(sql, kind),
       kind === 'audit' ? 'audit' : 'usage',
@@ -1907,6 +1979,7 @@ export class BigQueryTelemetryService {
       parameterMode: 'NAMED',
       queryParameters,
       timeoutMs: 15_000,
+      maxResults: pageSize,
       maximumBytesBilled: String(maxBytesBilled),
       labels: {
         app: 'agy-finops',
@@ -1934,6 +2007,7 @@ export class BigQueryTelemetryService {
         `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(jobProjectId)}/queries/${encodeURIComponent(jobId)}`,
       );
       pollUrl.searchParams.set('timeoutMs', '5000');
+      pollUrl.searchParams.set('maxResults', String(pageSize));
       if (jobLocation) {
         pollUrl.searchParams.set('location', jobLocation);
       }
@@ -1949,6 +2023,10 @@ export class BigQueryTelemetryService {
 
     const schemaFields = payload.schema?.fields;
     const allRows = parseBqRows(payload, schemaFields);
+    if (allRows.length > maxRows) {
+      if (jobId) await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
+      throw new Error(`BigQuery query exceeded safety limit of ${maxRows} rows`);
+    }
 
     // 2. Follow `pageToken` across all result pages so large 1,000+ user queries never truncate silently
     let pageToken = payload.pageToken?.trim() || '';
@@ -1963,10 +2041,12 @@ export class BigQueryTelemetryService {
           `BigQuery query exceeded safety limit of ${BQ_MAX_RESULT_PAGES} result pages`,
         );
       }
+      const remaining = Math.max(1, maxRows - allRows.length);
       const pageUrl = new URL(
         `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(jobProjectId)}/queries/${encodeURIComponent(jobId)}`,
       );
       pageUrl.searchParams.set('pageToken', pageToken);
+      pageUrl.searchParams.set('maxResults', String(Math.min(pageSize, remaining)));
       if (jobLocation) {
         pageUrl.searchParams.set('location', jobLocation);
       }
@@ -1979,7 +2059,12 @@ export class BigQueryTelemetryService {
         }
         throw err;
       }
-      allRows.push(...parseBqRows(nextPayload, schemaFields));
+      const nextRows = parseBqRows(nextPayload, schemaFields);
+      if (nextRows.length > 0 && allRows.length + nextRows.length > maxRows) {
+        await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
+        throw new Error(`BigQuery query exceeded safety limit of ${maxRows} rows`);
+      }
+      allRows.push(...nextRows);
       pageToken = nextPayload.pageToken?.trim() || '';
       pagesFetched += 1;
     }
@@ -2266,14 +2351,15 @@ export class BigQueryTelemetryService {
           bu_id,
           team_id,
           user_id,
+          CASE WHEN ${EXCLUDE_EVALUATION_RUNNER_CLAUSE} THEN 0 ELSE 1 END AS is_evaluation,
           SUM(COALESCE(estimated_usd, 0)) AS spend_usd,
           COUNT(*) AS req_count,
           COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_count,
           COUNTIF(budget_action = 'BLOCK') AS blocked_count
         FROM \`${this.finopsTable}\`
         WHERE event_ts >= @monthStartTs
-          AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join(' AND ')}
-        GROUP BY org_id, bu_id, team_id, user_id
+          AND ${EXCLUDE_PROBES_ONLY_CLAUSES.join(' AND ')}
+        GROUP BY org_id, bu_id, team_id, user_id, is_evaluation
       `;
       const dailySql = `
         SELECT
@@ -2318,7 +2404,9 @@ export class BigQueryTelemetryService {
       };
 
       for (const r of monthlyRows) {
-        addAgg(monthlyByUser, toStr(r.user_id), r);
+        if (toNum(r.is_evaluation) === 0) {
+          addAgg(monthlyByUser, toStr(r.user_id), r);
+        }
         addAgg(monthlyByTeam, toStr(r.team_id), r);
         addAgg(monthlyByBu, toStr(r.bu_id), r);
         addAgg(monthlyByOrg, toStr(r.org_id), r);
@@ -5510,9 +5598,24 @@ export class BigQueryTelemetryService {
     const sql = `
       SELECT
         FORMAT_DATE('%Y-%m-%d', DATE(usage_start_time, 'UTC')) AS usage_date,
-        ROUND(SUM(cost + IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 4) AS gcp_billed_net_usd
+        ROUND(
+          SUM(
+            (cost + IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)) /
+            CASE
+              WHEN UPPER(COALESCE(currency, 'USD')) = 'USD' THEN 1.0
+              ELSE currency_conversion_rate
+            END
+          ),
+          4
+        ) AS gcp_billed_net_usd
       FROM \`${candidate}\`
-      WHERE DATE(usage_start_time, 'UTC') >= @sinceDate
+      WHERE usage_start_time >= TIMESTAMP(@sinceDate, 'UTC')
+        AND export_time >= TIMESTAMP_SUB(TIMESTAMP(@sinceDate, 'UTC'), INTERVAL 2 DAY)
+        AND COALESCE(LOWER(cost_type), 'regular') = 'regular'
+        AND (
+          UPPER(COALESCE(currency, 'USD')) = 'USD'
+          OR (currency_conversion_rate IS NOT NULL AND currency_conversion_rate > 0)
+        )
         AND project.id IN UNNEST(SPLIT(@projectIdsCsv, ','))
         AND (
           service.description LIKE '%Vertex AI%'
@@ -5640,20 +5743,43 @@ export class BigQueryTelemetryService {
       };
     }
 
-    const projectId = trimmed.split('.')[0];
+    const [projectId, datasetId, tableId] = trimmed.split('.');
+    if (!projectId || !datasetId || !tableId) {
+      return {
+        ok: false,
+        tableFqn: trimmed,
+        message: 'Invalid BigQuery table format. Expected project.dataset.table.',
+      };
+    }
     try {
-      const rows = await this.runQuery(projectId, `SELECT 1 AS ok FROM \`${trimmed}\` LIMIT 1`, [], {
-        kind: trimmed === this.socTable ? 'audit' : 'usage',
-        surface: 'table_access',
+      const token = await this.getAccessToken();
+      const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/datasets/${encodeURIComponent(datasetId)}/tables/${encodeURIComponent(tableId)}?fields=tableReference,numRows,type`;
+      const res = await this.fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(BQ_QUERY_TIMEOUT_MS),
       });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          tableFqn: trimmed,
+          message: `BigQuery table metadata check failed (${res.status}): ${errText.slice(0, 200) || res.statusText}`,
+        };
+      }
+      const meta = (await res.json().catch(() => ({}))) as { numRows?: string | number };
+      const rawNumRows = Number(meta.numRows ?? 0);
+      const hasRows = Number.isFinite(rawNumRows) && rawNumRows > 0;
       return {
         ok: true,
         tableFqn: trimmed,
-        rowCountSampled: rows.length,
-        message:
-          rows.length > 0
-            ? `Successfully verified read access to ${trimmed}.`
-            : `Read access verified on ${trimmed} (table currently has 0 rows).`,
+        rowCountSampled: hasRows ? 1 : 0,
+        message: hasRows
+          ? `Successfully verified read access to ${trimmed}.`
+          : `Read access verified on ${trimmed} (table currently has 0 rows).`,
       };
     } catch (err) {
       return {

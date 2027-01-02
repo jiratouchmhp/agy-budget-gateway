@@ -53,6 +53,7 @@ import {
   readRequestedProjectTeamId,
   resolvePersonalUsageTeams,
 } from '../services/personalUsageService.js';
+import { isEmailDomainAllowedForSource } from '../services/multiIdpUserResolver.js';
 import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import { resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
@@ -62,6 +63,7 @@ import {
   getAuthenticatedUser,
   getIapIdentity,
   isCohortExpired,
+  isOrgWideRole,
   parseOrReply,
   recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
@@ -107,6 +109,33 @@ function deriveDisplayNameFromEmail(email: string): string {
   return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
 }
 
+async function resolveIapSelfEnrollPolicy(
+  services: AppServices,
+  idpConfig: Awaited<ReturnType<AppServices['repo']['getIdpConfig']>>,
+) {
+  const allSources = await services.repo.listIdpSources();
+  const gcpSources = allSources.filter((s) => s.provider === 'gcp_cloud_identity');
+  const primaryGcpSource =
+    gcpSources.find((s) => s.isPrimary) ??
+    gcpSources.find((s) => s.enabled) ??
+    null;
+  const gcpSourceDisabled = gcpSources.length > 0 && (!primaryGcpSource || !primaryGcpSource.enabled);
+  const effectiveUnmappedPolicy = gcpSourceDisabled
+    ? 'deny'
+    : (primaryGcpSource?.unmappedUserPolicy ?? idpConfig.unmappedUserPolicy);
+  const preferredDefaultTeamId = primaryGcpSource?.defaultTeamId ?? idpConfig.defaultTeamId ?? null;
+  const domainCheckSource = {
+    allowedDomains: primaryGcpSource?.allowedDomains ?? [],
+    gcpDomain: primaryGcpSource?.gcpDomain || idpConfig.gcpDomain || '',
+    provider: 'gcp_cloud_identity' as const,
+  };
+  return {
+    effectiveUnmappedPolicy,
+    preferredDefaultTeamId,
+    domainCheckSource,
+  };
+}
+
 export function registerPortalRoutes(app: FastifyInstance, services: AppServices): void {
   // Identify signed-in user via session cookie, OIDC Bearer, or Google Cloud Run IAP headers
   app.get('/api/v1/portal/whoami', async (req) => {
@@ -118,11 +147,16 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       services.repo.getOnboardingState(),
       services.repo.getIdpConfig(),
     ]);
-    const configuredDefaultTeam = idpConfig.defaultTeamId
-      ? teams.find((t) => t.teamId === idpConfig.defaultTeamId && t.active)
+    const iapPolicy = await resolveIapSelfEnrollPolicy(services, idpConfig);
+    const configuredDefaultTeam = iapPolicy.preferredDefaultTeamId
+      ? teams.find(
+          (t) =>
+            t.teamId === iapPolicy.preferredDefaultTeamId &&
+            t.active &&
+            !isCohortExpired(t.expiresAt),
+        )
       : undefined;
-    const defaultTeam = configuredDefaultTeam ?? teams.find((t) => t.active) ?? teams[0] ?? null;
-    const defaultTeamId = defaultTeam?.teamId ?? null;
+    const defaultTeamId = configuredDefaultTeam?.teamId ?? null;
     const onboardingCompleted = onboardingState.completed;
 
     if (authUser) {
@@ -163,8 +197,15 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       if (!matchedUser) {
         matchedUser = await tryAutoProvisionIapUser(services, iapIdentity);
       }
+      const domainAllowed = isEmailDomainAllowedForSource(
+        iapIdentity.email.toLowerCase(),
+        iapPolicy.domainCheckSource,
+      );
       const canSelfEnroll =
-        matchedUser === null && idpConfig.unmappedUserPolicy === 'jit_default_team';
+        matchedUser === null &&
+        iapPolicy.effectiveUnmappedPolicy === 'jit_default_team' &&
+        domainAllowed &&
+        defaultTeamId !== null;
       const response: PortalWhoAmIResponse = {
         authenticated: true,
         authSource: 'iap',
@@ -220,12 +261,27 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const isAdminCaller = Boolean(authUser && isAdminRole(authUser.role));
     const existing = await services.repo.getUserByEmail(effectiveEmail);
     if (existing) {
-      if (authUser && authUser.role === 'bu_admin' && existing.buId !== authUser.buId) {
+      if (authUser && authUser.role === 'bu_admin') {
+        if (existing.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: `Business unit administrators can only enroll users within their own business unit ('${authUser.buId}').`,
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (isOrgWideRole(existing.role)) {
+          return reply.code(403).send({
+            error: 'Business unit administrators cannot inspect or enroll org-wide accounts.',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      if (!isAdminCaller && existing.status !== 'active') {
         return reply.code(403).send({
-          error: `Business unit administrators can only enroll users within their own business unit ('${authUser.buId}').`,
-          code: 'FORBIDDEN_BU_SCOPE',
+          error: `Account is '${existing.status}' and cannot self-enroll.`,
+          code: 'USER_INACTIVE',
         });
       }
       const existingPolicy = await services.repo.getBudgetPolicy('user', existing.userId);
@@ -238,10 +294,17 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     }
 
     const idpConfig = await services.repo.getIdpConfig();
+    const iapPolicy = await resolveIapSelfEnrollPolicy(services, idpConfig);
 
-    // In gcp_identity IAP mode, attempt live Google Cloud Identity group match first,
-    // and strictly enforce unmappedUserPolicy ('deny' vs 'jit_default_team').
-    if (iapIdentity && services.config.authMode === 'gcp_identity') {
+    // For all IAP-authenticated modes (not only authMode === 'gcp_identity'), enforce per-source
+    // allowedDomains and unmappedUserPolicy ('deny' vs 'jit_default_team') after group auto-provision.
+    if (iapIdentity) {
+      if (!isEmailDomainAllowedForSource(effectiveEmail, iapPolicy.domainCheckSource)) {
+        return reply.code(403).send({
+          error: 'Your email domain is not authorized for self-enrollment.',
+          code: 'EMAIL_DOMAIN_NOT_ALLOWED',
+        });
+      }
       const autoProvisioned = await tryAutoProvisionIapUser(services, iapIdentity);
       if (autoProvisioned) {
         const policy = await services.repo.getBudgetPolicy('user', autoProvisioned.userId);
@@ -272,7 +335,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         };
         return reply.code(201).send(response);
       }
-      if (idpConfig.unmappedUserPolicy === 'deny') {
+      if (iapPolicy.effectiveUnmappedPolicy === 'deny') {
         return reply.code(403).send({
           error:
             'Your account is not in an authorized group linked to a team. Contact your organization administrator for access.',
@@ -281,8 +344,17 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
-    let targetTeam = input.teamId ? await services.repo.getTeam(input.teamId) : null;
-    if (input.teamId) {
+    const configuredDefaultTeamId = iapPolicy.preferredDefaultTeamId ?? idpConfig.defaultTeamId ?? null;
+    if (!isAdminCaller && input.teamId && input.teamId !== configuredDefaultTeamId) {
+      return reply.code(403).send({
+        error: 'Self-enrollment is restricted to the organization default team.',
+        code: 'FORBIDDEN_TEAM_SCOPE',
+      });
+    }
+
+    let targetTeam: Awaited<ReturnType<AppServices['repo']['getTeam']>> = null;
+    if (isAdminCaller && input.teamId) {
+      targetTeam = await services.repo.getTeam(input.teamId);
       if (!targetTeam) {
         return reply.code(404).send({
           error: `Team '${input.teamId}' not found`,
@@ -295,16 +367,30 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           code: 'TEAM_INACTIVE',
         });
       }
-    } else {
-      const teams = await services.repo.listTeams();
-      const configuredDefault = idpConfig.defaultTeamId
-        ? teams.find((t) => t.teamId === idpConfig.defaultTeamId && t.active)
-        : undefined;
-      targetTeam = configuredDefault ?? teams.find((t) => t.active) ?? teams[0] ?? null;
-      if (!targetTeam) {
+      if (isCohortExpired(targetTeam.expiresAt)) {
         return reply.code(400).send({
-          error: 'No active team available for developer self-enrollment',
+          error: `Team '${input.teamId}' cohort has expired`,
+          code: 'COHORT_EXPIRED',
+        });
+      }
+    } else {
+      if (!configuredDefaultTeamId) {
+        return reply.code(400).send({
+          error: 'No default team is configured for developer self-enrollment',
           code: 'NO_ACTIVE_TEAM',
+        });
+      }
+      targetTeam = await services.repo.getTeam(configuredDefaultTeamId);
+      if (!targetTeam || !targetTeam.active) {
+        return reply.code(400).send({
+          error: 'No active default team available for developer self-enrollment',
+          code: 'NO_ACTIVE_TEAM',
+        });
+      }
+      if (isCohortExpired(targetTeam.expiresAt)) {
+        return reply.code(400).send({
+          error: 'The configured default team cohort has expired',
+          code: 'COHORT_EXPIRED',
         });
       }
     }
@@ -338,6 +424,26 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     } catch (err) {
       const raced = await services.repo.getUserByEmail(effectiveEmail);
       if (raced) {
+        if (authUser && authUser.role === 'bu_admin') {
+          if (raced.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: `Business unit administrators can only enroll users within their own business unit ('${authUser.buId}').`,
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (isOrgWideRole(raced.role)) {
+            return reply.code(403).send({
+              error: 'Business unit administrators cannot inspect or enroll org-wide accounts.',
+              code: 'FORBIDDEN_ROLE_ESCALATION',
+            });
+          }
+        }
+        if (!isAdminCaller && raced.status !== 'active') {
+          return reply.code(403).send({
+            error: `Account is '${raced.status}' and cannot self-enroll.`,
+            code: 'USER_INACTIVE',
+          });
+        }
         const racedPolicy = await services.repo.getBudgetPolicy('user', raced.userId);
         const response: SelfEnrollResponse = {
           user: raced,
@@ -1094,6 +1200,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
               teamName: noticeTeamName,
             }
           : effectiveSharedPoolNotice;
+      const redactBuDollars =
+        redactSharedPoolDollars || authUser?.role === 'team_manager';
+      const redactOrgDollars =
+        redactSharedPoolDollars ||
+        authUser?.role === 'team_manager' ||
+        authUser?.role === 'bu_admin';
       const response: PortalMeResponse = {
         user: userNode,
         selectedTeamId: personalTeams.selectedTeamId,
@@ -1116,24 +1228,24 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         bu: {
           buId: buNode.buId,
           name: buNode.name,
-          monthlySpendUsd: redactSharedPoolDollars ? 0 : buNode.monthlySpendUsd,
-          effectiveLimitUsd: redactSharedPoolDollars ? 0 : buNode.effectiveLimitUsd,
+          monthlySpendUsd: redactBuDollars ? 0 : buNode.monthlySpendUsd,
+          effectiveLimitUsd: redactBuDollars ? 0 : buNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(buNode.monthlyUncapped ?? buNode.policy.monthlyUncapped),
-          utilizationPct: redactSharedPoolDollars ? 0 : buNode.utilizationPct,
+          utilizationPct: redactBuDollars ? 0 : buNode.utilizationPct,
           downgradePct: buNode.policy.downgradePct,
           status: buNode.status,
-          ...(redactSharedPoolDollars ? { redacted: true } : {}),
+          ...(redactBuDollars ? { redacted: true } : {}),
         },
         org: {
           orgId: orgNode.orgId,
           name: orgNode.name,
-          monthlySpendUsd: redactSharedPoolDollars ? 0 : orgNode.monthlySpendUsd,
-          effectiveLimitUsd: redactSharedPoolDollars ? 0 : orgNode.effectiveLimitUsd,
+          monthlySpendUsd: redactOrgDollars ? 0 : orgNode.monthlySpendUsd,
+          effectiveLimitUsd: redactOrgDollars ? 0 : orgNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(orgNode.monthlyUncapped ?? orgNode.policy.monthlyUncapped),
-          utilizationPct: redactSharedPoolDollars ? 0 : orgNode.utilizationPct,
+          utilizationPct: redactOrgDollars ? 0 : orgNode.utilizationPct,
           downgradePct: orgNode.policy.downgradePct,
           status: orgNode.status,
-          ...(redactSharedPoolDollars ? { redacted: true } : {}),
+          ...(redactOrgDollars ? { redacted: true } : {}),
         },
         periodRange,
         runningTotal,
@@ -1462,7 +1574,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
         ? authHeader.slice(7).trim()
         : undefined;
-    const rawOidcToken = input.oidcToken ?? bearerToken;
+    const rawOidcToken = input.oidcToken?.trim() || bearerToken;
 
     const idpConfig = await services.repo.getIdpConfig();
     const isDevOpen = services.config.authMode === 'dev_open';
@@ -1480,36 +1592,46 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
 
     let resolvedUser: User | null = null;
     if (rawOidcToken) {
-      try {
-        const idpSources = await services.repo.listIdpSources();
-        const claims = await services.idpAdapter.verifyOidcToken(
-          rawOidcToken,
-          idpConfig,
-          requireVerifiedIdentity ? undefined : input.idpProvider,
-          idpSources,
-        );
-        // Always match immutable multi-IdP user_identities -> (idp_provider, idp_subject) before mutable email
-        const identityLink = await services.repo.getUserIdentityByProviderSubject(
-          claims.provider,
-          claims.subject,
-        );
-        if (identityLink && identityLink.status === 'active') {
-          resolvedUser = await services.repo.getUser(identityLink.userId);
+      if (
+        sessionUser &&
+        getAuthenticatedSource(req) === 'oidc' &&
+        req.authContext?.authType === 'oidc'
+      ) {
+        // Reuse the canonically verified user resolved by the server.ts preHandler guard
+        // (avoids double verifyOidcToken calls and unscoped email fallback).
+        resolvedUser = sessionUser;
+      } else {
+        try {
+          const idpSources = await services.repo.listIdpSources();
+          const claims = await services.idpAdapter.verifyOidcToken(
+            rawOidcToken,
+            idpConfig,
+            requireVerifiedIdentity ? undefined : input.idpProvider,
+            idpSources,
+          );
+          // Always match immutable multi-IdP user_identities -> (idp_provider, idp_subject) before mutable email
+          const identityLink = await services.repo.getUserIdentityByProviderSubject(
+            claims.provider,
+            claims.subject,
+          );
+          if (identityLink && identityLink.status === 'active') {
+            resolvedUser = await services.repo.getUser(identityLink.userId);
+          }
+          if (!resolvedUser) {
+            resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+          }
+          if (!resolvedUser && claims.email) {
+            resolvedUser = await services.repo.getUserByEmail(claims.email);
+          }
+          if (!resolvedUser && !requireVerifiedIdentity) {
+            resolvedUser = await services.repo.getUser(claims.subject);
+          }
+        } catch (err) {
+          return reply.code(401).send({
+            error: err instanceof Error ? err.message : 'Invalid OIDC token',
+            code: 'INVALID_OIDC_TOKEN',
+          });
         }
-        if (!resolvedUser) {
-          resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
-        }
-        if (!resolvedUser && claims.email) {
-          resolvedUser = await services.repo.getUserByEmail(claims.email);
-        }
-        if (!resolvedUser && !requireVerifiedIdentity) {
-          resolvedUser = await services.repo.getUser(claims.subject);
-        }
-      } catch (err) {
-        return reply.code(401).send({
-          error: err instanceof Error ? err.message : 'Invalid OIDC token',
-          code: 'INVALID_OIDC_TOKEN',
-        });
       }
     } else if (sessionUser) {
       // Allow authenticated session user to exchange a short-lived 4h Phase 2 key for self (or target if org_admin)

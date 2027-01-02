@@ -1642,7 +1642,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         : scopeType === 'bu'
           ? (buById.get(scopeId)?.teams ?? [])
           : [teamById.get(scopeType === 'team' ? scopeId : '')].filter((t) => t !== undefined);
-    const nearCapTeamsCount = teamsInScope.filter((t) => t.active && t.status !== 'healthy').length;
+    const isUserOnlyScope = scopeType === 'user' || authUser?.role === 'developer';
+    const nearCapTeamsCount = isUserOnlyScope
+      ? 0
+      : teamsInScope.filter((t) => t.active && t.status !== 'healthy').length;
 
     const cachedProvisionedCount = countProvisionedActive(userCacheHitIds, scopedActiveUserIds);
     const guardrailedProvisionedCount = countProvisionedActive(
@@ -1762,23 +1765,26 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     });
 
     // Scope-filtered pending top-ups & recent alerts for Governance Action card
-    const scopedUserIdSet = new Set(scopedActiveUsers.map((u) => u.userId));
+    const scopedUserIdSet =
+      authUser?.role === 'developer'
+        ? new Set([authUser.userId])
+        : new Set(scopedActiveUsers.map((u) => u.userId));
     const scopedTeamIdSet = new Set(
-      scopeType === 'team'
-        ? [scopeId]
-        : scopeType === 'bu'
-          ? (buById.get(scopeId)?.teams.map((t) => t.teamId) ?? [])
-          : scopeType === 'user'
-            ? [userById.get(scopeId)?.teamId ?? '']
+      isUserOnlyScope
+        ? []
+        : scopeType === 'team'
+          ? [scopeId]
+          : scopeType === 'bu'
+            ? (buById.get(scopeId)?.teams.map((t) => t.teamId) ?? [])
             : Array.from(teamById.keys()),
     );
     const scopedBuIdSet = new Set(
-      scopeType === 'bu'
-        ? [scopeId]
-        : scopeType === 'team'
-          ? [teamById.get(scopeId)?.buId ?? '']
-          : scopeType === 'user'
-            ? [userById.get(scopeId)?.buId ?? '']
+      isUserOnlyScope
+        ? []
+        : scopeType === 'bu'
+          ? [scopeId]
+          : scopeType === 'team'
+            ? [teamById.get(scopeId)?.buId ?? '']
             : Array.from(buById.keys()),
     );
 
@@ -1800,6 +1806,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
 
     const roleCanDecideByTopUpId = new Map<string, boolean>();
     const allScopedPendingTopups = allPendingTopups.filter((t) => {
+      if (isUserOnlyScope) return t.scopeType === 'user' && scopedUserIdSet.has(t.scopeId);
       if (scopeType === 'org') return true;
       if (t.scopeType === 'bu') return scopedBuIdSet.has(t.scopeId) && scopeType === 'bu';
       if (t.scopeType === 'team') return scopedTeamIdSet.has(t.scopeId);
@@ -1814,6 +1821,12 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       });
 
     const scopedRecentAlerts = alertsRes.alerts.filter((a) => {
+      if (isUserOnlyScope) {
+        return (
+          (a.scopeType === 'user_monthly' || a.scopeType === 'user_daily') &&
+          scopedUserIdSet.has(a.scopeId)
+        );
+      }
       if (scopeType === 'org') return true;
       if (a.scopeType === 'org_monthly') return false;
       if (a.scopeType === 'bu_monthly') return scopeType === 'bu' && scopedBuIdSet.has(a.scopeId);

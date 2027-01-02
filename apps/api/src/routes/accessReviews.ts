@@ -18,6 +18,7 @@ import {
 } from '@agy/shared';
 import type { CreateAccessReviewItemSeed } from '../db/repository.js';
 import { ROLE_PRIVILEGE_RANK } from '../services/multiIdpUserResolver.js';
+import { offboardUserLifecycle } from '../services/offboardingLifecycle.js';
 import {
   getAuthenticatedUser,
   isBuAdminAllowedRole,
@@ -59,6 +60,31 @@ export interface EnrichedAccessReviewItem extends AccessReviewItem {
 
 export interface EnrichedAccessReviewWithItems extends Omit<AccessReviewWithItems, 'items'> {
   items: EnrichedAccessReviewItem[];
+}
+
+class AccessReviewDecisionAbortError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string,
+    public readonly skipReason?: string,
+  ) {
+    super(message);
+    this.name = 'AccessReviewDecisionAbortError';
+  }
+}
+
+function actorMatchesUserId(
+  req: FastifyRequest,
+  authUser: User | undefined,
+  targetUserId: string,
+): boolean {
+  if (authUser && authUser.userId === targetUserId) return true;
+  const syntheticOwner = (authUser as (User & { ownerUserId?: string | null }) | undefined)
+    ?.ownerUserId;
+  if (syntheticOwner && syntheticOwner === targetUserId) return true;
+  if (req.authContext?.ownerUserId && req.authContext.ownerUserId === targetUserId) return true;
+  return false;
 }
 
 function assertReadAccess(
@@ -517,7 +543,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
           }
           continue;
         }
-        if (auth.authUser && targetUser.userId === auth.authUser.userId) {
+        if (actorMatchesUserId(req, auth.authUser, targetUser.userId)) {
           return reply.code(403).send({
             error: 'Reviewers cannot decide their own access review item',
             code: 'FORBIDDEN_SELF_DECISION',
@@ -570,104 +596,141 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
           continue;
         }
 
-        const targetUser = liveUserById.get(item.userId) ?? null;
-        if (!targetUser) {
-          skipped.push({ itemId: item.itemId, reason: 'user_not_found' });
-          continue;
-        }
-        if (input.decision === 'downgrade' && targetRole) {
-          if (
-            await wouldLeaveZeroActiveOrgAdmins(
-              services,
-              targetUser.userId,
-              targetRole,
-              targetUser.status,
-            )
-          ) {
-            skipped.push({ itemId: item.itemId, reason: 'last_org_admin_protected' });
-            continue;
-          }
-          const updatedUser = await services.repo.updateUser(targetUser.userId, {
-            role: targetRole,
-          });
-          await services.repo.bumpUserSessionVersion(targetUser.userId);
-          if (updatedUser) {
-            await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
-          }
-        } else if (input.decision === 'revoke') {
-          if (auth.authUser && auth.authUser.userId === item.userId) {
-            skipped.push({ itemId: item.itemId, reason: 'self_offboard_forbidden' });
-            continue;
-          }
-          if (targetUser) {
-            if (
-              await wouldLeaveZeroActiveOrgAdmins(
-                services,
-                targetUser.userId,
-                targetUser.role,
-                'suspended',
-              )
-            ) {
-              skipped.push({ itemId: item.itemId, reason: 'last_org_admin_protected' });
-              continue;
+        let postCommit: (() => Promise<void>) | null = null;
+        let itemRevokedKeys = 0;
+        let itemRevokedDevices = 0;
+        let savedItem: AccessReviewItem | null = null;
+
+        try {
+          await services.repo.withTransaction(async () => {
+            const targetUser = await services.repo.getUser(item.userId);
+            if (!targetUser) {
+              throw new AccessReviewDecisionAbortError(
+                404,
+                'NOT_FOUND',
+                'Target user not found',
+                'user_not_found',
+              );
             }
-            const suspended = await services.repo.updateUser(targetUser.userId, {
-              status: 'suspended',
-              statusSource: 'admin',
-            });
-            await services.repo.bumpUserSessionVersion(targetUser.userId);
-            const revokedDevices = await services.repo.revokeAllDevicesForUser(
-              targetUser.userId,
-              'access_review_revoked',
-            );
-            revokedDevicesCount += revokedDevices.length;
-            await services.budgetEngine.revokeUserInRedis(
-              targetUser.userId,
-              revokedDevices.map((d) => d.deviceId),
-            );
-            if (suspended) {
-              await services.budgetEngine.syncUserIdentityToRedis(suspended);
+            if (actorMatchesUserId(req, auth.authUser, targetUser.userId)) {
+              throw new AccessReviewDecisionAbortError(
+                403,
+                'FORBIDDEN_SELF_DECISION',
+                'Reviewers cannot decide their own access review item',
+                'self_offboard_forbidden',
+              );
             }
-            const revokedKeys = await services.repo.revokeAllUserKeys(
-              targetUser.userId,
-              'access_review_revoked',
-            );
-            revokedKeysCount += revokedKeys.length;
-            for (const k of revokedKeys) {
-              try {
-                await services.litellmClient.deleteKey(k.litellmKeyHash);
-              } catch (err) {
-                req.log.warn(
-                  {
-                    userId: targetUser.userId,
-                    keyId: k.keyId,
-                    err: err instanceof Error ? err.message : String(err),
-                  },
-                  'Non-fatal LiteLLM /key/delete failure during bulk access review revocation',
+            if (auth.authUser?.role === 'bu_admin') {
+              if (targetUser.buId !== auth.authUser.buId) {
+                throw new AccessReviewDecisionAbortError(
+                  403,
+                  'FORBIDDEN_BU_SCOPE',
+                  'BU admins can only decide access review items within their own business unit',
+                  'forbidden_bu_scope',
+                );
+              }
+              if (isOrgWideRole(targetUser.role)) {
+                throw new AccessReviewDecisionAbortError(
+                  403,
+                  'FORBIDDEN_ROLE_ESCALATION',
+                  'BU admins cannot decide access review items for organization-wide roles',
+                  'forbidden_role_escalation',
                 );
               }
             }
-          }
-        }
+            if (
+              input.decision === 'downgrade' &&
+              targetRole &&
+              ROLE_PRIVILEGE_RANK[targetRole] >= ROLE_PRIVILEGE_RANK[targetUser.role]
+            ) {
+              throw new AccessReviewDecisionAbortError(
+                400,
+                'INVALID_ROLE_DOWNGRADE',
+                `Downgrade decision must assign a role with strictly lower privilege than '${targetUser.role}'`,
+                'invalid_role_downgrade',
+              );
+            }
 
-        try {
-          const saved = await services.repo.decideAccessReviewItem(
-            campaign.reviewId,
-            item.itemId,
-            {
-              decision: input.decision,
-              newRole: targetRole,
-              reviewerEmail: actorEmail,
-              decisionNote,
-            },
-          );
-          if (saved) {
-            updatedCount += 1;
-            decidedItemIds.push(saved.itemId);
-          } else {
-            skipped.push({ itemId: item.itemId, reason: 'not_found' });
-          }
+            // Serialize last-org_admin checks across concurrent campaigns on Postgres
+            if (targetUser.role === 'org_admin' && input.decision !== 'certify') {
+              await services.repo.lockBudgetPolicyScope('org', targetUser.orgId);
+              const nextRole =
+                input.decision === 'downgrade' && targetRole ? targetRole : targetUser.role;
+              const nextStatus = input.decision === 'revoke' ? 'suspended' : targetUser.status;
+              if (
+                await wouldLeaveZeroActiveOrgAdmins(
+                  services,
+                  targetUser.userId,
+                  nextRole,
+                  nextStatus,
+                )
+              ) {
+                throw new AccessReviewDecisionAbortError(
+                  409,
+                  'LAST_ORG_ADMIN_PROTECTED',
+                  'Cannot demote or revoke the last active organization administrator',
+                  'last_org_admin_protected',
+                );
+              }
+            }
+
+            // Claim the access review item atomically (FOR UPDATE on campaign) BEFORE mutating the user
+            savedItem = await services.repo.decideAccessReviewItem(
+              campaign.reviewId,
+              item.itemId,
+              {
+                decision: input.decision,
+                newRole: targetRole,
+                reviewerEmail: actorEmail,
+                decisionNote,
+              },
+            );
+            if (!savedItem) {
+              throw new AccessReviewDecisionAbortError(
+                404,
+                'NOT_FOUND',
+                'Access review item not found',
+                'not_found',
+              );
+            }
+
+            if (input.decision === 'downgrade' && targetRole) {
+              const updatedUser = await services.repo.updateUser(targetUser.userId, {
+                role: targetRole,
+              });
+              await services.repo.bumpUserSessionVersion(targetUser.userId);
+              if (updatedUser) {
+                liveUserById.set(targetUser.userId, updatedUser);
+                postCommit = async () => {
+                  await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+                };
+              }
+            } else if (input.decision === 'revoke') {
+              const lifecycle = await offboardUserLifecycle({
+                repo: services.repo,
+                budgetEngine: services.budgetEngine,
+                litellmClient: services.litellmClient,
+                user: targetUser,
+                targetStatus: 'suspended',
+                statusSource: 'admin',
+                reason: 'access_review_revoked',
+                deferExternalSideEffects: true,
+                logger: req.log,
+              });
+              liveUserById.set(targetUser.userId, lifecycle.user);
+              itemRevokedKeys = lifecycle.revokedKeysCount;
+              itemRevokedDevices = lifecycle.revokedDevicesCount;
+              postCommit = () => lifecycle.flushExternalSideEffects();
+            }
+          });
         } catch (err) {
+          if (err instanceof AccessReviewDecisionAbortError) {
+            if (err.skipReason) {
+              skipped.push({ itemId: item.itemId, reason: err.skipReason });
+              continue;
+            }
+            return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+          }
           const conflictCode = (err as { code?: unknown })?.code;
           if (conflictCode === 'ACCESS_REVIEW_CLOSED') {
             return reply.code(409).send({
@@ -680,6 +743,16 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
             continue;
           }
           throw err;
+        }
+
+        if (postCommit) {
+          await (postCommit as () => Promise<void>)();
+        }
+        if (savedItem) {
+          updatedCount += 1;
+          revokedKeysCount += itemRevokedKeys;
+          revokedDevicesCount += itemRevokedDevices;
+          decidedItemIds.push((savedItem as AccessReviewItem).itemId);
         }
       }
 
@@ -773,7 +846,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         });
       }
 
-      if (auth.authUser && targetUser.userId === auth.authUser.userId) {
+      if (actorMatchesUserId(req, auth.authUser, targetUser.userId)) {
         return reply.code(403).send({
           error: 'Reviewers cannot decide their own access review item',
           code: 'FORBIDDEN_SELF_DECISION',
@@ -804,10 +877,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         }
       }
 
-      let appliedNewRole: UserRole | null = null;
-      let revokedKeysCount = 0;
-      let revokedDevicesCount = 0;
-
+      const appliedNewRole: UserRole | null = input.decision === 'downgrade' ? nextRole : null;
       if (input.decision === 'downgrade' && nextRole) {
         if (
           nextRole === 'org_admin' ||
@@ -821,101 +891,142 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
             code: 'INVALID_ROLE_DOWNGRADE',
           });
         }
-        if (
-          await wouldLeaveZeroActiveOrgAdmins(
-            services,
-            targetUser.userId,
-            nextRole,
-            targetUser.status,
-          )
-        ) {
-          return reply.code(409).send({
-            error:
-              'Cannot demote the last active organization administrator during access certification.',
-            code: 'LAST_ORG_ADMIN_PROTECTED',
-          });
-        }
-        const updatedUser = await services.repo.updateUser(targetUser.userId, {
-          role: nextRole,
-        });
-        await services.repo.bumpUserSessionVersion(targetUser.userId);
-        if (updatedUser) {
-          await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
-        }
-        appliedNewRole = nextRole;
-      } else if (input.decision === 'revoke') {
-        if (targetUser) {
-          if (
-            await wouldLeaveZeroActiveOrgAdmins(
-              services,
-              targetUser.userId,
-              targetUser.role,
-              'suspended',
-            )
-          ) {
-            return reply.code(409).send({
-              error:
-                'Cannot revoke the last active organization administrator during access certification.',
-              code: 'LAST_ORG_ADMIN_PROTECTED',
-            });
-          }
-
-          const suspended = await services.repo.updateUser(targetUser.userId, {
-            status: 'suspended',
-            statusSource: 'admin',
-          });
-          await services.repo.bumpUserSessionVersion(targetUser.userId);
-
-          const revokedDevices = await services.repo.revokeAllDevicesForUser(
-            targetUser.userId,
-            'access_review_revoked',
-          );
-          revokedDevicesCount = revokedDevices.length;
-
-          await services.budgetEngine.revokeUserInRedis(
-            targetUser.userId,
-            revokedDevices.map((d) => d.deviceId),
-          );
-          if (suspended) {
-            await services.budgetEngine.syncUserIdentityToRedis(suspended);
-          }
-
-          const revokedKeys = await services.repo.revokeAllUserKeys(
-            targetUser.userId,
-            'access_review_revoked',
-          );
-          revokedKeysCount = revokedKeys.length;
-          for (const k of revokedKeys) {
-            try {
-              await services.litellmClient.deleteKey(k.litellmKeyHash);
-            } catch (err) {
-              req.log.warn(
-                {
-                  userId: targetUser.userId,
-                  keyId: k.keyId,
-                  err: err instanceof Error ? err.message : String(err),
-                },
-                'Non-fatal LiteLLM /key/delete failure during access review revocation',
-              );
-            }
-          }
-        }
       }
 
       const actorEmail = resolveActorEmail(req, 'ops-admin');
       let decidedItem: AccessReviewItem | null = null;
+      let revokedKeysCount = 0;
+      let revokedDevicesCount = 0;
+      let postCommit: (() => Promise<void>) | null = null;
+
       try {
-        decidedItem = await services.repo.decideAccessReviewItem(
-          review.reviewId,
-          item.itemId,
-          {
-            decision: input.decision,
-            newRole: appliedNewRole,
-            reviewerEmail: actorEmail,
-            decisionNote: input.decisionNote ?? null,
-          },
-        );
+        await services.repo.withTransaction(async () => {
+          const liveTarget = await services.repo.getUser(item.userId);
+          if (!liveTarget) {
+            throw new AccessReviewDecisionAbortError(
+              404,
+              'NOT_FOUND',
+              `Target user '${item.userId}' for access review item '${item.itemId}' no longer exists`,
+            );
+          }
+          if (actorMatchesUserId(req, auth.authUser, liveTarget.userId)) {
+            throw new AccessReviewDecisionAbortError(
+              403,
+              'FORBIDDEN_SELF_DECISION',
+              'Reviewers cannot decide their own access review item',
+            );
+          }
+          if (auth.authUser?.role === 'bu_admin') {
+            if (liveTarget.buId !== auth.authUser.buId) {
+              throw new AccessReviewDecisionAbortError(
+                403,
+                'FORBIDDEN_BU_SCOPE',
+                'BU admins can only decide access review items within their own business unit',
+              );
+            }
+            if (isOrgWideRole(liveTarget.role)) {
+              throw new AccessReviewDecisionAbortError(
+                403,
+                'FORBIDDEN_ROLE_ESCALATION',
+                'BU admins cannot decide access review items for organization-wide roles',
+              );
+            }
+            if (nextRole && !isBuAdminAllowedRole(nextRole)) {
+              throw new AccessReviewDecisionAbortError(
+                403,
+                'FORBIDDEN_ROLE_ESCALATION',
+                'BU admins can only downgrade users to bu_admin, team_manager, or developer roles',
+              );
+            }
+          }
+          if (
+            input.decision === 'downgrade' &&
+            nextRole &&
+            (nextRole === 'org_admin' ||
+              ROLE_PRIVILEGE_RANK[nextRole] >= ROLE_PRIVILEGE_RANK[liveTarget.role])
+          ) {
+            throw new AccessReviewDecisionAbortError(
+              400,
+              'INVALID_ROLE_DOWNGRADE',
+              nextRole === 'org_admin'
+                ? 'Downgrade decision cannot assign the org_admin role'
+                : `Downgrade decision must assign a role with strictly lower privilege than '${liveTarget.role}'`,
+            );
+          }
+
+          if (liveTarget.role === 'org_admin' && input.decision !== 'certify') {
+            await services.repo.lockBudgetPolicyScope('org', liveTarget.orgId);
+            const resultingRole =
+              input.decision === 'downgrade' && nextRole ? nextRole : liveTarget.role;
+            const resultingStatus = input.decision === 'revoke' ? 'suspended' : liveTarget.status;
+            if (
+              await wouldLeaveZeroActiveOrgAdmins(
+                services,
+                liveTarget.userId,
+                resultingRole,
+                resultingStatus,
+              )
+            ) {
+              throw new AccessReviewDecisionAbortError(
+                409,
+                'LAST_ORG_ADMIN_PROTECTED',
+                input.decision === 'downgrade'
+                  ? 'Cannot demote the last active organization administrator during access certification.'
+                  : 'Cannot revoke the last active organization administrator during access certification.',
+              );
+            }
+          }
+
+          // Claim item atomically inside the transaction (FOR UPDATE on campaign) BEFORE mutating the user
+          decidedItem = await services.repo.decideAccessReviewItem(
+            review.reviewId,
+            item.itemId,
+            {
+              decision: input.decision,
+              newRole: appliedNewRole,
+              reviewerEmail: actorEmail,
+              decisionNote: input.decisionNote ?? null,
+            },
+          );
+          if (!decidedItem) {
+            throw new AccessReviewDecisionAbortError(
+              404,
+              'NOT_FOUND',
+              `Access review item '${item.itemId}' not found`,
+            );
+          }
+
+          if (input.decision === 'downgrade' && nextRole) {
+            const updatedUser = await services.repo.updateUser(liveTarget.userId, {
+              role: nextRole,
+            });
+            await services.repo.bumpUserSessionVersion(liveTarget.userId);
+            if (updatedUser) {
+              postCommit = async () => {
+                await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+              };
+            }
+          } else if (input.decision === 'revoke') {
+            const lifecycle = await offboardUserLifecycle({
+              repo: services.repo,
+              budgetEngine: services.budgetEngine,
+              litellmClient: services.litellmClient,
+              user: liveTarget,
+              targetStatus: 'suspended',
+              statusSource: 'admin',
+              reason: 'access_review_revoked',
+              deferExternalSideEffects: true,
+              logger: req.log,
+            });
+            revokedKeysCount = lifecycle.revokedKeysCount;
+            revokedDevicesCount = lifecycle.revokedDevicesCount;
+            postCommit = () => lifecycle.flushExternalSideEffects();
+          }
+        });
       } catch (err) {
+        if (err instanceof AccessReviewDecisionAbortError) {
+          return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+        }
         const conflictCode = (err as { code?: unknown })?.code;
         if (
           conflictCode === 'ACCESS_REVIEW_CLOSED' ||
@@ -929,12 +1040,17 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         throw err;
       }
 
+      if (postCommit) {
+        await (postCommit as () => Promise<void>)();
+      }
+
       if (!decidedItem) {
         return reply.code(404).send({
           error: `Access review item '${item.itemId}' not found`,
           code: 'NOT_FOUND',
         });
       }
+      const finalDecidedItem: AccessReviewItem = decidedItem;
 
       const updatedReviewRaw = await services.repo.getAccessReviewWithItems(review.reviewId);
       const updatedReview = updatedReviewRaw
@@ -944,7 +1060,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
       await recordAdminAudit(services, req, {
         action: 'access_review.item_decided',
         targetType: 'access_review_item',
-        targetId: decidedItem.itemId,
+        targetId: finalDecidedItem.itemId,
         buId: item.buId,
         summary: `Access review '${review.name}': ${input.decision} user '${item.userEmail}'${appliedNewRole ? ` -> ${appliedNewRole}` : ''}`,
         before: {
@@ -956,9 +1072,9 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
           reviewId: review.reviewId,
           userId: item.userId,
           userEmail: item.userEmail,
-          decision: decidedItem.decision,
-          newRole: decidedItem.newRole,
-          decisionNote: decidedItem.decisionNote,
+          decision: finalDecidedItem.decision,
+          newRole: finalDecidedItem.newRole,
+          decisionNote: finalDecidedItem.decisionNote,
           revokedKeysCount,
           revokedDevicesCount,
           campaignStatus: updatedReview?.status ?? review.status,
@@ -966,7 +1082,7 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
       });
 
       return reply.code(200).send({
-        item: decidedItem,
+        item: finalDecidedItem,
         review: updatedReview,
         revokedKeysCount,
         revokedDevicesCount,

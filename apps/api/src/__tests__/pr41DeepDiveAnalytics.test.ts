@@ -1496,7 +1496,7 @@ describe('PR #41 Stage 3 — Enriched Portal, Broker, Ops Health SLO & Internal 
     const ath = crypto.createHash('sha256').update(accessToken).digest('base64url');
     const dpopProof = await new SignJWT({
       htm: 'GET',
-      htu: 'http://localhost/api/v1/broker/me/usage',
+      htu: `${env.services.config.controlPlaneHost}/api/v1/broker/me/usage`,
       ath,
       jti: crypto.randomUUID(),
     })

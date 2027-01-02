@@ -1,5 +1,5 @@
-import type { UpdateUserInput, User, UserStatusSource } from '@agy/shared';
-import type { ControlPlaneRepository } from '../db/repository.js';
+import type { ServiceAccount, UpdateUserInput, User, UserStatusSource } from '@agy/shared';
+import type { ControlPlaneRepository, EnrolledDeviceRecord } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
 import type { LiteLlmClient } from './litellmClient.js';
 
@@ -14,6 +14,10 @@ export interface OffboardUserLifecycleParams {
   nowIso?: string;
   extraUserPatch?: UpdateUserInput & { lastIdpSyncAt?: string };
   skipUserUpdate?: boolean;
+  /** Optional active user ID to receive ownership of active service accounts owned by `user` instead of revoking them. */
+  reassignServiceAccountsToUserId?: string | null;
+  /** When true (e.g., inside an caller-managed outer transaction), skips running Redis/LiteLLM side effects until caller invokes `flushExternalSideEffects()`. */
+  deferExternalSideEffects?: boolean;
   logger?: {
     warn?: (objOrMsg: unknown, msg?: string) => void;
   };
@@ -29,7 +33,12 @@ export interface OffboardUserLifecycleResult {
   canceledTopupRequestsCount: number;
   enrollmentsInvalidated: number;
   ssoCodesInvalidated: number;
+  revokedServiceAccountsCount: number;
+  reassignedServiceAccountsCount: number;
+  removedSecondaryMembershipsCount: number;
+  outboxEnqueuedCount: number;
   litellmDeleteErrors: string[];
+  flushExternalSideEffects: () => Promise<void>;
 }
 
 /**
@@ -58,11 +67,14 @@ export async function offboardUserLifecycle(
     reason,
     extraUserPatch,
     skipUserUpdate = false,
+    reassignServiceAccountsToUserId,
+    deferExternalSideEffects = false,
     logger,
   } = params;
 
   const nowIso = params.nowIso ?? new Date().toISOString();
-  const cleanReason = reason.trim() || (targetStatus === 'offboarded' ? 'user_offboarded' : 'user_suspended');
+  const cleanReason =
+    reason.trim() || (targetStatus === 'offboarded' ? 'user_offboarded' : 'user_suspended');
   const nextOffboardedAt =
     targetStatus === 'offboarded' ? nowIso : (user.offboardedAt ?? null);
 
@@ -74,62 +86,111 @@ export async function offboardUserLifecycle(
     offboardedAt: nextOffboardedAt,
     offboardedReason: cleanReason,
   };
+  let revokedDevices: EnrolledDeviceRecord[] = [];
+  let revokedKeys: Awaited<ReturnType<ControlPlaneRepository['revokeAllUserKeys']>> = [];
+  let revokedAdminTokensCount = 0;
+  let canceledTopupRequestsCount = 0;
+  let invalidated = { enrollmentsInvalidated: 0, ssoCodesInvalidated: 0 };
+  let removedSecondaryMembershipsCount = 0;
+  const revokedServiceAccounts: ServiceAccount[] = [];
+  const reassignedServiceAccounts: ServiceAccount[] = [];
 
-  if (!skipUserUpdate) {
-    const saved = await repo.updateUser(user.userId, {
-      ...(extraUserPatch ?? {}),
-      status: targetStatus,
-      statusSource,
-      offboardedAt: nextOffboardedAt,
-      offboardedReason: cleanReason,
-    });
-    if (saved) {
-      updatedUser = saved;
-    }
-    await repo.bumpUserSessionVersion(user.userId);
-  }
-
-  const [
-    revokedDevices,
-    revokedKeys,
-    revokedAdminTokensCount,
-    canceledTopupRequestsCount,
-    invalidated,
-  ] = await Promise.all([
-    repo.revokeAllDevicesForUser(user.userId, cleanReason, nowIso),
-    repo.revokeAllUserKeys(user.userId, cleanReason, nowIso),
-    repo.revokeAllAdminApiTokensForUser(user.userId),
-    repo.cancelPendingTopUpRequestsForUser(user.userId, cleanReason),
-    repo.invalidatePendingEnrollmentsForUser(user.userId),
-  ]);
-
-  if (budgetEngine) {
-    await budgetEngine.revokeUserInRedis(
-      user.userId,
-      revokedDevices.map((d) => d.deviceId),
-    );
+  await repo.withTransaction(async () => {
     if (!skipUserUpdate) {
-      await budgetEngine.syncUserIdentityToRedis(updatedUser);
+      const saved = await repo.updateUser(user.userId, {
+        ...(extraUserPatch ?? {}),
+        status: targetStatus,
+        statusSource,
+        offboardedAt: nextOffboardedAt,
+        offboardedReason: cleanReason,
+      });
+      if (saved) {
+        updatedUser = saved;
+      }
+      await repo.bumpUserSessionVersion(user.userId);
     }
-  }
 
-  const litellmDeleteErrors: string[] = [];
-  if (litellmClient) {
-    for (const key of revokedKeys) {
-      try {
-        await litellmClient.deleteKey(key.litellmKeyHash);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        litellmDeleteErrors.push(`${key.keyId}: ${msg}`);
-        logger?.warn?.(
-          { userId: user.userId, keyId: key.keyId, err: msg },
-          'Non-fatal LiteLLM /key/delete failure during offboarding (DB & Redis revocation already enforced)',
-        );
+    revokedDevices = await repo.revokeAllDevicesForUser(user.userId, cleanReason, nowIso);
+    revokedKeys = await repo.revokeAllUserKeys(user.userId, cleanReason, nowIso);
+    revokedAdminTokensCount = await repo.revokeAllAdminApiTokensForUser(user.userId);
+    canceledTopupRequestsCount = await repo.cancelPendingTopUpRequestsForUser(
+      user.userId,
+      cleanReason,
+    );
+    invalidated = await repo.invalidatePendingEnrollmentsForUser(user.userId);
+
+    const memberships = await repo.listUserMemberships(user.userId);
+    for (const membership of memberships) {
+      if (membership.membershipType !== 'primary') {
+        const removed = await repo.removeUserSecondaryMembership(user.userId, membership.teamId);
+        if (removed.removed) {
+          removedSecondaryMembershipsCount += 1;
+        }
       }
     }
-  }
 
-  return {
+    const orgServiceAccounts = await repo.listServiceAccounts({ orgId: user.orgId });
+    const ownedActiveSas = orgServiceAccounts.filter(
+      (sa) => sa.ownerUserId === user.userId && sa.status === 'active',
+    );
+    if (ownedActiveSas.length > 0) {
+      const targetOwnerId = reassignServiceAccountsToUserId?.trim() || null;
+      let canReassign = false;
+      if (targetOwnerId && targetOwnerId !== user.userId) {
+        const targetOwner = await repo.getUser(targetOwnerId);
+        canReassign = Boolean(targetOwner && targetOwner.status === 'active');
+      }
+      for (const sa of ownedActiveSas) {
+        if (canReassign && targetOwnerId) {
+          const reassigned = await repo.updateServiceAccount(sa.saId, {
+            ownerUserId: targetOwnerId,
+          });
+          if (reassigned) {
+            reassignedServiceAccounts.push(reassigned);
+          }
+        } else {
+          const revokedSa = await repo.revokeServiceAccount(sa.saId);
+          if (revokedSa) {
+            revokedServiceAccounts.push(revokedSa);
+          }
+        }
+      }
+    }
+  });
+
+  const litellmDeleteErrors: string[] = [];
+  let outboxEnqueuedCount = 0;
+  let flushed = false;
+
+  const enqueueOutbox = async (
+    kind: string,
+    targetId: string,
+    payload: Record<string, unknown>,
+    errorMsg: string,
+  ): Promise<void> => {
+    if (typeof repo.enqueueRevocationOutbox !== 'function') return;
+    try {
+      await repo.enqueueRevocationOutbox({
+        kind,
+        targetId,
+        payload,
+        lastError: errorMsg.slice(0, 1_000),
+      });
+      outboxEnqueuedCount += 1;
+    } catch (enqueueErr) {
+      logger?.warn?.(
+        {
+          userId: user.userId,
+          kind,
+          targetId,
+          err: enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr),
+        },
+        'Failed to enqueue revocation_outbox retry entry during offboarding',
+      );
+    }
+  };
+
+  const result: OffboardUserLifecycleResult = {
     user: updatedUser,
     offboardedAt: updatedUser.offboardedAt ?? nextOffboardedAt,
     revokedAt: nowIso,
@@ -139,8 +200,129 @@ export async function offboardUserLifecycle(
     canceledTopupRequestsCount,
     enrollmentsInvalidated: invalidated.enrollmentsInvalidated,
     ssoCodesInvalidated: invalidated.ssoCodesInvalidated,
+    revokedServiceAccountsCount: revokedServiceAccounts.length,
+    reassignedServiceAccountsCount: reassignedServiceAccounts.length,
+    removedSecondaryMembershipsCount,
+    outboxEnqueuedCount: 0,
     litellmDeleteErrors,
+    flushExternalSideEffects: async () => {
+      if (flushed) return;
+      flushed = true;
+
+      if (budgetEngine) {
+        const deviceIds = revokedDevices.map((d) => d.deviceId);
+        const redisDown = budgetEngine.mode === 'redis' && !budgetEngine.redisConnected;
+        let userRedisFailed = redisDown;
+        let userRedisErr = redisDown ? 'Redis is not connected' : '';
+        try {
+          await budgetEngine.revokeUserInRedis(user.userId, deviceIds, undefined, {
+            throwOnError: true,
+          });
+        } catch (err) {
+          userRedisFailed = true;
+          userRedisErr = err instanceof Error ? err.message : String(err);
+          logger?.warn?.(
+            { userId: user.userId, err: userRedisErr },
+            'Redis user revocation failed during offboarding; enqueueing outbox retry',
+          );
+        }
+        try {
+          await budgetEngine.syncUserIdentityToRedis(updatedUser);
+        } catch (err) {
+          const syncErr = err instanceof Error ? err.message : String(err);
+          if (!userRedisFailed) {
+            userRedisFailed = true;
+            userRedisErr = syncErr;
+          }
+          logger?.warn?.(
+            { userId: user.userId, err: syncErr },
+            'Redis user identity sync failed during offboarding; enqueueing outbox retry',
+          );
+        }
+        if (userRedisFailed) {
+          await enqueueOutbox(
+            'redis_revoke_user',
+            user.userId,
+            { deviceIds, ttlSeconds: 3600 },
+            userRedisErr,
+          );
+        }
+
+        for (const revokedSa of revokedServiceAccounts) {
+          let saRedisFailed = budgetEngine.mode === 'redis' && !budgetEngine.redisConnected;
+          let saRedisErr = saRedisFailed ? 'Redis is not connected' : '';
+          try {
+            await budgetEngine.revokeServiceAccountInRedis(revokedSa.saId, undefined, {
+              throwOnError: true,
+            });
+          } catch (err) {
+            saRedisFailed = true;
+            saRedisErr = err instanceof Error ? err.message : String(err);
+          }
+          try {
+            await budgetEngine.syncServiceAccountIdentityToRedis(revokedSa);
+          } catch (err) {
+            if (!saRedisFailed) {
+              saRedisFailed = true;
+              saRedisErr = err instanceof Error ? err.message : String(err);
+            }
+          }
+          if (saRedisFailed) {
+            await enqueueOutbox(
+              'redis_revoke_service_account',
+              revokedSa.saId,
+              { ttlSeconds: 86_400 },
+              saRedisErr,
+            );
+          }
+        }
+      }
+
+      if (litellmClient) {
+        for (const key of revokedKeys) {
+          try {
+            await litellmClient.deleteKey(key.litellmKeyHash);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            litellmDeleteErrors.push(`${key.keyId}: ${msg}`);
+            logger?.warn?.(
+              { userId: user.userId, keyId: key.keyId, err: msg },
+              'Non-fatal LiteLLM /key/delete failure during offboarding; enqueueing outbox retry',
+            );
+            await enqueueOutbox(
+              'litellm_delete_key',
+              key.litellmKeyHash,
+              { keyId: key.keyId, userId: user.userId },
+              msg,
+            );
+          }
+        }
+        try {
+          await litellmClient.invalidateGatewayCache({ reloadRouter: false });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger?.warn?.(
+            { userId: user.userId, err: msg },
+            'Non-fatal gateway cache invalidation failure during offboarding; enqueueing outbox retry',
+          );
+          await enqueueOutbox(
+            'gateway_cache_invalidate',
+            user.userId,
+            { reloadRouter: false },
+            msg,
+          );
+        }
+      }
+
+      result.outboxEnqueuedCount = outboxEnqueuedCount;
+    },
   };
+
+  if (!deferExternalSideEffects) {
+    await result.flushExternalSideEffects();
+  }
+
+  return result;
 }
 
 export interface ReactivateUserLifecycleParams {

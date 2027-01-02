@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +40,11 @@ import {
   type FetchImpl,
 } from '../services/litellmClient.js';
 import { hashPassword, verifyPassword } from '../services/sessionAuth.js';
+
+const TEST_BROKER_SIGNING_KEY_PEM = crypto
+  .generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  .privateKey.export({ type: 'pkcs8', format: 'pem' })
+  .toString();
 
 const MANAGED_ENV_KEYS = [
   'DATABASE_URL',
@@ -662,6 +668,11 @@ describe('Production Hardening', () => {
       const { app } = await buildApp({
         nodeEnv: 'production',
         authMode: 'dev_open',
+        allowInsecureDevOpenInProd: true,
+        trustIapHeaders: true,
+        requireIapJwtAssertion: false,
+        sessionSecret: 'prod-hardening-cors-test-session-secret-012345',
+        brokerSigningPrivateKeyPem: TEST_BROKER_SIGNING_KEY_PEM,
         logLevel: 'silent',
         databaseUrl: '',
         sqlitePath: path.join(dir, 'prod.db'),
@@ -841,7 +852,7 @@ describe('Production Hardening', () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iap-portal-'));
       tempDirs.push(dir);
 
-      const { app } = await buildApp({
+      const { app, services } = await buildApp({
         nodeEnv: 'test',
         logLevel: 'silent',
         databaseUrl: '',
@@ -851,10 +862,12 @@ describe('Production Hardening', () => {
         trustIapHeaders: true,
         webDistDir: path.join(dir, 'no-web'),
       });
+      const defaultTeam = (await services.repo.listTeams()).find((t) => t.active)!;
+      await services.repo.upsertIdpConfig({ defaultTeamId: defaultTeam.teamId });
 
       try {
         const iapHeaders = {
-          'x-goog-authenticated-user-email': 'accounts.google.com:New.Tester@Google.com',
+          'x-goog-authenticated-user-email': 'accounts.google.com:New.Tester@acme-fin.internal',
           'x-goog-authenticated-user-id': 'accounts.google.com:109876543210',
         };
 
@@ -868,9 +881,9 @@ describe('Production Hardening', () => {
         const whoBefore = whoBeforeRes.json();
         expect(whoBefore.authenticated).toBe(true);
         expect(whoBefore.authSource).toBe('iap');
-        expect(whoBefore.email).toBe('new.tester@google.com');
+        expect(whoBefore.email).toBe('new.tester@acme-fin.internal');
         expect(whoBefore.user).toBeNull();
-        expect(typeof whoBefore.defaultTeamId).toBe('string');
+        expect(whoBefore.defaultTeamId).toBe(defaultTeam.teamId);
 
         // 2. Self-enroll ignores spoofed email in body and binds strictly to IAP email
         const enrollRes = await app.inject({
@@ -885,7 +898,7 @@ describe('Production Hardening', () => {
         expect(enrollRes.statusCode).toBe(201);
         const enrolled = enrollRes.json();
         expect(enrolled.created).toBe(true);
-        expect(enrolled.user.email).toBe('new.tester@google.com');
+        expect(enrolled.user.email).toBe('new.tester@acme-fin.internal');
         expect(enrolled.user.displayName).toBe('New IAP Tester');
         expect(enrolled.user.role).toBe('developer');
         expect(enrolled.user.status).toBe('active');
@@ -906,7 +919,7 @@ describe('Production Hardening', () => {
         const repeated = repeatRes.json();
         expect(repeated.created).toBe(false);
         expect(repeated.user.userId).toBe(enrolled.user.userId);
-        expect(repeated.user.email).toBe('new.tester@google.com');
+        expect(repeated.user.email).toBe('new.tester@acme-fin.internal');
 
         // 4. After enrollment: whoami returns registered user record
         const whoAfterRes = await app.inject({
@@ -1151,6 +1164,12 @@ describe('Production Hardening', () => {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
+        }
+        if ((!init?.method || init.method.toUpperCase() === 'GET') && url.includes('/tables/')) {
+          return new Response(
+            JSON.stringify({ tableReference: {}, numRows: '1', type: 'TABLE' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
         }
         const body = JSON.parse(String(init?.body ?? '{}')) as { query: string; queryParameters?: unknown[] };
         executedSqls.push(body.query);
@@ -3000,9 +3019,11 @@ describe('Production Hardening', () => {
         idpProvider: 'gcp_cloud_identity',
         seedMode: 'bootstrap',
         trustIapHeaders: true,
+        requireIapJwtAssertion: false,
         bootstrapAdminEmail: adminEmail,
         oidcAllowedServiceAccounts: [syncSa],
         sessionSecret: 'test-session-secret-0123456789abcdef',
+        brokerSigningPrivateKeyPem: TEST_BROKER_SIGNING_KEY_PEM,
         webDistDir: path.join(dir, 'no-web'),
       });
 
@@ -3458,9 +3479,12 @@ describe('Production Hardening', () => {
           seedMode: 'bootstrap',
           authMode: 'gcp_identity',
           trustIapHeaders: true,
+          requireIapJwtAssertion: false,
+          controlPlaneHost: 'https://ai-portal.corp.internal',
           enableGatewaySimulator: false,
           bootstrapAdminEmail: 'admin@company.example.com',
           sessionSecret: 'test-session-secret-for-prod-sim-12345',
+          brokerSigningPrivateKeyPem: TEST_BROKER_SIGNING_KEY_PEM,
           webDistDir: path.join(dir, 'no-web'),
         },
         { litellmClient },
@@ -3480,9 +3504,11 @@ describe('Production Hardening', () => {
 
         const adminHeaders = {
           'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com',
+          origin: 'https://ai-portal.corp.internal',
         };
         const devHeaders = {
           'x-goog-authenticated-user-email': 'accounts.google.com:dev@company.example.com',
+          origin: 'https://ai-portal.corp.internal',
         };
 
         // 1. Authenticated org_admin runs REAL live gateway test via POST /api/v1/gateway/simulate

@@ -1005,11 +1005,24 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(bootReuseRes.statusCode).toBe(409);
     expect(bootReuseRes.json().code).toBe('BOOTSTRAP_CODE_CONSUMED');
 
-    // 6. Browser SSO redirect sets signed agy_session cookie and redirects with zero second login
+    // 6. Legacy GET /api/v1/auth/partner/sso?assertion= is removed (410); use POST handoff instead
     const ssoAssertion = await signAssertion({ jti: 'thaid-sso-jti-003' });
-    const ssoRes = await built.app.inject({
+    const legacyGetSsoRes = await built.app.inject({
       method: 'GET',
       url: `/api/v1/auth/partner/sso?partnerId=thaid-portal&assertion=${encodeURIComponent(ssoAssertion)}&enrollmentId=enr-demo-1234`,
+    });
+    expect(legacyGetSsoRes.statusCode).toBe(410);
+    expect(legacyGetSsoRes.json().code).toBe('DEPRECATED_GET_ASSERTION');
+
+    // Browser SSO via POST sets signed agy_session cookie and redirects with zero second login
+    const ssoRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/partner/sso',
+      payload: {
+        partnerId: 'thaid-portal',
+        assertion: ssoAssertion,
+        enrollmentId: 'enr-demo-1234',
+      },
     });
     expect(ssoRes.statusCode).toBe(302);
     expect(ssoRes.headers.location).toBe('/?mode=approve-device&enrollmentId=enr-demo-1234');
@@ -1018,8 +1031,9 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
 
     // Replaying SSO assertion jti is blocked
     const ssoReplay = await built.app.inject({
-      method: 'GET',
-      url: `/api/v1/auth/partner/sso?partnerId=thaid-portal&assertion=${encodeURIComponent(ssoAssertion)}`,
+      method: 'POST',
+      url: '/api/v1/auth/partner/sso',
+      payload: { partnerId: 'thaid-portal', assertion: ssoAssertion },
     });
     expect(ssoReplay.statusCode).toBe(401);
     expect(ssoReplay.json().code).toBe('ASSERTION_REPLAYED');
@@ -1053,8 +1067,9 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       .sign(new TextEncoder().encode('partner-hmac-super-secret-key-32bytes-ok'));
 
     const hmacSsoRes = await built.app.inject({
-      method: 'GET',
-      url: `/api/v1/auth/partner/sso?assertion=${encodeURIComponent(hmacJwt)}`,
+      method: 'POST',
+      url: '/api/v1/auth/partner/sso',
+      payload: { assertion: hmacJwt },
     });
     expect(hmacSsoRes.statusCode).toBe(302);
     expect(hmacSsoRes.headers.location).toBe('/?mode=portal');
@@ -1145,6 +1160,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       sub: 'thaid-oidc-sub-1',
       nonce: nonce1,
       email: 'citizen1@example.com',
+      email_verified: true,
       name: 'Kanya Thai',
       pid: '3100500999888',
     };
@@ -1172,6 +1188,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       sub: 'thaid-oidc-sub-second-account',
       nonce: nonce2,
       email: 'citizen1-duplicate@example.com',
+      email_verified: true,
       name: 'Kanya Duplicate',
       pid: '3100500999888',
     };

@@ -15,6 +15,7 @@ import {
   type ResolveSecretOptions,
   type ResolvedSecretResult,
 } from './secretManager.js';
+import { safeFetchPublicHttps } from './ssrfGuard.js';
 
 const CLOUD_IDENTITY_BASE_URL = 'https://cloudidentity.googleapis.com/v1';
 const CLOUD_IDENTITY_SCOPE =
@@ -43,6 +44,7 @@ const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
 export type IdpDirectoryConfig = IdpConfig & {
   clientSecretRef?: string | null;
   directoryApiMode?: string | null;
+  isPrimary?: boolean;
 };
 
 export type ResolvedIdpClientSecret = ResolvedSecretResult;
@@ -337,8 +339,8 @@ export class IdpDirectorySyncService {
     string,
     { token: string; expiresAtMs: number }
   >();
-  private readonly sourceSecretRefRegistry = new Map<string, string>();
-  private readonly secondarySourceKeys = new Set<string>();
+  private sourceSecretRefRegistry = new Map<string, string>();
+  private secondarySourceKeys = new Set<string>();
 
   constructor(
     private readonly config: Pick<
@@ -370,10 +372,17 @@ export class IdpDirectorySyncService {
     timeoutMs = API_TIMEOUT_MS,
   ): Promise<Response> {
     for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
-      const res = await this.fetchImpl(url, {
-        ...init,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const res = this.hasCustomFetch
+        ? await this.fetchImpl(url, {
+            ...init,
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+          })
+        : await safeFetchPublicHttps(url, init, {
+            timeoutMs,
+            maxBytes: 10 * 1024 * 1024,
+            label: 'IdP directory API URL',
+          });
       if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === MAX_TRANSIENT_RETRIES) {
         return res;
       }
@@ -396,25 +405,26 @@ export class IdpDirectorySyncService {
    * automatically inherit each source's Secret Manager / env var secret reference.
    */
   public registerSourceSecretRefs(sources: IdpSourceConfig[]): void {
-    this.sourceSecretRefRegistry.clear();
-    this.secondarySourceKeys.clear();
+    // Build fresh maps and swap atomically so concurrent lookups never observe a cleared map.
+    const nextRefs = new Map<string, string>();
+    const nextSecondary = new Set<string>();
     for (const src of sources) {
       if (!src.isPrimary) {
         if (src.provider === 'entra_id') {
           if (src.entraTenantId.trim() && src.entraClientId.trim()) {
-            this.secondarySourceKeys.add(
+            nextSecondary.add(
               `entra_id:${src.entraTenantId.trim().toLowerCase()}:${src.entraClientId.trim().toLowerCase()}`,
             );
           } else if (src.entraTenantId.trim()) {
-            this.secondarySourceKeys.add(`entra_id:tenant:${src.entraTenantId.trim().toLowerCase()}`);
+            nextSecondary.add(`entra_id:tenant:${src.entraTenantId.trim().toLowerCase()}`);
           }
         } else if (src.provider === 'generic_oidc') {
           if (src.oidcIssuerUrl.trim() && src.oidcClientId.trim()) {
-            this.secondarySourceKeys.add(
+            nextSecondary.add(
               `generic_oidc:${src.oidcIssuerUrl.trim().toLowerCase()}:${src.oidcClientId.trim().toLowerCase()}`,
             );
           } else if (src.oidcIssuerUrl.trim()) {
-            this.secondarySourceKeys.add(
+            nextSecondary.add(
               `generic_oidc:issuer:${src.oidcIssuerUrl.trim().toLowerCase()}`,
             );
           }
@@ -424,35 +434,40 @@ export class IdpDirectorySyncService {
       if (!ref) continue;
       if (src.provider === 'entra_id') {
         if (src.entraTenantId.trim() && src.entraClientId.trim()) {
-          this.sourceSecretRefRegistry.set(
+          nextRefs.set(
             `entra_id:${src.entraTenantId.trim().toLowerCase()}:${src.entraClientId.trim().toLowerCase()}`,
             ref,
           );
         }
         if (src.entraTenantId.trim()) {
-          this.sourceSecretRefRegistry.set(
+          nextRefs.set(
             `entra_id:tenant:${src.entraTenantId.trim().toLowerCase()}`,
             ref,
           );
         }
       } else if (src.provider === 'generic_oidc') {
         if (src.oidcIssuerUrl.trim() && src.oidcClientId.trim()) {
-          this.sourceSecretRefRegistry.set(
+          nextRefs.set(
             `generic_oidc:${src.oidcIssuerUrl.trim().toLowerCase()}:${src.oidcClientId.trim().toLowerCase()}`,
             ref,
           );
         }
         if (src.oidcIssuerUrl.trim()) {
-          this.sourceSecretRefRegistry.set(
+          nextRefs.set(
             `generic_oidc:issuer:${src.oidcIssuerUrl.trim().toLowerCase()}`,
             ref,
           );
         }
       }
     }
+    this.sourceSecretRefRegistry = nextRefs;
+    this.secondarySourceKeys = nextSecondary;
   }
 
   private isPrimarySourceForConfig(idpConfig: IdpDirectoryConfig): boolean {
+    if (typeof idpConfig.isPrimary === 'boolean') {
+      return idpConfig.isPrimary;
+    }
     if (idpConfig.activeProvider === 'entra_id') {
       const tenant = idpConfig.entraTenantId.trim().toLowerCase();
       const client = idpConfig.entraClientId.trim().toLowerCase();
@@ -622,7 +637,12 @@ export class IdpDirectorySyncService {
    */
   private async fetchGoogleSuspendedUserEmails(
     customerId: string,
-  ): Promise<{ ok: boolean; suspendedEmails: Set<string>; warning: string | null }> {
+  ): Promise<{
+    ok: boolean;
+    suspendedEmails: Set<string>;
+    truncated: boolean;
+    warning: string | null;
+  }> {
     const suspendedEmails = new Set<string>();
     let token: string;
     try {
@@ -631,71 +651,88 @@ export class IdpDirectorySyncService {
       return {
         ok: false,
         suspendedEmails,
+        truncated: false,
         warning:
           'Google Admin SDK Directory suspended-user check skipped (SA lacks admin.directory.user.readonly scope); continuing with Cloud Identity group memberships.',
       };
     }
 
-    let pageToken = '';
+    let truncated = false;
     try {
-      for (let page = 0; page < 20; page += 1) {
-        const url = new URL(`${ADMIN_DIRECTORY_BASE_URL}/users`);
-        url.searchParams.set('customer', customerId);
-        url.searchParams.set('query', 'isSuspended=true');
-        url.searchParams.set('projection', 'basic');
-        url.searchParams.set('maxResults', '500');
-        if (pageToken) {
-          url.searchParams.set('pageToken', pageToken);
-        }
+      for (const filterQuery of ['isSuspended=true', 'isArchived=true'] as const) {
+        let pageToken = '';
+        for (let page = 0; page < MAX_MEMBERSHIP_PAGES; page += 1) {
+          const url = new URL(`${ADMIN_DIRECTORY_BASE_URL}/users`);
+          url.searchParams.set('customer', customerId);
+          url.searchParams.set('query', filterQuery);
+          url.searchParams.set('projection', 'basic');
+          url.searchParams.set('maxResults', '500');
+          if (pageToken) {
+            url.searchParams.set('pageToken', pageToken);
+          }
 
-        const res = await this.fetchWithRetry(url.toString(), {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.status === 401 || res.status === 403 || res.status === 404) {
-          return {
-            ok: false,
-            suspendedEmails: new Set<string>(),
-            warning:
-              `Google Admin SDK Directory suspended-user lookup unavailable (HTTP ${res.status}; ` +
-              `grant admin.directory.user.readonly / User Management Reader to detect suspended Workspace users while still in groups).`,
-          };
-        }
-        if (!res.ok) {
-          return {
-            ok: false,
-            suspendedEmails: new Set<string>(),
-            warning: `Google Admin SDK Directory suspended-user lookup returned HTTP ${res.status}; continuing with group memberships.`,
-          };
-        }
+          const res = await this.fetchWithRetry(url.toString(), {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            return {
+              ok: false,
+              suspendedEmails: new Set<string>(),
+              truncated: false,
+              warning:
+                `Google Admin SDK Directory suspended-user lookup unavailable (HTTP ${res.status}; ` +
+                `grant admin.directory.user.readonly / User Management Reader to detect suspended Workspace users while still in groups).`,
+            };
+          }
+          if (!res.ok) {
+            return {
+              ok: false,
+              suspendedEmails: new Set<string>(),
+              truncated: false,
+              warning: `Google Admin SDK Directory suspended-user lookup returned HTTP ${res.status}; continuing with group memberships.`,
+            };
+          }
 
-        const body = (await res.json()) as {
-          users?: AdminDirectoryUserDoc[];
-          nextPageToken?: string;
-        };
-        for (const u of body.users ?? []) {
-          if (u.suspended === true || u.archived === true) {
-            const primary = u.primaryEmail?.trim().toLowerCase();
-            if (primary && primary.includes('@')) {
-              suspendedEmails.add(primary);
-            }
-            for (const alias of u.emails ?? []) {
-              const addr = alias.address?.trim().toLowerCase();
-              if (addr && addr.includes('@')) {
-                suspendedEmails.add(addr);
+          const body = (await res.json()) as {
+            users?: AdminDirectoryUserDoc[];
+            nextPageToken?: string;
+          };
+          for (const u of body.users ?? []) {
+            if (u.suspended === true || u.archived === true) {
+              const primary = u.primaryEmail?.trim().toLowerCase();
+              if (primary && primary.includes('@')) {
+                suspendedEmails.add(primary);
+              }
+              for (const alias of u.emails ?? []) {
+                const addr = alias.address?.trim().toLowerCase();
+                if (addr && addr.includes('@')) {
+                  suspendedEmails.add(addr);
+                }
               }
             }
           }
-        }
 
-        pageToken = body.nextPageToken?.trim() || '';
-        if (!pageToken) break;
+          pageToken = body.nextPageToken?.trim() || '';
+          if (!pageToken) break;
+        }
+        if (pageToken) {
+          truncated = true;
+        }
       }
-      return { ok: true, suspendedEmails, warning: null };
+      return {
+        ok: true,
+        suspendedEmails,
+        truncated,
+        warning: truncated
+          ? `Google Admin SDK Directory suspended/archived-user lookup exceeded the ${MAX_MEMBERSHIP_PAGES * 500}-user pagination cap; some suspensions may be incomplete and auto-offboarding was paused for safety.`
+          : null,
+      };
     } catch (err) {
       return {
         ok: false,
         suspendedEmails: new Set<string>(),
+        truncated: false,
         warning:
           `Google Admin SDK Directory suspended-user check unavailable (${err instanceof Error ? err.message : 'network error'}); ` +
           `continuing with Cloud Identity group memberships.`,
@@ -2134,7 +2171,7 @@ export class IdpDirectorySyncService {
               memberByEmail.set(email, {
                 email,
                 displayName: m.displayName?.trim() || deriveDisplayNameFromEmail(email),
-                idpSubject: m.name?.trim() || m.member?.trim() || `gcp:${email}`,
+                idpSubject: m.member?.trim() || m.name?.trim() || `gcp:${email}`,
                 accountEnabled: true,
                 groupIds: Array.from(new Set(groupTags)),
               });
@@ -2215,7 +2252,7 @@ export class IdpDirectorySyncService {
       };
     }
 
-    // ACC-02: Optional Admin SDK Directory check to flag suspended Workspace accounts as accountEnabled=false
+    // ACC-02: Optional Admin SDK Directory check to flag suspended/archived Workspace accounts as accountEnabled=false
     if (memberByEmail.size > 0) {
       const suspendedCheck = await this.fetchGoogleSuspendedUserEmails(customerId);
       if (suspendedCheck.ok) {
@@ -2224,7 +2261,11 @@ export class IdpDirectorySyncService {
             member.accountEnabled = false;
           }
         }
-      } else if (suspendedCheck.warning) {
+        if (suspendedCheck.truncated) {
+          truncated = true;
+        }
+      }
+      if (suspendedCheck.warning) {
         groupWarnings.push(suspendedCheck.warning);
       }
     }
@@ -2494,11 +2535,25 @@ export class IdpDirectorySyncService {
           url.searchParams.set('pageToken', pageToken);
         }
 
-        const res = await this.fetchImpl(url.toString(), {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
-        });
+        const res = this.hasCustomFetch
+          ? await this.fetchImpl(url.toString(), {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${token}` },
+              redirect: 'error',
+              signal: AbortSignal.timeout(API_TIMEOUT_MS),
+            })
+          : await safeFetchPublicHttps(
+              url.toString(),
+              {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${token}` },
+              },
+              {
+                timeoutMs: API_TIMEOUT_MS,
+                maxBytes: 1024 * 1024,
+                label: 'Cloud Identity searchDirectGroups URL',
+              },
+            );
         if (!res.ok) {
           return {
             syncMode: 'jit_claims_only',

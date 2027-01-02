@@ -7,7 +7,11 @@
  * integer micro-USD charges ($1.00 = 1,000,000 micro-USD).
  */
 
-import { NO_DOWNGRADE_SENTINEL } from './memberAllowance.js';
+import {
+  DEFAULT_USER_DAILY_USD_LIMIT,
+  DEFAULT_USER_MONTHLY_USD_LIMIT,
+  NO_DOWNGRADE_SENTINEL,
+} from './memberAllowance.js';
 import type {
   ActivityEngagementSummary,
   ActivityHeatmapDay,
@@ -418,8 +422,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
   allowedPrivateEndpointHosts: [],
-  defaultUserMonthlyUsdLimit: 100,
-  defaultUserDailyUsdLimit: 25,
+  defaultUserMonthlyUsdLimit: DEFAULT_USER_MONTHLY_USD_LIMIT,
+  defaultUserDailyUsdLimit: DEFAULT_USER_DAILY_USD_LIMIT,
   seatBenchmarkUsdPerUser: 30,
   cacheTargetPct: 70,
   runawayHourlyUsdThreshold: DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD,

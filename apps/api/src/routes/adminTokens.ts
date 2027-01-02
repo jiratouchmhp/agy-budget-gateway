@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AdminApiTokenStatusSchema,
   CreateAdminApiTokenInputSchema,
+  MAX_PAT_TTL_DAYS,
   type AdminApiToken,
   type User,
   type UserRole,
@@ -113,22 +114,24 @@ export function parsePatScope(rawScope: string): ParsedPatScope | null {
   let domain = '';
   let access: 'read' | 'write' | '*' = 'read';
   const sepIdx = scope.search(/[:_-]/);
-  if (sepIdx > 0) {
-    const left = scope.slice(0, sepIdx);
-    const right = scope.slice(sepIdx + 1);
-    if (left === 'read' || left === 'write') {
-      access = left;
-      domain = right;
-    } else if (right === 'read' || right === 'write' || right === '*') {
-      domain = left;
-      access = right;
-    } else {
-      domain = left;
-      access = '*';
-    }
+  if (sepIdx <= 0 || sepIdx === scope.length - 1) {
+    // Fail closed: require an explicit action prefix/suffix (no bare domain widening).
+    return null;
+  }
+  const left = scope.slice(0, sepIdx);
+  const right = scope.slice(sepIdx + 1);
+  const VALID_DOMAIN_RE = /^[a-z0-9_]+$/;
+  if (left === 'read' || left === 'write') {
+    if (!VALID_DOMAIN_RE.test(right)) return null;
+    access = left;
+    domain = right;
+  } else if (right === 'read' || right === 'write' || right === '*') {
+    if (!VALID_DOMAIN_RE.test(left)) return null;
+    domain = left;
+    access = right;
   } else {
-    domain = scope;
-    access = '*';
+    // Fail closed: reject unknown scope suffixes instead of widening to '*'.
+    return null;
   }
 
   if (domain === 'admin' || domain === '*') {
@@ -158,17 +161,13 @@ function isParsedScopeCovered(requested: ParsedPatScope, caller: ParsedPatScope)
 
 /**
  * Returns true when `requestedScopes` does not widen past `callerScopes`.
- * An empty `callerScopes` array inherits the caller's RBAC role without domain narrowing;
- * a non-empty `callerScopes` array requires a non-empty subset of equal or narrower scopes.
+ * Fails closed on empty caller or requested scopes so un-scoped PATs never inherit wildcards.
  */
 export function arePatScopesWithinCaller(
   requestedScopes: readonly string[],
   callerScopes: readonly string[],
 ): boolean {
-  if (callerScopes.length === 0) {
-    return true;
-  }
-  if (requestedScopes.length === 0) {
+  if (callerScopes.length === 0 || requestedScopes.length === 0) {
     return false;
   }
   const parsedCaller = callerScopes
@@ -341,6 +340,13 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
+    if (auth.authUser?.userId.startsWith('sa:') && services.config.authMode !== 'dev_open') {
+      return reply.code(403).send({
+        error: 'Service accounts cannot mint personal admin API tokens',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
     const requestedScopes = input.scopes ?? [];
     if (req.authContext?.authType === 'api_token') {
       const callerRole = req.authContext.role ?? auth.authUser?.role;
@@ -371,18 +377,70 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
+    if (requestedScopes.length === 0) {
+      return reply.code(400).send({
+        error:
+          "At least one explicit scope is required for an API token (e.g. 'budgets:read', 'admin:*')",
+        code: 'INVALID_SCOPE',
+      });
+    }
+    for (const rawScope of requestedScopes) {
+      if (!parsePatScope(rawScope)) {
+        return reply.code(400).send({
+          error: `Invalid or unsupported API token scope '${rawScope}'`,
+          code: 'INVALID_SCOPE',
+        });
+      }
+    }
+
+    const nowMs = Date.now();
+    const maxExpiresAtMs = nowMs + MAX_PAT_TTL_DAYS * 86_400_000;
     let expiresAt: string | null = null;
     if (input.expiresAt) {
       const parsedMs = Date.parse(input.expiresAt);
-      if (!Number.isFinite(parsedMs) || parsedMs <= Date.now()) {
+      if (!Number.isFinite(parsedMs) || parsedMs <= nowMs) {
         return reply.code(400).send({
           error: 'expiresAt must be a valid future ISO timestamp',
           code: 'INVALID_EXPIRY',
         });
       }
+      if (parsedMs > maxExpiresAtMs) {
+        return reply.code(400).send({
+          error: `expiresAt cannot exceed ${MAX_PAT_TTL_DAYS} days from now`,
+          code: 'INVALID_EXPIRY',
+        });
+      }
       expiresAt = new Date(parsedMs).toISOString();
     } else if (typeof input.expiresInDays === 'number' && input.expiresInDays > 0) {
-      expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000).toISOString();
+      if (input.expiresInDays > MAX_PAT_TTL_DAYS) {
+        return reply.code(400).send({
+          error: `expiresInDays cannot exceed ${MAX_PAT_TTL_DAYS} days`,
+          code: 'INVALID_EXPIRY',
+        });
+      }
+      expiresAt = new Date(nowMs + input.expiresInDays * 86_400_000).toISOString();
+    } else {
+      return reply.code(400).send({
+        error: `An explicit expiration (expiresInDays or expiresAt, max ${MAX_PAT_TTL_DAYS} days) is required; non-expiring API tokens are not allowed`,
+        code: 'INVALID_EXPIRY',
+      });
+    }
+
+    if (req.authContext?.authType === 'api_token') {
+      let callerExpiresAt = req.authContext.tokenExpiresAt ?? null;
+      if (!callerExpiresAt && req.authContext.tokenId) {
+        const callerToken = await services.repo.getAdminApiTokenById(req.authContext.tokenId);
+        callerExpiresAt = callerToken?.expiresAt ?? null;
+      }
+      if (callerExpiresAt) {
+        const callerExpMs = Date.parse(callerExpiresAt);
+        if (Number.isFinite(callerExpMs) && Date.parse(expiresAt) > callerExpMs) {
+          return reply.code(403).send({
+            error: 'An API token cannot mint a new token with an expiration later than its own',
+            code: 'FORBIDDEN_EXPIRY_EXTENSION',
+          });
+        }
+      }
     }
 
     const rawToken = `${ADMIN_API_TOKEN_PREFIX}${crypto.randomBytes(16).toString('hex')}`;
@@ -448,11 +506,19 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
         });
       }
 
-      if (auth.authUser?.role === 'bu_admin' && existing.buId !== auth.authUser.buId) {
-        return reply.code(403).send({
-          error: 'BU admins can only revoke API tokens within their own business unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
+      if (auth.authUser?.role === 'bu_admin') {
+        if (existing.role === 'org_admin' || !BU_ADMIN_ALLOWED_TOKEN_ROLES.has(existing.role)) {
+          return reply.code(403).send({
+            error: 'BU admins cannot revoke org_admin or organization-wide API tokens',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+        if (existing.buId !== auth.authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only revoke API tokens within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
       }
 
       const revoked = await services.repo.revokeAdminApiToken(tokenId);

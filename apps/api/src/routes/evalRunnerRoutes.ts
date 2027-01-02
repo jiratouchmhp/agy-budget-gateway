@@ -30,8 +30,13 @@ import {
   revokeTrialKeys,
 } from '../services/evalRunner.js';
 import { DIFF_STORAGE_LIMIT, hasUsableSavedDiff, lostChanges, markCutOff } from '../services/evalDiff.js';
-import { scoreAttempt } from '../services/evalScoring.js';
+import {
+  isPythonEvalLanguage,
+  normalizePlainTestCode,
+  scoreAttempt,
+} from '../services/evalScoring.js';
 import { hideAllKeys, hideSecrets, redactDiffForStorage } from '../services/evalSecrets.js';
+import { isUnsafeInProcessEvalVmAllowed } from '../services/evalVerifiers.js';
 import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
 import { parseOrReply, type AppServices } from './context.js';
 import {
@@ -202,6 +207,15 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       return giveBack(trial, input.workerId, 'model_unavailable', 'This model is turned off.');
     }
 
+    const setting = { modelId: trial.modelId, effort: trial.effort };
+    const perAttemptCap = computeTrialAttemptBudget(setting, catalog).perAttemptBudgetUsd;
+    const remainingBudgetUsd = claim.remainingBudgetUsd ?? run.maxBudgetUsd;
+    const clampedBudgetUsd = Math.min(run.maxBudgetUsd, perAttemptCap, remainingBudgetUsd);
+    const maxAttemptBudgetUsd = Math.max(
+      0.01,
+      Math.floor((clampedBudgetUsd + 1e-9) * 100) / 100,
+    );
+
     let apiKey: string | null = null;
     let savedDiff: string | null = null;
     if (isRecheck) {
@@ -211,7 +225,10 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       savedDiff = trial.finalDiff;
     } else {
       try {
-        apiKey = await issueTrialKey(services, user!, trial.trialId);
+        apiKey = await issueTrialKey(services, user!, trial.trialId, {
+          maxBudgetUsd: maxAttemptBudgetUsd,
+          models: [trial.modelId],
+        });
       } catch (err) {
         app.log.error(
           `Evaluation key for ${trial.trialId} failed: ${hideSecrets(err instanceof Error ? err.message : String(err))}`,
@@ -230,14 +247,31 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
-    const setting = { modelId: trial.modelId, effort: trial.effort };
-    const perAttemptCap = computeTrialAttemptBudget(setting, catalog).perAttemptBudgetUsd;
-    const remainingBudgetUsd = claim.remainingBudgetUsd ?? run.maxBudgetUsd;
-    const clampedBudgetUsd = Math.min(run.maxBudgetUsd, perAttemptCap, remainingBudgetUsd);
-    const maxAttemptBudgetUsd = Math.max(
-      0.01,
-      Math.floor((clampedBudgetUsd + 1e-9) * 100) / 100,
-    );
+    // Permanent API-01 routing: when in-process VM execution is disabled (always in production),
+    // materialize legacy inline JS/TS `testCode` as a hidden test file for the isolated runner
+    // with `testRunner: 'node'` instead of expecting the API server to execute `node:vm`.
+    let claimedHiddenTests = evalCase.hiddenTests;
+    let claimedTestRunner = evalCase.testRunner;
+    if (
+      !isUnsafeInProcessEvalVmAllowed() &&
+      claimedHiddenTests.length === 0 &&
+      Boolean(evalCase.testCode?.trim()) &&
+      !isPythonEvalLanguage(evalCase.language) &&
+      evalCase.executionMode !== 'single_shot'
+    ) {
+      const filePath = '__eval_legacy_tests__.test.ts';
+      const normalized = normalizePlainTestCode(evalCase.testCode, {
+        language: evalCase.language,
+        filePath,
+        target: 'node_test',
+        workspaceFiles: evalCase.workspaceFiles,
+      });
+      if (normalized) {
+        claimedHiddenTests = [{ path: filePath, content: normalized }];
+        claimedTestRunner = 'node';
+      }
+    }
+
     return {
       trial: {
         trialId: trial.trialId,
@@ -249,8 +283,8 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
           title: evalCase.title,
           prompt: buildPrompt(evalCase),
           files: evalCase.workspaceFiles,
-          hiddenTests: evalCase.hiddenTests,
-          testRunner: evalCase.testRunner,
+          hiddenTests: claimedHiddenTests,
+          testRunner: claimedTestRunner,
         },
         apiKey,
         savedDiff,
@@ -277,7 +311,10 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (!(await authorize(req, reply))) return reply;
     const input = parseOrReply(EvalRunnerHeartbeatInputSchema, req.body, reply);
     if (!input) return reply;
-    const trial = input.spending && (await repo.getEvalTrial(input.trialId));
+    const trial = input.spending ? await repo.getEvalTrial(input.trialId) : null;
+    if (trial && trial.runId !== input.runId) {
+      return { cancel: true } satisfies EvalRunnerHeartbeatResponse;
+    }
     const spentUsd =
       input.spending && trial && trial.recheckState !== 'running'
         ? computeAttemptCostUsd(
@@ -305,8 +342,19 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       return notHeld();
     }
 
+    if (input.tests) {
+      const { passed, total, failedNames } = input.tests;
+      const failedCount = Array.isArray(failedNames) ? failedNames.length : 0;
+      if (passed < 0 || total < 0 || passed > total || failedCount > total || passed + failedCount > total) {
+        return reply.code(400).send({
+          error: 'Runner reported inconsistent test counts.',
+          code: 'INVALID_TEST_RESULT',
+        });
+      }
+    }
+
     const trial = await repo.getEvalTrial(input.trialId);
-    if (!trial) return notHeld();
+    if (!trial || trial.runId !== input.runId) return notHeld();
     const isRecheck = trial.recheckState === 'running';
     if (!isRecheck) {
       await revokeTrialKeys(services, [input.trialId], 'eval_attempt_finished');
@@ -398,6 +446,28 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       lostChanges(input) || nonComparableOutcome
         ? null
         : redactDiffForStorage(markCutOff(input.diff, DIFF_STORAGE_LIMIT), evalCase);
+    const reportedCostUsd = computeAttemptCostUsd(trial.modelId, input, model);
+    const priorCostUsd = Number.isFinite(trial.costUsd) && trial.costUsd > 0 ? trial.costUsd : 0;
+    let serverObservedCostUsd = 0;
+    if (services.litellmClient.isRemote) {
+      try {
+        const finops = await repo.listFinOpsEvents({ conversationId: trial.trialId, limit: 200 });
+        for (const ev of finops.events) {
+          const evUsd =
+            typeof ev.costMicroUsd === 'number' && Number.isFinite(ev.costMicroUsd) && ev.costMicroUsd > 0
+              ? ev.costMicroUsd / 1_000_000
+              : typeof ev.estimatedUsd === 'number' && Number.isFinite(ev.estimatedUsd) && ev.estimatedUsd > 0
+                ? ev.estimatedUsd
+                : 0;
+          if (evUsd > 0) {
+            serverObservedCostUsd += evUsd;
+          }
+        }
+      } catch {
+        // Best-effort floor; reported catalog cost and prior trial cost still apply.
+      }
+    }
+    const safeCostUsd = Math.max(0, reportedCostUsd, priorCostUsd, serverObservedCostUsd);
     const saved = await repo.saveEvalTrialResult({
       runId: input.runId,
       trialId: input.trialId,
@@ -413,19 +483,28 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
           }),
       servedModel: input.servedModels.at(-1) ?? input.servedModel ?? null,
       observedEfforts: input.observedEfforts,
-      stepsCount: input.steps,
-      toolCallsCount: input.toolCalls,
-      inputTokens: usage.inputTokens,
-      cachedTokens: usage.cachedTokens,
-      outputTokens: usage.outputTokens,
-      thinkingTokens: usage.thinkingTokens,
-      costUsd: computeAttemptCostUsd(trial.modelId, input, model),
-      latencyMs: input.durationMs,
+      stepsCount: Math.max(0, input.steps),
+      toolCallsCount: Math.max(0, input.toolCalls),
+      inputTokens: Math.max(0, usage.inputTokens, trial.inputTokens ?? 0),
+      cachedTokens: Math.max(0, usage.cachedTokens, trial.cachedTokens ?? 0),
+      outputTokens: Math.max(0, usage.outputTokens, trial.outputTokens ?? 0),
+      thinkingTokens: Math.max(0, usage.thinkingTokens, trial.thinkingTokens ?? 0),
+      costUsd: safeCostUsd,
+      latencyMs: Math.max(0, input.durationMs),
       finalDiff,
       finalOutputText: hideAllKeys(input.finalText, evalCase) || null,
     });
     if (!saved.saved) return notHeld();
     await finishIfDone(input.runId);
+    if (score?.errorCode === 'EVAL_RUNNER_REQUIRED') {
+      return reply.code(503).send({
+        error:
+          score.failureReason ??
+          'In-process JavaScript evaluation is disabled; tests must run in the isolated eval-runner.',
+        code: 'EVAL_RUNNER_REQUIRED',
+        verificationMode: 'eval_runner',
+      });
+    }
     return { ok: true, retrying: saved.retrying };
   });
 }

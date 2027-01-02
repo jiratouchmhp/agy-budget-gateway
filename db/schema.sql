@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash            TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
     mfa_secret_enc           TEXT,          -- Optional AES-GCM encrypted TOTP secret for standalone_local MFA (never returned in DTOs)
     mfa_enabled              BOOLEAN NOT NULL DEFAULT FALSE,
+    mfa_last_used_step       BIGINT,
+    mfa_recovery_codes_json  TEXT,
     must_change_password     BOOLEAN NOT NULL DEFAULT FALSE,
     citizen_id_hash          TEXT,          -- Optional HMAC-SHA256 hashed national/citizen ID for government cohort dedup
     authoritative_source_id  TEXT,
@@ -65,10 +67,35 @@ CREATE TABLE IF NOT EXISTS users (
                              CHECK (status IN ('active', 'suspended', 'offboarded')),
     status_source            TEXT NOT NULL DEFAULT 'idp'
                              CHECK (status_source IN ('idp', 'admin')),
+    offboarded_at            TIMESTAMPTZ,
+    offboarded_reason        TEXT,
     last_idp_sync_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (idp_provider, idp_subject)
+);
+
+CREATE TABLE IF NOT EXISTS user_team_memberships (
+    membership_id   TEXT PRIMARY KEY,
+    user_id         UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    org_id          TEXT NOT NULL,
+    bu_id           TEXT NOT NULL,
+    team_id         TEXT NOT NULL,
+    membership_type TEXT NOT NULL CHECK (membership_type IN ('primary', 'secondary')),
+    scope_role      TEXT,
+    source          TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'idp_group')),
+    idp_mapping_id  TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (user_id, team_id)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_bu_labels (
+    bu_id       TEXT PRIMARY KEY,
+    org_id      TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    cost_center TEXT NOT NULL,
+    deleted_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 2. Enterprise IdP Configuration & Group -> Hierarchy Auto-Mapping Rules
@@ -87,18 +114,29 @@ CREATE TABLE IF NOT EXISTS idp_config (
     oidc_scopes                    TEXT NOT NULL DEFAULT '',
     oidc_acr_values                TEXT NOT NULL DEFAULT '',
     oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
+    saml_entity_id                 TEXT,
+    saml_sso_url                   TEXT,
+    saml_cert_pem                  TEXT,
+    saml_metadata_url              TEXT,
+    saml_allow_idp_initiated       BOOLEAN NOT NULL DEFAULT FALSE,
     unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
     role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
+    explicit_role_management_mode  BOOLEAN NOT NULL DEFAULT FALSE,
     default_team_id                TEXT,
     allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
     bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
+    auto_redirect_sso              BOOLEAN NOT NULL DEFAULT FALSE,
+    require_admin_mfa              BOOLEAN NOT NULL DEFAULT FALSE,
     sync_interval_minutes          INT NOT NULL DEFAULT 15,
     last_sync_at                   TIMESTAMPTZ,
+    last_verified_sso_at           TIMESTAMPTZ,
     last_verified_admin_sso_at     TIMESTAMPTZ,
     last_verified_admin_sso_email  TEXT,
     last_sync_mode                 TEXT,
     last_sync_groups_discovered    INT,
     last_offboard_skipped_reason   TEXT,
+    last_sync_failed_at            TIMESTAMPTZ,
+    last_sync_error                TEXT,
     last_live_test_at              TIMESTAMPTZ,
     last_live_test_status          TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
     last_live_test_summary         TEXT,
@@ -132,15 +170,21 @@ CREATE TABLE IF NOT EXISTS idp_sources (
     saml_entity_id                TEXT,
     saml_sso_url                  TEXT,
     saml_certificate_pem          TEXT,
+    saml_metadata_url             TEXT,
+    saml_allow_idp_initiated      BOOLEAN NOT NULL DEFAULT FALSE,
     client_secret_ref             TEXT,
     scim_enabled                  BOOLEAN NOT NULL DEFAULT FALSE,
     scim_token_hash               TEXT,
     allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
     unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
     role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
+    explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE,
     default_team_id               TEXT,
     sync_interval_minutes         INT NOT NULL DEFAULT 15,
     auto_offboard_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    last_verified_sso_at          TIMESTAMPTZ,
+    last_verified_admin_sso_at    TIMESTAMPTZ,
+    last_verified_admin_sso_email TEXT,
     last_live_test_at             TIMESTAMPTZ,
     last_live_test_status         TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
     last_live_test_summary        TEXT,
@@ -148,6 +192,8 @@ CREATE TABLE IF NOT EXISTS idp_sources (
     last_sync_mode                TEXT,
     last_sync_groups_discovered   INT,
     last_offboard_skipped_reason  TEXT,
+    last_sync_failed_at           TIMESTAMPTZ,
+    last_sync_error               TEXT,
     created_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -196,17 +242,7 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     alert_pct_2             INT NOT NULL DEFAULT 85 CHECK (alert_pct_2 BETWEEN 1 AND 100),
     downgrade_pct           INT NOT NULL DEFAULT 90 CHECK (downgrade_pct BETWEEN 1 AND 100),
     hard_stop_pct           INT NOT NULL DEFAULT 100 CHECK (hard_stop_pct BETWEEN 1 AND 100),
-    downgrade_map_json      JSONB NOT NULL DEFAULT '{
-        "gemini-4-argon": "gemini-4-hydrogen",
-        "gemini-4-carbon": "gemini-4-hydrogen",
-        "gemini-4-neon": "gemini-4-hydrogen",
-        "claude-fable-5-2": "gemini-4-hydrogen",
-        "claude-opus-5-5": "gemini-4-hydrogen",
-        "claude-sonnet-5-5": "gemini-4-hydrogen",
-        "gpt-6.3-astra": "gemini-4-hydrogen",
-        "gpt-6.2-sol": "gemini-4-hydrogen",
-        "grok-4.7": "gemini-4-hydrogen"
-    }'::jsonb,
+    downgrade_map_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
     temp_topup_usd            NUMERIC(12, 4) NOT NULL DEFAULT 0,
     temp_topup_expires_at     TIMESTAMPTZ,
     active_topup_grants_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -259,6 +295,7 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     model_id                   TEXT PRIMARY KEY,
     display_name               TEXT NOT NULL,
     provider                   TEXT NOT NULL,
+    publisher_id               TEXT,
     tier                       TEXT NOT NULL,
     enabled                    BOOLEAN NOT NULL DEFAULT TRUE,
     input_usd_per_1m           NUMERIC(12, 6) NOT NULL,
@@ -282,6 +319,12 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     vertex_location            TEXT,
     vertex_endpoint_id         TEXT,
     api_base                   TEXT,
+    api_version                TEXT,
+    aws_region                 TEXT,
+    extra_headers_json         JSONB,
+    auth_header_name           TEXT,
+    auth_header_prefix         TEXT,
+    allow_keyless_auth         BOOLEAN NOT NULL DEFAULT FALSE,
     credential_id              TEXT,
     litellm_model_id           TEXT,
     lifecycle_status           TEXT NOT NULL DEFAULT 'active',
@@ -295,6 +338,8 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     last_live_test_at          TIMESTAMPTZ,
     last_live_test_status      TEXT,
     last_live_test_latency_ms  INT,
+    last_live_test_error       TEXT,
+    last_live_test_remediation TEXT,
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -303,6 +348,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     id                           TEXT PRIMARY KEY,
     model_armor_mode             TEXT NOT NULL,
     model_armor_template_id      TEXT NOT NULL,
+    model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out',
     fail_closed_on_redis_error   BOOLEAN NOT NULL DEFAULT TRUE,
     slack_webhook_url            TEXT,
     teams_webhook_url            TEXT,
@@ -314,7 +360,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     auto_downgrade_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
     default_downgrade_model_id      TEXT,
     default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-    allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT TRUE,
+    allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT FALSE,
     allow_managed_vault_api_keys    BOOLEAN NOT NULL DEFAULT TRUE,
     allow_private_vpc_endpoints     BOOLEAN NOT NULL DEFAULT FALSE,
     allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -331,12 +377,12 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     deployment_profile              TEXT NOT NULL DEFAULT 'enterprise',
     zero_exposure_broker_enabled    BOOLEAN NOT NULL DEFAULT TRUE,
     broker_access_token_ttl_seconds INT NOT NULL DEFAULT 900,
-    broker_refresh_token_ttl_days   INT NOT NULL DEFAULT 30,
+    broker_refresh_token_ttl_days   INT NOT NULL DEFAULT 14,
     max_devices_per_user            INT NOT NULL DEFAULT 2,
     enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE,
     require_citizen_id_dedup        BOOLEAN NOT NULL DEFAULT FALSE,
     dist_ide_extension_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
-    dist_desktop_installer_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+    dist_desktop_installer_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
     dist_mdm_kits_enabled           BOOLEAN NOT NULL DEFAULT TRUE,
     dist_browser_workspace_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
     allow_pipe_to_shell_installers  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -401,7 +447,8 @@ CREATE TABLE IF NOT EXISTS issued_keys (
     key_prefix          TEXT NOT NULL DEFAULT 'sk-agy-****',
     litellm_key_hash    TEXT NOT NULL UNIQUE,
     key_alias           TEXT NOT NULL,
-    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop', 'eval_runner')),
+    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop')),
+    is_eval_runner      BOOLEAN NOT NULL DEFAULT FALSE,
     expires_at          TIMESTAMPTZ NOT NULL,
     revoked_at          TIMESTAMPTZ,
     revoked_reason      TEXT,
@@ -421,6 +468,7 @@ CREATE TABLE IF NOT EXISTS enrolled_devices (
     refresh_token_hash      TEXT NOT NULL,
     prev_refresh_token_hash TEXT,
     prev_refresh_rotated_at TIMESTAMPTZ,
+    consumed_refresh_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     refresh_family_id       TEXT NOT NULL,
     refresh_expires_at      TIMESTAMPTZ NOT NULL,
     status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
@@ -484,6 +532,23 @@ CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
     PRIMARY KEY (partner_id, jti)
 );
 
+CREATE TABLE IF NOT EXISTS saml_assertion_replays (
+    assertion_id TEXT PRIMARY KEY,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS revocation_outbox (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL,
+    target_id     TEXT NOT NULL,
+    payload_json  TEXT NOT NULL DEFAULT '{}',
+    attempts      INT NOT NULL DEFAULT 0,
+    last_error    TEXT,
+    next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 6f. Single-Use Short-Lived Partner Browser SSO Exchange Codes (replaces raw JWT query params)
 CREATE TABLE IF NOT EXISTS partner_sso_codes (
     code_hash       TEXT PRIMARY KEY,
@@ -496,9 +561,10 @@ CREATE TABLE IF NOT EXISTS partner_sso_codes (
 
 -- 7. Self-Service Manager Top-Up Approval Workflow
 CREATE TABLE IF NOT EXISTS topup_requests (
-    request_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    requester_user_id   UUID NOT NULL REFERENCES users(user_id),
-    scope_type          TEXT NOT NULL CHECK (scope_type IN ('user', 'team', 'bu')),
+    request_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    requester_user_id    UUID REFERENCES users(user_id) ON DELETE SET NULL,
+    submitted_by_user_id TEXT,
+    scope_type           TEXT NOT NULL CHECK (scope_type IN ('user', 'team', 'bu', 'org')),
     scope_id            TEXT NOT NULL,
     requested_usd       NUMERIC(12, 4) NOT NULL CHECK (requested_usd > 0),
     approved_usd        NUMERIC(14, 4),
@@ -678,6 +744,15 @@ CREATE TABLE IF NOT EXISTS alert_channel_deliveries (
     PRIMARY KEY (alert_id, channel)
 );
 
+CREATE TABLE IF NOT EXISTS budget_counter_snapshots (
+    redis_key        TEXT PRIMARY KEY,
+    scope_type       TEXT NOT NULL,
+    scope_id         TEXT NOT NULL,
+    period_key       TEXT NOT NULL,
+    spend_micro_usd  BIGINT NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 11b. Plane A: Automated FinOps Spend Anomalies (Daily Spikes & Hourly Runaways)
 CREATE TABLE IF NOT EXISTS finops_anomalies (
     anomaly_id    TEXT PRIMARY KEY,
@@ -708,12 +783,14 @@ CREATE TABLE IF NOT EXISTS service_accounts (
     team_id                TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
     wif_issuer             TEXT NOT NULL,
     wif_subject_pattern    TEXT NOT NULL,
+    wif_audience           TEXT,
     allowed_cidrs_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
     allowed_model_ids_json JSONB,
     monthly_usd_limit      NUMERIC(12, 4) NOT NULL DEFAULT 0,
     status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
     expires_at             TIMESTAMPTZ,
     last_used_at           TIMESTAMPTZ,
+    revoked_before         TEXT,
     created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -736,6 +813,33 @@ CREATE TABLE IF NOT EXISTS admin_audit_events (
     request_id    TEXT,
     bu_id         TEXT
 );
+
+CREATE OR REPLACE FUNCTION agy_prevent_admin_audit_mutation()
+RETURNS TRIGGER AS $audit_trg$
+BEGIN
+    IF current_setting('app.allow_audit_purge', true) = 'on' THEN
+        IF TG_OP = 'TRUNCATE' THEN
+            RETURN NULL;
+        END IF;
+        IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'admin_audit_events is append-only; % is not permitted', TG_OP
+        USING ERRCODE = '42501';
+END;
+$audit_trg$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_admin_audit_events_immutable ON admin_audit_events;
+CREATE TRIGGER trg_admin_audit_events_immutable
+    BEFORE UPDATE OR DELETE ON admin_audit_events
+    FOR EACH ROW EXECUTE FUNCTION agy_prevent_admin_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_admin_audit_events_no_truncate ON admin_audit_events;
+CREATE TRIGGER trg_admin_audit_events_no_truncate
+    BEFORE TRUNCATE ON admin_audit_events
+    FOR EACH STATEMENT EXECUTE FUNCTION agy_prevent_admin_audit_mutation();
 
 -- 13. Wave 3: Enterprise Rate Cards (Model Pricing History) & CUD / GSU Commitment Pools
 CREATE TABLE IF NOT EXISTS model_pricing_history (
@@ -792,6 +896,7 @@ CREATE TABLE IF NOT EXISTS admin_api_tokens (
     token_hash     TEXT NOT NULL UNIQUE,
     role           TEXT NOT NULL,
     bu_id          TEXT,
+    team_id        TEXT,
     scopes_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
     owner_user_id  TEXT,
     expires_at     TIMESTAMPTZ,
@@ -885,6 +990,104 @@ ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS supporter_user_ids_json TEXT
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS escalation_stage INT NOT NULL DEFAULT 0;
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS last_escalated_at TIMESTAMPTZ;
 ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_used_step BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_recovery_codes_json TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS offboarded_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS offboarded_reason TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_entity_id TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_sso_url TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_cert_pem TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_metadata_url TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_allow_idp_initiated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS auto_redirect_sso BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS require_admin_mfa BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_sso_at TIMESTAMPTZ;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_failed_at TIMESTAMPTZ;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
+ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_metadata_url TEXT;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_allow_idp_initiated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_sso_at TIMESTAMPTZ;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_sync_failed_at TIMESTAMPTZ;
+ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS publisher_id TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS api_version TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS aws_region TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS extra_headers_json JSONB;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS auth_header_name TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS auth_header_prefix TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS allow_keyless_auth BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_error TEXT;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_remediation TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out';
+ALTER TABLE issued_keys ADD COLUMN IF NOT EXISTS is_eval_runner BOOLEAN NOT NULL DEFAULT FALSE;
+DO $$
+DECLARE c_name TEXT;
+BEGIN
+    FOR c_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'issued_keys'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%auth_phase%'
+    LOOP
+        EXECUTE format('ALTER TABLE issued_keys DROP CONSTRAINT IF EXISTS %I', c_name);
+    END LOOP;
+END $$;
+UPDATE issued_keys
+    SET is_eval_runner = TRUE, auth_phase = 'phase2_broker'
+    WHERE auth_phase = 'eval_runner';
+ALTER TABLE issued_keys ADD CONSTRAINT issued_keys_auth_phase_check
+    CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop')) NOT VALID;
+ALTER TABLE enrolled_devices ADD COLUMN IF NOT EXISTS consumed_refresh_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS submitted_by_user_id TEXT;
+ALTER TABLE topup_requests ALTER COLUMN requester_user_id DROP NOT NULL;
+DO $$
+DECLARE c_name TEXT;
+BEGIN
+    FOR c_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'topup_requests'::regclass
+          AND contype = 'f'
+          AND pg_get_constraintdef(oid) LIKE '%requester_user_id%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%ON DELETE SET NULL%'
+    LOOP
+        EXECUTE format('ALTER TABLE topup_requests DROP CONSTRAINT IF EXISTS %I', c_name);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'topup_requests'::regclass
+          AND contype = 'f'
+          AND pg_get_constraintdef(oid) LIKE '%requester_user_id%'
+          AND pg_get_constraintdef(oid) LIKE '%ON DELETE SET NULL%'
+    ) THEN
+        ALTER TABLE topup_requests
+            ADD CONSTRAINT topup_requests_requester_user_id_fkey
+            FOREIGN KEY (requester_user_id) REFERENCES users(user_id) ON DELETE SET NULL NOT VALID;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'topup_requests'::regclass
+          AND conname = 'topup_requests_scope_type_check'
+          AND pg_get_constraintdef(oid) NOT LIKE '%''org''%'
+    ) THEN
+        ALTER TABLE topup_requests DROP CONSTRAINT topup_requests_scope_type_check;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'topup_requests'::regclass
+          AND conname = 'topup_requests_scope_type_check'
+    ) THEN
+        ALTER TABLE topup_requests
+            ADD CONSTRAINT topup_requests_scope_type_check
+            CHECK (scope_type IN ('user', 'team', 'bu', 'org')) NOT VALID;
+    END IF;
+END $$;
+ALTER TABLE service_accounts ADD COLUMN IF NOT EXISTS wif_audience TEXT;
+ALTER TABLE service_accounts ADD COLUMN IF NOT EXISTS revoked_before TEXT;
+ALTER TABLE admin_api_tokens ADD COLUMN IF NOT EXISTS team_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
@@ -913,11 +1116,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash ON users (citizen
 CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_user_status ON enrolled_devices (user_id, status);
 CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
 CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_family ON enrolled_devices (refresh_family_id);
-CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_user_code ON broker_enrollments (user_code);
-CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
+DROP INDEX IF EXISTS idx_pg_broker_enrollments_user_code;
+DROP INDEX IF EXISTS idx_pg_broker_enrollments_bootstrap;
 CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_upper_user_code ON broker_enrollments (UPPER(user_code)) WHERE user_code IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_approved_user ON broker_enrollments (approved_user_id) WHERE approved_user_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_saml_assertion_replays_exp ON saml_assertion_replays (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_revocation_outbox_due ON revocation_outbox (next_retry_at ASC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_user_id ON partner_sso_codes (user_id);
 CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_idp_group_mappings_source ON idp_group_mappings (source_id);
 CREATE INDEX IF NOT EXISTS idx_pg_user_identities_user ON user_identities (user_id);
@@ -940,10 +1148,44 @@ CREATE INDEX IF NOT EXISTS idx_pg_finops_project_ts ON finops_events (project_ta
 CREATE INDEX IF NOT EXISTS idx_pg_finops_conv_ts ON finops_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pg_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_commitment_pools_status ON commitment_pools (status, provider);
-CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_hash ON admin_api_tokens (token_hash);
+DROP INDEX IF EXISTS idx_pg_admin_api_tokens_hash;
 CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);
+CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_user_id ON access_review_items (user_id);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_action_ts ON admin_audit_events (action, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_target ON admin_audit_events (target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_actor_email ON admin_audit_events (actor_email);
+CREATE INDEX IF NOT EXISTS idx_pg_budget_counter_snapshots_period ON budget_counter_snapshots (period_key);
+CREATE INDEX IF NOT EXISTS idx_pg_budget_counter_snapshots_updated ON budget_counter_snapshots (updated_at);
+CREATE INDEX IF NOT EXISTS idx_pg_trace_spans_request_id ON trace_spans (request_id);
+CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_user_id ON issued_keys (user_id);
+CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_expires_at ON issued_keys (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_issued_keys_eval_runner ON issued_keys (is_eval_runner) WHERE is_eval_runner = TRUE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_team_memberships_primary ON user_team_memberships (user_id) WHERE membership_type = 'primary';
+CREATE INDEX IF NOT EXISTS idx_pg_user_team_memberships_team ON user_team_memberships (team_id);
+CREATE INDEX IF NOT EXISTS idx_pg_user_team_memberships_bu ON user_team_memberships (bu_id);
+CREATE INDEX IF NOT EXISTS idx_pg_users_org_id ON users (org_id);
+CREATE INDEX IF NOT EXISTS idx_pg_users_bu_status ON users (bu_id, status);
+CREATE INDEX IF NOT EXISTS idx_pg_users_team_status ON users (team_id, status);
+CREATE INDEX IF NOT EXISTS idx_pg_users_status ON users (status);
+DROP INDEX IF EXISTS idx_pg_users_idp_provider_subject;
+CREATE INDEX IF NOT EXISTS idx_pg_users_lower_email ON users (LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_users_user_id_text ON users ((user_id::text));
+CREATE INDEX IF NOT EXISTS idx_user_identities_user_id_text ON user_identities ((user_id::text));
+CREATE INDEX IF NOT EXISTS idx_user_team_memberships_user_id_text ON user_team_memberships ((user_id::text));
+CREATE INDEX IF NOT EXISTS idx_pg_teams_bu_id ON teams (bu_id);
+CREATE INDEX IF NOT EXISTS idx_pg_teams_org_id ON teams (org_id);
+CREATE INDEX IF NOT EXISTS idx_pg_bus_org_id ON business_units (org_id);
+CREATE INDEX IF NOT EXISTS idx_pg_topups_status_created ON topup_requests (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
+CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_alerts_scope ON budget_alerts (scope_type, scope_id);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_trace_id ON finops_events (trace_id);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_trace_id ON soc_audit_events (trace_id);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_request_id ON soc_audit_events (request_id);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_model_ts ON finops_events (served_model, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_provider_ts ON finops_events (provider, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_downgrade_ts ON finops_events (was_downgraded, event_ts DESC) WHERE was_downgraded = TRUE;

@@ -28,6 +28,8 @@ const AMBIENT_RUNTIME_FILE = `${VIRTUAL_ROOT}/__eval_runtime_globals__.d.ts`;
 const WORKER_TIMEOUT_MS = 4_000;
 const WORKER_MAX_OLD_GEN_MB = 64;
 const WORKER_MAX_YOUNG_GEN_MB = 16;
+const MAX_CONCURRENT_LOCAL_EVAL_WORKERS = 2;
+let activeLocalEvalWorkers = 0;
 
 const SOURCE_FILE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const TS_PROGRAM_EXT_RE = /\.(ts|tsx|mts|cts)$/i;
@@ -1415,10 +1417,11 @@ export class EvalRunnerRequiredError extends Error {
 }
 
 export function isUnsafeInProcessEvalVmAllowed(): boolean {
-  return (
-    process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM === 'true' &&
-    process.env.NODE_ENV !== 'production'
-  );
+  const nodeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
+  if (nodeEnv === 'production') {
+    return false;
+  }
+  return process.env.ALLOW_UNSAFE_IN_PROCESS_EVAL_VM === 'true';
 }
 
 interface WorkerExecutionOutput {
@@ -1467,125 +1470,159 @@ async function runStageDIsolatedWorkerTests(
   if (!isUnsafeInProcessEvalVmAllowed()) {
     throw new EvalRunnerRequiredError();
   }
+  if (activeLocalEvalWorkers >= MAX_CONCURRENT_LOCAL_EVAL_WORKERS) {
+    return {
+      testResults: [],
+      testsPassed: 0,
+      testsTotal: 1,
+      testRunnerError: 'Too many concurrent in-process evaluation workers; retry shortly or use the isolated eval-runner job.',
+    };
+  }
+  activeLocalEvalWorkers += 1;
+  let slotReleased = false;
+  const releaseSlot = (): void => {
+    if (slotReleased) return;
+    slotReleased = true;
+    activeLocalEvalWorkers = Math.max(0, activeLocalEvalWorkers - 1);
+  };
 
   const modules: Record<string, { code: string; isJson: boolean }> = {};
-  for (const [relPath, content] of workspaceFilesMap.entries()) {
-    if (/\.json$/i.test(relPath)) {
-      modules[relPath] = { code: content, isJson: true };
-    } else if (SOURCE_FILE_EXT_RE.test(relPath)) {
-      modules[relPath] = {
-        code: transpileForSandbox(relPath, content),
-        isJson: false,
-      };
-    }
-  }
-
-  for (const file of supportFiles) {
-    const relPath = normalizePosixRelPath(file.path);
-    if (!relPath || Object.prototype.hasOwnProperty.call(modules, relPath)) continue;
-    if (/\.json$/i.test(relPath)) {
-      modules[relPath] = { code: file.content, isJson: true };
-    } else if (SOURCE_FILE_EXT_RE.test(relPath)) {
-      modules[relPath] = {
-        code: transpileForSandbox(relPath, file.content),
-        isJson: false,
-      };
-    }
-  }
-
   const testModules: Array<{ path: string; code: string }> = [];
-  if (hasInlineTest && testCode) {
-    testModules.push({
-      path: '__eval_tests__.ts',
-      code: transpileForSandbox('__eval_tests__.ts', testCode),
-    });
-  }
-  for (const file of nonEmptyTestFiles) {
-    const transpiled = transpileForSandbox(file.path, file.content);
-    if (!Object.prototype.hasOwnProperty.call(modules, file.path)) {
-      modules[file.path] = { code: transpiled, isJson: false };
+  try {
+    for (const [relPath, content] of workspaceFilesMap.entries()) {
+      if (/\.json$/i.test(relPath)) {
+        modules[relPath] = { code: content, isJson: true };
+      } else if (SOURCE_FILE_EXT_RE.test(relPath)) {
+        modules[relPath] = {
+          code: transpileForSandbox(relPath, content),
+          isJson: false,
+        };
+      }
     }
-    testModules.push({ path: file.path, code: transpiled });
+
+    for (const file of supportFiles) {
+      const relPath = normalizePosixRelPath(file.path);
+      if (!relPath || Object.prototype.hasOwnProperty.call(modules, relPath)) continue;
+      if (/\.json$/i.test(relPath)) {
+        modules[relPath] = { code: file.content, isJson: true };
+      } else if (SOURCE_FILE_EXT_RE.test(relPath)) {
+        modules[relPath] = {
+          code: transpileForSandbox(relPath, file.content),
+          isJson: false,
+        };
+      }
+    }
+
+    if (hasInlineTest && testCode) {
+      testModules.push({
+        path: '__eval_tests__.ts',
+        code: transpileForSandbox('__eval_tests__.ts', testCode),
+      });
+    }
+    for (const file of nonEmptyTestFiles) {
+      const transpiled = transpileForSandbox(file.path, file.content);
+      if (!Object.prototype.hasOwnProperty.call(modules, file.path)) {
+        modules[file.path] = { code: transpiled, isJson: false };
+      }
+      testModules.push({ path: file.path, code: transpiled });
+    }
+  } catch (err) {
+    releaseSlot();
+    throw err;
   }
 
-  return new Promise<WorkerExecutionOutput>((resolve) => {
+  return new Promise<WorkerExecutionOutput>((resolve, reject) => {
     let settled = false;
     let pendingResult: WorkerExecutionOutput | null = null;
-    const worker = new Worker(WORKER_SANDBOX_SCRIPT, {
-      eval: true,
-      execArgv: [],
-      env: {},
-      workerData: { modules, testModules },
-      resourceLimits: {
-        maxOldGenerationSizeMb: WORKER_MAX_OLD_GEN_MB,
-        maxYoungGenerationSizeMb: WORKER_MAX_YOUNG_GEN_MB,
-      },
-    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let worker: Worker | null = null;
 
     const finalize = (out: WorkerExecutionOutput): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      releaseSlot();
+      if (timer !== undefined) clearTimeout(timer);
       resolve(out);
     };
 
-    const terminateWith = (out: WorkerExecutionOutput): void => {
-      if (pendingResult) return;
-      pendingResult = out;
-      clearTimeout(timer);
-      void worker.terminate().finally(() => {
-        finalize(out);
+    try {
+      worker = new Worker(WORKER_SANDBOX_SCRIPT, {
+        eval: true,
+        execArgv: [],
+        env: {},
+        workerData: { modules, testModules },
+        resourceLimits: {
+          maxOldGenerationSizeMb: WORKER_MAX_OLD_GEN_MB,
+          maxYoungGenerationSizeMb: WORKER_MAX_YOUNG_GEN_MB,
+        },
       });
-    };
+      const activeWorker = worker;
 
-    const timer = setTimeout(() => {
-      terminateWith({
-        testResults: [],
-        testsPassed: 0,
-        testsTotal: 1,
-        testRunnerError: `Test execution timed out after ${timeoutMs}ms (possible infinite loop or hung promise).`,
-      });
-    }, timeoutMs);
-
-    worker.on(
-      'message',
-      (msg: { results?: DeterministicTestResult[]; runnerError?: string | null }) => {
-        const testResults = Array.isArray(msg?.results) ? msg.results : [];
-        const runnerError = typeof msg?.runnerError === 'string' ? msg.runnerError : null;
-        const testsPassed = testResults.filter((r) => r.passed).length;
-        const testsTotal =
-          testResults.length > 0 ? testResults.length : runnerError ? 1 : 0;
-        terminateWith({
-          testResults,
-          testsPassed,
-          testsTotal,
-          testRunnerError: runnerError,
+      const terminateWith = (out: WorkerExecutionOutput): void => {
+        if (pendingResult) return;
+        pendingResult = out;
+        if (timer !== undefined) clearTimeout(timer);
+        void activeWorker.terminate().finally(() => {
+          finalize(out);
         });
-      },
-    );
+      };
 
-    worker.on('error', (err) => {
-      terminateWith({
-        testResults: [],
-        testsPassed: 0,
-        testsTotal: 1,
-        testRunnerError: `Sandbox worker error: ${err.message}`,
-      });
-    });
-
-    worker.on('exit', (code) => {
-      if (!settled && !pendingResult) {
-        finalize({
+      timer = setTimeout(() => {
+        terminateWith({
           testResults: [],
           testsPassed: 0,
           testsTotal: 1,
-          testRunnerError:
-            code === 0
-              ? 'Sandbox worker exited without returning test results.'
-              : `Sandbox worker terminated abnormally (exit code ${code}, possible memory limit exceeded).`,
+          testRunnerError: `Test execution timed out after ${timeoutMs}ms (possible infinite loop or hung promise).`,
         });
+      }, timeoutMs);
+
+      activeWorker.on(
+        'message',
+        (msg: { results?: DeterministicTestResult[]; runnerError?: string | null }) => {
+          const testResults = Array.isArray(msg?.results) ? msg.results : [];
+          const runnerError = typeof msg?.runnerError === 'string' ? msg.runnerError : null;
+          const testsPassed = testResults.filter((r) => r.passed).length;
+          const testsTotal =
+            testResults.length > 0 ? testResults.length : runnerError ? 1 : 0;
+          terminateWith({
+            testResults,
+            testsPassed,
+            testsTotal,
+            testRunnerError: runnerError,
+          });
+        },
+      );
+
+      activeWorker.on('error', (err) => {
+        terminateWith({
+          testResults: [],
+          testsPassed: 0,
+          testsTotal: 1,
+          testRunnerError: `Sandbox worker error: ${err.message}`,
+        });
+      });
+
+      activeWorker.on('exit', (code) => {
+        if (!settled && !pendingResult) {
+          finalize({
+            testResults: [],
+            testsPassed: 0,
+            testsTotal: 1,
+            testRunnerError:
+              code === 0
+                ? 'Sandbox worker exited without returning test results.'
+                : `Sandbox worker terminated abnormally (exit code ${code}, possible memory limit exceeded).`,
+          });
+        }
+      });
+    } catch (err) {
+      if (timer !== undefined) clearTimeout(timer);
+      if (worker) {
+        void worker.terminate().catch(() => {});
       }
-    });
+      releaseSlot();
+      reject(err);
+    }
   });
 }
 

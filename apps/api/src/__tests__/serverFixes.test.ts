@@ -73,13 +73,17 @@ async function start() {
     expect(res.statusCode, res.body.slice(0, 300)).toBe(200);
     return res.json();
   };
-  const askFor = (requestedUsd: number) =>
+  const askFor = (
+    requestedUsd: number,
+    opts?: { durationDays?: number; targetPeriod?: 'daily' | 'monthly' },
+  ) =>
     repo.createTopUpRequest({
       requesterUserId: people.ana.userId,
       scopeType: 'user',
       scopeId: people.ana.userId,
       requestedUsd,
-      durationDays: 7,
+      durationDays: opts?.durationDays ?? 7,
+      ...(opts?.targetPeriod ? { targetPeriod: opts.targetPeriod } : {}),
       justification: 'Release week',
     });
   const grantsOf = async (userId: string) =>
@@ -174,7 +178,7 @@ describe('Approving another amount', () => {
     const o = await start();
     try {
       await o.repo.upsertOpsSettings({ topupBuAdminThresholdUsd: 100, topupOrgAdminThresholdUsd: 300 });
-      const url = `/api/v1/topups/${(await o.askFor(90)).requestId}/decide`;
+      const url = `/api/v1/topups/${(await o.askFor(90, { targetPeriod: 'monthly' })).requestId}/decide`;
       const more = (approvedUsd: number) => ({ decision: 'approved', approvedUsd });
       expect(await o.post(url, more(101), o.manager.email)).toMatchObject({
         status: 403,
@@ -185,7 +189,7 @@ describe('Approving another amount', () => {
         body: { code: 'TOPUP_THRESHOLD_REQUIRES_ORG_ADMIN' },
       });
       // A request above the limit cannot be closed by granting a smaller part of it.
-      const large = `/api/v1/topups/${(await o.askFor(400)).requestId}/decide`;
+      const large = `/api/v1/topups/${(await o.askFor(400, { targetPeriod: 'monthly' })).requestId}/decide`;
       expect((await o.post(large, more(50), o.unitAdmin.email)).status).toBe(403);
       expect(await o.grantsOf(o.ana.userId)).toEqual([]);
       expect((await o.post(url, more(300), o.unitAdmin.email)).status).toBe(200);

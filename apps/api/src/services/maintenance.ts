@@ -11,6 +11,7 @@ import {
 } from './alertDispatcher.js';
 import { evaluateAndPersistSeasonalAnomalies } from './anomalyDetector.js';
 import {
+  RELEASE_LOCK_LUA,
   buildRedisOptions,
   getDateKeyInTz,
   normalizeTimeZone,
@@ -35,6 +36,12 @@ const MAINTENANCE_INTERVAL_MS = 60 * MINUTE_MS;
 const MAINTENANCE_OVERDUE_MS = 3 * 60 * MINUTE_MS;
 const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
 const BUDGET_SNAPSHOT_RETENTION_DAYS = 45;
+const INACTIVE_KEY_RETENTION_DAYS = 90;
+const FINOPS_EVENTS_RETENTION_DAYS = 365;
+const TOOL_USAGE_EVENTS_RETENTION_DAYS = 180;
+const TRACE_SPANS_RETENTION_DAYS = 90;
+const BUDGET_ALERTS_RETENTION_DAYS = 180;
+const REVOCATION_OUTBOX_BATCH_LIMIT = 100;
 const TOPUP_EXPIRY_WARNING_WINDOW_MS = 48 * 60 * MINUTE_MS;
 export const TOPUP_ESCALATION_INTERVAL_MS = 2 * 60 * MINUTE_MS;
 
@@ -45,7 +52,7 @@ const MAINTENANCE_LOCK_JOB = 'maintenance';
 const MAINTENANCE_LOCK_TTL_SECONDS = 300;
 
 export type MaintenanceServices = Pick<AppServices, 'config' | 'repo' | 'bqTelemetry'> &
-  Partial<Pick<AppServices, 'litellmClient' | 'budgetEngine'>>;
+  Partial<Pick<AppServices, 'litellmClient' | 'budgetEngine' | 'sessionSecret'>>;
 
 export type MaintenanceTaskId =
   | 'spend_check'
@@ -70,6 +77,7 @@ export interface MaintenanceTaskResult {
 
 export interface MaintenanceRun {
   ok: boolean;
+  skipped?: boolean;
   startedAt: string;
   finishedAt: string;
   tasks: MaintenanceTaskResult[];
@@ -703,14 +711,202 @@ export async function applyPendingDeveloperDefaults(
 }
 
 /**
+ * Drains due entries from the durable `revocation_outbox` (failed LiteLLM `/key/delete` or Redis
+ * revocations) with exponential backoff on persistent failures.
+ */
+export async function drainRevocationOutbox(
+  services: MaintenanceServices,
+  now: Date = new Date(),
+): Promise<{ processed: number; succeeded: number; failed: number }> {
+  if (typeof services.repo.listDueRevocationOutbox !== 'function') {
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
+  const due = await services.repo.listDueRevocationOutbox(
+    now.toISOString(),
+    REVOCATION_OUTBOX_BATCH_LIMIT,
+  );
+  let succeeded = 0;
+  let failed = 0;
+  for (const entry of due) {
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = entry.payloadJson ? JSON.parse(entry.payloadJson) : {};
+      if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+    try {
+      if (entry.kind === 'litellm_delete_key') {
+        if (!services.litellmClient) continue;
+        await services.litellmClient.deleteKey(entry.targetId);
+      } else if (entry.kind === 'redis_revoke_user') {
+        if (!services.budgetEngine) continue;
+        if (services.budgetEngine.mode === 'redis' && !services.budgetEngine.redisConnected) {
+          throw new Error('Redis is not connected');
+        }
+        const deviceIds = Array.isArray(payload.deviceIds)
+          ? payload.deviceIds.filter((v): v is string => typeof v === 'string')
+          : [];
+        const ttl = typeof payload.ttlSeconds === 'number' ? payload.ttlSeconds : undefined;
+        await services.budgetEngine.revokeUserInRedis(entry.targetId, deviceIds, ttl, {
+          throwOnError: true,
+        });
+        const user = await services.repo.getUser(entry.targetId);
+        if (user) {
+          await services.budgetEngine.syncUserIdentityToRedis(user, { throwOnError: true });
+        }
+      } else if (entry.kind === 'redis_revoke_device') {
+        if (!services.budgetEngine) continue;
+        if (services.budgetEngine.mode === 'redis' && !services.budgetEngine.redisConnected) {
+          throw new Error('Redis is not connected');
+        }
+        const ttl = typeof payload.ttlSeconds === 'number' ? payload.ttlSeconds : undefined;
+        await services.budgetEngine.revokeDeviceInRedis(entry.targetId, ttl, {
+          throwOnError: true,
+        });
+      } else if (entry.kind === 'redis_revoke_service_account') {
+        if (!services.budgetEngine) continue;
+        if (services.budgetEngine.mode === 'redis' && !services.budgetEngine.redisConnected) {
+          throw new Error('Redis is not connected');
+        }
+        const ttl = typeof payload.ttlSeconds === 'number' ? payload.ttlSeconds : undefined;
+        await services.budgetEngine.revokeServiceAccountInRedis(entry.targetId, ttl, {
+          throwOnError: true,
+        });
+        const sa = await services.repo.getServiceAccount(entry.targetId);
+        if (sa) {
+          await services.budgetEngine.syncServiceAccountIdentityToRedis(sa, {
+            throwOnError: true,
+          });
+        }
+      } else if (entry.kind === 'gateway_cache_invalidate') {
+        if (!services.litellmClient) continue;
+        await services.litellmClient.invalidateGatewayCache({
+          reloadRouter: Boolean(payload.reloadRouter),
+        });
+      } else {
+        throw new Error(`Unsupported revocation outbox kind: ${entry.kind}`);
+      }
+      await services.repo.markRevocationOutboxDone(entry.id);
+      succeeded += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const backoffSec = Math.min(3_600, 60 * 2 ** Math.min(entry.attempts, 6));
+      const nextRetryIso = new Date(now.getTime() + backoffSec * 1_000).toISOString();
+      await services.repo.markRevocationOutboxFailed(entry.id, msg.slice(0, 1_000), nextRetryIso);
+      failed += 1;
+    }
+  }
+  return { processed: due.length, succeeded, failed };
+}
+
+let localMaintenanceLockChain: Promise<void> = Promise.resolve();
+
+async function withMaintenanceDistributedLock<T>(
+  services: MaintenanceServices,
+  work: () => Promise<T>,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  if (services.budgetEngine) {
+    const lock = await services.budgetEngine.acquireDistributedLock(
+      MAINTENANCE_LOCK_JOB,
+      MAINTENANCE_LOCK_TTL_SECONDS,
+      { failClosed: true },
+    );
+    if (!lock.acquired) {
+      return { acquired: false };
+    }
+    try {
+      // When budgetEngine is in local mode (no Redis) on Postgres, also serialize across replicas
+      // with a non-blocking Postgres advisory lock.
+      if (
+        lock.token === null &&
+        typeof services.repo.tryWithAdvisoryLock === 'function'
+      ) {
+        const pgLock = await services.repo.tryWithAdvisoryLock(
+          `agy_lock_${MAINTENANCE_LOCK_JOB}`,
+          work,
+        );
+        return pgLock.acquired
+          ? { acquired: true, value: pgLock.value as T }
+          : { acquired: false };
+      }
+      return { acquired: true, value: await work() };
+    } finally {
+      await services.budgetEngine.releaseDistributedLock(MAINTENANCE_LOCK_JOB, lock.token);
+    }
+  }
+
+  // Standalone Redis path (no budgetEngine injected, e.g., standalone job with REDIS_URL):
+  // uses atomic SET NX PX, fails closed on Redis error, and releases via atomic Lua CAS.
+  if (services.config.redisUrl) {
+    const lockKey = `agy:lock:${MAINTENANCE_LOCK_JOB}`;
+    const lockToken = `${process.pid}-${crypto.randomUUID()}`;
+    const acquiredStandalone = await withRedis(services, (redis) =>
+      redis.set(lockKey, lockToken, 'PX', MAINTENANCE_LOCK_TTL_SECONDS * 1_000, 'NX'),
+    );
+    if (acquiredStandalone !== 'OK') {
+      return { acquired: false };
+    }
+    try {
+      return { acquired: true, value: await work() };
+    } finally {
+      await withRedis(services, async (redis) => {
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken);
+        return true;
+      });
+    }
+  }
+
+  // Postgres-only path (no Redis configured): non-blocking Postgres advisory lock.
+  if (typeof services.repo.tryWithAdvisoryLock === 'function') {
+    const pgLock = await services.repo.tryWithAdvisoryLock(
+      `agy_lock_${MAINTENANCE_LOCK_JOB}`,
+      work,
+    );
+    return pgLock.acquired ? { acquired: true, value: pgLock.value as T } : { acquired: false };
+  }
+
+  // Single-process SQLite fallback: serialize concurrent in-process runs.
+  const prev = localMaintenanceLockChain;
+  let release!: () => void;
+  localMaintenanceLockChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return { acquired: true, value: await work() };
+  } finally {
+    release();
+  }
+}
+
+/**
  * Runs every check once and records the outcome for System Health. A check that fails is reported in
- * the result and never stops the others.
+ * the result and never stops the others. Acquires the distributed maintenance lock unless the caller
+ * (`runMaintenanceIfDue`) already holds it.
  */
 export async function runMaintenance(
   services: MaintenanceServices,
-  options: { now?: Date } = {},
+  options: { now?: Date; _lockHeld?: boolean } = {},
 ): Promise<MaintenanceRun> {
   const now = options.now ?? new Date();
+  if (!options._lockHeld) {
+    const locked = await withMaintenanceDistributedLock(services, () =>
+      runMaintenanceUnlocked(services, now),
+    );
+    if (!locked.acquired) {
+      const iso = now.toISOString();
+      return { ok: true, skipped: true, startedAt: iso, finishedAt: iso, tasks: [] };
+    }
+    return locked.value;
+  }
+  return runMaintenanceUnlocked(services, now);
+}
+
+async function runMaintenanceUnlocked(
+  services: MaintenanceServices,
+  now: Date,
+): Promise<MaintenanceRun> {
   const clockStart = Date.now();
 
   await promoteDueBillingCycleRollover(services, now);
@@ -881,6 +1077,70 @@ export async function runMaintenance(
             severity: 'ERROR',
             event: 'maintenance_task_failed',
             task: 'eval_key_cleanup',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    drainRevocationOutbox(services, now)
+      .then((res) => {
+        if (res.processed > 0) {
+          console.log(
+            JSON.stringify({
+              severity: res.failed > 0 ? 'WARNING' : 'INFO',
+              event: 'maintenance_revocation_outbox_drained',
+              ...res,
+            }),
+          );
+        }
+      })
+      .catch((err) => {
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'maintenance_task_failed',
+            task: 'revocation_outbox',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    (typeof services.repo.pruneExpiredAuthAndTelemetry === 'function'
+      ? services.repo.pruneExpiredAuthAndTelemetry({
+          nowIso: now.toISOString(),
+          inactiveKeyCutoffIso: new Date(
+            now.getTime() - INACTIVE_KEY_RETENTION_DAYS * DAY_MS,
+          ).toISOString(),
+          finopsCutoffIso: new Date(
+            now.getTime() - FINOPS_EVENTS_RETENTION_DAYS * DAY_MS,
+          ).toISOString(),
+          toolUsageCutoffIso: new Date(
+            now.getTime() - TOOL_USAGE_EVENTS_RETENTION_DAYS * DAY_MS,
+          ).toISOString(),
+          traceSpansCutoffIso: new Date(
+            now.getTime() - TRACE_SPANS_RETENTION_DAYS * DAY_MS,
+          ).toISOString(),
+          budgetAlertsCutoffIso: new Date(
+            now.getTime() - BUDGET_ALERTS_RETENTION_DAYS * DAY_MS,
+          ).toISOString(),
+        })
+      : Promise.resolve(null)
+    )
+      .then((pruned) => {
+        if (pruned && Object.values(pruned).some((n) => n > 0)) {
+          console.log(
+            JSON.stringify({
+              severity: 'INFO',
+              event: 'maintenance_ephemeral_pruned',
+              ...pruned,
+            }),
+          );
+        }
+      })
+      .catch((err) => {
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'maintenance_task_failed',
+            task: 'ephemeral_pruning',
             error: err instanceof Error ? err.message : String(err),
           }),
         );
@@ -1087,61 +1347,25 @@ export async function runMaintenanceIfDue(
     return last;
   }
 
-  if (services.budgetEngine) {
-    const lock = await services.budgetEngine.acquireDistributedLock(
-      MAINTENANCE_LOCK_JOB,
-      MAINTENANCE_LOCK_TTL_SECONDS,
-    );
-    if (!lock.acquired) {
-      return (
-        (await getLastMaintenanceRun(services)) ?? {
-          ok: true,
-          startedAt: now.toISOString(),
-          finishedAt: now.toISOString(),
-          tasks: [],
-        }
-      );
+  const locked = await withMaintenanceDistributedLock(services, async () => {
+    const rechecked = await getLastMaintenanceRun(services);
+    if (rechecked && now.getTime() - Date.parse(rechecked.finishedAt) < MAINTENANCE_INTERVAL_MS) {
+      return rechecked;
     }
-    try {
-      const rechecked = await getLastMaintenanceRun(services);
-      if (rechecked && now.getTime() - Date.parse(rechecked.finishedAt) < MAINTENANCE_INTERVAL_MS) {
-        return rechecked;
-      }
-      return await runMaintenance(services, { now });
-    } finally {
-      await services.budgetEngine.releaseDistributedLock(MAINTENANCE_LOCK_JOB, lock.token);
-    }
-  }
-
-  // Standalone fallback (no budgetEngine injected, e.g., Cloud Run job with REDIS_URL)
-  const lockKey = `agy:lock:${MAINTENANCE_LOCK_JOB}`;
-  const lockToken = `${process.pid}-${crypto.randomUUID()}`;
-  const acquiredStandalone = await withRedis(services, (redis) =>
-    redis.set(lockKey, lockToken, 'EX', MAINTENANCE_LOCK_TTL_SECONDS, 'NX'),
-  );
-  if (services.config.redisUrl && acquiredStandalone !== null && acquiredStandalone !== 'OK') {
+    return runMaintenance(services, { now, _lockHeld: true });
+  });
+  if (!locked.acquired) {
     return (
       (await getLastMaintenanceRun(services)) ?? {
         ok: true,
+        skipped: true,
         startedAt: now.toISOString(),
         finishedAt: now.toISOString(),
         tasks: [],
       }
     );
   }
-  try {
-    return await runMaintenance(services, { now });
-  } finally {
-    if (acquiredStandalone === 'OK') {
-      await withRedis(services, async (redis) => {
-        const current = await redis.get(lockKey);
-        if (current === lockToken) {
-          await redis.del(lockKey);
-        }
-        return true;
-      });
-    }
-  }
+  return locked.value;
 }
 
 export interface StartMaintenanceSchedulerOptions {
