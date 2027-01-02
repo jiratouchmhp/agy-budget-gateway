@@ -1352,7 +1352,7 @@ resource "google_monitoring_alert_policy" "bq_daily_scanned_bytes_high" {
   conditions {
     display_name = "BigQuery billed scanned bytes > ${local.effective_bq_daily_alert_mib} MiB in 24h"
     condition_threshold {
-      filter          = "resource.type = \"bigquery_project\" AND metric.type = \"bigquery.googleapis.com/query/scanned_bytes_billed\""
+      filter          = "resource.type = \"global\" AND metric.type = \"bigquery.googleapis.com/query/scanned_bytes_billed\""
       duration        = "0s"
       comparison      = "COMPARISON_GT"
       threshold_value = local.effective_bq_daily_alert_mib * 1048576

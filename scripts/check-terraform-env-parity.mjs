@@ -98,6 +98,8 @@ export const REQUIRED_ENV_VARS = [
       'BQ_SOC_AUDIT_TABLE',
       'BQ_TOOL_USAGE_TABLE',
       'PROMPT_AUDIT_RETENTION_DAYS',
+      'SESSION_SECRET',
+      'MFA_ENCRYPTION_KEY',
       ...SHARED_PG_REDIS_VARS,
     ],
   },

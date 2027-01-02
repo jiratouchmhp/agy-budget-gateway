@@ -2686,6 +2686,15 @@ resource "google_cloud_run_v2_job" "maintenance" {
             }
           }
         }
+        env {
+          name = "SESSION_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-session-secret"]
+              version = "latest"
+            }
+          }
+        }
         dynamic "env" {
           for_each = local.effective_mfa_encryption_key_secret_id != "" ? [1] : []
           content {
